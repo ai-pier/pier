@@ -403,6 +403,14 @@ export class SqliteCaptainStore implements CaptainStore {
     return this.meta.getTurnByRequestId(inputRequestId);
   }
 
+  getTurnBySourceTurnId(
+    captainId: string,
+    generation: number,
+    sourceTurnId: string,
+  ): CaptainTurnRecord | undefined {
+    return this.meta.getTurnBySourceTurnId(captainId, generation, sourceTurnId);
+  }
+
   getLatestTurn(captainId: string, generation: number): CaptainTurnRecord | undefined {
     return this.meta.getLatestTurn(captainId, generation);
   }

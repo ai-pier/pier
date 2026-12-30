@@ -58,6 +58,20 @@ export class PostgresCaptainMetaRepo {
     return res.rows[0] ? mapTurnRow(res.rows[0]) : undefined;
   }
 
+  async getTurnBySourceTurnId(
+    captainId: string,
+    generation: number,
+    sourceTurnId: string,
+  ): Promise<CaptainTurnRecord | undefined> {
+    const res = await this.db.query<RawTurnRow>(
+      `SELECT * FROM ${this.tables.turns}
+       WHERE captain_id = $1 AND generation = $2 AND source_turn_id = $3
+       ORDER BY created_at DESC LIMIT 1`,
+      [captainId, generation, sourceTurnId],
+    );
+    return res.rows[0] ? mapTurnRow(res.rows[0]) : undefined;
+  }
+
   async getLatestTurn(
     captainId: string,
     generation: number,

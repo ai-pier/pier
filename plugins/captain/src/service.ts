@@ -1,4 +1,9 @@
 import type { PierPluginServerHost, SessionAutomationProtection } from '@ai-pier/core/plugin';
+import {
+  filterAuthorizedInboxItems,
+  filterAuthorizedRoutes,
+  loadRequestAclContext,
+} from './acl-filter.ts';
 import { CaptainCaptureExclusions } from './capture-exclusions.ts';
 import { CaptainUpstreamCollector } from './collector.ts';
 import { CaptainEventPublisher } from './events.ts';
@@ -80,13 +85,20 @@ export class CaptainService {
       this.store.listInboxItems({ ownerId, state: 'open', limit: 200 }),
       this.store.getRevision(),
     ]);
+    const captainById = new Map(captains.map((c) => [c.id, c]));
+    const acl = await loadRequestAclContext(this.host, req);
+    const authorizedOpenItems = await filterAuthorizedInboxItems({
+      acl,
+      captainById,
+      items: openItems,
+    });
     return {
       enabled: true,
       mattersDependency: dep.status,
       ...(dep.message && { mattersMessage: dep.message }),
       captainsCount: captains.length,
       ...(pref?.defaultCaptainId && { defaultCaptainId: pref.defaultCaptainId }),
-      pendingCount: openItems.length,
+      pendingCount: authorizedOpenItems.length,
       revision,
     };
   }
@@ -134,27 +146,23 @@ export class CaptainService {
       }),
     ]);
 
-    const pendingItems = pendingAll.filter((item) => captainIds.has(item.captainId));
-    const recentRoutes = routesAll.filter((route) => captainIds.has(route.captainId));
+    const captainById = new Map(filteredCaptains.map((c) => [c.id, c]));
+    const acl = await loadRequestAclContext(this.host, req);
+    const pendingItems = await filterAuthorizedInboxItems({
+      acl,
+      captainById,
+      items: pendingAll.filter((item) => captainIds.has(item.captainId)),
+    });
+    const recentRoutes = await filterAuthorizedRoutes({
+      acl,
+      captainById,
+      routes: routesAll.filter((route) => captainIds.has(route.captainId)),
+    });
     const activeRoutingCaptainIds = new Set(
       recentRoutes
         .filter((r) => r.state === 'claimed' || r.state === 'dispatching')
         .map((r) => r.captainId),
     );
-
-    const ancestorIdsByMatter = new Map<string, readonly string[]>();
-    if (typeof this.host.readSessionTopology === 'function') {
-      try {
-        const topology = await this.host.readSessionTopology({ request: req });
-        for (const info of topology.values()) {
-          if (info.groupId && info.ancestorGroupIds?.length) {
-            ancestorIdsByMatter.set(info.groupId, info.ancestorGroupIds);
-          }
-        }
-      } catch {
-        // Projection degrades cleanly without ancestor enrichment if topology is unavailable.
-      }
-    }
 
     return buildCaptainProjection({
       revision,
@@ -162,7 +170,7 @@ export class CaptainService {
       pendingItems,
       recentRoutes,
       activeRoutingCaptainIds,
-      ancestorIdsByMatter,
+      ancestorIdsByMatter: acl.ancestorIdsByMatter,
       limit,
     });
   }

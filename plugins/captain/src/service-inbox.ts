@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import { isInboxItemAuthorized, loadRequestAclContext } from './acl-filter.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
 import type { CaptainInboxItem } from './model.ts';
@@ -125,9 +126,17 @@ export class CaptainInboxService {
     itemId: string,
     input: { until?: string; durationMinutes?: number; expectedVersion: number },
   ): Promise<CaptainInboxItem> {
+    const workspaceId = this.host.workspace().id;
     const ownerId = resolveOwnerId(this.host, req);
     const existing = await this.store.getInboxItem(itemId);
     if (!existing || existing.ownerId !== ownerId) {
+      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
+    }
+    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
+    const acl = await loadRequestAclContext(this.host, req);
+    if (
+      !(await isInboxItemAuthorized({ acl, captain, item: existing, checkMutedForOpen: false }))
+    ) {
       throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
     }
     const snoozeUntil =
@@ -163,9 +172,17 @@ export class CaptainInboxService {
     itemId: string,
     expectedVersion: number,
   ): Promise<CaptainInboxItem> {
+    const workspaceId = this.host.workspace().id;
     const ownerId = resolveOwnerId(this.host, req);
     const existing = await this.store.getInboxItem(itemId);
     if (!existing || existing.ownerId !== ownerId) {
+      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
+    }
+    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
+    const acl = await loadRequestAclContext(this.host, req);
+    if (
+      !(await isInboxItemAuthorized({ acl, captain, item: existing, checkMutedForOpen: false }))
+    ) {
       throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
     }
     const updated = await this.store.updateInboxState(

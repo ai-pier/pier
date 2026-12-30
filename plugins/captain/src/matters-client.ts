@@ -100,11 +100,16 @@ export class CaptainMattersClient {
     scope: CaptainScope;
     query?: string;
     cwd?: string;
+    matterIds?: readonly string[];
     limit?: number;
   }): Promise<MattersRoutingEvidenceResponse> {
     const search = new URLSearchParams();
     if (params.query?.trim()) search.set('query', params.query.trim().slice(0, 256));
     if (params.cwd?.trim()) search.set('cwd', params.cwd.trim());
+    if (params.matterIds?.length) {
+      const cleanedIds = params.matterIds.map((id) => id.trim()).filter(Boolean);
+      if (cleanedIds.length) search.set('matterIds', cleanedIds.join(','));
+    }
     search.set('scopeKind', params.scope.kind);
     if (params.scope.kind === 'groups' && params.scope.groupIds?.length) {
       search.set('scopeGroupIds', params.scope.groupIds.join(','));

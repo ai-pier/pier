@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
+import { filterAuthorizedRoutes, loadRequestAclContext } from '../acl-filter.ts';
 import { resolveOwnerId } from '../identity.ts';
 import { resolveChoiceBodySchema } from '../schemas.ts';
 import type { CaptainService } from '../service.ts';
@@ -23,13 +24,12 @@ export function registerCaptainRoutingRoutes(api: FastifyInstance, service: Capt
         ...(req.query.captainId && { captainId: req.query.captainId }),
         limit,
       });
-      // Re-filter isolated matters on read boundary.
-      const routes = rawRoutes.filter((r) => {
-        const cap = captainById.get(r.captainId);
-        if (!cap || cap.scopeCorrupted) return false;
-        if (!r.targetMatterId) return true;
-        return evaluateCaptainScope(cap.scope, r.targetMatterId, [], cap.scopeCorrupted)
-          .visibleDownstream;
+      // Re-verify live Matter ACL, Session ACL, and scope isolation on read boundary.
+      const acl = await loadRequestAclContext(service.host, req);
+      const routes = await filterAuthorizedRoutes({
+        acl,
+        captainById,
+        routes: rawRoutes,
       });
       return { routes };
     },
@@ -51,18 +51,24 @@ export function registerCaptainRoutingRoutes(api: FastifyInstance, service: Capt
           state: req.query.state as 'pending' | 'claimed' | 'resolved' | 'cancelled' | 'expired',
         }),
       });
+      const acl = await loadRequestAclContext(service.host, req);
       const visible = choices
         .filter((c) => captainById.has(c.captainId))
         .map((c) => {
           const cap = captainById.get(c.captainId)!;
           return {
             ...c,
-            options: c.options.filter(
-              (opt) =>
-                !opt.matterId ||
-                evaluateCaptainScope(cap.scope, opt.matterId, [], cap.scopeCorrupted)
-                  .visibleDownstream,
-            ),
+            options: c.options.filter((opt) => {
+              if (!opt.matterId) return true;
+              const ancestors = acl.ancestorIdsByMatter.get(opt.matterId) ?? [];
+              if (
+                !evaluateCaptainScope(cap.scope, opt.matterId, ancestors, cap.scopeCorrupted)
+                  .visibleDownstream
+              ) {
+                return false;
+              }
+              return !acl.topologyAvailable || acl.authorizedMatterIds.has(opt.matterId);
+            }),
           };
         });
       return { choices: visible };

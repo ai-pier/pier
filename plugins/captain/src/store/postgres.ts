@@ -417,6 +417,14 @@ export class PostgresCaptainStore implements CaptainStore {
     return this.meta.getTurnByRequestId(inputRequestId);
   }
 
+  getTurnBySourceTurnId(
+    captainId: string,
+    generation: number,
+    sourceTurnId: string,
+  ): Promise<CaptainTurnRecord | undefined> {
+    return this.meta.getTurnBySourceTurnId(captainId, generation, sourceTurnId);
+  }
+
   getLatestTurn(captainId: string, generation: number): Promise<CaptainTurnRecord | undefined> {
     return this.meta.getLatestTurn(captainId, generation);
   }

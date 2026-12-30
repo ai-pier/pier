@@ -27,6 +27,7 @@ export interface MatterRoutingCandidate {
 export interface MatterRoutingEvidenceQuery {
   query?: string;
   cwd?: string;
+  matterIds?: readonly string[];
   scopeKind?: 'all' | 'groups';
   scopeGroupIds?: readonly string[];
   includeDescendants?: boolean;
@@ -100,19 +101,24 @@ export async function collectMatterRoutingEvidence(params: {
   query: MatterRoutingEvidenceQuery;
 }): Promise<MatterRoutingEvidenceResponse> {
   const { host, store, req, canAccessMatter, query } = params;
-  const limit = Math.max(1, Math.min(20, query.limit ?? 8));
+  const targetMatterIds = query.matterIds?.length
+    ? new Set(query.matterIds.map((id) => id.trim()).filter(Boolean))
+    : undefined;
+  const requestedLimit = query.limit ?? (targetMatterIds ? targetMatterIds.size : 8);
+  const limit = Math.max(1, Math.min(20, requestedLimit));
   const includeDescendants = query.includeDescendants !== false;
   const scopeKind = query.scopeKind ?? 'all';
   const scopeSet = new Set(query.scopeGroupIds ?? []);
   const isolatedSet = new Set(query.isolatedGroupIds ?? []);
 
   // 1. Load matters for ancestor resolution, then filter strictly in order:
-  //    subject auth -> active -> allowed scope -> isolated exclusion -> match -> coordinator validity -> duplicate -> truncate.
+  //    explicit target IDs (if specified) -> subject auth -> active -> allowed scope -> isolated exclusion -> match -> coordinator validity -> duplicate -> truncate.
   const allMatters = await store.listMatters({ includeArchived: true });
   const byId = new Map(allMatters.map((m) => [m.id, m]));
 
   const eligibleMatters: Matter[] = [];
   for (const matter of allMatters) {
+    if (targetMatterIds && !targetMatterIds.has(matter.id)) continue;
     // (1) Subject authorization
     if (!(await canAccessMatter(req, 'read', matter))) continue;
     // (2) Active matters only

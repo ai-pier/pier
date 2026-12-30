@@ -190,6 +190,11 @@ export interface CaptainStore {
   // Turns
   createTurn(input: CreateTurnInput): MaybePromise<CaptainTurnRecord>;
   getTurnByRequestId(inputRequestId: string): MaybePromise<CaptainTurnRecord | undefined>;
+  getTurnBySourceTurnId(
+    captainId: string,
+    generation: number,
+    sourceTurnId: string,
+  ): MaybePromise<CaptainTurnRecord | undefined>;
   getLatestTurn(captainId: string, generation: number): MaybePromise<CaptainTurnRecord | undefined>;
   updateTurnState(id: string, state: CaptainTurnState): MaybePromise<CaptainTurnRecord | undefined>;
 

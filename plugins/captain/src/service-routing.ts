@@ -16,6 +16,7 @@ import type { CaptainRouteInput } from './schemas.ts';
 import { evaluateCaptainScope } from './scope.ts';
 import { reconcileCaptainInflightRoutes } from './route-reconciliation.ts';
 import type { CaptainStore } from './store/contract.ts';
+import { resolveAuthoritativeCaptainTurnId } from './turn-resolver.ts';
 
 export interface RouteExecutionOutcome {
   route: CaptainRouteRecord;
@@ -87,8 +88,11 @@ export class CaptainRoutingService {
       throw new PierError('matters_unavailable', dep.message || '事项底座未就绪。', 503);
     }
 
-    const latestTurn = await this.store.getLatestTurn(captain.id, captain.generation);
-    const sourceTurnId = latestTurn?.sourceTurnId ?? `gen-${captain.generation}`;
+    const sourceTurnId = await resolveAuthoritativeCaptainTurnId({
+      host: this.host,
+      store: this.store,
+      captain,
+    });
 
     // Idempotent check by (captainId, generation, sourceTurnId, itemKey).
     const existing = await this.store.getRouteByKey(
@@ -295,7 +299,8 @@ export class CaptainRoutingService {
     const evidence = await this.matters.queryRoutingEvidence({
       subject,
       scope: captain.scope,
-      limit: 20,
+      matterIds,
+      limit: Math.max(1, Math.min(20, matterIds.length)),
     });
     const byId = new Map(evidence.candidates.map((c) => [c.matterId, c]));
     const options: CaptainChoiceOption[] = [];
@@ -358,11 +363,13 @@ export class CaptainRoutingService {
   }): Promise<RouteExecutionOutcome> {
     const { captain, subject, route, matterId, intent } = params;
 
-    // Server-side re-verification of scope, isolation, and unique active coordinator.
+    // Server-side re-verification of scope, isolation, and unique active coordinator
+    // using exact matterId targeting so >20 active matters never truncate a valid target.
     const evidence = await this.matters.queryRoutingEvidence({
       subject,
       scope: captain.scope,
-      limit: 20,
+      matterIds: [matterId],
+      limit: 1,
     });
     const candidate: MattersRoutingCandidate | undefined = evidence.candidates.find(
       (c) => c.matterId === matterId,

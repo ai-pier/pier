@@ -1,9 +1,9 @@
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
+import { filterAuthorizedInboxItems, loadRequestAclContext } from '../acl-filter.ts';
 import { resolveOwnerId } from '../identity.ts';
 import type { CaptainInboxState } from '../model.ts';
 import { dismissInboxBodySchema, replyInboxBodySchema, snoozeInboxBodySchema } from '../schemas.ts';
-import { evaluateCaptainScope } from '../scope.ts';
 import type { CaptainService } from '../service.ts';
 
 export function registerCaptainInboxRoutes(api: FastifyInstance, service: CaptainService): void {
@@ -27,14 +27,12 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
         ...(state && { state }),
         limit,
       });
-      // Re-filter isolated matters on read boundary.
-      const items = rawItems.filter((item) => {
-        const cap = captainById.get(item.captainId);
-        if (!cap || cap.scopeCorrupted) return false;
-        const decision = evaluateCaptainScope(cap.scope, item.matterId, [], cap.scopeCorrupted);
-        if (decision.isolated) return false;
-        if (item.state === 'open' && decision.muted) return false;
-        return true;
+      // Re-verify live Matter ACL, Session ACL, and scope isolation on every read boundary.
+      const acl = await loadRequestAclContext(service.host, req);
+      const items = await filterAuthorizedInboxItems({
+        acl,
+        captainById,
+        items: rawItems,
       });
       return { items };
     },

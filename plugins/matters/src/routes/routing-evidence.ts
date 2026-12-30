@@ -8,6 +8,7 @@ import type { MatterRouteContext } from './context.ts';
 interface RoutingEvidenceQuerystring {
   query?: string;
   cwd?: string;
+  matterIds?: string;
   scopeKind?: 'all' | 'groups';
   scopeGroupIds?: string;
   includeDescendants?: '0' | '1' | 'true' | 'false';
@@ -37,6 +38,7 @@ export function registerRoutingEvidenceRoute(
           properties: {
             query: { type: 'string', maxLength: 256 },
             cwd: { type: 'string', maxLength: 4096 },
+            matterIds: { type: 'string', maxLength: 4096 },
             scopeKind: { type: 'string', enum: ['all', 'groups'] },
             scopeGroupIds: { type: 'string', maxLength: 4096 },
             includeDescendants: { type: 'string', enum: ['0', '1', 'true', 'false'] },
@@ -53,7 +55,12 @@ export function registerRoutingEvidenceRoute(
         q.includeDescendants === undefined
           ? true
           : q.includeDescendants === '1' || q.includeDescendants === 'true';
-      const limit = q.limit ? Number.parseInt(q.limit, 10) : 8;
+      const targetMatterIds = splitCsvIds(q.matterIds);
+      const limit = q.limit
+        ? Number.parseInt(q.limit, 10)
+        : targetMatterIds.length > 0
+          ? Math.min(20, targetMatterIds.length)
+          : 8;
       return collectMatterRoutingEvidence({
         host,
         store,
@@ -62,6 +69,7 @@ export function registerRoutingEvidenceRoute(
         query: {
           query: q.query,
           cwd: q.cwd,
+          ...(targetMatterIds.length > 0 && { matterIds: targetMatterIds }),
           scopeKind: q.scopeKind ?? 'all',
           scopeGroupIds: splitCsvIds(q.scopeGroupIds),
           includeDescendants,

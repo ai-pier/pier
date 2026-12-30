@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { PierEvent } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import { PierError, type Detail, type PierEvent } from '@ai-pier/core';
+import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
 import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { classifyUpstreamTurn } from './inbox-rules.ts';
+import type { MattersRoutingEvidenceResponse } from './matters-client.ts';
+import { CAPTAIN_DEFAULT_OWNER_ID, type CaptainInstance } from './model.ts';
 import { selectCaptainForUpstream } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
 
@@ -17,6 +19,13 @@ function extractLastAssistantText(messages: readonly { role: string; text?: stri
     }
   }
   return '';
+}
+
+function isAccessDeniedError(error: unknown): boolean {
+  return (
+    error instanceof PierError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  );
 }
 
 export class CaptainUpstreamCollector {
@@ -61,6 +70,67 @@ export class CaptainUpstreamCollector {
     this.stopWatch = undefined;
   }
 
+  private async resolveOwnerSubject(
+    ownerId: string,
+    preferredCaptain: CaptainInstance | undefined,
+    ownerCaptains: readonly CaptainInstance[],
+  ): Promise<PluginSubject> {
+    if (preferredCaptain) {
+      const persisted = await this.store.getSubject(preferredCaptain.id);
+      if (persisted?.subject) return persisted.subject;
+    }
+    for (const c of ownerCaptains) {
+      if (preferredCaptain && c.id === preferredCaptain.id) continue;
+      const persisted = await this.store.getSubject(c.id);
+      if (persisted?.subject) return persisted.subject;
+    }
+    return {
+      id: ownerId,
+      role: ownerId === CAPTAIN_DEFAULT_OWNER_ID ? 'admin' : 'user',
+    };
+  }
+
+  private async canSubjectReadMatter(subject: PluginSubject, matterId: string): Promise<boolean> {
+    if (this.host.workspace().sessionGroupingPluginId !== 'matters') return true;
+    try {
+      const evidence = await this.host.requestAs<MattersRoutingEvidenceResponse>(subject, {
+        origin: 'automation',
+        method: 'GET',
+        url: `/api/matters/routing-evidence?matterIds=${encodeURIComponent(matterId)}&limit=1`,
+      });
+      return evidence.candidates.some((c) => c.matterId === matterId);
+    } catch (error) {
+      if (!isAccessDeniedError(error)) {
+        console.warn(
+          '[pier.captain] Collector matter ACL check failed; failing closed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return false;
+    }
+  }
+
+  private async readAuthorizedSessionDetail(
+    subject: PluginSubject,
+    sessionId: string,
+  ): Promise<Detail | undefined> {
+    try {
+      return await this.host.requestAs<Detail>(subject, {
+        origin: 'automation',
+        method: 'GET',
+        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=1`,
+      });
+    } catch (error) {
+      if (!isAccessDeniedError(error)) {
+        console.warn(
+          '[pier.captain] Collector session read failed; failing closed:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return undefined;
+    }
+  }
+
   async handleEvent(event: PierEvent): Promise<void> {
     if (event.source === 'plugin') return;
     if (event.type !== 'turn.completed' && event.type !== 'turn.failed') return;
@@ -71,44 +141,35 @@ export class CaptainUpstreamCollector {
     const exclusion = await this.exclusions.isExcludedFromUpstreamCapture(sessionId);
     if (exclusion.excluded) return;
 
-    // 2. Strictly lead-only via readSessionTopology (fail-closed if topology unavailable).
+    // 2. Fail closed if topology capability is unavailable.
     if (typeof this.host.readSessionTopology !== 'function') return;
-    const topologyMap = await this.host.readSessionTopology();
-    const topo = topologyMap.get(sessionId);
-    if (!topo || topo.role !== 'lead' || topo.isManagedChild || !topo.groupId) return;
 
-    // 3. Find enabled captains in this workspace and converge to a single winning captain.
+    // 3. Find enabled captains in this workspace and evaluate each owner independently under their subject ACL.
     const workspaceId = this.host.workspace().id;
     const captains = await this.store.listCaptains({ workspaceId });
     if (!captains.length) return;
 
-    // Group captains by owner so each owner's scope is evaluated independently.
-    const byOwner = new Map<string, typeof captains>();
+    const byOwner = new Map<string, CaptainInstance[]>();
     for (const c of captains) {
       const list = byOwner.get(c.ownerId) ?? [];
       list.push(c);
       byOwner.set(c.ownerId, list);
     }
 
-    const detail = await this.host.readSession(sessionId, 1);
-    const assistantText = extractLastAssistantText(detail.messages);
-    const classification = classifyUpstreamTurn({
-      eventType: event.type,
-      text: assistantText,
-    });
-    if (!classification.shouldSurface) return;
-
-    const sourceTurnId =
-      (event.payload && typeof event.payload.turnId === 'string' && event.payload.turnId) ||
-      detail.turns?.at(-1)?.id ||
-      `cursor:${event.cursor}`;
-    const summary =
-      assistantText.length > 2000
-        ? assistantText.slice(0, 1999) + '…'
-        : assistantText || '任务异常中断，请查看处理。';
-
     for (const [ownerId, ownerCaptains] of byOwner) {
       const pref = await this.store.getPreference(workspaceId, ownerId);
+      const defaultCaptain = pref?.defaultCaptainId
+        ? ownerCaptains.find((c) => c.id === pref.defaultCaptainId)
+        : undefined;
+      const baseSubject = await this.resolveOwnerSubject(ownerId, defaultCaptain, ownerCaptains);
+
+      // Authorize Matter topology strictly under this owner's principal.
+      const ownerTopology = await this.host.readSessionTopology({
+        principal: { id: baseSubject.id, role: baseSubject.role },
+      });
+      const topo = ownerTopology.get(sessionId);
+      if (!topo || topo.role !== 'lead' || topo.isManagedChild || !topo.groupId) continue;
+
       const winner = selectCaptainForUpstream(
         ownerCaptains,
         pref?.defaultCaptainId,
@@ -116,6 +177,30 @@ export class CaptainUpstreamCollector {
         topo.ancestorGroupIds ?? [],
       );
       if (!winner) continue;
+
+      const winnerSubject = await this.resolveOwnerSubject(ownerId, winner, ownerCaptains);
+
+      // Re-verify full policy-backed Matter ACL and Session ACL as the winning Captain's subject
+      // before reading transcript text or persisting any inbox record.
+      if (!(await this.canSubjectReadMatter(winnerSubject, topo.groupId))) continue;
+      const detail = await this.readAuthorizedSessionDetail(winnerSubject, sessionId);
+      if (!detail) continue;
+
+      const assistantText = extractLastAssistantText(detail.messages);
+      const classification = classifyUpstreamTurn({
+        eventType: event.type,
+        text: assistantText,
+      });
+      if (!classification.shouldSurface) continue;
+
+      const sourceTurnId =
+        (event.payload && typeof event.payload.turnId === 'string' && event.payload.turnId) ||
+        detail.turns?.at(-1)?.id ||
+        `cursor:${event.cursor}`;
+      const summary =
+        assistantText.length > 2000
+          ? assistantText.slice(0, 1999) + '…'
+          : assistantText || '任务异常中断，请查看处理。';
 
       const { item, created } = await this.store.createInboxItem({
         id: randomUUID(),

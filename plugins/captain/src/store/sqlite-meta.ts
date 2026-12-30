@@ -54,6 +54,21 @@ export class SqliteCaptainMetaRepo {
     return row ? mapTurnRow(row) : undefined;
   }
 
+  getTurnBySourceTurnId(
+    captainId: string,
+    generation: number,
+    sourceTurnId: string,
+  ): CaptainTurnRecord | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM captain_turns
+         WHERE captain_id = ? AND generation = ? AND source_turn_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(captainId, generation, sourceTurnId) as RawTurnRow | undefined;
+    return row ? mapTurnRow(row) : undefined;
+  }
+
   getLatestTurn(captainId: string, generation: number): CaptainTurnRecord | undefined {
     const row = this.db
       .prepare(
