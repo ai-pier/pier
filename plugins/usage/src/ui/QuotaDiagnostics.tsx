@@ -40,7 +40,7 @@ export function QuotaDiagnostics({
   const label = en ? 'Diagnostics' : '诊断';
 
   return (
-    <details className="pier-qm-diag" data-testid="quota-card-diagnostics">
+    <details className="pier-qm-diag pier-q-diag" data-testid="quota-card-diagnostics">
       <summary className="pier-qm-diag-trigger" aria-label={label} title={label}>
         <MoreIcon size={14} />
         <span className="pier-usage-sr-only">{label}</span>

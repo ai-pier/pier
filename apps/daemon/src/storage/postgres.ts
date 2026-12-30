@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { mkdirSync } from 'node:fs';
 import type { ClientConfig, PoolConfig } from 'pg';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
@@ -249,6 +250,7 @@ class PoolPgRunner implements PgRunner {
 
 class SingleExecutorPgRunner implements PgRunner {
   private readonly executor: SqlExecutor;
+  private readonly activeTx = new AsyncLocalStorage<boolean>();
   private txTail: Promise<void> = Promise.resolve();
   private closed = false;
 
@@ -260,6 +262,9 @@ class SingleExecutorPgRunner implements PgRunner {
     sql: string,
     params?: readonly unknown[],
   ): Promise<SqlQueryResult<TRow>> {
+    if (this.activeTx.getStore() === true) {
+      return this.executor.query<TRow>(sql, params);
+    }
     const previous = this.txTail;
     let releaseQueue!: () => void;
     this.txTail = new Promise<void>((resolve) => {
@@ -283,7 +288,7 @@ class SingleExecutorPgRunner implements PgRunner {
     try {
       await this.executor.query('BEGIN');
       try {
-        const result = await fn(this.executor);
+        const result = await this.activeTx.run(true, () => fn(this.executor));
         await this.executor.query('COMMIT');
         return result;
       } catch (error) {

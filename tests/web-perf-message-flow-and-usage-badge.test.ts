@@ -418,15 +418,22 @@ test(
         // Wait briefly for initial usage badge fetches to settle.
         await page.waitForTimeout(400);
 
-        // Verify settled exchanges have content-visibility: auto.
-        const cv = await transcript
+        // Verify settled exchanges are marked without paint clipping that would cut off floating actions.
+        const settledLayout = await transcript
           .locator('.flow-exchange[data-settled="true"]')
           .first()
-          .evaluate((el) => getComputedStyle(el).contentVisibility);
-        assert.equal(
-          cv,
+          .evaluate((el) => {
+            const style = getComputedStyle(el);
+            return {
+              settled: el.getAttribute('data-settled'),
+              contentVisibility: style.contentVisibility,
+            };
+          });
+        assert.equal(settledLayout.settled, 'true');
+        assert.notEqual(
+          settledLayout.contentVisibility,
           'auto',
-          `${tc.width}x${tc.height} ${tc.theme}: settled exchange must use content-visibility: auto`,
+          `${tc.width}x${tc.height} ${tc.theme}: settled exchange must not clip floating actions via content-visibility: auto`,
         );
 
         // Install DOM MutationObserver on settled exchanges, then trigger 10 unrelated catalog updates.

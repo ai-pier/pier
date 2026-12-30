@@ -22,6 +22,7 @@ export const ALL_OFFICIAL_PLUGIN_UI_IDS: readonly OfficialPluginId[] = [
   'world',
   'eval',
   'briefing',
+  'captain',
 ] as const;
 
 export interface AllPluginsUiContext {
@@ -171,6 +172,7 @@ async function verifyAll13OnDesktop(
     // 7..11. Full-screen workspace views: briefing (overview), world, eval (model-eval), cron (automations), usage (dashboard)
     const workspaceViews = [
       { pluginId: 'briefing', viewTabId: 'briefing' },
+      { pluginId: 'captain', viewTabId: 'captain' },
       { pluginId: 'world', viewTabId: 'world' },
       { pluginId: 'eval', viewTabId: 'model-eval' },
       { pluginId: 'cron', viewTabId: 'automations' },
@@ -291,6 +293,7 @@ async function verifyMobileViewportSweep(
 
     for (const item of [
       { pluginId: 'briefing', viewTabId: 'briefing' },
+      { pluginId: 'captain', viewTabId: 'captain' },
       { pluginId: 'world', viewTabId: 'world' },
       { pluginId: 'eval', viewTabId: 'model-eval' },
       { pluginId: 'cron', viewTabId: 'automations' },

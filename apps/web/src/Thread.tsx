@@ -24,6 +24,7 @@ import {
 } from '@ai-pier/react';
 import { exchangeStartAt, selectExchanges } from '@ai-pier/core/timeline';
 import type { PierClient } from '@ai-pier/sdk';
+import { TranscriptHistoryBanner } from './TranscriptHistoryBanner.tsx';
 import { TranscriptSubmissions } from './TranscriptSubmissions.tsx';
 import type { useSubmissionPreviews } from './useSessionSend.ts';
 import { useMessageJumpHighlight } from './useSessionMessageJump.ts';
@@ -306,56 +307,15 @@ export function Transcript({
       >
         <div ref={reading} className="reading">
           {hasEarlier && (
-            <div
-              className="transcript-history"
-              data-testid="transcript-history"
-              data-state={
-                earlierLoading ? 'loading' : earlierError ? 'error' : scrollable ? 'auto' : 'manual'
-              }
-            >
-              {earlierLoading ? (
-                <div className="transcript-history-status" role="status" aria-live="polite">
-                  <span className="transcript-history-spinner" aria-hidden="true" />
-                  <span>{isEn ? 'Loading earlier messages…' : '正在读取更早的消息…'}</span>
-                </div>
-              ) : earlierError ? (
-                <div className="transcript-history-error" role="alert">
-                  <span className="transcript-history-error-text">{earlierError}</span>
-                  <button
-                    type="button"
-                    className="transcript-history-retry"
-                    data-testid="transcript-history-retry"
-                    onClick={() => triggerEarlier(true)}
-                  >
-                    {isEn ? 'Retry' : '重试'}
-                  </button>
-                </div>
-              ) : !scrollable ? (
-                <button
-                  type="button"
-                  className="transcript-history-btn is-fallback"
-                  data-testid="transcript-history-trigger"
-                  onClick={() => triggerEarlier(true)}
-                >
-                  {start > 0
-                    ? isEn
-                      ? `Load ${Math.min(pageSize, start)} earlier messages`
-                      : `查看更早的 ${Math.min(pageSize, start)} 条`
-                    : isEn
-                      ? 'Load earlier messages'
-                      : '查看更早的消息'}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="transcript-history-btn is-subtle"
-                  data-testid="transcript-history-trigger"
-                  onClick={() => triggerEarlier(true)}
-                >
-                  {isEn ? 'Scroll up for earlier messages' : '向上滚动加载更早消息'}
-                </button>
-              )}
-            </div>
+            <TranscriptHistoryBanner
+              loading={earlierLoading}
+              error={earlierError}
+              scrollable={scrollable}
+              start={start}
+              pageSize={pageSize}
+              isEn={isEn}
+              onTrigger={() => triggerEarlier(true)}
+            />
           )}
           {!messages.length && !detail.pendingOutputs?.length && !initialSubmission && (
             <p className="empty">这段会话还没有可展示的消息。</p>

@@ -379,6 +379,32 @@ export async function probeBriefing(ctx: AllPluginsProbeContext): Promise<string
   return `activated=true, item=${itemId}(upsert->list->resolve), memory=${memKey}(put->list->delete)`;
 }
 
+export async function probeCaptain(ctx: AllPluginsProbeContext): Promise<string> {
+  const status = await fetchPluginJson<{
+    enabled?: boolean;
+    mattersDependency?: string;
+    captainsCount?: number;
+    pendingCount?: number;
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/captain/status');
+  assert.equal(status.status, 200);
+  assert.equal(
+    typeof status.data.captainsCount,
+    'number',
+    'captain status must return captainsCount',
+  );
+  assert.equal(status.data.mattersDependency, 'ready', 'captain status must see matters ready');
+
+  const projection = await fetchPluginJson<{
+    captains?: unknown[];
+    pendingItems?: unknown[];
+    recentRoutes?: unknown[];
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/captain/projection');
+  assert.equal(projection.status, 200);
+  assert.ok(Array.isArray(projection.data.captains));
+  assert.ok(Array.isArray(projection.data.pendingItems));
+  return `status=200(captains=${status.data.captainsCount}), projection=200, matters=${status.data.mattersDependency}`;
+}
+
 export async function probeEval(ctx: AllPluginsProbeContext): Promise<string> {
   const presets = await fetchPluginJson<{
     presets: unknown[];
@@ -535,6 +561,11 @@ export function buildAllPluginsShare403Checks(leadSessionId: string): Share403Ch
       pluginId: 'briefing',
       method: 'GET',
       path: '/api/plugins/briefing/status',
+    },
+    {
+      pluginId: 'captain',
+      method: 'GET',
+      path: '/api/plugins/captain/status',
     },
   ];
 }

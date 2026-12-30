@@ -90,8 +90,8 @@ test('fail-closed browser guard: zero Playwright/Chromium tests can ever land in
   assert.deepEqual(leaked, [], `browser tests leaked into node group: ${leaked.join(', ')}`);
 });
 
-test('release.yml and verify.yml match shard counts, group names, and 21-package single source of truth', () => {
-  assert.equal(EXPECTED_DISTRIBUTION_TARBALL_COUNT, 21);
+test('release.yml and verify.yml match shard counts, group names, and 22-package single source of truth', () => {
+  assert.equal(EXPECTED_DISTRIBUTION_TARBALL_COUNT, 22);
 
   for (const workflowFile of ['.github/workflows/release.yml', '.github/workflows/verify.yml']) {
     const yml = readFileSync(join(root, workflowFile), 'utf8');

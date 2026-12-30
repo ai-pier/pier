@@ -7,13 +7,16 @@ import type {
   CaptainRouteRecord,
 } from '../model.ts';
 import type { StartCaptainRequest } from './api.ts';
-import type { CaptainCopy } from './i18n.ts';
+import type { CaptainCopy, CaptainLocale } from './i18n.ts';
+import { PierSelect } from './pier-react.ts';
 
 export interface SettingsDrawerProps {
   open: boolean;
   onClose: () => void;
   pushOverlayLayer?: (onDismiss: () => void) => () => void;
   copy: CaptainCopy;
+  locale: CaptainLocale;
+  theme: 'light' | 'dark';
   captains: readonly CaptainInstance[];
   activeCaptain: CaptainInstance | null;
   defaultCaptainId?: string;
@@ -39,6 +42,8 @@ export function SettingsDrawer({
   onClose,
   pushOverlayLayer,
   copy,
+  locale,
+  theme,
   captains,
   activeCaptain,
   defaultCaptainId,
@@ -417,25 +422,27 @@ export function SettingsDrawer({
                 data-testid="captain-new-name-input"
               />
               {runtimes.length > 1 ? (
-                <select
+                <PierSelect
                   className="pier-cap-switcher"
+                  variant="compact"
+                  locale={locale}
+                  theme={theme}
+                  ariaLabel={copy.settingsCreateCaptain}
                   value={
                     newCaptainAgent ??
                     runtimes.find((r) => r.canCreate)?.id ??
                     runtimes[0]?.id ??
                     ''
                   }
-                  onChange={(e) => setNewCaptainAgent(e.target.value as Agent)}
+                  onChange={(value) => setNewCaptainAgent(value as Agent)}
                   disabled={busy}
-                >
-                  {runtimes
+                  options={runtimes
                     .filter((r) => r.canCreate)
-                    .map((r) => (
-                      <option key={r.id} value={r.id}>
-                        {r.label || r.id}
-                      </option>
-                    ))}
-                </select>
+                    .map((r) => ({
+                      value: r.id,
+                      label: r.label || r.id,
+                    }))}
+                />
               ) : null}
               <button
                 type="submit"

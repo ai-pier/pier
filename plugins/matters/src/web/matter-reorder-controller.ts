@@ -24,23 +24,24 @@ export function createMatterReorderController(deps: MatterReorderControllerDeps)
 
   async function flush() {
     let hadError = false;
-    const startedEpoch = epoch;
+    let lastBatchEpoch = epoch;
     try {
       while (pendingIds !== null) {
         const batch = pendingIds;
         pendingIds = null;
+        lastBatchEpoch = epoch;
         try {
           await deps.submit(batch);
         } catch (err) {
           hadError = true;
           pendingIds = null;
-          if (epoch === startedEpoch) {
+          if (epoch === lastBatchEpoch) {
             deps.onError(err);
           }
           break;
         }
       }
-      if (epoch === startedEpoch || hadError) {
+      if (epoch === lastBatchEpoch || hadError) {
         await deps.refetchWorkspace();
       }
     } finally {

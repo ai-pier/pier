@@ -279,7 +279,8 @@ test(
             'switching from summary card to full observability view must reuse cached response with zero duplicate requests',
           );
 
-          // Shared filter bar remains mounted in full Performance view
+          // Shared filter bar remains mounted in full Performance view (expand compact advanced filters)
+          await page.getByTestId('usage-advanced-filters').click();
           await page.getByTestId('usage-filter-channel').waitFor();
           await page.getByTestId('usage-filter-runtime').waitFor();
 

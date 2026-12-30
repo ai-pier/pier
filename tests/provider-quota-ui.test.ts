@@ -7,13 +7,15 @@ import { chromium } from 'playwright';
 
 const root = resolve(import.meta.dirname, '..');
 async function readQuotaCss(): Promise<string> {
-  const [base, redesign, windowGrid, webStyle] = await Promise.all([
+  const [selectCss, base, redesign, windowGrid, matrix, webStyle] = await Promise.all([
+    readFile(resolve(root, 'packages/react/src/primitives/pier-select.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/ui/quota.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/ui/quota-card.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/ui/quota-window-grid.css'), 'utf8'),
+    readFile(resolve(root, 'plugins/usage/src/ui/quota-matrix.css'), 'utf8'),
     readFile(resolve(root, 'plugins/usage/src/web/style.css'), 'utf8'),
   ]);
-  return `${base}\n${redesign}\n${windowGrid}\n${webStyle.replace(/^@import[^\n]*\n/gm, '')}`;
+  return `${selectCss.replace(/^@import[^\n]*\n/gm, '')}\n${base}\n${redesign}\n${windowGrid}\n${matrix}\n${webStyle.replace(/^@import[^\n]*\n/gm, '')}`;
 }
 const browserSource = `
 import React from 'react';
@@ -340,7 +342,9 @@ test(
                 .getByRole('button', { name: '关闭', exact: true })
                 .click();
               assert.equal(await page.locator('.pier-quota-popover:popover-open').count(), 0);
-              await page.getByRole('heading', { name: 'Device A', exact: true }).waitFor();
+              const deviceSwitcher = page.getByTestId('quota-device-switcher');
+              await deviceSwitcher.waitFor();
+              assert.match(await deviceSwitcher.innerText(), /Device A/);
               await page.locator('.pier-quota-card summary').click();
               const bounds = await page.getByTestId('pier-quota-overview').boundingBox();
               assert.ok(bounds && bounds.width <= width - 24, 'overview fits viewport');
@@ -591,7 +595,12 @@ test(
       await page.addScriptTag({ content: bundle.outputFiles[0].text });
       await page.evaluate(() => (window as unknown as { mountAuto(): void }).mountAuto());
       const cards = page.getByTestId('pier-quota-card');
-      await cards.first().getByText('账户归属待确认，首次读取后显示额度').waitFor();
+      const attentionItems = page.getByTestId('quota-attention-item');
+      await attentionItems.first().waitFor();
+      assert.equal(
+        await attentionItems.first().getAttribute('title'),
+        '账户归属待确认，首次读取后显示额度',
+      );
       const refreshSources = async (): Promise<string[]> =>
         page.evaluate(() =>
           (
@@ -676,10 +685,16 @@ test(
       await page.waitForFunction(
         () =>
           document.querySelectorAll('[data-testid="pier-quota-card"][data-state="available"]')
+            .length >= 2 && document.querySelector('[data-testid="quota-more-runtimes"]') !== null,
+      );
+      await page.getByTestId('quota-more-runtimes').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-testid="pier-quota-card"][data-state="available"]')
             .length === 4,
       );
       const availableLabels = await page
-        .locator('[data-testid="pier-quota-card"][data-state="available"] header strong')
+        .locator('[data-testid="pier-quota-card"][data-state="available"] header .pier-q-name')
         .allTextContents();
       assert.deepEqual(availableLabels, ['Agy', 'Agy', 'Agy', 'Agy']);
       assert.equal(await cards.first().getAttribute('data-state'), 'available');
@@ -1251,7 +1266,9 @@ test(
 
             const cards = page.getByTestId('pier-quota-card');
             await cards.first().waitFor();
-            assert.equal(await cards.count(), 3);
+            assert.equal(await cards.count(), 2, 'default compact view caps at 2 primary runtimes');
+            await page.getByTestId('quota-more-runtimes').click();
+            assert.equal(await cards.count(), 3, 'expanding more runtimes reveals the 3rd card');
 
             const overflow = await page.evaluate(
               () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -1296,40 +1313,32 @@ test(
               'Claude/GPT·5h',
             );
 
-            // 2-column window grid inside 4-window card + single-column for 1-window card.
+            // 2-column window grid inside 4-window card + single-column for 1-window card + 2-column desktop matrix.
             const gridMetrics = await page.evaluate(() => {
               const allCards = [...document.querySelectorAll('[data-testid="pier-quota-card"]')];
               const agyItems = [...allCards[0]!.querySelectorAll('.pier-qw-list > li')];
               const r0 = agyItems[0]!.getBoundingClientRect();
               const r1 = agyItems[1]!.getBoundingClientRect();
               const agyRect = allCards[0]!.getBoundingClientRect();
-              const footerStatus = allCards[0]!
-                .querySelector('.pier-q-footer-status')!
-                .getBoundingClientRect();
-              const diagSummary = allCards[0]!
-                .querySelector('.pier-q-diag > summary')!
-                .getBoundingClientRect();
               const cardRects = allCards.map((c) => c.getBoundingClientRect());
               const claudeList = allCards[2]!.querySelector('.pier-qw-list')!;
               return {
                 agyHeight: agyRect.height,
                 twoCol: Math.abs(r0.top - r1.top) < 2 && r1.left > r0.right,
                 singleColForOne: !claudeList.classList.contains('is-grid'),
-                footerAligned: Math.abs(footerStatus.top - diagSummary.top) < 4,
-                threeColDesktop:
+                twoColDesktopMatrix:
                   cardRects.length === 3 &&
                   Math.abs(cardRects[0]!.top - cardRects[1]!.top) < 4 &&
-                  Math.abs(cardRects[1]!.top - cardRects[2]!.top) < 4,
+                  cardRects[1]!.left > cardRects[0]!.right,
               };
             });
             assert.equal(gridMetrics.twoCol, true, `2-col window grid (${theme} ${width}px)`);
             assert.equal(gridMetrics.singleColForOne, true, '1-window card stays single column');
-            assert.equal(gridMetrics.footerAligned, true, 'status and diagnostics share one row');
             if (width === 1280) {
               assert.equal(
-                gridMetrics.threeColDesktop,
+                gridMetrics.twoColDesktopMatrix,
                 true,
-                `3-col card grid at 1280px (${theme})`,
+                `2-col card matrix at 1280px (${theme})`,
               );
             }
             if (width === 390) {

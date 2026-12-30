@@ -45,7 +45,7 @@ export function PierQuotaCard({
     >
       <header className="pier-qm-card-head">
         <div className="pier-qm-titlewrap">
-          <strong className="pier-qm-name" title={name}>
+          <strong className="pier-qm-name pier-q-name" title={name}>
             {name}
           </strong>
           {sharedBadge && (

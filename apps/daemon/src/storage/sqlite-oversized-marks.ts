@@ -48,9 +48,18 @@ export function loadOversizedScopedBaseline(
     for (const row of nullTurnRows) baseline.set(String(row.id), row);
 
     const turnsToLoad = new Set<string>(readTurnIds);
+    // Loose index scan over marks_session_turn(session, turn_id): seeks once per distinct turn
+    // instead of scanning all 100k+ index rows cold on oversized sessions.
     const distinctTurns = stmt(
-      'SELECT DISTINCT turn_id FROM marks WHERE session=? AND turn_id IS NOT NULL',
-    ).all(sessionId) as unknown as Array<{ turn_id: string }>;
+      `WITH RECURSIVE distinct_turns(turn_id) AS (
+         SELECT MIN(turn_id) FROM marks WHERE session=? AND turn_id IS NOT NULL
+         UNION ALL
+         SELECT (SELECT MIN(turn_id) FROM marks WHERE session=? AND turn_id > distinct_turns.turn_id)
+         FROM distinct_turns
+         WHERE distinct_turns.turn_id IS NOT NULL
+       )
+       SELECT turn_id FROM distinct_turns WHERE turn_id IS NOT NULL`,
+    ).all(sessionId, sessionId) as unknown as Array<{ turn_id: string }>;
     for (const row of distinctTurns) {
       const turnId = String(row.turn_id);
       if (!coverageTurnIds.has(turnId)) turnsToLoad.add(turnId);

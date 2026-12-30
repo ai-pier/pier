@@ -507,7 +507,7 @@ export function registerBootstrapRoute(
           };
         }
         if (wantsLaunch && launchTarget) {
-          return launchBootstrapCoordinator({
+          return await launchBootstrapCoordinator({
             ctx: { host, store, worktreeBase },
             req,
             matter,

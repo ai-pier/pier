@@ -7,10 +7,7 @@
   );
   --pq-hover: var(--bg-hover, color-mix(in srgb, currentColor 9%, transparent));
   --pq-text: var(--ink-primary, var(--pier-text, CanvasText));
-  --pq-muted: var(
-    --ink-muted,
-    var(--pier-muted, color-mix(in srgb, var(--pq-text) 56%, var(--pq-bg)))
-  );
+  --pq-muted: var(--ink-muted, var(--pier-muted, #52525b));
   --pq-border: var(
     --border-default,
     var(--pier-border, color-mix(in srgb, var(--pq-text) 12%, transparent))
@@ -23,7 +20,7 @@
   --pq-good-ink: var(--pier-success, #047857);
   --pq-warn-ink: var(--pier-warning, #b45309);
   --pq-err-ink: var(--pier-danger, #b91c1c);
-  --pq-accent-ink: var(--pier-chart-0, #1d4ed8);
+  --pq-accent-ink: #1d4ed8;
   --pq-warn-bg: color-mix(in srgb, var(--pq-warn-ink) 14%, transparent);
   --pq-err-bg: color-mix(in srgb, var(--pq-err-ink) 12%, transparent);
   --pq-accent-bg: color-mix(in srgb, var(--pq-accent-ink) 12%, transparent);
@@ -47,13 +44,13 @@
   --pq-subtle: var(--bg-subtle, var(--pier-subtle-fill, #1f2430));
   --pq-hover: var(--bg-hover, #262c3a);
   --pq-text: var(--ink-primary, var(--pier-text, #f3f4f6));
-  --pq-muted: var(--ink-muted, var(--pier-muted, #9ca3af));
+  --pq-muted: var(--ink-muted, var(--pier-muted, #a1a1aa));
   --pq-border: var(--border-default, var(--pier-border, rgba(255, 255, 255, 0.1)));
   --pq-border-strong: var(--border-strong, var(--pier-border-strong, rgba(255, 255, 255, 0.18)));
   --pq-good-ink: var(--pier-success, #34d399);
   --pq-warn-ink: var(--pier-warning, #fbbf24);
   --pq-err-ink: var(--pier-danger, #f87171);
-  --pq-accent-ink: var(--pier-chart-0, #93c5fd);
+  --pq-accent-ink: #93c5fd;
 }
 
 .pier-quota-root *,

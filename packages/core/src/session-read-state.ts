@@ -87,7 +87,7 @@ export function resolveMaxReadableWatermark(
 }
 
 /**
- * Canonical unread predicate shared across Core, HUD, Matters, and World:
+ * Canonical unread predicate shared across Core, HUD, and plugins:
  * a session has unread output iff it has a readable completion watermark strictly newer
  * than the principal's persisted read cursor (an absent cursor means never read).
  */

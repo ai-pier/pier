@@ -104,11 +104,9 @@ export function reconcileHotCacheStorageEvent(input: {
   const { cache, storageKey, newRawValue, readRawFromStorage, flush, deferPersistMs, now } = input;
 
   if (!storageKey) {
-    // Full storage clear/reset: drop clean entries only, preserve dirty drafts and reschedule flush.
-    cache.invalidateClean();
-    if (cache.dirty.size > 0) {
-      cache.scheduleFlush(flush, deferPersistMs);
-    }
+    // Explicit full localStorage.clear() (StorageEvent with key: null) must cancel
+    // pending dirty flush timers so cleared drafts are never resurrected later.
+    cache.invalidate();
     return;
   }
 

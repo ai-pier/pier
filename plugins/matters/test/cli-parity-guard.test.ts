@@ -23,10 +23,12 @@ import { registerNativeGroupsRoutes } from '../src/routes/native-groups.ts';
 import { registerDirectoryRoutes } from '../src/routes/directory.ts';
 import { registerGlobalMemoryRoutes } from '../src/routes/global-memory.ts';
 import { registerResolveRoute } from '../src/routes/resolve.ts';
+import { registerRoutingEvidenceRoute } from '../src/routes/routing-evidence.ts';
 import { registerSessionRoutes } from '../src/routes/sessions.ts';
 import { registerSettingsRoutes } from '../src/routes/settings.ts';
 
 const ROUTE_HELPER_FILES = new Set([
+  'bootstrap-launch.ts',
   'context.ts',
   'directory-call-coordinator.ts',
   'dispatch-context.ts',
@@ -44,6 +46,7 @@ const REGISTERED_ROUTE_FILES = new Set([
   'matters.ts',
   'native-groups.ts',
   'resolve.ts',
+  'routing-evidence.ts',
   'sessions.ts',
   'settings.ts',
 ]);
@@ -121,6 +124,8 @@ const ROUTE_CLI_ALLOWLIST: Readonly<Record<string, string>> = {
     'Web UI composer intake confirmation dock action; CLI submits decisions directly via `pier matter intake route`.',
   'POST /matters/sessions/:sessionId/intake/dismiss':
     'Web UI composer intake dismissal action; CLI marks standalone directly via `pier matter intake route --decision standalone`.',
+  'GET /matters/routing-evidence':
+    'Internal plugin-to-plugin routing evidence projection consumed by coordinator/captain plugins; CLI lists matters via `pier matter list`.',
 };
 
 function collectRegisteredRoutes(): string[] {
@@ -143,6 +148,7 @@ function collectRegisteredRoutes(): string[] {
   registerDispatchRoute(api, fakeCtx);
   registerHandoverRoute(api, fakeCtx);
   registerResolveRoute(api, fakeCtx);
+  registerRoutingEvidenceRoute(api, fakeCtx);
   registerNativeGroupsRoutes(api, fakeCtx);
   registerDirectoryRoutes(api, fakeCtx);
   registerGlobalMemoryRoutes(api, fakeCtx);

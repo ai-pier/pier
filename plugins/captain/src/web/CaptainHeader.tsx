@@ -1,8 +1,11 @@
 import type { CaptainInstance, CaptainStatusResponse } from '../model.ts';
-import type { CaptainCopy } from './i18n.ts';
+import type { CaptainCopy, CaptainLocale } from './i18n.ts';
+import { PierSelect } from './pier-react.ts';
 
 export interface CaptainHeaderProps {
   copy: CaptainCopy;
+  locale: CaptainLocale;
+  theme: 'light' | 'dark';
   status: CaptainStatusResponse | null;
   captains: readonly CaptainInstance[];
   activeCaptain: CaptainInstance | null;
@@ -17,6 +20,8 @@ export interface CaptainHeaderProps {
 
 export function CaptainHeader({
   copy,
+  locale,
+  theme,
   status,
   captains,
   activeCaptain,
@@ -55,19 +60,20 @@ export function CaptainHeader({
 
         <div className="pier-cap-title-row">
           {showSwitcher && activeCaptain ? (
-            <select
+            <PierSelect
               className="pier-cap-switcher"
-              aria-label={copy.switchCaptainLabel}
-              data-testid="captain-switcher"
+              variant="compact"
+              locale={locale}
+              theme={theme}
+              ariaLabel={copy.switchCaptainLabel}
+              testId="captain-switcher"
               value={activeCaptain.id}
-              onChange={(e) => onSelectCaptain(e.target.value)}
-            >
-              {captains.map((cap) => (
-                <option key={cap.id} value={cap.id}>
-                  {cap.name || copy.title}
-                </option>
-              ))}
-            </select>
+              onChange={onSelectCaptain}
+              options={captains.map((cap) => ({
+                value: cap.id,
+                label: cap.name || copy.title,
+              }))}
+            />
           ) : (
             <h1 className="pier-cap-title" data-testid="captain-title">
               {activeCaptain?.name || copy.title}

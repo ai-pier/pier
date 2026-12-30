@@ -31,7 +31,8 @@ import { ThreadSkeleton } from './ThreadSkeleton.tsx';
 import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
 import { usePaneReadReporter } from './workspace/reading-coordinator.ts';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
-import { isEffectiveAttentionSession, isSessionAttentionDismissed } from './orchestration.ts';
+import { isSessionAttentionDismissed } from './orchestration.ts';
+import { buildHandoffSession, countOtherAttentionSessions } from './session-thread-pane-helpers.ts';
 import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
 import type {
   DemoSource,
@@ -152,41 +153,25 @@ export function SessionThreadPane({
   const pane = useRef<HTMLElement>(null);
   const [forkRequestSeq, setForkRequestSeq] = useState(0);
   const mobile = useMobileViewport();
-  const attentionCount = useMemo(() => {
-    if (!mobile || !onOpenSidebar) return 0;
-    const { attention, suppressedFailureAttention } = plugins.partition(catalogSessions);
-    return catalogSessions.reduce(
-      (count, item) =>
-        item.id !== selected &&
-        isEffectiveAttentionSession(item, {
-          dismissals,
-          pluginAttentionIds: attention,
-          suppressedFailureIds: suppressedFailureAttention,
-        })
-          ? count + 1
-          : count,
-      0,
-    );
-  }, [catalogSessions, dismissals, selected, plugins, onOpenSidebar, mobile]);
+  const attentionCount = useMemo(
+    () =>
+      mobile && onOpenSidebar
+        ? countOtherAttentionSessions(
+            catalogSessions,
+            selected,
+            dismissals,
+            plugins.partition(catalogSessions),
+          )
+        : 0,
+    [catalogSessions, dismissals, selected, plugins, onOpenSidebar, mobile],
+  );
   const prompts = useMemo(
     () => (page ? userPrompts(page.messages, plugins.transform) : []),
     [page?.messages, plugins],
   );
   const activeHandoff = initialHandoff?.sessionId === selected ? initialHandoff : undefined;
   const handoffSession = useMemo<Session | undefined>(
-    () =>
-      !current && !listed && activeHandoff
-        ? {
-            id: selected,
-            nativeId: activeHandoff.nativeId ?? '',
-            agent: activeHandoff.agent,
-            agentLabel: activeHandoff.agentLabel,
-            cwd: activeHandoff.cwd,
-            title: activeHandoff.text.trim().slice(0, 60) || (isEn ? 'New chat' : '新对话'),
-            updatedAt: activeHandoff.at,
-            activity: { state: 'running' },
-          }
-        : undefined,
+    () => (!current && !listed ? buildHandoffSession(selected, activeHandoff, isEn) : undefined),
     [current, listed, activeHandoff, selected, isEn],
   );
   useEffect(() => {

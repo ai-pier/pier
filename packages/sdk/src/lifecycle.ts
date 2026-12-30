@@ -261,6 +261,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
     const catalogDirty = new CatalogDirtyTracker();
     let catalog = false;
     let catalogImmediate = false;
+    let catalogFast = false;
     let all = false;
     let disposed = false;
     const refreshing = new Set<string>();
@@ -295,33 +296,33 @@ export function createPierLifecycle<Snapshot, Catalog>(
     function drainCatalog() {
       catalogTimer = undefined;
       if (!catalog) return;
-      if (refreshing.has('catalog') && !catalogImmediate) {
-        // Keep the trailing invalidation coalesced until the in-flight catalog
-        // request completes, instead of re-entering the fast 50ms session drain.
-        return;
-      }
+      if (refreshing.has('catalog') && !catalogImmediate) return;
       const satisfied =
         !catalogImmediate &&
         catalogDirty.isSatisfiedBy(cache.getQueryData(keys.catalog), completedCatalogStartToken);
       catalog = false;
       catalogImmediate = false;
+      catalogFast = false;
       catalogDirty.clear();
       if (satisfied) return;
       dirty.set('catalog', keys.catalog);
-      if (!refreshing.has('catalog')) {
+      if (!refreshing.has('catalog'))
         void refreshIndependently('catalog', keys.catalog).catch(() => {});
-      }
     }
 
-    function scheduleCatalog() {
+    function scheduleCatalog(fast = false) {
       if (disposed || catalogImmediate) return;
-      if (catalogTimer === undefined) {
-        const burstCoalesceMs = Math.min(catalogBatchMs, 250);
-        const sinceLast =
-          lastCatalogCompletedAt > 0 ? Date.now() - lastCatalogCompletedAt : catalogBatchMs;
-        const cooldownRemaining = Math.max(0, catalogBatchMs - sinceLast);
-        catalogTimer = setTimeout(drainCatalog, Math.max(burstCoalesceMs, cooldownRemaining));
+      const burstCoalesceMs = Math.min(catalogBatchMs, 250);
+      if (fast && !catalogFast) {
+        catalogFast = true;
+        clearTimeout(catalogTimer);
+        catalogTimer = undefined;
       }
+      if (catalogTimer !== undefined) return;
+      const sinceLast =
+        lastCatalogCompletedAt > 0 ? Date.now() - lastCatalogCompletedAt : catalogBatchMs;
+      const cooldownRemaining = catalogFast ? 0 : Math.max(0, catalogBatchMs - sinceLast);
+      catalogTimer = setTimeout(drainCatalog, Math.max(burstCoalesceMs, cooldownRemaining));
     }
 
     function scheduleDeferredDetail(id: string) {
@@ -416,6 +417,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
           }
         }
         let markCatalog = false;
+        let fastCatalog = false;
         if (source.list && sessionChanged && event.type !== 'session.capabilities') {
           if (event.type === 'session.activity') {
             const current = cache.getQueryData<Catalog>(keys.catalog);
@@ -432,15 +434,16 @@ export function createPierLifecycle<Snapshot, Catalog>(
           } else if (event.type === 'session.discovered') {
             catalogDirty.markSessionDiscovered(event.sessionId);
             markCatalog = true;
+            fastCatalog = true;
           } else {
-            // removed/updated change identity, title or directory membership.
             catalogDirty.markUnversioned(catalogFetchToken);
             markCatalog = true;
+            fastCatalog = event.type === 'session.removed';
           }
         }
         if (markCatalog) {
           catalog = true;
-          scheduleCatalog();
+          scheduleCatalog(fastCatalog);
         }
         const id = event.sessionId;
         const liveQuery =

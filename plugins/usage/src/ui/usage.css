@@ -56,15 +56,12 @@
   --pu-dot-muted: var(--pu-muted);
 
   /* Chart semantic series palette derived from host semantic tokens */
-  --pu-series-0: var(--pier-chart-0, #2563eb);
-  --pu-series-1: var(--pier-chart-1, var(--pu-good-ink));
-  --pu-series-2: var(--pier-chart-2, var(--pu-warn-ink));
-  --pu-series-3: var(--pier-chart-3, color-mix(in srgb, var(--pu-series-0) 68%, var(--pu-err-ink)));
-  --pu-series-4: var(--pier-chart-4, var(--pu-err-ink));
-  --pu-series-5: var(
-    --pier-chart-5,
-    color-mix(in srgb, var(--pu-good-ink) 68%, var(--pu-series-0))
-  );
+  --pu-series-0: #2563eb;
+  --pu-series-1: var(--pu-good-ink);
+  --pu-series-2: var(--pu-warn-ink);
+  --pu-series-3: color-mix(in srgb, var(--pu-series-0) 68%, var(--pu-err-ink));
+  --pu-series-4: var(--pu-err-ink);
+  --pu-series-5: color-mix(in srgb, var(--pu-good-ink) 68%, var(--pu-series-0));
   --pu-series-other: var(--pu-muted);
 
   --pier-usage-hover-col: color-mix(in srgb, var(--pu-series-0) 8%, transparent);
@@ -106,15 +103,12 @@
   --pu-good-ink: var(--pier-success, #34d399);
   --pu-warn-ink: var(--pier-warning, #fbbf24);
   --pu-err-ink: var(--pier-danger, #f87171);
-  --pu-series-0: var(--pier-chart-0, #60a5fa);
-  --pu-series-1: var(--pier-chart-1, var(--pu-good-ink));
-  --pu-series-2: var(--pier-chart-2, var(--pu-warn-ink));
-  --pu-series-3: var(--pier-chart-3, color-mix(in srgb, var(--pu-series-0) 64%, var(--pu-err-ink)));
-  --pu-series-4: var(--pier-chart-4, var(--pu-err-ink));
-  --pu-series-5: var(
-    --pier-chart-5,
-    color-mix(in srgb, var(--pu-good-ink) 64%, var(--pu-series-0))
-  );
+  --pu-series-0: #60a5fa;
+  --pu-series-1: var(--pu-good-ink);
+  --pu-series-2: var(--pu-warn-ink);
+  --pu-series-3: color-mix(in srgb, var(--pu-series-0) 64%, var(--pu-err-ink));
+  --pu-series-4: var(--pu-err-ink);
+  --pu-series-5: color-mix(in srgb, var(--pu-good-ink) 64%, var(--pu-series-0));
 }
 
 .pier-usage-header {

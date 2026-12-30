@@ -194,6 +194,8 @@ export function CaptainView({
         <main className="pier-cap-main">
           <CaptainHeader
             copy={copy}
+            locale={locale}
+            theme={theme}
             status={state.status}
             captains={state.captains}
             activeCaptain={state.activeCaptain}
@@ -291,6 +293,8 @@ export function CaptainView({
         onClose={() => setSettingsOpen(false)}
         pushOverlayLayer={pushOverlayLayer}
         copy={copy}
+        locale={locale}
+        theme={theme}
         captains={state.captains}
         activeCaptain={state.activeCaptain}
         defaultCaptainId={state.defaultCaptainId}
