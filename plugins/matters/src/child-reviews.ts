@@ -306,6 +306,11 @@ export class ChildReviews {
             (!event.turnId || event.turnId !== child?.last?.turnId)) ||
           Boolean(event?.turnId && event.turnId !== child?.last?.turnId) ||
           Boolean(event?.requestId && event.requestId !== child?.last?.requestId));
+      const mismatchedStartEvent = Boolean(
+        (child?.start?.turnId && event?.turnId && event.turnId !== child.start.turnId) ||
+        (child?.start?.requestId && event?.requestId && event.requestId !== child.start.requestId),
+      );
+      if (!baseline && mismatchedStartEvent) return;
       const laggedReplyTurnId =
         !baseline &&
         state === 'idle' &&
@@ -389,7 +394,12 @@ export class ChildReviews {
         : (priorReplyId ?? rearmMeta?.lastDeliveredReplyId);
     const toolOnlySummary =
       state === 'idle' && !last.reply && detail
-        ? extractToolOnlySummary(detail, last.historyTurn, priorReplyId)
+        ? extractToolOnlySummary(
+            detail,
+            last.historyTurn,
+            priorReplyId,
+            event?.turnId ?? child?.start?.turnId,
+          )
         : undefined;
     const settledSummary =
       failureSummary ??

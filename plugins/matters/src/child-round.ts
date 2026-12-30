@@ -164,8 +164,10 @@ export function reviewOutput(
   event?: ReviewEvent,
   options?: { requireFreshReply?: boolean; lastDeliveredReplyId?: string; consumedInput?: boolean },
 ) {
+  const explicitTurn = event?.turnId ?? child?.start?.turnId;
+  const explicitRequest = event?.requestId ?? child?.start?.requestId;
   const latestTurn = detail?.turns?.at(-1);
-  const currentTurnId = resolveCurrentTurnId(detail, latestTurn);
+  const currentTurnId = resolveCurrentTurnId(detail, latestTurn, explicitTurn);
   const input = detail?.messages.findLast((m) => m.role === 'user' && !m.provisional);
   const rawReply = currentTurnFinalReply(detail, currentTurnId, input);
   const historyTurn = currentTurnId ?? rawReply?.turnId ?? input?.turnId;
@@ -181,8 +183,6 @@ export function reviewOutput(
   const reply =
     state !== 'idle' && priorReplyId && rawReply?.id === priorReplyId ? undefined : rawReply;
   const sameInput = last && last.input === input?.id && last.historyTurn === historyTurn;
-  const explicitTurn = event?.turnId ?? child?.start?.turnId;
-  const explicitRequest = event?.requestId ?? child?.start?.requestId;
   const staleHistoryForExplicitTurn = Boolean(
     explicitTurn && historyTurn && explicitTurn !== historyTurn,
   );

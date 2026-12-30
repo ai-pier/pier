@@ -77,13 +77,17 @@ export function wasTurnAlreadyReviewed(
 }
 
 /**
- * Resolves the active turn identity for the tail of `detail`: prefers the latest structured
- * turn in `detail.turns`, falling back to the latest turn-tagged execution message when
- * `detail.turns` is absent/empty (unless a newer untagged user prompt started a fresh turn).
+ * Resolves the active turn identity for the tail of `detail`:
+ * - Prefers the latest structured turn in `detail.turns`.
+ * - When `detail.turns` is absent/empty and earlier messages carry `turnId` while trailing
+ *   execution messages are untagged, prefers `explicitTurnId` (`event?.turnId ?? child?.start?.turnId`)
+ *   so untagged tail messages never fall back to an older tagged turn (e.g. `t-1`).
+ * - Returns `undefined` for purely untagged histories without `detail.turns`.
  */
 export function resolveCurrentTurnId(
   detail: Detail | undefined,
   latestTurn: TurnSummary | undefined,
+  explicitTurnId?: string,
 ): string | undefined {
   if (!detail) return latestTurn?.id;
   if (latestTurn?.id) return latestTurn.id;
@@ -98,11 +102,18 @@ export function resolveCurrentTurnId(
     }
   }
   if (!lastTaggedTurnId) return undefined;
-  // If a newer untagged user prompt appeared strictly after the last tagged message,
-  // it begins a fresh untagged exchange rather than continuing `lastTaggedTurnId`.
+  let hasUntaggedExecutionAfter = false;
+  let hasUntaggedUserAfter = false;
   for (let i = lastTaggedIdx + 1; i < detail.messages.length; i++) {
     const m = detail.messages[i]!;
-    if (!m.provisional && m.role === 'user' && !m.turnId) return undefined;
+    if (isExecutionMessage(m) && !m.turnId) {
+      hasUntaggedExecutionAfter = true;
+      if (m.role === 'user') hasUntaggedUserAfter = true;
+    }
+  }
+  if (hasUntaggedExecutionAfter) {
+    if (explicitTurnId) return explicitTurnId;
+    if (hasUntaggedUserAfter) return undefined;
   }
   return lastTaggedTurnId;
 }
@@ -256,7 +267,28 @@ export function isHistoricalTurnReplay(
   event: ReviewEvent | undefined,
   consumedInput?: boolean,
 ): boolean {
-  const hasExplicitDispatch = Boolean(child?.start || consumedInput);
+  // 0. In-flight dispatch mismatch: a late terminal event for a different turn/request
+  // (e.g. late `turn.completed(t-4)` while `child.start` is awaiting `t-36`) must NEVER
+  // settle or consume the active dispatch.
+  if (child?.start?.turnId && event?.turnId && event.turnId !== child.start.turnId) {
+    return true;
+  }
+  if (child?.start?.requestId && event?.requestId && event.requestId !== child.start.requestId) {
+    return true;
+  }
+
+  const matchesStartTurn = Boolean(
+    child?.start?.turnId && event?.turnId && event.turnId === child.start.turnId,
+  );
+  const matchesStartRequest = Boolean(
+    child?.start?.requestId && event?.requestId && event.requestId === child.start.requestId,
+  );
+  const hasMatchingDispatch = Boolean(
+    consumedInput ||
+    matchesStartTurn ||
+    matchesStartRequest ||
+    (child?.start && !event?.turnId && !event?.requestId),
+  );
 
   // 1. Late event carrying a previously reviewed turnId (e.g. `t-4` after `t-35`) or
   // naming a different turn while history is still parked at `last.historyTurn`.
@@ -270,7 +302,7 @@ export function isHistoricalTurnReplay(
       if (evIdx >= 0 && lastIdx >= 0 && evIdx <= lastIdx) return true;
     }
     if (
-      !hasExplicitDispatch &&
+      !hasMatchingDispatch &&
       currentTurnId &&
       currentTurnId === last.historyTurn &&
       event.turnId !== currentTurnId
@@ -297,8 +329,8 @@ export function isHistoricalTurnReplay(
   }
 
   // 4. Completion-time watermark: once `last.turnCompletedAt` is established, a turn that
-  // is older, equal (without dispatch), or completely missing timestamps (without list proof
-  // or dispatch) cannot prove it is newer than `last`.
+  // is older, equal (without matching dispatch), or completely missing timestamps (without
+  // list proof or matching dispatch) cannot prove it is newer than `last`.
   const lastCompletedMs = parseValidMatterTimestampMs(last.turnCompletedAt);
   if (!Number.isFinite(lastCompletedMs)) return false;
   const { ms: currentCompletedMs } = turnCompletionInfo(detail, latestTurn, currentTurnId);
@@ -307,10 +339,10 @@ export function isHistoricalTurnReplay(
     : parseValidMatterTimestampMs(latestTurn?.startedAt);
   if (Number.isFinite(currentMs)) {
     if (currentMs < lastCompletedMs) return true;
-    if (currentMs === lastCompletedMs && !hasExplicitDispatch) return true;
+    if (currentMs === lastCompletedMs && !hasMatchingDispatch) return true;
     return false;
   }
-  return !hasExplicitDispatch && !provenStrictlyAfterInList;
+  return !hasMatchingDispatch && !provenStrictlyAfterInList;
 }
 
 /**
@@ -322,8 +354,10 @@ export function extractToolOnlySummary(
   detail: Detail,
   historyTurn?: string,
   priorReplyId?: string,
+  explicitTurnId?: string,
 ): string | undefined {
-  const currentTurnId = historyTurn ?? resolveCurrentTurnId(detail, detail.turns?.at(-1));
+  const currentTurnId =
+    historyTurn ?? resolveCurrentTurnId(detail, detail.turns?.at(-1), explicitTurnId);
   const roundMsgs = latestRoundMessages(detail, currentTurnId, priorReplyId);
   const commentary = roundMsgs.findLast(isCommentaryAssistantMessage);
   if (commentary) {
@@ -350,7 +384,8 @@ export function isProvenToolOnlyCompletion(
   if (!detail || detail.session.activity.state !== 'idle') return false;
   const latestTurn = detail.turns?.at(-1);
   if (latestTurn && latestTurn.status !== 'completed') return false;
-  const currentTurnId = resolveCurrentTurnId(detail, latestTurn);
+  const explicitTurnId = event?.turnId ?? child?.start?.turnId;
+  const currentTurnId = resolveCurrentTurnId(detail, latestTurn, explicitTurnId);
   if (
     isHistoricalTurnReplay(detail, latestTurn, currentTurnId, last, child, event, consumedInput)
   ) {

@@ -498,6 +498,248 @@ for (const backend of ['sqlite', 'pglite'] as const) {
       'warm compact must honor custom memoryStore',
     );
   });
+
+  // -------------------------------------------------------------------------
+  // 6. R3 P0: In-flight turn.started(t-36) + late turn.completed(t-4) -> turn.completed(t-36)
+  // -------------------------------------------------------------------------
+
+  test(`R3 #1 [P0][${backend}]: late turn.completed(t-4) after turn.started(t-36) never consumes child.start or resends ANCHORED_35`, async (t) => {
+    const { store } = await createDualStore(t, backend);
+    const matter = await store.createMatter({ title: 'R3 In-Flight Start Guard' });
+    await store.assignSession(matter.id, { sessionId: 'sup', role: 'coordinator' });
+    await store.assignSession(matter.id, { sessionId: 'child', role: 'member' });
+    const del = await store.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: 'sup',
+      childSessionId: 'child',
+      goal: 'Protect in-flight t-36 from late t-4',
+      maxAutoRounds: 5,
+    });
+
+    const child = makeSession('child', 'Worker', 'idle', T0);
+    const sup = makeSession('sup', 'Lead', 'idle', T0);
+    let messages: Message[] = [];
+    let turns: TurnSummary[] = [];
+    const sends: { sessionId: string; text: string }[] = [];
+
+    const host: Partial<PierPluginServerHost> = {
+      async listSessions() {
+        return { sessions: [sup, child], issues: [] };
+      },
+      async readSession(): Promise<Detail> {
+        return {
+          session: { ...child },
+          messages: [...messages],
+          turns: [...turns],
+          acceptsImages: false,
+          access: { mode: 'reply' },
+        };
+      },
+      async sendSystemMessage(sessionId, text) {
+        sends.push({ sessionId, text });
+        return { nativeId: sessionId, turnId: `sup-${sends.length}` };
+      },
+      emitPluginEvent() {},
+      notifyWorkspaceChange() {},
+      log() {},
+    };
+
+    const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+      coalesceMs: 60_000,
+    });
+    t.after(() => engine.close());
+    let cursor = 0;
+    const emit = async (
+      type: PierEvent['type'],
+      opts: { turnId?: string; activity?: Activity; observedAt?: string } = {},
+    ) => {
+      if (opts.activity) child.activity = opts.activity;
+      await engine.handleEvent({
+        type,
+        source: opts.activity ? 'snapshot' : 'native',
+        observedAt: opts.observedAt ?? T2,
+        cursor: ++cursor,
+        agent: 'claude',
+        sessionId: 'child',
+        turnId: opts.turnId,
+        activity: opts.activity,
+      });
+    };
+
+    // Tool-only round 1 (t-2 -> ANCHORED_2)
+    turns = [{ id: 't-2', status: 'completed', completedAt: T0 }];
+    messages = [
+      { id: 'u-2', turnId: 't-2', role: 'user', text: 'Step 2', at: T0 },
+      {
+        id: 'c-2',
+        turnId: 't-2',
+        role: 'assistant',
+        phase: 'commentary',
+        text: 'ANCHORED_2',
+        at: T0,
+      },
+      { id: 'tool-2', turnId: 't-2', role: 'tool', text: 'ok-2', at: T0 },
+    ];
+    await emit('turn.started', { turnId: 't-2', observedAt: T0 });
+    await emit('turn.completed', { turnId: 't-2', observedAt: T0 });
+    await engine.flushSupervisor('sup');
+    assert.equal((await store.requireDelegation(del.id)).autoRounds, 1);
+
+    // Tool-only round 2 (t-35 -> ANCHORED_35)
+    turns = [{ id: 't-35', status: 'completed', completedAt: T1 }];
+    messages = [
+      { id: 'u-35', turnId: 't-35', role: 'user', text: 'Step 35', at: T1 },
+      {
+        id: 'c-35',
+        turnId: 't-35',
+        role: 'assistant',
+        phase: 'commentary',
+        text: 'ANCHORED_35',
+        at: T1,
+      },
+      { id: 'tool-35', turnId: 't-35', role: 'tool', text: 'ok-35', at: T1 },
+    ];
+    child.updatedAt = T1;
+    await emit('turn.started', { turnId: 't-35', observedAt: T1 });
+    await emit('turn.completed', { turnId: 't-35', observedAt: T1 });
+    await engine.flushSupervisor('sup');
+    assert.equal((await store.requireDelegation(del.id)).autoRounds, 2);
+
+    // Start round 3 (t-36): child.start = { turnId: 't-36' }, history still parked at t-35
+    await emit('turn.started', { turnId: 't-36', observedAt: T2 });
+    assert.equal((await store.requireDelegation(del.id)).autoRounds, 2);
+    assert.equal((await store.requireDelegation(del.id)).status, 'active');
+
+    // Late turn.completed(t-4) arrives while t-36 is in flight -> MUST be rejected & keep child.start!
+    await emit('turn.completed', { turnId: 't-4', observedAt: T2 });
+    await engine.flushSupervisor('sup');
+    assert.equal(
+      (await store.requireDelegation(del.id)).autoRounds,
+      2,
+      'after late(t-4), autoRounds must remain 2',
+    );
+    assert.equal((await store.requireDelegation(del.id)).status, 'active');
+    assert.equal(sends.length, 2);
+
+    // Real turn.completed(t-36) arrives with ANCHORED_36 -> advances 2 -> 3 cleanly!
+    const T3 = '2026-12-30T18:35:00.000Z';
+    turns = [{ id: 't-36', status: 'completed', completedAt: T3 }];
+    messages = [
+      { id: 'u-36', turnId: 't-36', role: 'user', text: 'Step 36', at: T3 },
+      {
+        id: 'c-36',
+        turnId: 't-36',
+        role: 'assistant',
+        phase: 'commentary',
+        text: 'ANCHORED_36',
+        at: T3,
+      },
+      { id: 'tool-36', turnId: 't-36', role: 'tool', text: 'ok-36', at: T3 },
+    ];
+    child.updatedAt = T3;
+    await emit('turn.completed', { turnId: 't-36', observedAt: T3 });
+    await engine.flushSupervisor('sup');
+    assert.equal((await store.requireDelegation(del.id)).autoRounds, 3);
+    assert.equal(sends.length, 3);
+    assert.match(sends[0]!.text, /ANCHORED_2/);
+    assert.match(sends[1]!.text, /ANCHORED_35/);
+    assert.match(sends[2]!.text, /ANCHORED_36/);
+    assert.equal(
+      sends.filter((s) => s.text.includes('ANCHORED_35')).length,
+      1,
+      'ANCHORED_35 must appear exactly once',
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // 7. R3 P1: Missing/empty detail.turns + old tagged t-1 (OTHER_ANSWER) + untagged t-35 tail
+  // -------------------------------------------------------------------------
+
+  test(`R3 #2 [P1][${backend}]: missing or empty detail.turns with old tagged t-1 and untagged t-35 tail uses event turnId and NEVER leaks OTHER_ANSWER`, async (t) => {
+    for (const turnsMode of ['undefined', 'empty'] as const) {
+      const { store } = await createDualStore(t, backend);
+      const matter = await store.createMatter({ title: `R3 Mixed Tail (${turnsMode})` });
+      await store.assignSession(matter.id, { sessionId: 'sup', role: 'coordinator' });
+      await store.assignSession(matter.id, { sessionId: 'child', role: 'member' });
+      await store.createDelegation({
+        matterId: matter.id,
+        supervisorSessionId: 'sup',
+        childSessionId: 'child',
+        goal: 'Extract untagged t-35 summary cleanly',
+        maxAutoRounds: 5,
+      });
+
+      const child = makeSession('child', 'Worker', 'idle', T2);
+      const sup = makeSession('sup', 'Lead', 'idle', T2);
+      const messages: Message[] = [
+        { id: 'u-1', turnId: 't-1', role: 'user', text: 'Old round', at: T0 },
+        { id: 'a-1', turnId: 't-1', role: 'assistant', text: 'OTHER_ANSWER', at: T0 },
+        // Current turn t-35 messages are untagged (no turnId), while events carry turnId='t-35'
+        { id: 'c-35', role: 'assistant', phase: 'commentary', text: 'ANCHORED_35', at: T2 },
+        { id: 'tool-35', role: 'tool', text: 'tool-35-ok', at: T2 },
+      ];
+      const sends: { sessionId: string; text: string }[] = [];
+
+      const host: Partial<PierPluginServerHost> = {
+        async listSessions() {
+          return { sessions: [sup, child], issues: [] };
+        },
+        async readSession(): Promise<Detail> {
+          return {
+            session: { ...child },
+            messages: [...messages],
+            ...(turnsMode === 'empty' ? { turns: [] } : {}),
+            acceptsImages: false,
+            access: { mode: 'reply' },
+          };
+        },
+        async sendSystemMessage(sessionId, text) {
+          sends.push({ sessionId, text });
+          return { nativeId: sessionId, turnId: `sup-${sends.length}` };
+        },
+        emitPluginEvent() {},
+        notifyWorkspaceChange() {},
+        log() {},
+      };
+
+      const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
+        coalesceMs: 60_000,
+      });
+      t.after(() => engine.close());
+
+      await engine.handleEvent({
+        type: 'turn.started',
+        source: 'native',
+        observedAt: T2,
+        cursor: 1,
+        agent: 'claude',
+        sessionId: 'child',
+        turnId: 't-35',
+      });
+      await engine.handleEvent({
+        type: 'turn.completed',
+        source: 'native',
+        observedAt: T2,
+        cursor: 2,
+        agent: 'claude',
+        sessionId: 'child',
+        turnId: 't-35',
+      });
+      await engine.flushSupervisor('sup');
+
+      assert.equal(sends.length, 1, `turnsMode=${turnsMode} must emit 1 callback`);
+      assert.match(
+        sends[0]!.text,
+        /ANCHORED_35/,
+        `turnsMode=${turnsMode} must include ANCHORED_35`,
+      );
+      assert.doesNotMatch(
+        sends[0]!.text,
+        /OTHER_ANSWER/,
+        `turnsMode=${turnsMode} must NEVER leak OTHER_ANSWER`,
+      );
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
