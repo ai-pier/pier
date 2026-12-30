@@ -29,6 +29,9 @@ export function PluginWorkspaceViewOutlet({
 }) {
   const plugins = usePlugins();
   const entry = plugins.getWorkspaceView(viewKey);
+  useEffect(() => {
+    plugins.prioritizeView(viewKey);
+  }, [plugins, viewKey]);
   const overlayStack = useMemo(() => createScopedOverlayStack(), [entry?.key]);
   const eventCleanups = useMemo(() => new Set<() => void>(), [entry?.key]);
 
@@ -130,7 +133,32 @@ export function PluginWorkspaceViewOutlet({
     ],
   );
 
-  if (!entry) return null;
+  if (!entry) {
+    if (!plugins.isViewLoading(viewKey)) return null;
+    return (
+      <div className="shell-workspace">
+        <div
+          data-testid="plugin-view-loading"
+          role="status"
+          aria-live="polite"
+          style={{
+            flex: 1,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            minHeight: '240px',
+            padding: '24px 16px',
+            color: 'var(--text-muted, #8a94a6)',
+            background: 'var(--bg-canvas, transparent)',
+            fontSize: '14px',
+          }}
+        >
+          {locale === 'en' ? 'Loading view…' : '正在加载视图…'}
+        </div>
+        {sidePaneElement}
+      </div>
+    );
+  }
 
   return (
     <div className="shell-workspace">

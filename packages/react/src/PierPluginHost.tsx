@@ -72,6 +72,7 @@ export function PierPluginHost({
   denyPlugins,
   eventStream,
   builtinPlugins,
+  initialView,
   actions,
   theme,
   'data-pier-theme': dataTheme,
@@ -88,6 +89,7 @@ export function PierPluginHost({
       denyPlugins,
       eventStream,
       builtinPlugins,
+      initialView,
     });
   }, [
     external,

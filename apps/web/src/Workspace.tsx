@@ -35,7 +35,11 @@ import { useWorkspacePullRefresh } from './mobile/useWorkspacePullRefresh.ts';
 import { useWorkspacePermissionDefault } from './useWorkspacePermissionDefault.ts';
 import { catalogNotices, connectionBannerKind } from './workspace/catalog-notices.ts';
 import { DemoControls } from './workspace/DemoControls.tsx';
-import { useCatalogRevisionDeviceRefresh } from './workspace/device-queries.ts';
+import {
+  invalidateWorkspaceMetadataOnReconnect,
+  useCatalogRevisionDeviceRefresh,
+  useProviderLabels,
+} from './workspace/device-queries.ts';
 import { PluginWorkspaceViewOutlet } from './workspace/PluginWorkspaceViewOutlet.tsx';
 import { WorkspaceBuiltinPages } from './workspace/WorkspaceBuiltinPages.tsx';
 import { WorkspaceConsolePane } from './workspace/WorkspaceConsolePane.tsx';
@@ -98,7 +102,9 @@ export function Workspace({
     repeatedFailure,
     authorizationFailed,
     eventStream,
-  } = usePierEvents(lifecycle, api);
+  } = usePierEvents(lifecycle, api, {
+    onReconnect: () => invalidateWorkspaceMetadataOnReconnect(cache),
+  });
   const catalog = useQuery(lifecycle.catalogOptions());
   const unauthorized = catalog.error instanceof PierClientError && catalog.error.status === 401;
   const refreshCatalog = useMutation({
@@ -116,15 +122,7 @@ export function Workspace({
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
     ShowcaseStepSpec['id'] | undefined
   >(undefined);
-  const providersQuery = useQuery({
-    queryKey: ['providers'],
-    queryFn: ({ signal }) => api.providers({ signal }),
-    retry: false,
-  });
-  const providerLabels = useMemo(
-    () => new Map((providersQuery.data ?? []).map((p) => [p.id, p.label])),
-    [providersQuery.data],
-  );
+  const providerLabels = useProviderLabels(api);
   const { dismissals, attentionError, dismissAttention, restoreAttention } = useAttentionDismissals(
     api,
     Boolean(demo),
@@ -338,6 +336,7 @@ export function Workspace({
         api={api}
         eventStream={eventStream}
         builtinPlugins={demo?.builtinPlugins}
+        activeView={view}
         state={{
           sessions,
           selectedSessionId: selected,

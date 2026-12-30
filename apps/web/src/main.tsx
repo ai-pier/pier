@@ -79,11 +79,17 @@ function AuthenticatedWorkspace({
     queryKey: ['devices'],
     queryFn: ({ signal }) => api.devices({ signal }),
     refetchInterval: (query) => (query.state.data?.role === 'node' ? 3000 : false),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     retry: false,
   });
   const accessQuery = useQuery({
     queryKey: ['access'],
-    queryFn: ({ signal }) => api.access({ signal }),
+    queryFn: async ({ signal }) => {
+      const info = await api.access({ signal });
+      seedWorkspaceAccess(api, info);
+      return info;
+    },
     retry: false,
     refetchOnWindowFocus: (query) => query.state.status === 'error',
     refetchOnReconnect: (query) => query.state.status === 'error',
@@ -123,15 +129,10 @@ function AuthenticatedWorkspace({
     void cache.prefetchQuery({
       queryKey: ['plugins'],
       queryFn: ({ signal }) => api.plugins({ signal }),
+      staleTime: 60_000,
       retry: false,
     });
   }, [api, cache, confirmedNonNode]);
-
-  useEffect(() => {
-    if (accessQuery.data) {
-      seedWorkspaceAccess(api, accessQuery.data);
-    }
-  }, [api, accessQuery.data]);
 
   const identitySettled =
     !authUnauthorized && (roleSettled || (!devicesQuery.isPending && !accessQuery.isPending));

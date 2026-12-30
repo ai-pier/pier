@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -808,4 +808,244 @@ test('manifest.webmanifest declares stable id, desktop launch/shortcuts metadata
     const purposes = matching.map((icon) => icon.purpose).sort();
     assert.deepEqual(purposes, ['any', 'maskable'], `icon ${size} must separate any and maskable`);
   }
+});
+
+test('content-hashed plugin assets support private no-cache + ETag 304, Vary on all sizes/HEAD, same-size mtime replacement, and strict multi-tenant auth-first no-store', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-plugin-hash-cache-'));
+  const userEntryFile = join(dir, 'user-entry.js');
+  const userCssFile = join(dir, 'user-style.css');
+  const tinyCssFile = join(dir, 'tiny-style.css');
+  const adminEntryFile = join(dir, 'admin-entry.js');
+  const userJsV1 = `export function register() { return ${JSON.stringify('u1-'.repeat(600))}; }\n`;
+  const userCssV1 = `.user-plugin { content: ${JSON.stringify('c1-'.repeat(600))}; }\n`;
+  const tinyCss = `.t{color:red}\n`;
+  const adminJsV1 = `export function register() { return ${JSON.stringify('a1-'.repeat(600))}; }\n`;
+  await writeFile(userEntryFile, userJsV1, 'utf8');
+  await writeFile(userCssFile, userCssV1, 'utf8');
+  await writeFile(tinyCssFile, tinyCss, 'utf8');
+  await writeFile(adminEntryFile, adminJsV1, 'utf8');
+
+  const journal = new SendJournal(dir);
+  const server = buildServer({
+    service: new PierService([], () => true),
+    journal,
+    webRoot: resolve('apps/web/dist'),
+    policy: {
+      resolvePrincipal(req) {
+        const auth = req.headers.authorization;
+        if (auth === 'Bearer tenant-user-tok') {
+          return { id: 'tenant-alice', role: 'user' as const };
+        }
+        return undefined;
+      },
+    },
+    plugins: [
+      {
+        protocolVersion: 1,
+        id: 'user-cached',
+        name: 'User Cached Plugin',
+        version: '1.0.0',
+        server(host) {
+          host.registerRoutes(() => {}, { allowUserPrincipals: true });
+        },
+        web: { entryFile: userEntryFile, cssFile: userCssFile },
+      },
+      {
+        protocolVersion: 1,
+        id: 'tiny-cached',
+        name: 'Tiny CSS Plugin',
+        version: '1.0.0',
+        server(host) {
+          host.registerRoutes(() => {}, { allowUserPrincipals: true });
+        },
+        web: { entryFile: userEntryFile, cssFile: tinyCssFile },
+      },
+      {
+        protocolVersion: 1,
+        id: 'admin-only-cached',
+        name: 'Admin Only Cached Plugin',
+        version: '1.0.0',
+        web: { entryFile: adminEntryFile },
+      },
+    ],
+  });
+  t.after(async () => {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const adminAuth = { authorization: `Bearer ${journal.token}` };
+  const userAuth = { authorization: 'Bearer tenant-user-tok' };
+
+  // 1. Admin discovery returns content hashes & byte sizes for all plugins
+  const adminListRes = await server.inject({ url: '/api/plugins', headers: adminAuth });
+  assert.equal(adminListRes.statusCode, 200);
+  const adminPlugins = adminListRes.json<
+    Array<{
+      id: string;
+      web?: {
+        entryUrl: string;
+        cssUrl?: string;
+        entryHash?: string;
+        cssHash?: string;
+        entryBytes?: number;
+      };
+    }>
+  >();
+  const userPluginMeta = adminPlugins.find((p) => p.id === 'user-cached')?.web;
+  const tinyPluginMeta = adminPlugins.find((p) => p.id === 'tiny-cached')?.web;
+  const adminPluginMeta = adminPlugins.find((p) => p.id === 'admin-only-cached')?.web;
+  assert.ok(userPluginMeta?.entryHash && /^[0-9a-f]{16}$/.test(userPluginMeta.entryHash));
+  assert.ok(userPluginMeta?.cssHash && /^[0-9a-f]{16}$/.test(userPluginMeta.cssHash));
+  assert.equal(userPluginMeta?.entryBytes, Buffer.byteLength(userJsV1, 'utf8'));
+  assert.ok(tinyPluginMeta?.cssHash && /^[0-9a-f]{16}$/.test(tinyPluginMeta.cssHash));
+  assert.ok(adminPluginMeta?.entryHash && /^[0-9a-f]{16}$/.test(adminPluginMeta.entryHash));
+
+  // 2. Non-admin discovery only reveals user-enabled plugins and never leaks admin plugin hash
+  const userListRes = await server.inject({ url: '/api/plugins', headers: userAuth });
+  assert.equal(userListRes.statusCode, 200);
+  const userPlugins = userListRes.json<Array<{ id: string }>>();
+  assert.deepEqual(
+    userPlugins.map((p) => p.id),
+    ['user-cached', 'tiny-cached'],
+  );
+
+  // 3. Matching ?v=<entryHash> returns private, no-cache + ETag + br compression + Vary + 304 + HEAD
+  const hashedJsRes = await server.inject({
+    url: `${userPluginMeta.entryUrl}?v=${userPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(hashedJsRes.statusCode, 200);
+  assert.equal(hashedJsRes.headers['cache-control'], 'private, no-cache');
+  assert.equal(hashedJsRes.headers['content-encoding'], 'br');
+  assert.match(String(hashedJsRes.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  const jsEtag = String(hashedJsRes.headers['etag'] ?? '');
+  assert.equal(jsEtag, `"${userPluginMeta.entryHash}-br"`);
+  assert.equal(brotliDecompressSync(hashedJsRes.rawPayload).toString('utf8'), userJsV1);
+
+  const notModifiedRes = await server.inject({
+    url: `${userPluginMeta.entryUrl}?v=${userPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'br, gzip', 'if-none-match': jsEtag },
+  });
+  assert.equal(notModifiedRes.statusCode, 304);
+  assert.equal(notModifiedRes.headers['cache-control'], 'private, no-cache');
+  assert.equal(notModifiedRes.headers['etag'], jsEtag);
+  assert.match(String(notModifiedRes.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+  assert.equal(notModifiedRes.rawPayload.byteLength, 0);
+
+  // Tiny <= 20B file and HEAD still emit Vary: Accept-Encoding
+  const tinyRes = await server.inject({
+    url: `${tinyPluginMeta.cssUrl}?v=${tinyPluginMeta.cssHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(tinyRes.statusCode, 200);
+  assert.equal(tinyRes.headers['cache-control'], 'private, no-cache');
+  assert.match(String(tinyRes.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+
+  const headRes = await server.inject({
+    method: 'HEAD',
+    url: `${userPluginMeta.entryUrl}?v=${userPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'br, gzip' },
+  });
+  assert.equal(headRes.statusCode, 200);
+  assert.equal(headRes.headers['cache-control'], 'private, no-cache');
+  assert.match(String(headRes.headers['vary'] ?? ''), /\bAccept-Encoding\b/i);
+
+  // 4. Stale / mismatched ?v= and unversioned requests strictly stay no-store
+  for (const staleUrl of [
+    userPluginMeta.entryUrl,
+    `${userPluginMeta.entryUrl}?v=deadbeef00000000`,
+  ]) {
+    const staleRes = await server.inject({
+      url: staleUrl,
+      headers: { ...userAuth, 'accept-encoding': 'br' },
+    });
+    assert.equal(staleRes.statusCode, 200);
+    assert.equal(staleRes.headers['cache-control'], 'no-store');
+    assert.equal(staleRes.headers['etag'], jsEtag);
+  }
+
+  // 5. Security redline: auth precedes conditional 304 — 401/403 MUST remain no-store even with valid ?v= & If-None-Match
+  const adminJsRes = await server.inject({
+    url: `${adminPluginMeta.entryUrl}?v=${adminPluginMeta.entryHash}`,
+    headers: { ...adminAuth, 'accept-encoding': 'br' },
+  });
+  assert.equal(adminJsRes.statusCode, 200);
+  const adminEtag = String(adminJsRes.headers['etag'] ?? '');
+  assert.ok(adminEtag.length > 0);
+
+  const unauthHashed = await server.inject({
+    url: `${adminPluginMeta.entryUrl}?v=${adminPluginMeta.entryHash}`,
+    headers: { 'accept-encoding': 'br', 'if-none-match': adminEtag },
+  });
+  assert.equal(unauthHashed.statusCode, 401);
+  assert.equal(unauthHashed.headers['cache-control'], 'no-store');
+
+  const forbiddenHashed = await server.inject({
+    url: `${adminPluginMeta.entryUrl}?v=${adminPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'br', 'if-none-match': adminEtag },
+  });
+  assert.equal(forbiddenHashed.statusCode, 403);
+  assert.equal(forbiddenHashed.headers['cache-control'], 'no-store');
+
+  // 6. Adversarial: same-size, same-mtimeMs atomic replacement invalidates identity, gzip, br, and 304
+  const v1Stat = await stat(userEntryFile);
+  const userJsV1Gzip = await server.inject({
+    url: `${userPluginMeta.entryUrl}?v=${userPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'gzip' },
+  });
+  const v1GzipEtag = String(userJsV1Gzip.headers['etag'] ?? '');
+  const userJsV1Id = await server.inject({
+    url: `${userPluginMeta.entryUrl}?v=${userPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'identity' },
+  });
+  const v1IdEtag = String(userJsV1Id.headers['etag'] ?? '');
+
+  const userJsV2SameSize = `export function register() { return ${JSON.stringify('u2-'.repeat(600))}; }\n`;
+  assert.equal(Buffer.byteLength(userJsV2SameSize, 'utf8'), Buffer.byteLength(userJsV1, 'utf8'));
+  const stagedFile = join(dir, 'user-entry-v2.tmp');
+  await writeFile(stagedFile, userJsV2SameSize, 'utf8');
+  await utimes(stagedFile, v1Stat.atime, v1Stat.mtime);
+  await rename(stagedFile, userEntryFile);
+
+  const afterReplaceList = (await server.inject({ url: '/api/plugins', headers: userAuth })).json<
+    Array<{ id: string; web?: { entryHash?: string } }>
+  >();
+  const newHash = afterReplaceList.find((p) => p.id === 'user-cached')?.web?.entryHash;
+  assert.ok(
+    newHash && newHash !== userPluginMeta.entryHash,
+    '5-tuple stat must detect same-size/same-mtime atomic replace',
+  );
+
+  const replaceCases: ReadonlyArray<readonly [string, string, (b: Buffer) => string]> = [
+    ['br', jsEtag, (b) => brotliDecompressSync(b).toString('utf8')],
+    ['gzip', v1GzipEtag, (b) => gunzipSync(b).toString('utf8')],
+    ['identity', v1IdEtag, (b) => b.toString('utf8')],
+  ];
+  for (const [enc, oldEtag, decode] of replaceCases) {
+    const replacedRes: Awaited<ReturnType<typeof server.inject>> = await server.inject({
+      url: `${userPluginMeta.entryUrl}?v=${newHash}`,
+      headers: { ...userAuth, 'accept-encoding': enc, 'if-none-match': oldEtag },
+    });
+    assert.equal(
+      replacedRes.statusCode,
+      200,
+      `${enc}: stale V1 ETag must return 200 after same-size replace`,
+    );
+    assert.equal(replacedRes.headers['cache-control'], 'private, no-cache');
+    assert.notEqual(replacedRes.headers['etag'], oldEtag);
+    assert.equal(
+      decode(replacedRes.rawPayload),
+      userJsV2SameSize,
+      `${enc}: must serve V2 bytes, never stale V1`,
+    );
+  }
+
+  const oldHashAfterUpgrade = await server.inject({
+    url: `${userPluginMeta.entryUrl}?v=${userPluginMeta.entryHash}`,
+    headers: { ...userAuth, 'accept-encoding': 'identity' },
+  });
+  assert.equal(oldHashAfterUpgrade.statusCode, 200);
+  assert.equal(oldHashAfterUpgrade.headers['cache-control'], 'no-store');
+  assert.equal(oldHashAfterUpgrade.payload, userJsV2SameSize);
 });

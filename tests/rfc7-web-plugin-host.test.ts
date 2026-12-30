@@ -497,3 +497,150 @@ test('mobile browser upgrades load a new module identity and stylesheet URL afte
     '/api/plugins/telemetry/web/entry.js',
   ]);
 });
+
+test('web-plugin-host streams registration without blocking fast plugins on slow ones, promotes initialView and dynamic prioritizeView', async () => {
+  // 1. Streaming index-ordered registration + dynamic promotion during Wave 1
+  {
+    const registered: string[] = [];
+    const importStarted: string[] = [];
+    let releaseSlow!: () => void;
+    const slowGate = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    let fastRegistered!: () => void;
+    const fastDone = new Promise<void>((r) => {
+      fastRegistered = r;
+    });
+    let heavyPromotedRegistered!: () => void;
+    const heavyPromotedDone = new Promise<void>((r) => {
+      heavyPromotedRegistered = r;
+    });
+
+    const client = new PierClient({
+      fetch: async () =>
+        Response.json([
+          {
+            id: 'fast',
+            name: 'Fast',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/fast/web/entry.js',
+              entryHash: 'aaaa1111bbbb2222',
+              entryBytes: 50_000,
+            },
+          },
+          {
+            id: 'slow',
+            name: 'Slow',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/slow/web/entry.js',
+              entryHash: 'cccc3333dddd4444',
+              entryBytes: 60_000,
+            },
+          },
+          {
+            id: 'heavy',
+            name: 'Heavy',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/heavy/web/entry.js',
+              entryHash: 'eeee5555ffff6666',
+              entryBytes: 2_500_000,
+            },
+          },
+        ]),
+    });
+
+    const host = createPierWebPluginHost(client, {
+      loadRemoteModule: async (url) => {
+        const id = url.match(/\/api\/plugins\/([^/]+)\/web\/entry\.js/)?.[1] ?? 'unknown';
+        importStarted.push(id);
+        if (id === 'slow') await slowGate;
+        return {
+          register() {
+            registered.push(id);
+            if (id === 'fast') fastRegistered();
+            if (id === 'heavy') heavyPromotedRegistered();
+          },
+        };
+      },
+    });
+
+    // Fast plugin MUST register immediately while slow plugin is still unresolved
+    await fastDone;
+    assert.deepEqual(registered, ['fast']);
+    assert.equal(host.isViewLoading('heavy:main'), true);
+    assert.ok(
+      !importStarted.includes('heavy'),
+      'heavy must stay deferred until promoted or Wave 2',
+    );
+
+    // Dynamically promote heavy while slow Wave 1 plugin is STILL pending
+    host.prioritizeView('heavy:main');
+    await heavyPromotedDone;
+    await Promise.resolve();
+    assert.deepEqual(registered, ['fast', 'heavy']);
+    assert.equal(host.isViewLoading('heavy:main'), false);
+
+    // Now release slow; ready resolves cleanly with all 3 registered
+    releaseSlow();
+    await host.ready;
+    assert.deepEqual(registered, ['fast', 'heavy', 'slow']);
+    host.dispose();
+  }
+
+  // 2. Direct ?view=<plugin>:<view> via initialView loads oversized target in Wave 1 immediately
+  {
+    const importOrder: string[] = [];
+    const client = new PierClient({
+      fetch: async () =>
+        Response.json([
+          {
+            id: 'normal',
+            name: 'Normal',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/normal/web/entry.js',
+              entryHash: '1111222233334444',
+              entryBytes: 40_000,
+            },
+          },
+          {
+            id: 'target-heavy',
+            name: 'Target Heavy',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/target-heavy/web/entry.js',
+              entryHash: '5555666677778888',
+              entryBytes: 3_000_000,
+            },
+          },
+          {
+            id: 'other-heavy',
+            name: 'Other Heavy',
+            capabilities: { routes: false, mcpTools: 0, cli: false, web: true, skill: false },
+            web: {
+              entryUrl: '/api/plugins/other-heavy/web/entry.js',
+              entryHash: '9999aaaabbbbcccc',
+              entryBytes: 3_000_000,
+            },
+          },
+        ]),
+    });
+
+    const host = createPierWebPluginHost(client, {
+      initialView: 'target-heavy:dashboard',
+      loadRemoteModule: async (url) => {
+        const id = url.match(/\/api\/plugins\/([^/]+)\/web\/entry\.js/)?.[1] ?? 'unknown';
+        importOrder.push(id);
+        return { register() {} };
+      },
+    });
+    await host.ready;
+    // target-heavy starts in Wave 1 alongside normal; other-heavy runs in Wave 2
+    assert.deepEqual(importOrder.slice(0, 2).sort(), ['normal', 'target-heavy']);
+    assert.equal(importOrder[2], 'other-heavy');
+    host.dispose();
+  }
+});
