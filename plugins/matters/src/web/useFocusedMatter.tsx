@@ -97,7 +97,7 @@ export function useFocusedMatter(
             title={matter.summary || matter.title}
             onClick={() => open(matter.id)}
           >
-            <Icon name="folder" size={13} />
+            <Icon name="matter" size={13} />
             <span className="matter-focus-name">{matter.title}</span>
             {memCount > 0 && (
               <span className="matter-focus-mem">
@@ -194,7 +194,7 @@ export function useFocusedMatter(
                   onClick={() => toggleSubMatter(sub.id, isExpanded)}
                 >
                   <Icon name={isExpanded ? 'chevronDown' : 'chevronRight'} size={12} />
-                  <Icon name="folder" size={12} />
+                  <Icon name="matter" size={12} />
                   <span className="matter-sub-title">{sub.title}</span>
                   {subStats.needsHuman > 0 && (
                     <span className="matter-alert-pill">
@@ -282,7 +282,7 @@ export function useFocusedMatter(
                         data-matter-id={gc.id}
                         onClick={() => setScope(effectiveScope, gc.id, { autoSelect: true })}
                       >
-                        <Icon name="folder" size={12} />
+                        <Icon name="matter" size={12} />
                         <span className="matter-sub-title">{gc.title}</span>
                         {gcStats.needsHuman > 0 && (
                           <span className="matter-alert-pill">

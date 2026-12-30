@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import { PierSheet } from './PierSheet.tsx';
 import type { PierSidePaneAction, PierSidePaneTabItem } from './PierSidePane.tsx';
 
@@ -11,6 +18,8 @@ export interface SidePaneDrawerChromeProps {
   onSelectTab?: (tabId: string) => void;
   onCloseTab?: (tabId: string) => void;
   onBack: () => void;
+  onClose: () => void;
+  pushOverlayLayer?: (onDismiss: () => void) => () => void;
   drawerLauncher?: ReactNode;
   onDrawerOpenChange?: (open: boolean) => void;
 }
@@ -28,7 +37,8 @@ const StrokeIcon = ({ d, size = 18, sw = 2, className }: IconProps) => (
     <path d={d} />
   </svg>
 );
-/** Drawer-only 44px chrome: back, tab switcher sheet and current-tab actions. */
+
+/** Drawer-only chrome: back, overflow tab sheet, close-all, and horizontally scrollable flat tab strip. */
 export function SidePaneDrawerChrome({
   tabs,
   activeTab,
@@ -38,6 +48,8 @@ export function SidePaneDrawerChrome({
   onSelectTab,
   onCloseTab,
   onBack,
+  onClose,
+  pushOverlayLayer,
   drawerLauncher,
   onDrawerOpenChange,
 }: SidePaneDrawerChromeProps) {
@@ -45,17 +57,36 @@ export function SidePaneDrawerChrome({
   const [actionsSheetOpen, setActionsSheetOpen] = useState(false);
   const cbRef = useRef(onDrawerOpenChange);
   cbRef.current = onDrawerOpenChange;
+  const pushOverlayRef = useRef(pushOverlayLayer);
+  pushOverlayRef.current = pushOverlayLayer;
+  const activeChipRef = useRef<HTMLDivElement>(null);
+
   // Mount/unmount maps to drawer open/close because chrome exists only while visible.
   useEffect(() => {
     cbRef.current?.(true);
     return () => cbRef.current?.(false);
   }, []);
 
+  useEffect(() => {
+    if (!tabsSheetOpen || !pushOverlayRef.current) return;
+    return pushOverlayRef.current(() => setTabsSheetOpen(false));
+  }, [tabsSheetOpen]);
+
+  useEffect(() => {
+    if (!actionsSheetOpen || !pushOverlayRef.current) return;
+    return pushOverlayRef.current(() => setActionsSheetOpen(false));
+  }, [actionsSheetOpen]);
+
+  useLayoutEffect(() => {
+    activeChipRef.current?.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }, [activeTab.id, tabs.length]);
+
   const actionButtons = activeTab.actionButtons ?? [];
   const hasActions = Boolean(activeTab.actions || actionButtons.length);
   const title = isEn ? 'Open tabs' : '已打开的标签';
   const actionsTitle = isEn ? 'Tab actions' : '当前标签操作';
-  const backLabel = isEn ? 'Back to conversation' : '返回对话';
+  const backLabel = isEn ? 'Back' : '返回';
+  const closeAllLabel = isEn ? 'Close side pane' : '收起工作台';
 
   const handleLauncherClick = (event: MouseEvent<HTMLDivElement>) => {
     const item = (event.target as HTMLElement).closest(
@@ -65,57 +96,114 @@ export function SidePaneDrawerChrome({
   };
 
   return (
-    <div className="pier-sp-drawer-chrome" data-testid="side-pane-drawer-chrome">
-      <button
-        type="button"
-        className="pier-sp-drawer-back"
-        aria-label={backLabel}
-        title={backLabel}
-        data-testid="side-pane-back"
-        onClick={onBack}
-      >
-        <StrokeIcon d="M15 18l-6-6 6-6" />
-      </button>
-
-      <button
-        type="button"
-        className="pier-sp-drawer-tab-trigger"
-        data-testid="side-pane-tabs-trigger"
-        aria-haspopup="dialog"
-        aria-expanded={tabsSheetOpen}
-        onClick={() => setTabsSheetOpen(true)}
-      >
-        <span className="pier-sp-drawer-tab-name" title={activeTab.title}>
-          {activeTab.title}
-        </span>
-        <StrokeIcon className="pier-sp-drawer-caret" d="m6 9 6 6 6-6" size={14} />
-      </button>
-
-      {hasActions && (
+    <div className="pier-sp-drawer-header" data-testid="side-pane-drawer-header">
+      <div className="pier-sp-drawer-chrome" data-testid="side-pane-drawer-chrome">
         <button
           type="button"
-          className="pier-sp-drawer-actions-trigger"
-          data-testid="side-pane-actions-trigger"
-          aria-haspopup="dialog"
-          aria-expanded={actionsSheetOpen}
-          aria-label={isEn ? 'Tab actions' : '当前标签操作'}
-          title={isEn ? 'Actions' : '操作'}
-          onClick={() => setActionsSheetOpen(true)}
+          className="pier-sp-drawer-back"
+          aria-label={backLabel}
+          title={backLabel}
+          data-testid="side-pane-back"
+          onClick={onBack}
         >
-          <StrokeIcon d="M5 12h.01M12 12h.01M19 12h.01" size={20} sw={3.6} />
+          <StrokeIcon d="M15 18l-6-6 6-6" />
         </button>
-      )}
 
-      <button
-        type="button"
-        className="pier-sp-drawer-close"
-        aria-label={isEn ? 'Close side pane' : '收起工作台'}
-        title={isEn ? 'Close' : '收起'}
-        data-testid="side-pane-close"
-        onClick={onBack}
-      >
-        <StrokeIcon d="M18 6 6 18M6 6l12 12" size={15} />
-      </button>
+        <button
+          type="button"
+          className="pier-sp-drawer-tab-trigger"
+          data-testid="side-pane-tabs-trigger"
+          aria-haspopup="dialog"
+          aria-expanded={tabsSheetOpen}
+          onClick={() => setTabsSheetOpen(true)}
+        >
+          <span className="pier-sp-drawer-tab-name" title={activeTab.title}>
+            {activeTab.title}
+          </span>
+          {tabs.length > 1 && (
+            <span className="pier-sp-drawer-tab-count" aria-hidden="true">
+              {tabs.length}
+            </span>
+          )}
+          <StrokeIcon className="pier-sp-drawer-caret" d="m6 9 6 6 6-6" size={14} />
+        </button>
+
+        {hasActions && (
+          <button
+            type="button"
+            className="pier-sp-drawer-actions-trigger"
+            data-testid="side-pane-actions-trigger"
+            aria-haspopup="dialog"
+            aria-expanded={actionsSheetOpen}
+            aria-label={actionsTitle}
+            title={isEn ? 'Actions' : '操作'}
+            onClick={() => setActionsSheetOpen(true)}
+          >
+            <StrokeIcon d="M5 12h.01M12 12h.01M19 12h.01" size={20} sw={3.6} />
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="pier-sp-drawer-close"
+          aria-label={closeAllLabel}
+          title={isEn ? 'Close all' : '收起'}
+          data-testid="side-pane-close"
+          onClick={onClose}
+        >
+          <StrokeIcon d="M18 6 6 18M6 6l12 12" size={15} />
+        </button>
+      </div>
+
+      {tabs.length > 0 && (
+        <div
+          className="pier-sp-drawer-tab-strip"
+          role="tablist"
+          aria-label={title}
+          data-testid="side-pane-drawer-tabs"
+        >
+          {tabs.map((tab) => {
+            const isActive = tab.id === activeTab.id;
+            const closable = tab.closable !== false && Boolean(onCloseTab);
+            return (
+              <div
+                key={tab.id}
+                ref={isActive ? activeChipRef : undefined}
+                className={'pier-sp-drawer-tab-pill' + (isActive ? ' is-active' : '')}
+                data-testid="side-pane-tab"
+                data-tab-id={tab.id}
+                data-active={isActive ? 'true' : undefined}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  className="pier-sp-drawer-tab-pill-btn"
+                  title={tab.subtitle ?? tab.title}
+                  onClick={() => onSelectTab?.(tab.id)}
+                >
+                  <span className="pier-sp-drawer-tab-pill-title">{tab.title}</span>
+                </button>
+                {closable && (
+                  <button
+                    type="button"
+                    className="pier-sp-drawer-tab-pill-close"
+                    data-testid="side-pane-tab-close"
+                    aria-label={isEn ? `Close ${tab.title}` : `关闭 ${tab.title}`}
+                    title={isEn ? `Close ${tab.title}` : `关闭 ${tab.title}`}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onCloseTab?.(tab.id);
+                    }}
+                  >
+                    <StrokeIcon d="M18 6 6 18M6 6l12 12" size={12} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       <PierSheet
         open={tabsSheetOpen}

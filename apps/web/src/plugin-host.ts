@@ -27,6 +27,7 @@ type Actions = Pick<
   PierWebPluginHost,
   'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab' | 'openWorkspaceView'
 > &
+  Required<Pick<PierWebPluginHost, 'previewSession'>> &
   Pick<PierWebPluginActions, 'configureWithCoordinator'>;
 
 function isMacPlatform(): boolean {

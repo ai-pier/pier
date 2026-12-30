@@ -69,7 +69,10 @@ export function HistorySection({
                 <button
                   type="button"
                   className="psuc-link-btn"
-                  onClick={() => host.selectSession(target)}
+                  onClick={() => {
+                    if (host.previewSession) host.previewSession(target);
+                    else host.selectSession(target);
+                  }}
                 >
                   {isEn ? 'Open successor' : '查看接班主控'}
                 </button>

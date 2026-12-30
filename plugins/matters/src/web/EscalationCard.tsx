@@ -154,7 +154,9 @@ export function EscalationCard({
             type="button"
             className="matter-esc-child-link"
             data-testid="escalation-child-link"
-            title={isEn ? `Open child session: ${childTitle}` : `切换到子会话：${childTitle}`}
+            title={
+              isEn ? `Preview child session: ${childTitle}` : `在右侧查看子会话：${childTitle}`
+            }
             onClick={onOpenChild}
           >
             <span>{childTitle}</span>
@@ -165,10 +167,10 @@ export function EscalationCard({
           <button
             type="button"
             className="matter-esc-matter-link"
-            title={isEn ? `Open matter: ${matterTitle}` : `打开事项：${matterTitle}`}
+            title={isEn ? `Matter · ${matterTitle}` : `所属事项 · ${matterTitle}`}
             onClick={onOpenMatter}
           >
-            <Icon name="folder" size={11} />
+            <Icon name="matter" size={11} />
             <span>{matterTitle}</span>
           </button>
         )}

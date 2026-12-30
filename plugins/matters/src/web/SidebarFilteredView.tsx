@@ -339,7 +339,7 @@ export function SidebarFilteredView({
                 data-matter-id={m.id}
                 onClick={() => onJumpToMatter(rootId, m.id === rootId ? '' : m.id)}
               >
-                <Icon name="folder" size={12} />
+                <Icon name="matter" size={12} />
                 <span>{m.title}</span>
                 <Icon name="arrowRight" size={11} />
               </button>

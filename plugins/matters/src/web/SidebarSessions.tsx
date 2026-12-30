@@ -1,5 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
-import { sessionRecencyAt, type Session } from '@ai-pier/core';
+import { isBlockingSessionActivity, sessionRecencyAt, type Session } from '@ai-pier/core';
 import type {
   PierWebSlotContexts,
   SidebarSessionAction,
@@ -240,8 +240,7 @@ export function createSessionRows(
     }
     // Deduplicate: when already displaying live green "执行中" (running or non-blocking waiting[]),
     // omit redundant "托管中" and contradictory "待验收" pills on the child row.
-    const selfBlocking =
-      s.activity.state === 'waiting-approval' || s.activity.state === 'waiting-input';
+    const selfBlocking = isBlockingSessionActivity(s.activity);
     const childShowsLiveRunning = isSessionBusy(s) && !selfBlocking;
     const redundantActivePill =
       (del?.status === 'active' || del?.status === 'reviewing') && childShowsLiveRunning;

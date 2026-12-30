@@ -42,6 +42,7 @@ export * from './succession.ts';
 export * from './topology.ts';
 export * from './capabilities.ts';
 export * from './activity-tool.ts';
+export * from './session-activity.ts';
 export * from './session-search.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';

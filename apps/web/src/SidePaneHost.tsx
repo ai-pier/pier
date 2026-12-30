@@ -79,7 +79,9 @@ export function SidePaneHost({
   theme,
   onSelectTab,
   onCloseTab,
+  onBack,
   onClose,
+  pushOverlayLayer,
   onUpdateArtifact,
   onOpenFile,
   onOpenInConsole,
@@ -97,7 +99,9 @@ export function SidePaneHost({
   theme: 'light' | 'dark';
   onSelectTab(tabId: string): void;
   onCloseTab(tabId: string): void;
+  onBack?: () => void;
   onClose(): void;
+  pushOverlayLayer?: (onDismiss: () => void) => () => void;
   onUpdateArtifact(
     tabId: string,
     patch: Partial<
@@ -325,7 +329,9 @@ export function SidePaneHost({
       activeTabId={activeTabId}
       onSelectTab={onSelectTab}
       onCloseTab={onCloseTab}
+      onBack={onBack}
       onClose={onClose}
+      pushOverlayLayer={pushOverlayLayer}
       locale={locale}
       theme={theme}
       defaultWidth={0.4}

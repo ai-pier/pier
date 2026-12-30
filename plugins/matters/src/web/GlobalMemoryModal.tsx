@@ -276,7 +276,8 @@ export function GlobalMemoryModal({
                   onPrefillDraft={async (sessionId, text) => {
                     await host.appendComposerContext({ sessionId, text, focus: true });
                     onClose();
-                    host.selectSession(sessionId);
+                    if (host.previewSession) host.previewSession(sessionId);
+                    else host.selectSession(sessionId);
                   }}
                 />
               )}

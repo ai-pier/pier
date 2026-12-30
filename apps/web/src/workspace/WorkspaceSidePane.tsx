@@ -38,7 +38,9 @@ export function WorkspaceSidePane({
   activePane,
   onSelectTab,
   onCloseTab,
+  onBack,
   onClose,
+  pushOverlayLayer,
   onUpdateArtifact,
   onActivateSidePane,
   onSwitchRuntime,
@@ -54,7 +56,9 @@ export function WorkspaceSidePane({
   | 'theme'
   | 'onSelectTab'
   | 'onCloseTab'
+  | 'onBack'
   | 'onClose'
+  | 'pushOverlayLayer'
   | 'onUpdateArtifact'
   | 'onOpenFile'
   | 'onOpenInConsole'
@@ -133,7 +137,9 @@ export function WorkspaceSidePane({
           theme={theme}
           onSelectTab={onSelectTab}
           onCloseTab={onCloseTab}
+          onBack={onBack}
           onClose={onClose}
+          pushOverlayLayer={pushOverlayLayer}
           onUpdateArtifact={onUpdateArtifact}
           onOpenFile={onOpenFile}
           onOpenInConsole={onOpenInConsole}

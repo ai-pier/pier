@@ -3,7 +3,7 @@ import { Activity, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type PierClient, PierClientError } from '@ai-pier/sdk';
 import { UserBubbleMarkdown, useWorkspaceAccess } from '@ai-pier/react/shell';
-import { duringMaintenance, type Session, type ToolBodyRef } from '@ai-pier/core';
+import { duringMaintenance, type ToolBodyRef } from '@ai-pier/core';
 import { createPierLifecycle, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
@@ -28,6 +28,10 @@ import { useSessionReadCursorSync } from './useSessionReadCursorSync.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
+import {
+  useSidePaneNavigation,
+  useWorkspaceModalOverlays,
+} from './mobile/useSidePaneNavigation.ts';
 import { MobileChrome } from './mobile/MobileChrome.tsx';
 import { PullToRefreshIndicator } from './mobile/PullToRefreshIndicator.tsx';
 import { useAttentionTriage } from './mobile/useAttentionTriage.ts';
@@ -116,9 +120,6 @@ export function Workspace({
 
   useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision, catalogData?.sessions);
 
-  const [showDevices, setShowDevices] = useState(false);
-  const [showProviders, setShowProviders] = useState(false);
-  const [showProtocol, setShowProtocol] = useState(false);
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
     ShowcaseStepSpec['id'] | undefined
   >(undefined);
@@ -127,12 +128,12 @@ export function Workspace({
     api,
     Boolean(demo),
   );
-  const [shareTarget, setShareTarget] = useState<Session | null>(null);
   const palette = useWorkspacePalette();
   const {
     sidePaneEntries,
     activeSideTabId,
-    setActiveSideTabId,
+    visitOrder,
+    selectSideTab,
     activePane,
     setActivePane,
     openArtifactTab,
@@ -140,6 +141,7 @@ export function Workspace({
     openPluginSideTab,
     closeSideTab,
     closeSidePane,
+    stepBackSidePane,
     updateArtifactTab,
     sidePaneOpen,
     mainShortcutsActive,
@@ -172,28 +174,24 @@ export function Workspace({
   } = useWorkspaceNavigation({ demo, sessions, lifecycle, closeSidePane, closeSideTab });
   const newChat = () => openNewSessionHome(sessionCreationContext());
   const showCompose = useWorkspaceComposeVisible(isMobileViewport, mobileLayer);
+  const modals = useWorkspaceModalOverlays();
   const { installDialog, openInstallDialog, closeInstallDialog } = useWorkspacePwaInstallDialog({
     demo: Boolean(demo),
-    canPrompt:
-      !demo &&
-      catalog.isSuccess &&
-      !unauthorized &&
-      !showDevices &&
-      !showProviders &&
-      !showProtocol &&
-      !shareTarget,
+    canPrompt: !demo && catalog.isSuccess && !unauthorized && !modals.anyModalOpen,
   });
+  useMobileOverlay(Boolean(installDialog), 'install', closeInstallDialog);
   const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
     const resolved = resolveWorkspaceViewNavigation(next, tab);
     if (resolved.managerTab) setManagerTab(resolved.managerTab);
     selectView(resolved.view);
   };
   const attentionTriage = useAttentionTriage(sessions, dismissals, selectView);
-  useMobileOverlay(Boolean(shareTarget), 'share', () => setShareTarget(null));
-  useMobileOverlay(showProtocol, 'protocol', () => setShowProtocol(false));
-  useMobileOverlay(showDevices, 'devices', () => setShowDevices(false));
-  useMobileOverlay(Boolean(installDialog), 'install', closeInstallDialog);
-  useMobileOverlay(showProviders, 'providers', () => setShowProviders(false));
+  const { pushDrawerSheetOverlay } = useSidePaneNavigation({
+    open: sidePaneOpen,
+    isMobileViewport,
+    visitDepth: visitOrder.length,
+    onStepBack: stepBackSidePane,
+  });
   const pullRefreshEnabled = isMobileViewport && view === 'console' && mobileLayer === 'list';
   const pullRefreshState = useWorkspacePullRefresh({
     api,
@@ -222,8 +220,6 @@ export function Workspace({
     retryConnection();
     refresh();
   };
-  const openMobileOverlay = (kind: 'devices' | 'providers') =>
-    kind === 'devices' ? setShowDevices(true) : setShowProviders(true);
   const openNewSession = (opts?: OpenNewSessionInput) => {
     if (opts?.loadFromHomeDraft) setHomeResetKey((n) => n + 1);
     openNewSessionHome(
@@ -243,14 +239,11 @@ export function Workspace({
     locale,
     isEn,
     closeOverlays: () => {
-      setShareTarget(null);
-      setShowProtocol(false);
-      setShowDevices(false);
-      setShowProviders(false);
+      modals.closeModalOverlays();
       if (installDialog) closeInstallDialog();
-      if (isMobileViewport) closeSidePane();
     },
     selectSession: openInConsole,
+    previewSession: openSessionSideTab,
     openNewSession,
   });
 
@@ -310,20 +303,19 @@ export function Workspace({
       disconnected={disconnected && !duringMaintenance(maintenance)}
       onRefresh={refresh}
       demo={demo}
-      onShare={demo ? undefined : setShareTarget}
+      onShare={demo ? undefined : modals.setShareTarget}
       onCommands={palette.open}
-      onManageProviders={() => setShowProviders(true)}
+      onManageProviders={() => modals.setShowProviders(true)}
       onPreviewSession={openSessionSideTab}
       onOpenFile={openArtifactTab}
       onOpenInConsole={openInConsole}
       workspaceVisible={workspaceVisible}
       activePane={activePane}
-      onSelectTab={(tabId) => {
-        setActiveSideTabId(tabId);
-        setActivePane('side-pane');
-      }}
+      onSelectTab={selectSideTab}
       onCloseTab={closeSideTab}
+      onBack={stepBackSidePane}
       onClose={closeSidePane}
+      pushOverlayLayer={pushDrawerSheetOverlay}
       onUpdateArtifact={updateArtifactTab}
       onActivateSidePane={() => setActivePane('side-pane')}
       onSwitchRuntime={openSwitchRuntimeSeed}
@@ -353,6 +345,7 @@ export function Workspace({
         }}
         actions={{
           selectSession: openInConsole,
+          previewSession: openSessionSideTab,
           refreshCatalog: refresh,
           openSidePaneTab: openPluginSideTab,
           openWorkspaceView: navigateView,
@@ -374,8 +367,8 @@ export function Workspace({
               demo={!!demo}
               theme={theme}
               onToggleTheme={onToggleTheme}
-              onOpenDevices={() => setShowDevices(true)}
-              onOpenProviders={() => setShowProviders(true)}
+              onOpenDevices={() => modals.setShowDevices(true)}
+              onOpenProviders={() => modals.setShowProviders(true)}
             />
           )}
 
@@ -402,7 +395,7 @@ export function Workspace({
               onOpenSettings={() => navigateView('settings')}
               activeShowcaseStepOverride={activeShowcaseStepOverride}
               onSelectShowcaseStep={handleSelectShowcaseStep}
-              onOpenProtocol={() => setShowProtocol(true)}
+              onOpenProtocol={() => modals.setShowProtocol(true)}
             />
 
             <WorkspaceBuiltinPages
@@ -490,10 +483,10 @@ export function Workspace({
                       disconnected: disconnected && !duringMaintenance(maintenance),
                       onRefresh: refresh,
                       demo,
-                      onShare: demo ? undefined : setShareTarget,
+                      onShare: demo ? undefined : modals.setShareTarget,
                       onCommands: palette.open,
                       onNewChat: newChat,
-                      onManageProviders: () => setShowProviders(true),
+                      onManageProviders: () => modals.setShowProviders(true),
                       onPreviewSession: openSessionSideTab,
                       onOpenFile: openArtifactTab,
                       paneActive: workspaceVisible && mainShortcutsActive,
@@ -529,7 +522,7 @@ export function Workspace({
                       sourceSessionId: creationSeed?.sourceSessionId,
                       lineageKind: creationSeed?.lineageKind,
                       preserveForm: creationSeed?.preserveForm,
-                      onManageProviders: () => setShowProviders(true),
+                      onManageProviders: () => modals.setShowProviders(true),
                       onOpenSidebar: backToList,
                       onCreated: onSessionCreated,
                     }}
@@ -569,23 +562,23 @@ export function Workspace({
             onNewChat={newChat}
             onPrewarmNewSession={prewarmNewSession}
             onOpenSession={openInConsole}
-            onOpenOverlay={openMobileOverlay}
+            onOpenOverlay={modals.openMobileOverlay}
           />
 
           <WorkspaceDialogs
             api={api}
             isAdmin={isAdmin}
-            shareTarget={shareTarget}
-            onCloseShare={() => setShareTarget(null)}
-            showProtocol={showProtocol}
-            onCloseProtocol={() => setShowProtocol(false)}
-            showDevices={showDevices}
-            onCloseDevices={() => setShowDevices(false)}
+            shareTarget={modals.shareTarget}
+            onCloseShare={() => modals.setShareTarget(null)}
+            showProtocol={modals.showProtocol}
+            onCloseProtocol={() => modals.setShowProtocol(false)}
+            showDevices={modals.showDevices}
+            onCloseDevices={() => modals.setShowDevices(false)}
             installDialog={installDialog}
             onOpenInstallGuide={openInstallDialog}
             onCloseInstall={closeInstallDialog}
-            showProviders={showProviders}
-            onCloseProviders={() => setShowProviders(false)}
+            showProviders={modals.showProviders}
+            onCloseProviders={() => modals.setShowProviders(false)}
           />
           <CoordinatorAssistToast
             notice={coordinatorAssist.notice}

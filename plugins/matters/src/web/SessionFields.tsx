@@ -59,10 +59,15 @@ export function Header({
           type="button"
           className="matter-thread-pill"
           data-testid="thread-matter-badge"
-          title={isEn ? `Open matter ${sessionMatter.title}` : `打开事项「${sessionMatter.title}」`}
+          aria-label={
+            isEn
+              ? `Matter · ${sessionMatter.title}${isCoordinator ? ` (${leadLabel})` : ''}`
+              : `所属事项 · ${sessionMatter.title}${isCoordinator ? `（${leadLabel}）` : ''}`
+          }
+          title={isEn ? `Matter · ${sessionMatter.title}` : `所属事项 · ${sessionMatter.title}`}
           onClick={() => onOpenMatter(sessionMatter.id)}
         >
-          <Icon name="folder" size={11} />
+          <Icon name="matter" size={12} />
           <span>{sessionMatter.title}</span>
           {isCoordinator && <em>{leadLabel}</em>}
         </button>
@@ -71,9 +76,13 @@ export function Header({
         <summary
           className="icon-button matter-entry-trigger"
           aria-label={
-            pilot ? `${leadLabel} · ${linkLabel}` : isEn ? 'Matter & membership' : '事项与归属管理'
+            pilot
+              ? `${leadLabel} · ${linkLabel}`
+              : isEn
+                ? 'Manage matter & members'
+                : '管理事项与成员'
           }
-          title={pilot ? linkLabel : mc(isEn).headerEntryTitle}
+          title={pilot ? linkLabel : isEn ? 'Manage matter & members' : '管理事项与成员'}
           data-testid="thread-matter-menu"
         >
           {pilot && (
@@ -81,7 +90,7 @@ export function Header({
               {leadLabel}
             </span>
           )}
-          <Icon name="folder" size={15} />
+          <Icon name="sliders" size={14} />
           <span className="matter-entry-label">{pilot ? linkLabel : mc(isEn).headerEntry}</span>
         </summary>
         <nav aria-label={isEn ? 'Matter actions' : '事项归属'}>

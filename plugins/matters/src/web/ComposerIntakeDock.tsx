@@ -126,7 +126,10 @@ function IntakeSuggestionCard({
             type="button"
             className="matter-intake-btn is-primary"
             data-testid="matter-intake-view-duplicate"
-            onClick={() => host.selectSession(duplicateSessionId)}
+            onClick={() => {
+              if (host.previewSession) host.previewSession(duplicateSessionId);
+              else host.selectSession(duplicateSessionId);
+            }}
           >
             {isEn ? 'View existing chat' : '查看已有会话'}
           </button>

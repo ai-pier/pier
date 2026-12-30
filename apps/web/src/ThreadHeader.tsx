@@ -1,5 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { isDismissibleAttention, type Activity, type Session } from '@ai-pier/core';
+import {
+  isBlockingSessionActivity,
+  isDismissibleAttention,
+  projectSessionActivity,
+  type Activity,
+  type Session,
+} from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { ActivityBadge } from './ActivityBadge.tsx';
 import { AdaptiveSurface } from './AdaptiveSurface.tsx';
@@ -89,13 +95,17 @@ export function ThreadHeader({
   const title = session?.title || (isEn ? 'Untitled session' : '未命名会话');
   const menuLabel = isEn ? 'Session menu' : '会话菜单';
   const outlineLabel = isEn ? 'Turn outline' : '对话目录';
-  // Actionable cards take precedence over the runtime's background activity label.
-  const activity: Activity | undefined = detail?.approvals?.length
-    ? { state: 'waiting-approval' }
-    : detail?.pendingQuestions?.length
-      ? { state: 'waiting-input' }
-      : session?.activity;
-  const pending = activity?.state === 'waiting-approval' || activity?.state === 'waiting-input';
+  // Single-source native activity projection: blocking approvals/questions override running/idle
+  // while preserving non-blocking waiting[] and timing metadata.
+  const activity: Activity | undefined =
+    session || detail
+      ? projectSessionActivity({
+          activity: session?.activity,
+          approvalsCount: detail?.approvals?.length,
+          pendingQuestionsCount: detail?.pendingQuestions?.length,
+        })
+      : undefined;
+  const pending = isBlockingSessionActivity(activity);
   const status = <ActivityBadge activity={activity} compact={!!activity?.waiting?.length} />;
   const failure = !!session && !attentionDismissed && isDismissibleAttention(session);
   const alert = pending || failure || connectionDegraded;

@@ -52,6 +52,7 @@ type Bridge = Pick<
   | 'request'
   | 'getState'
   | 'selectSession'
+  | 'previewSession'
   | 'openNewSession'
   | 'refreshCatalog'
   | 'appendComposerContext'
@@ -61,7 +62,9 @@ type Bridge = Pick<
   | 'openView'
   | 'invalidate'
 > &
-  Required<Pick<PierWebPluginHost, 'configureWithCoordinator'>>;
+  Required<Pick<PierWebPluginHost, 'configureWithCoordinator'>> & {
+    canPreviewSession?: () => boolean;
+  };
 
 export function createPluginRegistry(
   bridge: Bridge,
@@ -205,6 +208,16 @@ export function createPluginRegistry(
       selectSession(sessionId, options) {
         scope.assertActive();
         bridge.selectSession(sessionId, options);
+      },
+      get previewSession() {
+        const available = bridge.canPreviewSession
+          ? bridge.canPreviewSession()
+          : typeof bridge.previewSession === 'function';
+        if (!available) return undefined;
+        return (sessionId: string) => {
+          scope.assertActive();
+          bridge.previewSession?.(sessionId);
+        };
       },
       openNewSession(opts) {
         scope.assertActive();

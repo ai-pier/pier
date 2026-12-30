@@ -34,6 +34,10 @@ export function ThreadTopEscalations({
   open(id: string): void;
   refreshWorkspaceNow(): Promise<void>;
 }) {
+  const previewSession = (targetSessionId: string) => {
+    if (host.previewSession) host.previewSession(targetSessionId);
+    else host.selectSession(targetSessionId);
+  };
   const matterModel = model(workspace);
   const serverResolveSupported = workspace?.capabilities?.serverEscalationResolve !== false;
   const allSessions = host.getState().sessions;
@@ -474,7 +478,7 @@ export function ThreadTopEscalations({
                   onToggleReason={() =>
                     setExpandedReasons((prev) => ({ ...prev, [d.id]: !prev[d.id] }))
                   }
-                  onOpenChild={() => host.selectSession(d.childSessionId)}
+                  onOpenChild={() => previewSession(d.childSessionId)}
                   onOpenMatter={() => open(d.matterId)}
                   onOptionDecision={(optionIndex) =>
                     void handleDecision(
@@ -510,7 +514,7 @@ export function ThreadTopEscalations({
           summary={supervisorSummary}
           sessionsById={sessionsById}
           isEn={isEn}
-          onSelectSession={(id) => host.selectSession(id)}
+          onPreviewSession={previewSession}
         />
       )}
     </>

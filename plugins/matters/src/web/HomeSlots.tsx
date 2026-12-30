@@ -37,7 +37,10 @@ export function HomeAttentionSlot({
       className="matter-home-attention"
       data-testid="matter-home-attention"
       title={target.escalation?.reason || target.goal}
-      onClick={() => host.selectSession(target.childSessionId)}
+      onClick={() => {
+        if (host.previewSession) host.previewSession(target.childSessionId);
+        else host.selectSession(target.childSessionId);
+      }}
     >
       <span className="matter-home-attention-dot" aria-hidden="true" />
       <span>{label}</span>

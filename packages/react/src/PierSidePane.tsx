@@ -63,7 +63,9 @@ export interface SidePaneFrameProps {
   activeTabId?: string;
   onSelectTab?: (tabId: string) => void;
   onCloseTab?: (tabId: string) => void;
+  onBack?: () => void;
   onClose: () => void;
+  pushOverlayLayer?: (onDismiss: () => void) => () => void;
   locale?: 'zh' | 'en';
   theme?: 'light' | 'dark';
   maximized?: boolean;
@@ -134,7 +136,9 @@ export function SidePaneFrame({
   activeTabId,
   onSelectTab,
   onCloseTab,
+  onBack,
   onClose,
+  pushOverlayLayer,
   locale = 'zh',
   theme,
   maximized: controlledMaximized,
@@ -356,7 +360,9 @@ export function SidePaneFrame({
             theme={theme}
             onSelectTab={onSelectTab}
             onCloseTab={onCloseTab}
-            onBack={onClose}
+            onBack={onBack ?? onClose}
+            onClose={onClose}
+            pushOverlayLayer={pushOverlayLayer}
             drawerLauncher={drawerLauncher}
             onDrawerOpenChange={onDrawerOpenChange}
           />

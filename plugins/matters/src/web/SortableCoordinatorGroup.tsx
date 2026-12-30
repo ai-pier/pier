@@ -117,7 +117,7 @@ export function SortableCoordinatorGroup({
             <Icon name={isCollapsed ? 'chevronRight' : 'chevronDown'} size={11} />
           </span>
           <span className="matter-coord-group-folder" aria-hidden="true">
-            <Icon name="folder" size={12} />
+            <Icon name="matter" size={12} />
           </span>
           <span className="matter-coord-group-title">{group.matter.title}</span>
           {dotTone && (
