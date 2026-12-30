@@ -9,7 +9,7 @@ export interface SupervisorActiveBarProps {
   summary: SupervisedDelegationSummary;
   sessionsById: ReadonlyMap<string, Session>;
   isEn: boolean;
-  onSelectSession(sessionId: string): void;
+  onPreviewSession(sessionId: string): void;
 }
 
 export function formatSupervisorActiveSummary(
@@ -61,7 +61,7 @@ export function SupervisorActiveBar({
   summary,
   sessionsById,
   isEn,
-  onSelectSession,
+  onPreviewSession,
 }: SupervisorActiveBarProps) {
   const [expanded, setExpanded] = useState(false);
 
@@ -135,7 +135,7 @@ export function SupervisorActiveBar({
                     type="button"
                     className="matter-supervisor-active-open"
                     data-testid={`supervisor-active-open-${d.childSessionId}`}
-                    onClick={() => onSelectSession(d.childSessionId)}
+                    onClick={() => onPreviewSession(d.childSessionId)}
                   >
                     <span>{isEn ? 'Open' : '查看'}</span>
                     <Icon name="arrowRight" size={11} />

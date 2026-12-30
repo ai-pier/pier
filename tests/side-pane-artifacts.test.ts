@@ -591,8 +591,10 @@ export function register(host) {
     await restoredMeta.waitFor();
     assert.ok((await restoredMeta.textContent())?.includes(mainSessionId));
 
-    // Back dismisses the whole drawer.
+    // Back steps to the previous visited tab; Close dismisses the whole drawer.
     await sidePane.getByTestId('side-pane-back').click();
+    await sidePane.getByRole('heading', { name: 'Architecture Plan' }).waitFor();
+    await sidePane.getByTestId('side-pane-close').click();
     await sidePane.waitFor({ state: 'detached' });
 
     assert.deepEqual(errors, []);

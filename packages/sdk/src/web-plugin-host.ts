@@ -46,6 +46,7 @@ export type PierWebPluginActions = Partial<
   Pick<
     PierWebPluginHost,
     | 'selectSession'
+    | 'previewSession'
     | 'openNewSession'
     | 'refreshCatalog'
     | 'openSidePaneTab'
@@ -283,6 +284,8 @@ export function createPierWebPluginHost(
       configureWithCoordinator,
       selectSession: (id, opts) =>
         (actions.selectSession ?? sidebar?.current.selectSession)?.(id, opts),
+      canPreviewSession: () => typeof actions.previewSession === 'function',
+      previewSession: (sessionId) => actions.previewSession?.(sessionId),
       openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
       refreshCatalog: () => (actions.refreshCatalog ?? sidebar?.current.refreshCatalog)?.(),
       openWorkspaceView: (id) => actions.openWorkspaceView?.(id),

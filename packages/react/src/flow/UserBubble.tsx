@@ -21,6 +21,7 @@ import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
 import { isInteractiveTarget, useLongPress } from './useLongPress.ts';
 import { webLink } from './view-data.ts';
+import { parseWorkspaceSessionLink, SessionLinkChip, SessionLinkHandler } from './SessionLink.tsx';
 
 export { BubbleTransformer, UserBubbleMarkdown };
 
@@ -264,6 +265,15 @@ function UserCodeBlock({ children }: { children?: ReactNode }) {
 }
 
 function UserMarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
+  const onPreviewSession = useContext(SessionLinkHandler);
+  const sessionId = parseWorkspaceSessionLink(href);
+  if (sessionId && onPreviewSession) {
+    return (
+      <SessionLinkChip sessionId={sessionId} onPreview={onPreviewSession}>
+        {children}
+      </SessionLinkChip>
+    );
+  }
   const external = webLink(href);
   if (external) {
     return (
@@ -399,10 +409,14 @@ export function UserBubble({
     ? (markdownResult?.matchedIds ?? new Set<string>())
     : (plainResult?.matchedIds ?? new Set<string>());
 
+  const inheritedPreviewSession = useContext(SessionLinkHandler);
+  const effectivePreviewSession = onPreviewSession ?? inheritedPreviewSession;
   const renderedBody: ReactNode = markdownEnabled ? (
-    <UserMentionContext.Provider value={mentionContext}>
-      {markdownResult?.element}
-    </UserMentionContext.Provider>
+    <SessionLinkHandler.Provider value={effectivePreviewSession}>
+      <UserMentionContext.Provider value={mentionContext}>
+        {markdownResult?.element}
+      </UserMentionContext.Provider>
+    </SessionLinkHandler.Provider>
   ) : (
     plainResult?.nodes
   );

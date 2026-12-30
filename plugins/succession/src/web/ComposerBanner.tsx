@@ -110,7 +110,10 @@ export function ComposerBanner({ host, sessionId, isEn, catalogRevision }: Compo
             type="button"
             className="psuc-btn psuc-btn-primary"
             data-testid="succession-jump-successor"
-            onClick={() => host.selectSession(redirectTo)}
+            onClick={() => {
+              if (host.previewSession) host.previewSession(redirectTo);
+              else host.selectSession(redirectTo);
+            }}
           >
             {isEn ? 'Open Successor' : '跳转新主控'}
           </button>

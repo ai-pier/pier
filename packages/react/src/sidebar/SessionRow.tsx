@@ -6,6 +6,7 @@ import {
   isSessionAttentionDismissed,
   isDismissibleAttention,
   isRecentFailedSession,
+  projectSessionActivity,
   type Session,
 } from '@ai-pier/core';
 import type {
@@ -118,11 +119,12 @@ function SessionRowImpl({
   );
   const isEn = locale === 'en';
   const s = rowOptions.session;
+  const projectedActivity = projectSessionActivity({ activity: s.activity });
   function attentionReasonTooltip(
     s: Session,
     rowOptions?: Pick<SidebarSessionRowOptions, 'pills' | 'subtitle' | 'subtitleTitle'>,
   ): string | undefined {
-    const state = s.activity.state;
+    const state = projectedActivity.state;
     if (
       !rowOptions?.pills?.length &&
       !rowOptions?.subtitleTitle &&
@@ -287,8 +289,8 @@ function SessionRowImpl({
     getPluginItems().length > 0;
   const isMenuOpenHere = menuOpen;
   const hasActiveStatus =
-    !isDismissed && s.activity.state !== 'idle' && s.activity.state !== 'unknown';
-  const hasWaiting = !!s.activity.waiting && s.activity.waiting.length > 0;
+    !isDismissed && projectedActivity.state !== 'idle' && projectedActivity.state !== 'unknown';
+  const hasWaiting = !!projectedActivity.waiting && projectedActivity.waiting.length > 0;
   const rowTooltip = attentionReasonTooltip(s, rowOptions);
 
   const onRowPointerDown = (event: PointerEvent<HTMLButtonElement>) => {
@@ -394,7 +396,7 @@ function SessionRowImpl({
             </span>
           ))}
           {(hasActiveStatus || hasWaiting) && (
-            <ActivityBadge locale={locale} activity={s.activity} compact simplifyWaiting />
+            <ActivityBadge locale={locale} activity={projectedActivity} compact simplifyWaiting />
           )}
           {s.provider && s.provider !== 'native' && (
             <span className="provider-pill">{providerLabels?.get(s.provider) ?? s.provider}</span>

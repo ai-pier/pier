@@ -4,6 +4,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import { DiagnosticCopyButton, ProblemDiagnosticAlert } from './DiagnosticCopyButton.tsx';
 import { FailedSendBanner } from './FailedSendBanner.tsx';
 import { Icon } from './Icon.tsx';
+import { useLocale } from './i18n.tsx';
 import { RuntimeReloadAction } from './RuntimeReloadAction.tsx';
 import { SessionQueueBar, type SessionQueueBarProps } from './SessionQueueBar.tsx';
 import { RUNTIME_RELOAD_REQUIRED_CODE } from './runtime-reload-details.ts';
@@ -154,17 +155,30 @@ export function ComposerContextBar({
   cwd?: string;
   resumesOnSend?: boolean;
 }) {
+  const { isEn } = useLocale();
   if (!cwd && !resumesOnSend) return null;
   const folder = cwd ? cwd.split(/[\\/]/).filter(Boolean).at(-1) || cwd : '';
+  const cwdLabel = isEn ? `Dir · ${folder}` : `目录 · ${folder}`;
+  const cwdTooltip = isEn ? `Working directory · ${cwd}` : `工作目录 · ${cwd}`;
   return (
     <div className="compose-context">
       {cwd && (
-        <span className="compose-context-cwd" title={cwd}>
+        <span
+          className="compose-context-cwd"
+          data-testid="composer-cwd"
+          data-cwd={cwd}
+          title={cwdTooltip}
+          aria-label={cwdTooltip}
+        >
           <Icon name="folder" size={12} />
-          <span>{folder}</span>
+          <span className="compose-context-cwd-label">{cwdLabel}</span>
         </span>
       )}
-      {resumesOnSend && <span className="compose-context-note">发送时自动恢复原会话</span>}
+      {resumesOnSend && (
+        <span className="compose-context-note">
+          {isEn ? 'Auto-resumes session on send' : '发送时自动恢复原会话'}
+        </span>
+      )}
     </div>
   );
 }

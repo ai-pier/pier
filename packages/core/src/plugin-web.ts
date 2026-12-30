@@ -445,6 +445,8 @@ export interface PierWebPluginHost {
   /** Subscribe to plugin-emitted SSE events filtered by plugin ID or event type. */
   onPluginEvent?(pluginIdOrType: string, listener: (event: PierEvent) => void): () => void;
   selectSession(id: string, options?: PierWorkspaceViewSelectSessionOptions): void;
+  /** Open an existing session in the unified side-pane preview drawer without switching the main workspace session. */
+  previewSession?(sessionId: string): void;
   openNewSession(opts?: {
     pluginData?: Record<string, unknown>;
     titleHint?: string;

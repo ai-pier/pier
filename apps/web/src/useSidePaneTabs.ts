@@ -3,26 +3,59 @@ import type { FileLinkRef } from '@ai-pier/react';
 import type { Session } from '@ai-pier/core';
 import type { SidePaneEntry } from './SidePaneHost.tsx';
 
+interface SidePaneTabsState {
+  entries: SidePaneEntry[];
+  activeTabId: string;
+  visitOrder: string[];
+}
+
+const EMPTY_STATE: SidePaneTabsState = {
+  entries: [],
+  activeTabId: '',
+  visitOrder: [],
+};
+
+function pushVisitOrder(prev: readonly string[], tabId: string): string[] {
+  if (!tabId) return [...prev];
+  if (prev[prev.length - 1] === tabId) return [...prev];
+  return [...prev.filter((id) => id !== tabId), tabId];
+}
+
 export function useSidePaneTabs(sessions: readonly Session[]) {
-  const [sidePaneEntries, setSidePaneEntries] = useState<SidePaneEntry[]>([]);
-  const entriesRef = useRef<SidePaneEntry[]>(sidePaneEntries);
-  entriesRef.current = sidePaneEntries;
-  const [activeSideTabId, setActiveSideTabId] = useState<string>('');
+  const [state, setState] = useState<SidePaneTabsState>(EMPTY_STATE);
+  const stateRef = useRef<SidePaneTabsState>(state);
+  stateRef.current = state;
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
+
+  const selectSideTab = useCallback((tabId: string) => {
+    if (!tabId) return;
+    setState((prev) => {
+      if (!prev.entries.some((item) => item.id === tabId)) return prev;
+      if (prev.activeTabId === tabId) return prev;
+      return {
+        ...prev,
+        activeTabId: tabId,
+        visitOrder: pushVisitOrder(prev.visitOrder, tabId),
+      };
+    });
+    setActivePane('side-pane');
+  }, []);
 
   const openArtifactTab = useCallback((sourceSessionId: string, ref: FileLinkRef) => {
     const matchesRef = (item: SidePaneEntry) =>
       item.kind === 'artifact' &&
       item.sessionId === sourceSessionId &&
       (item.path === ref.path || item.resolvedPath === ref.path);
-    const existingByPath = entriesRef.current.find(matchesRef);
-    const id = existingByPath?.id ?? `artifact:${sourceSessionId}:${ref.path}`;
-    setSidePaneEntries((prev) => {
+    setState((prev) => {
+      const existingByPath = prev.entries.find(matchesRef);
+      const id = existingByPath?.id ?? `artifact:${sourceSessionId}:${ref.path}`;
       const match =
-        prev.find(matchesRef) ?? prev.find((item) => item.id === id && item.kind === 'artifact');
+        prev.entries.find(matchesRef) ??
+        prev.entries.find((item) => item.id === id && item.kind === 'artifact');
+      let entries: SidePaneEntry[];
       if (match && match.kind === 'artifact') {
         const sameTarget = match.path === ref.path || match.resolvedPath === ref.path;
-        return prev.map((item) =>
+        entries = prev.entries.map((item) =>
           item.id === match.id && item.kind === 'artifact'
             ? {
                 ...item,
@@ -34,23 +67,28 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
               }
             : item,
         );
+      } else {
+        entries = [
+          ...prev.entries,
+          {
+            id,
+            kind: 'artifact',
+            sessionId: sourceSessionId,
+            path: ref.path,
+            name: ref.name,
+            startLine: ref.startLine,
+            endLine: ref.endLine,
+            viewMode: 'preview',
+            refreshKey: 0,
+          },
+        ];
       }
-      return [
-        ...prev,
-        {
-          id,
-          kind: 'artifact',
-          sessionId: sourceSessionId,
-          path: ref.path,
-          name: ref.name,
-          startLine: ref.startLine,
-          endLine: ref.endLine,
-          viewMode: 'preview',
-          refreshKey: 0,
-        },
-      ];
+      return {
+        entries,
+        activeTabId: id,
+        visitOrder: pushVisitOrder(prev.visitOrder, id),
+      };
     });
-    setActiveSideTabId(id);
     setActivePane('side-pane');
   }, []);
 
@@ -59,11 +97,20 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
       if (!targetSessionId) return;
       const id = `session:${targetSessionId}`;
       const match = sessions.find((item) => item.id === targetSessionId);
-      setSidePaneEntries((prev) => {
-        if (prev.some((item) => item.id === id)) return prev;
-        return [...prev, { id, kind: 'session', sessionId: targetSessionId, title: match?.title }];
+      setState((prev) => {
+        const exists = prev.entries.some((item) => item.id === id);
+        const entries = exists
+          ? prev.entries
+          : [
+              ...prev.entries,
+              { id, kind: 'session' as const, sessionId: targetSessionId, title: match?.title },
+            ];
+        return {
+          entries,
+          activeTabId: id,
+          visitOrder: pushVisitOrder(prev.visitOrder, id),
+        };
       });
-      setActiveSideTabId(id);
       setActivePane('side-pane');
     },
     [sessions],
@@ -72,33 +119,75 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
   const openPluginSideTab = useCallback((pluginTabKey: string) => {
     if (!pluginTabKey) return;
     const id = `plugin:${pluginTabKey}`;
-    setSidePaneEntries((prev) => {
-      if (prev.some((item) => item.id === id)) return prev;
-      return [...prev, { id, kind: 'plugin', pluginTabKey }];
+    setState((prev) => {
+      const exists = prev.entries.some((item) => item.id === id);
+      const entries = exists
+        ? prev.entries
+        : [...prev.entries, { id, kind: 'plugin' as const, pluginTabKey }];
+      return {
+        entries,
+        activeTabId: id,
+        visitOrder: pushVisitOrder(prev.visitOrder, id),
+      };
     });
-    setActiveSideTabId(id);
     setActivePane('side-pane');
   }, []);
 
   const closeSideTab = useCallback((tabId: string) => {
-    setSidePaneEntries((prev) => {
-      const idx = prev.findIndex((item) => item.id === tabId);
+    let becameEmpty = false;
+    setState((prev) => {
+      const idx = prev.entries.findIndex((item) => item.id === tabId);
       if (idx < 0) return prev;
-      const next = prev.filter((item) => item.id !== tabId);
-      setActiveSideTabId((current) => {
-        if (current !== tabId) return current;
-        if (!next.length) return '';
-        return next[Math.min(idx, next.length - 1)].id;
-      });
-      if (!next.length) setActivePane('main');
-      return next;
+      const nextEntries = prev.entries.filter((item) => item.id !== tabId);
+      if (!nextEntries.length) {
+        becameEmpty = true;
+        return EMPTY_STATE;
+      }
+      const nextVisitOrder = prev.visitOrder.filter((id) => id !== tabId);
+      let nextActiveId = prev.activeTabId;
+      if (prev.activeTabId === tabId) {
+        const lastVisited = nextVisitOrder[nextVisitOrder.length - 1];
+        nextActiveId =
+          lastVisited && nextEntries.some((item) => item.id === lastVisited)
+            ? lastVisited
+            : nextEntries[Math.min(idx, nextEntries.length - 1)].id;
+      }
+      return {
+        entries: nextEntries,
+        activeTabId: nextActiveId,
+        visitOrder: pushVisitOrder(nextVisitOrder, nextActiveId),
+      };
     });
+    if (becameEmpty) setActivePane('main');
   }, []);
 
   const closeSidePane = useCallback(() => {
-    setSidePaneEntries([]);
-    setActiveSideTabId('');
+    setState(EMPTY_STATE);
     setActivePane('main');
+  }, []);
+
+  const stepBackSidePane = useCallback(() => {
+    let closedAll = false;
+    setState((prev) => {
+      if (!prev.entries.length) {
+        closedAll = true;
+        return EMPTY_STATE;
+      }
+      const validIds = new Set(prev.entries.map((item) => item.id));
+      const validOrder = prev.visitOrder.filter((id) => validIds.has(id));
+      if (validOrder.length <= 1) {
+        closedAll = true;
+        return EMPTY_STATE;
+      }
+      const nextOrder = validOrder.slice(0, -1);
+      const nextActiveId = nextOrder[nextOrder.length - 1];
+      return {
+        entries: prev.entries,
+        activeTabId: nextActiveId,
+        visitOrder: nextOrder,
+      };
+    });
+    if (closedAll) setActivePane('main');
   }, []);
 
   const updateArtifactTab = useCallback(
@@ -119,15 +208,18 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
         >
       >,
     ) => {
-      setSidePaneEntries((prev) =>
-        prev.map((item) =>
+      setState((prev) => ({
+        ...prev,
+        entries: prev.entries.map((item) =>
           item.id === tabId && item.kind === 'artifact' ? { ...item, ...patch } : item,
         ),
-      );
+      }));
     },
     [],
   );
 
+  const sidePaneEntries = state.entries;
+  const activeSideTabId = state.activeTabId;
   const sidePaneOpen = sidePaneEntries.length > 0;
   const activeSideEntry =
     sidePaneEntries.find((item) => item.id === activeSideTabId) ?? sidePaneEntries[0];
@@ -136,7 +228,9 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
   return {
     sidePaneEntries,
     activeSideTabId,
-    setActiveSideTabId,
+    visitOrder: state.visitOrder,
+    setActiveSideTabId: selectSideTab,
+    selectSideTab,
     activePane,
     setActivePane,
     openArtifactTab,
@@ -144,6 +238,7 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
     openPluginSideTab,
     closeSideTab,
     closeSidePane,
+    stepBackSidePane,
     updateArtifactTab,
     sidePaneOpen,
     mainShortcutsActive,

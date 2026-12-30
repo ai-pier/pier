@@ -94,6 +94,7 @@ export function useCoordinatorAssist({
   isEn,
   closeOverlays,
   selectSession,
+  previewSession,
   openNewSession,
 }: {
   api: PierClient;
@@ -108,6 +109,7 @@ export function useCoordinatorAssist({
   isEn: boolean;
   closeOverlays(): void;
   selectSession(sessionId: string): void;
+  previewSession?: (sessionId: string) => void;
   openNewSession: (
     opts?: Parameters<PierWebPluginHost['openNewSession']>[0] & CoordinatorOpenNewSessionOptions,
   ) => void;
@@ -115,6 +117,14 @@ export function useCoordinatorAssist({
   const [notice, setNotice] = useState<CoordinatorAssistNotice | null>(null);
   const seqRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  const openExistingTarget = useCallback(
+    (sessionId: string) => {
+      if (previewSession) previewSession(sessionId);
+      else selectSession(sessionId);
+    },
+    [previewSession, selectSession],
+  );
 
   const dismissNotice = useCallback(() => {
     if (timerRef.current !== undefined) {
@@ -364,7 +374,7 @@ export function useCoordinatorAssist({
             if (latestAfterSend.requestId === outgoingRequestId) {
               writeComposerDraft(session.id, { text: '' });
             }
-            selectSession(session.id);
+            openExistingTarget(session.id);
             closeOverlays();
             void Promise.all([
               cache.invalidateQueries({ queryKey: pierKeys.session(session.id) }),
@@ -397,7 +407,7 @@ export function useCoordinatorAssist({
                   submittedAt: latestAfterErr.submittedAt ?? submittedAt,
                 });
               }
-              selectSession(session.id);
+              openExistingTarget(session.id);
               closeOverlays();
               requestComposerFocus(session.id);
               showNotice(
@@ -411,7 +421,7 @@ export function useCoordinatorAssist({
             // Definitive client rejection (4xx): release ONLY our own placeholder lock!
             if (stillOwned) {
               writeComposerDraft(session.id, { text: promptText });
-              selectSession(session.id);
+              openExistingTarget(session.id);
               closeOverlays();
               requestComposerFocus(session.id);
               showNotice(
@@ -452,7 +462,7 @@ export function useCoordinatorAssist({
       }
 
       await appendComposerDraft(session.id, { text: promptText, focus: true });
-      selectSession(session.id);
+      openExistingTarget(session.id);
       closeOverlays();
       requestComposerFocus(session.id);
 
@@ -478,8 +488,8 @@ export function useCoordinatorAssist({
       demo,
       isEn,
       locale,
+      openExistingTarget,
       openNewSession,
-      selectSession,
       sessions,
       showNotice,
       workspaceInfo,

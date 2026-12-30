@@ -1,4 +1,10 @@
 const paths = {
+  matter: (
+    <g>
+      <path d="M12 2.5 21.5 12 12 21.5 2.5 12Z" />
+      <circle cx="12" cy="12" r="2.25" fill="currentColor" stroke="none" />
+    </g>
+  ),
   folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
   folderOpen: (
     <g>
@@ -117,6 +123,7 @@ export function Icon({ name, size = 16 }: { name: IconName; size?: number }) {
   return (
     <svg
       aria-hidden="true"
+      data-icon={name}
       width={size}
       height={size}
       viewBox="0 0 24 24"

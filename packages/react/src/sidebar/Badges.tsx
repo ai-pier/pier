@@ -1,4 +1,4 @@
-import { maintenanceLabel } from '@ai-pier/core';
+import { isBlockingSessionActivity, maintenanceLabel } from '@ai-pier/core';
 import type { Activity, PierMcpAccess, Session } from '@ai-pier/core';
 import type { PierLocale } from '../primitives/shared.ts';
 import { waitingPresentation, waitKindLabel } from '../flow/waiting-presentation.ts';
@@ -42,7 +42,7 @@ export function ActivityBadge({
   const waiting = activity?.waiting?.length
     ? waitingPresentation(activity.waiting, locale)
     : undefined;
-  const isHumanBlocking = state === 'waiting-approval' || state === 'waiting-input';
+  const isHumanBlocking = isBlockingSessionActivity(activity);
   if (waiting && !isHumanBlocking) {
     const primary = waiting.groups[0];
     const noun = waitKindLabel(primary.kind, locale, primary.count);

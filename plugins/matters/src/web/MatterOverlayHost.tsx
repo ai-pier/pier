@@ -189,12 +189,14 @@ export function MatterOverlayHost({
           onSelectMatter={open}
           onPickSession={(id) => {
             open('');
-            host.selectSession(id);
+            if (host.previewSession) host.previewSession(id);
+            else host.selectSession(id);
           }}
           onPrefillSessionDraft={async (sessionId, text) => {
             await host.appendComposerContext({ sessionId, text, focus: true });
             open('');
-            host.selectSession(sessionId);
+            if (host.previewSession) host.previewSession(sessionId);
+            else host.selectSession(sessionId);
           }}
           onCreateSessionInMatter={createSession}
           onBootstrapped={focusBootstrappedMatter}

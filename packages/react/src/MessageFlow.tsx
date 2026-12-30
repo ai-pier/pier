@@ -22,6 +22,7 @@ import { Visualization, type PierHtmlLoader } from './flow/Visualization.tsx';
 import { CardHistory } from './flow/CardHost.tsx';
 import { HtmlRuntimeAssets } from './flow/HtmlPreview.tsx';
 import { FileLinkHandler, RichText } from './flow/RichText.tsx';
+import { SessionLinkHandler } from './flow/SessionLink.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
 import { FlowAttachments } from './flow/FlowAttachments.tsx';
 import { QuestionAnswerCard } from './flow/QuestionAnswerCard.tsx';
@@ -459,70 +460,81 @@ export function MessageFlow({
     [messages, start, turns, active],
   );
   const inheritedAssets = useContext(HtmlRuntimeAssets);
+  const effectivePreviewSession = useMemo(
+    () =>
+      onPreviewSession ??
+      (onOpenMention
+        ? (targetSessionId: string) =>
+            onOpenMention({ sessionId: targetSessionId, title: targetSessionId })
+        : undefined),
+    [onPreviewSession, onOpenMention],
+  );
   return (
     <HtmlRuntimeAssets.Provider value={htmlRuntimeAssets ?? inheritedAssets}>
-      <FileLinkHandler.Provider value={onOpenFile}>
-        <CardHistory messages={messages}>
-          <div
-            ref={containerRef}
-            data-pier-ui=""
-            data-pier-transcript=""
-            data-multiselect={multiSelectActive ? 'true' : undefined}
-            className={className}
-          >
-            {groups.map((exchange) => (
-              <Scope.Provider
-                key={sessionId + ':' + exchange.id}
-                value={{
-                  sessionId,
-                  agent,
-                  client,
-                  toolBodyLoader,
-                  exchange,
-                  renderers,
-                  hideClock,
-                  isEn: resolvedIsEn,
-                  imagePreviews,
-                  onPreviewSession,
-                  onOpenMention,
-                  onOpenFile,
-                  onQuoteMessage,
-                  onForwardMessage,
-                  multiSelectActive,
-                  selectedMessageKeys,
-                  onEnterMultiSelect,
-                  onToggleMultiSelect,
-                  resolveMessageActions,
-                  onOpenSheet: setSheetExcerpt,
-                }}
-              >
-                <Exchange />
-              </Scope.Provider>
-            ))}
-            {!!pendingOutputs?.length && (
-              <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
-            )}
-          </div>
-          <MessageActionSheet
-            excerpt={multiSelectActive ? null : sheetExcerpt}
-            isEn={resolvedIsEn}
-            onClose={() => setSheetExcerpt(null)}
-            onQuote={onQuoteMessage}
-            onForward={onForwardMessage}
-            onEnterMultiSelect={onEnterMultiSelect}
-            resolveMessageActions={resolveMessageActions}
-          />
-          <TextSelectionActionPopover
-            containerRef={containerRef}
-            sessionId={sessionId}
-            enabled={!multiSelectActive}
-            isEn={resolvedIsEn}
-            onQuote={onQuoteMessage}
-            onForward={onForwardMessage}
-            resolveMessageActions={resolveMessageActions}
-          />
-        </CardHistory>
-      </FileLinkHandler.Provider>
+      <SessionLinkHandler.Provider value={effectivePreviewSession}>
+        <FileLinkHandler.Provider value={onOpenFile}>
+          <CardHistory messages={messages}>
+            <div
+              ref={containerRef}
+              data-pier-ui=""
+              data-pier-transcript=""
+              data-multiselect={multiSelectActive ? 'true' : undefined}
+              className={className}
+            >
+              {groups.map((exchange) => (
+                <Scope.Provider
+                  key={sessionId + ':' + exchange.id}
+                  value={{
+                    sessionId,
+                    agent,
+                    client,
+                    toolBodyLoader,
+                    exchange,
+                    renderers,
+                    hideClock,
+                    isEn: resolvedIsEn,
+                    imagePreviews,
+                    onPreviewSession,
+                    onOpenMention,
+                    onOpenFile,
+                    onQuoteMessage,
+                    onForwardMessage,
+                    multiSelectActive,
+                    selectedMessageKeys,
+                    onEnterMultiSelect,
+                    onToggleMultiSelect,
+                    resolveMessageActions,
+                    onOpenSheet: setSheetExcerpt,
+                  }}
+                >
+                  <Exchange />
+                </Scope.Provider>
+              ))}
+              {!!pendingOutputs?.length && (
+                <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
+              )}
+            </div>
+            <MessageActionSheet
+              excerpt={multiSelectActive ? null : sheetExcerpt}
+              isEn={resolvedIsEn}
+              onClose={() => setSheetExcerpt(null)}
+              onQuote={onQuoteMessage}
+              onForward={onForwardMessage}
+              onEnterMultiSelect={onEnterMultiSelect}
+              resolveMessageActions={resolveMessageActions}
+            />
+            <TextSelectionActionPopover
+              containerRef={containerRef}
+              sessionId={sessionId}
+              enabled={!multiSelectActive}
+              isEn={resolvedIsEn}
+              onQuote={onQuoteMessage}
+              onForward={onForwardMessage}
+              resolveMessageActions={resolveMessageActions}
+            />
+          </CardHistory>
+        </FileLinkHandler.Provider>
+      </SessionLinkHandler.Provider>
     </HtmlRuntimeAssets.Provider>
   );
 }

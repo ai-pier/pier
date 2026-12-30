@@ -22,6 +22,7 @@ import { CompatibleCard } from './Cards.tsx';
 import { Diagram } from './Diagram.tsx';
 import { markdownTableComponents } from './MarkdownTable.tsx';
 import { webLink } from './view-data.ts';
+import { parseWorkspaceSessionLink, SessionLinkChip, SessionLinkHandler } from './SessionLink.tsx';
 import {
   classifyFileLinkIcon,
   findBareFileUriMatches,
@@ -99,7 +100,7 @@ const remarkPlugins = [remarkGfm, remarkBareFileLinks];
 const MathMarkdown = lazy(() => import('./MathMarkdown.tsx'));
 
 function richTextUrlTransform(value: string): string {
-  if (parseFileLink(value)) return value;
+  if (parseWorkspaceSessionLink(value) || parseFileLink(value)) return value;
   return defaultUrlTransform(value);
 }
 
@@ -227,6 +228,15 @@ function FileLinkChip({
 
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const onOpenFile = useContext(FileLinkHandler);
+  const onPreviewSession = useContext(SessionLinkHandler);
+  const sessionId = parseWorkspaceSessionLink(href);
+  if (sessionId && onPreviewSession) {
+    return (
+      <SessionLinkChip sessionId={sessionId} onPreview={onPreviewSession}>
+        {children}
+      </SessionLinkChip>
+    );
+  }
   const external = webLink(href);
   if (external) {
     return (

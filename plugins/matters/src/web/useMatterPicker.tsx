@@ -307,7 +307,7 @@ export function useMatterPicker(
                     onMouseEnter={() => setPickerActiveIndex(idx)}
                     onClick={() => selectPickerOption(opt)}
                   >
-                    <Icon name="folder" size={13} />
+                    <Icon name="matter" size={13} />
                     <span className="matter-picker-item-title">{m.title}</span>
                     <span className="matter-picker-item-tail">
                       {st.needsHuman > 0 && (
