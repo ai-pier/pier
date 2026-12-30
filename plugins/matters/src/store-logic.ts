@@ -1,3 +1,4 @@
+import { recordDelegationInputUpdatedAt } from './child-round-window.ts';
 import { storedDelegation } from './callback-state.ts';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
@@ -120,7 +121,7 @@ export type DelegationInputRow = {
 };
 
 export function mapDelegationInput(row: DelegationInputRow): DelegationInput {
-  return {
+  const mapped: DelegationInput = {
     requestId: row.request_id,
     state: row.state,
     ...(row.delivery && { delivery: row.delivery }),
@@ -128,8 +129,11 @@ export function mapDelegationInput(row: DelegationInputRow): DelegationInput {
     ...(row.queued_id && { queuedId: row.queued_id }),
     ...(row.client_message_id && { clientMessageId: row.client_message_id }),
     ...(row.text_preview !== null && { textPreview: row.text_preview }),
-    ...(row.updated_at && { updatedAt: row.updated_at }),
   };
+  if (row.updated_at) {
+    recordDelegationInputUpdatedAt(mapped, row.updated_at);
+  }
+  return mapped;
 }
 
 export function delegationInputValues(id: string, input: DelegationInput) {

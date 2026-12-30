@@ -1173,19 +1173,37 @@ export class PostgresMattersStore
 
   async compactWorkspaceSnapshot(): Promise<MatterWorkspaceSnapshot> {
     this.ensureOpen();
-    const bindings = (await this.listBindings()).map((b) =>
-      b.lastDigest ? { ...b, lastDigest: '' } : b,
-    );
-    return {
-      enabled: true,
-      revision: this.rev,
-      matters: await this.listMatters({ includeArchived: true }),
-      bindings,
-      delegations: await loadCompactDelegationsPostgres(this.db, this.tables),
-      memoryCounts: await this.memory.countByMatter(),
-      globalMemoryCount: await countActiveGlobalMemoriesPostgres(this.db, this.tables),
-      globalMemoryRevision: await this.getGlobalMemoryRevision(),
-    };
+    return this.db.transaction(async (tx) => {
+      await tx.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      const mattersRes = await tx.query<MatterRow>(
+        `SELECT * FROM ${this.tables.matters} ORDER BY ${MATTER_FIXED_ORDER_SQL}`,
+      );
+      const bindingsRes = await tx.query<BindingRow>(
+        `SELECT * FROM ${this.tables.sessions} ORDER BY updated_at DESC`,
+      );
+      const delegations = await loadCompactDelegationsPostgres(tx, this.tables);
+      const memCountsRes = await tx.query<{ matter_id: string; cnt: string | number }>(
+        `SELECT matter_id, COUNT(*) AS cnt FROM ${this.tables.memory} GROUP BY matter_id`,
+      );
+      const memoryCounts: Record<string, number> = {};
+      for (const row of memCountsRes.rows) memoryCounts[row.matter_id] = Number(row.cnt);
+      const globalMemoryCount = await countActiveGlobalMemoriesPostgres(tx, this.tables);
+      const globalMemoryRevision = await getGlobalMemoryRevisionPostgres(tx, this.tables);
+      const bindings = bindingsRes.rows.map((row) => {
+        const b = mapBinding(row);
+        return b.lastDigest ? { ...b, lastDigest: '' } : b;
+      });
+      return {
+        enabled: true,
+        revision: this.rev,
+        matters: mattersRes.rows.map(mapMatter),
+        bindings,
+        delegations,
+        memoryCounts,
+        globalMemoryCount,
+        globalMemoryRevision,
+      };
+    });
   }
 
   async loadSettlementInputsForSessions(sessionIds: readonly string[]) {

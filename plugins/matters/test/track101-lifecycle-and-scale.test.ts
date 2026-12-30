@@ -680,13 +680,13 @@ test('P2-1: needs-human query hits partial index without TEMP B-TREE and attenti
       `EXPLAIN QUERY PLAN
        SELECT * FROM matter_delegations
         WHERE status = 'needs-human'
-        ORDER BY updated_at DESC, created_at ASC`,
+        ORDER BY updated_at DESC, created_at ASC, id ASC`,
     )
     .all() as Array<{ detail: string }>;
   const details = eqp.map((r) => r.detail).join(' | ');
   assert.match(
     details,
-    /matter_delegations_needs_human/,
+    /matter_delegations_needs_human_v2/,
     `expected partial needs-human index, got: ${details}`,
   );
   assert.doesNotMatch(details, /TEMP B-TREE/, `expected zero TEMP B-TREE, got: ${details}`);

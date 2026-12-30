@@ -7,8 +7,19 @@ import {
   type PierEvent,
   type SessionTurnFailure,
 } from '@ai-pier/core';
-import { parseValidMatterTimestampMs } from './delegation-precedence.ts';
 import type { DelegationInput } from './model.ts';
+import {
+  currentTurnFinalReply,
+  extractToolOnlySummary,
+  isFinalAssistantMessage,
+  isHistoricalTurnReplay,
+  isProvenToolOnlyCompletion,
+  isSlidOutConsumed,
+  isTerminalReviewEvent,
+  turnCompletionInfo,
+} from './child-round-window.ts';
+
+export { extractToolOnlySummary, isFinalAssistantMessage } from './child-round-window.ts';
 
 const identity = z.string().min(1).optional();
 const turnFailure = z.object({
@@ -27,6 +38,7 @@ const reviewed = dispatch.extend({
   reply: identity,
   input: identity,
   historyTurn: identity,
+  turnCompletedAt: identity,
   updatedAt: z.string(),
   failure: turnFailure.optional(),
 });
@@ -100,153 +112,8 @@ export function newDispatch(event: PierEvent, child?: ChildRound) {
   return { turnId: event.turnId, requestId: event.requestId };
 }
 
-export function isFinalAssistantMessage(m: Detail['messages'][number]): boolean {
-  return (
-    m.role === 'assistant' &&
-    !m.provisional &&
-    !m.presentation &&
-    m.phase !== 'commentary' &&
-    Boolean(m.text.trim())
-  );
-}
-
 function finalAnswer(m: Detail['messages'][number]) {
   return isFinalAssistantMessage(m);
-}
-
-function isCommentaryAssistantMessage(m: Detail['messages'][number]): boolean {
-  return (
-    m.role === 'assistant' &&
-    !m.provisional &&
-    !m.presentation &&
-    m.phase === 'commentary' &&
-    Boolean(m.text.trim())
-  );
-}
-
-function isTerminalReviewEvent(event?: ReviewEvent): boolean {
-  return (
-    event?.type === 'turn.completed' ||
-    event?.type === 'turn.failed' ||
-    event?.type === 'turn.interrupted' ||
-    event?.type === 'session.failed'
-  );
-}
-
-function latestWindowTimestampMs(detail: Detail): number {
-  let latest = Number.NaN;
-  const consider = (ts?: string) => {
-    const ms = parseValidMatterTimestampMs(ts);
-    if (Number.isFinite(ms) && (!Number.isFinite(latest) || ms > latest)) {
-      latest = ms;
-    }
-  };
-  for (const turn of detail.turns ?? []) {
-    consider(turn.completedAt);
-    consider(turn.startedAt);
-  }
-  for (const message of detail.messages) {
-    if (message.provisional) continue;
-    consider(message.completedAt);
-    consider(message.at);
-  }
-  if (!Number.isFinite(latest) && (detail.messages.length > 0 || (detail.turns?.length ?? 0) > 0)) {
-    consider(detail.session.updatedAt);
-  }
-  return latest;
-}
-
-/**
- * When a long-running child session undergoes many context compactions, an earlier
- * non-queued `delivered` input can slide completely out of the default transcript window
- * (`detail.history?.before` is set). Only treat such an input as consumed when the window
- * proves newer terminal execution strictly after `input.updatedAt` so fresh unconsumed
- * inputs on long sessions are never released prematurely.
- */
-function isSlidOutConsumed(
-  input: DelegationInput,
-  detail: Detail | undefined,
-  event?: ReviewEvent,
-): boolean {
-  if (!detail?.history?.before) return false;
-  if (input.delivery === 'queue' || !!input.queuedId) return false;
-  const latestTurn = detail.turns?.at(-1);
-  if (latestTurn && !['completed', 'failed', 'interrupted'].includes(latestTurn.status)) {
-    return false;
-  }
-  if (!isTerminalActivityState(detail.session.activity.state) && !isTerminalReviewEvent(event)) {
-    return false;
-  }
-  const inputUpdatedMs = parseValidMatterTimestampMs(input.updatedAt);
-  const windowMs = latestWindowTimestampMs(detail);
-  return Number.isFinite(inputUpdatedMs) && Number.isFinite(windowMs) && windowMs > inputUpdatedMs;
-}
-
-function latestRoundMessages(
-  detail: Detail,
-  historyTurn?: string,
-  priorReplyId?: string,
-): Detail['messages'] {
-  if (historyTurn) {
-    const byTurn = detail.messages.filter((m) => !m.provisional && m.turnId === historyTurn);
-    if (byTurn.length > 0) return byTurn;
-  }
-  const priorIdx = priorReplyId ? detail.messages.findIndex((m) => m.id === priorReplyId) : -1;
-  let startExclusive = priorIdx;
-  for (let i = detail.messages.length - 1; i > priorIdx; i--) {
-    if (detail.messages[i]!.role === 'user' && !detail.messages[i]!.provisional) {
-      startExclusive = i;
-      break;
-    }
-  }
-  return detail.messages.slice(startExclusive + 1).filter((m) => !m.provisional);
-}
-
-/**
- * Extracts a concise, locatable summary when a child turn legitimately ends in `idle`
- * after tool execution without a trailing `final_answer` text block (e.g., `commentary`
- * followed by `tool_use -> tool_result -> last-prompt`).
- */
-export function extractToolOnlySummary(
-  detail: Detail,
-  historyTurn?: string,
-  priorReplyId?: string,
-): string | undefined {
-  const roundMsgs = latestRoundMessages(detail, historyTurn, priorReplyId);
-  const commentary = roundMsgs.findLast(isCommentaryAssistantMessage);
-  if (commentary) {
-    return commentary.text.trim().slice(0, 600);
-  }
-  const toolMsg = roundMsgs.findLast((m) => m.role === 'tool');
-  if (toolMsg) {
-    const snippet = toolMsg.text.trim();
-    return snippet
-      ? `[工具调用收尾] ${snippet.slice(0, 560)}`
-      : '[工具调用收尾] 本轮以工具调用结束，无额外总结文本。';
-  }
-  return undefined;
-}
-
-function isProvenToolOnlyCompletion(
-  detail: Detail | undefined,
-  last: NonNullable<ChildRound['last']>,
-  priorReplyId: string | undefined,
-  consumedInput?: boolean,
-): boolean {
-  if (!detail || detail.session.activity.state !== 'idle') return false;
-  const latestTurn = detail.turns?.at(-1);
-  if (latestTurn && latestTurn.status !== 'completed') return false;
-  const hasNewCompletedTurn = Boolean(
-    latestTurn &&
-    latestTurn.status === 'completed' &&
-    latestTurn.id !== last.historyTurn &&
-    latestTurn.id !== last.turnId,
-  );
-  if (!hasNewCompletedTurn && !consumedInput) return false;
-  const roundMsgs = latestRoundMessages(detail, latestTurn?.id, priorReplyId);
-  const hasTool = roundMsgs.some((m) => m.role === 'tool');
-  if (hasTool) return true;
-  return hasNewCompletedTurn && roundMsgs.some(isCommentaryAssistantMessage);
 }
 
 // A queue receipt may refer to the currently running (older) turn. Only
@@ -279,9 +146,12 @@ export function consumed(input: DelegationInput, detail: Detail | undefined, eve
   if (!queued && !source && isSlidOutConsumed(input, detail, event)) return true;
   if (queued || detail?.turns?.length) return false;
   // Some adapters expose the native turn only on the terminal event.
-  return event?.turnId
-    ? event.turnId === turnId
-    : !!event && !detail?.messages.some((m) => m.turnId);
+  if (event?.turnId) return event.turnId === turnId;
+  const matchesRequest =
+    Boolean(event?.requestId) &&
+    (event?.requestId === input.requestId ||
+      (input.clientMessageId !== undefined && event?.requestId === input.clientMessageId));
+  return isTerminalReviewEvent(event) && matchesRequest && !detail?.messages.some((m) => m.turnId);
 }
 
 export function reviewOutput(
@@ -291,9 +161,12 @@ export function reviewOutput(
   event?: ReviewEvent,
   options?: { requireFreshReply?: boolean; lastDeliveredReplyId?: string; consumedInput?: boolean },
 ) {
-  const rawReply = detail?.messages.findLast(isFinalAssistantMessage);
-  const input = detail?.messages.findLast((m) => m.role === 'user');
-  const historyTurn = detail?.turns?.at(-1)?.id ?? rawReply?.turnId ?? input?.turnId;
+  const latestTurn = detail?.turns?.at(-1);
+  const input = detail?.messages.findLast((m) => m.role === 'user' && !m.provisional);
+  const rawReply = currentTurnFinalReply(detail, latestTurn, input);
+  const historyTurn = latestTurn?.id ?? rawReply?.turnId ?? input?.turnId;
+  const turnCompletedAt =
+    latestTurn && detail ? turnCompletionInfo(detail, latestTurn).iso : undefined;
   const last = child?.last;
   const priorReplyId = last?.reply ?? options?.lastDeliveredReplyId;
   // A failed/interrupted round that produced no new final answer MUST NOT inherit any
@@ -322,6 +195,7 @@ export function reviewOutput(
     reply: reply?.id,
     input: input?.id,
     historyTurn,
+    ...(turnCompletedAt && { turnCompletedAt }),
     updatedAt: detail?.session.updatedAt ?? '',
     turnId:
       explicitTurn ??
@@ -336,6 +210,14 @@ export function reviewOutput(
     ...(failure && { failure }),
   };
   if (!last) return next;
+  // Monotonic turn guard: never allow an older historical turn (e.g. replaying `t4`
+  // after `t35` was already reviewed) to advance rounds or fire duplicate callbacks.
+  if (
+    state === 'idle' &&
+    isHistoricalTurnReplay(detail, latestTurn, last, child, options?.consumedInput)
+  ) {
+    return undefined;
+  }
   // Separate "new dispatch observed" from "new final answer persisted":
   // When a previous round already produced a final assistant reply (`priorReplyId`),
   // never advance rounds or replay the stale reply while the snapshot either:
@@ -346,7 +228,7 @@ export function reviewOutput(
   if (state === 'idle' && priorReplyId) {
     if (
       (!reply || next.reply === priorReplyId) &&
-      isProvenToolOnlyCompletion(detail, last, priorReplyId, options?.consumedInput)
+      isProvenToolOnlyCompletion(detail, last, child, priorReplyId, options?.consumedInput)
     ) {
       return { ...next, reply: undefined };
     }

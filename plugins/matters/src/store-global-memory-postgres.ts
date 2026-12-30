@@ -78,7 +78,7 @@ async function nextGlobalMemoryRevisionPostgres(
 }
 
 export async function getGlobalMemoryRevisionPostgres(
-  db: PluginPostgresDatabaseContext,
+  db: PluginSqlExecutor,
   tables: PostgresMattersTables,
 ): Promise<number> {
   const res = await db.query<{ value: string }>(
@@ -89,7 +89,7 @@ export async function getGlobalMemoryRevisionPostgres(
 }
 
 export async function countActiveGlobalMemoriesPostgres(
-  db: PluginPostgresDatabaseContext,
+  db: PluginSqlExecutor,
   tables: PostgresMattersTables,
 ): Promise<number> {
   const res = await db.query<{ count: number | string }>(

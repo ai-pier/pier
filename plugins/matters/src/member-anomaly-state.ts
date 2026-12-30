@@ -15,6 +15,8 @@ export interface PendingMemberAnomaly {
   lastFailure?: SessionTurnFailure;
   observedAt: string;
   coalescedCount: number;
+  /** Coalesced debounce flush deadline attached directly to the pending entry. */
+  dueAt?: number;
 }
 
 export interface ReadyMemberAnomaly {
@@ -45,13 +47,13 @@ export function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, maxEntries
 }
 
 /**
- * Bounded in-memory buffers for {@link MemberAnomalyNotifier}: pending debounce entries,
- * per-matter deadlines, single-flight delivery queue, deferred entries, dedupe keys, and
- * monotonic supervisor idle sequence counters. Every map enforces an explicit LRU cap.
+ * Bounded in-memory buffers for {@link MemberAnomalyNotifier}: pending debounce entries
+ * (each owning its own `dueAt` deadline so LRU eviction can never orphan an entry without a
+ * timer), single-flight delivery queue, deferred entries, dedupe keys, and monotonic
+ * supervisor idle sequence counters. Every map enforces an explicit LRU cap.
  */
 export class MemberAnomalyBuffers {
   readonly pending = new Map<string, PendingMemberAnomaly>();
-  readonly matterDueAt = new Map<string, number>();
   readonly queuedEntries = new Map<string, PendingMemberAnomaly>();
   readonly queuedTrustedIdle = new Map<string, number>();
   readonly deferred = new Map<string, PendingMemberAnomaly>();
@@ -67,7 +69,6 @@ export class MemberAnomalyBuffers {
   }
 
   clear(): void {
-    this.matterDueAt.clear();
     this.pending.clear();
     this.queuedEntries.clear();
     this.queuedTrustedIdle.clear();
@@ -112,20 +113,66 @@ export class MemberAnomalyBuffers {
     return true;
   }
 
-  upsertPending(entry: PendingMemberAnomaly, dueAt: number): void {
+  upsertPending(entry: PendingMemberAnomaly, now: number, debounceMs: number): void {
     const key = makeDebounceKey(entry.matterId, entry.sessionId);
-    setBoundedMap(this.pending, key, entry, this.maxPendingEntries);
-    if (!this.matterDueAt.has(entry.matterId)) {
-      setBoundedMap(this.matterDueAt, entry.matterId, dueAt, this.maxPendingEntries);
+    let matterDeadline: number | undefined;
+    for (const existing of this.pending.values()) {
+      if (existing.matterId === entry.matterId && existing.dueAt !== undefined) {
+        if (matterDeadline === undefined || existing.dueAt < matterDeadline) {
+          matterDeadline = existing.dueAt;
+        }
+      }
     }
+    const dueAt = matterDeadline ?? now + debounceMs;
+    setBoundedMap(this.pending, key, { ...entry, dueAt }, this.maxPendingEntries);
+  }
+
+  earliestPendingDueAt(): number | undefined {
+    let earliest: number | undefined;
+    for (const entry of this.pending.values()) {
+      const dueAt = entry.dueAt ?? 0;
+      if (earliest === undefined || dueAt < earliest) earliest = dueAt;
+    }
+    return earliest;
+  }
+
+  drainDuePending(now: number): PendingMemberAnomaly[] {
+    const readyMatters = new Set<string>();
+    for (const entry of this.pending.values()) {
+      if ((entry.dueAt ?? 0) <= now) {
+        readyMatters.add(entry.matterId);
+      }
+    }
+    if (readyMatters.size === 0) return [];
+    const batch: PendingMemberAnomaly[] = [];
+    for (const [key, entry] of this.pending) {
+      if (!readyMatters.has(entry.matterId)) continue;
+      this.pending.delete(key);
+      const priorDeferred = this.deferred.get(key);
+      if (priorDeferred) {
+        this.deferred.delete(key);
+        batch.push({
+          ...entry,
+          dueAt: undefined,
+          coalescedCount: priorDeferred.coalescedCount + entry.coalescedCount,
+        });
+      } else {
+        batch.push({ ...entry, dueAt: undefined });
+      }
+    }
+    return batch;
   }
 
   deferEntry(entry: PendingMemberAnomaly): void {
     const key = makeDebounceKey(entry.matterId, entry.sessionId);
     const existing = this.deferred.get(key);
     const merged: PendingMemberAnomaly = existing
-      ? { ...entry, coalescedCount: existing.coalescedCount + entry.coalescedCount }
-      : entry;
+      ? {
+          ...entry,
+          dueAt: undefined,
+          coalescedCount: existing.coalescedCount + entry.coalescedCount,
+        }
+      : { ...entry, dueAt: undefined };
     setBoundedMap(this.deferred, key, merged, MAX_DEFERRED_ENTRIES);
   }
 
@@ -134,8 +181,12 @@ export class MemberAnomalyBuffers {
       const key = makeDebounceKey(entry.matterId, entry.sessionId);
       const existing = this.queuedEntries.get(key);
       const merged: PendingMemberAnomaly = existing
-        ? { ...entry, coalescedCount: existing.coalescedCount + entry.coalescedCount }
-        : entry;
+        ? {
+            ...entry,
+            dueAt: undefined,
+            coalescedCount: existing.coalescedCount + entry.coalescedCount,
+          }
+        : { ...entry, dueAt: undefined };
       setBoundedMap(this.queuedEntries, key, merged, this.maxPendingEntries);
     }
     if (trustedIdle) {

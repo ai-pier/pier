@@ -265,7 +265,7 @@ export abstract class PostgresMattersDelegationsBase {
     }
     const where = clauses.length ? ` WHERE ${clauses.join(' AND ')}` : '';
     const res = await executor.query<DelegationRow>(
-      `SELECT * FROM ${this.tables.delegations}${where} ORDER BY updated_at DESC, created_at ASC`,
+      `SELECT * FROM ${this.tables.delegations}${where} ORDER BY updated_at DESC, created_at ASC, id ASC`,
       params,
     );
     return res.rows.map(mapDelegation);

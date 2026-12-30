@@ -10,7 +10,10 @@ import {
   migrateSettlementEpochIndexesPostgresV25,
   migrateSettlementEpochIndexesPostgresV26,
 } from './store-delegation-settlement.ts';
-import { migrateCompactAndAttentionIndexesPostgresV27 } from './store-compact-snapshot.ts';
+import {
+  migrateCompactAndAttentionIndexesPostgresV27,
+  migrateCompactAndAttentionIndexesPostgresV28,
+} from './store-compact-snapshot.ts';
 
 export { PostgresMatterMemoryStore } from './store-postgres-memory.ts';
 
@@ -37,6 +40,7 @@ export interface PostgresMattersTables {
   readonly globalMemory: string;
   readonly globalMemorySync: string;
   readonly isoEpochMsFn: string;
+  readonly isoEpochMsIntFn: string;
 }
 
 export function postgresMattersTables(rawSchema: string): PostgresMattersTables {
@@ -66,6 +70,7 @@ export function postgresMattersTables(rawSchema: string): PostgresMattersTables 
     globalMemory: q('matter_global_memory'),
     globalMemorySync: q('matter_global_memory_sync'),
     isoEpochMsFn: q('pier_matters_iso_epoch_ms'),
+    isoEpochMsIntFn: q('pier_matters_iso_epoch_ms_v2'),
   };
 }
 
@@ -618,6 +623,7 @@ export async function migrateMattersPostgresSchema(
     await migrateSettlementEpochIndexesPostgresV25(tx, tables);
     await migrateSettlementEpochIndexesPostgresV26(tx, tables);
     await migrateCompactAndAttentionIndexesPostgresV27(tx, tables);
+    await migrateCompactAndAttentionIndexesPostgresV28(tx, tables);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

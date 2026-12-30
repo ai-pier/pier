@@ -1929,7 +1929,9 @@ export class MattersStore {
     const where = clauses.length ? ' WHERE ' + clauses.join(' AND ') : '';
     const rows = this.db
       .prepare(
-        'SELECT * FROM matter_delegations' + where + ' ORDER BY updated_at DESC, created_at ASC',
+        'SELECT * FROM matter_delegations' +
+          where +
+          ' ORDER BY updated_at DESC, created_at ASC, id ASC',
       )
       .all(...params) as unknown as DelegationRow[];
     return rows.map(mapDelegation);
