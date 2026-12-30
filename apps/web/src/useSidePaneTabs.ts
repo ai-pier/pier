@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FileLinkRef } from '@ai-pier/react';
 import type { Session } from '@ai-pier/core';
 import type { SidePaneEntry } from './SidePaneHost.tsx';
@@ -25,7 +25,44 @@ export function useSidePaneTabs(sessions: readonly Session[]) {
   const [state, setState] = useState<SidePaneTabsState>(EMPTY_STATE);
   const stateRef = useRef<SidePaneTabsState>(state);
   stateRef.current = state;
+  const knownSessionIdsRef = useRef<Set<string>>(new Set());
   const [activePane, setActivePane] = useState<'main' | 'side-pane'>('main');
+
+  // Track catalog sessions and prune side-pane session tabs whose target disappeared from catalog.
+  useEffect(() => {
+    const liveIds = new Set(sessions.map((item) => item.id));
+    for (const id of liveIds) knownSessionIdsRef.current.add(id);
+    const removedIds = new Set<string>();
+    for (const entry of stateRef.current.entries) {
+      if (
+        entry.kind === 'session' &&
+        knownSessionIdsRef.current.has(entry.sessionId) &&
+        !liveIds.has(entry.sessionId)
+      ) {
+        removedIds.add(entry.id);
+      }
+    }
+    if (removedIds.size === 0) return;
+    let becameEmpty = false;
+    setState((prev) => {
+      const nextEntries = prev.entries.filter((item) => !removedIds.has(item.id));
+      if (nextEntries.length === prev.entries.length) return prev;
+      if (!nextEntries.length) {
+        becameEmpty = true;
+        return EMPTY_STATE;
+      }
+      const nextVisitOrder = prev.visitOrder.filter((id) => !removedIds.has(id));
+      const nextActiveId = removedIds.has(prev.activeTabId)
+        ? (nextVisitOrder[nextVisitOrder.length - 1] ?? nextEntries[0].id)
+        : prev.activeTabId;
+      return {
+        entries: nextEntries,
+        activeTabId: nextActiveId,
+        visitOrder: pushVisitOrder(nextVisitOrder, nextActiveId),
+      };
+    });
+    if (becameEmpty) setActivePane('main');
+  }, [sessions]);
 
   const selectSideTab = useCallback((tabId: string) => {
     if (!tabId) return;

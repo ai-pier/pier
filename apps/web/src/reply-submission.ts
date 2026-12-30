@@ -136,25 +136,82 @@ export interface BuildModelSettingsInput {
 }
 
 /**
+ * Compute the subset of staged settings that actually differs from the session's
+ * currently applied `detail.replySelection`.
+ *
+ * A choice that merely duplicates the inherited effective selection on the SAME
+ * model is not an explicit override and is dropped; once the user switches to a
+ * different model, explicit effort and serviceTier selections are preserved for
+ * that target model.
+ */
+export function effectiveStagedSettings(
+  staged?: ReplySettings | null,
+  effective?: ReplySettings | null,
+): ReplySettings | undefined {
+  const compact = compactReplySettings(staged);
+  if (!compact) return undefined;
+  const applied = compactReplySettings(effective);
+  const remaining: ReplySettings = { ...compact };
+  const sameModel = !remaining.model || applied?.model === remaining.model;
+  if (remaining.model && applied?.model === remaining.model) delete remaining.model;
+  if (sameModel) {
+    if (remaining.effort && applied?.effort === remaining.effort) delete remaining.effort;
+    if (remaining.serviceTier && applied?.serviceTier === remaining.serviceTier) {
+      delete remaining.serviceTier;
+    }
+  }
+  if (remaining.permissionMode && applied?.permissionMode === remaining.permissionMode) {
+    delete remaining.permissionMode;
+  }
+  return compactReplySettings(remaining);
+}
+
+/**
+ * Strip fields from `staged` that were already delivered with the exact same value
+ * in `delivered` (`requestSettings`), preserving any newer mid-flight edits and
+ * retaining all staged settings untouched when `delivered` is empty (e.g. steer).
+ */
+export function stripDeliveredSettings(
+  staged?: ReplySettings | null,
+  delivered?: ReplySettings | null,
+): ReplySettings | undefined {
+  const compactStaged = compactReplySettings(staged);
+  if (!compactStaged) return undefined;
+  const compactDelivered = compactReplySettings(delivered);
+  if (!compactDelivered) return compactStaged;
+  const remaining: ReplySettings = { ...compactStaged };
+  if (remaining.model && remaining.model === compactDelivered.model) delete remaining.model;
+  if (remaining.effort && remaining.effort === compactDelivered.effort) delete remaining.effort;
+  if (remaining.serviceTier && remaining.serviceTier === compactDelivered.serviceTier) {
+    delete remaining.serviceTier;
+  }
+  if (remaining.permissionMode && remaining.permissionMode === compactDelivered.permissionMode) {
+    delete remaining.permissionMode;
+  }
+  return compactReplySettings(remaining);
+}
+
+/**
  * Build the staged settings for a model/effort/serviceTier change. A choice that
  * merely duplicates the inherited effective selection on the SAME model is not an
  * explicit override and is dropped; once the user switches to a different model,
  * explicit effort and serviceTier selections are preserved for that target model.
  */
 export function buildModelSettings(input: BuildModelSettingsInput): ReplySettings | undefined {
-  const next = compactReplySettings(input.next);
+  const modelDiff = effectiveStagedSettings(
+    input.next
+      ? {
+          model: input.next.model,
+          effort: input.next.effort,
+          serviceTier: input.next.serviceTier,
+        }
+      : undefined,
+    input.effective,
+  );
   const merged: ReplySettings = {
-    ...(next ?? {}),
+    ...(modelDiff ?? {}),
     ...(input.retainedPermissionMode && { permissionMode: input.retainedPermissionMode }),
   };
-  const effective = compactReplySettings(input.effective);
-  const sameModel = !merged.model || effective?.model === merged.model;
-  if (merged.model && effective?.model === merged.model) delete merged.model;
-  if (sameModel) {
-    if (merged.effort && effective?.effort === merged.effort) delete merged.effort;
-    if (merged.serviceTier && effective?.serviceTier === merged.serviceTier)
-      delete merged.serviceTier;
-  }
   return compactReplySettings(merged);
 }
 

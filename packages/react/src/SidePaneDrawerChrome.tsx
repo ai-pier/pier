@@ -155,7 +155,7 @@ export function SidePaneDrawerChrome({
         </button>
       </div>
 
-      {tabs.length > 0 && (
+      {tabs.length > 1 && (
         <div
           className="pier-sp-drawer-tab-strip"
           role="tablist"

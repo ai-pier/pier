@@ -86,16 +86,27 @@ function baseState(): Record<string, unknown> {
 // Traversals we start ourselves; writes issued meanwhile wait for them to land.
 let pendingTraversals = 0;
 const deferred: Array<() => void> = [];
+const committedStack: Array<(typeof overlays)[number]> = [];
+const releaseKeyMap = new WeakMap<() => void, string>();
 let overlaySeq = 0;
 let listening = false;
+
+function drainDeferred() {
+  while (pendingTraversals === 0 && deferred.length > 0) {
+    deferred.shift()!();
+  }
+}
 
 function onPopState() {
   if (pendingTraversals > 0) {
     pendingTraversals -= 1;
-    if (pendingTraversals === 0) for (const run of deferred.splice(0)) run();
+    if (pendingTraversals === 0) drainDeferred();
     return;
   }
   const current = readNavState(history.state).overlayKey;
+  while (committedStack.length && committedStack[committedStack.length - 1].key !== current) {
+    committedStack.pop();
+  }
   while (overlays.length && overlays[overlays.length - 1].key !== current) {
     overlays.pop()!.onClose();
   }
@@ -190,6 +201,58 @@ export function backToList(): void {
   else commitNavigation('', false);
 }
 
+function removeOverlayKeys(keys: ReadonlySet<string>): void {
+  if (!keys.size) return;
+  let removedAny = false;
+  for (let i = overlays.length - 1; i >= 0; i -= 1) {
+    if (keys.has(overlays[i].key)) {
+      overlays.splice(i, 1);
+      removedAny = true;
+    }
+  }
+  if (!removedAny) return;
+  emitOverlayChange();
+  afterMobileTraversal(() => {
+    const earliest = committedStack.findIndex((entry) => keys.has(entry.key));
+    if (earliest < 0) return;
+    const top = committedStack[committedStack.length - 1];
+    if (readNavState(history.state).overlayKey !== top.key) return;
+    const popped = committedStack.splice(earliest);
+    const survivors = popped.filter((entry) => !keys.has(entry.key) && overlays.includes(entry));
+    traverse(popped.length);
+    if (survivors.length > 0) {
+      afterMobileTraversal(() => {
+        for (const survivor of survivors) {
+          if (!overlays.includes(survivor) || committedStack.includes(survivor)) continue;
+          committedStack.push(survivor);
+          history.pushState(
+            {
+              ...baseState(),
+              pierOverlay: survivor.id,
+              pierOverlayKey: survivor.key,
+              pierOverlayDepth: committedStack.length,
+            },
+            '',
+          );
+        }
+      });
+    }
+  });
+}
+
+/**
+ * Release a batch of overlay handles atomically in one history traversal without
+ * cascade-closing unrelated sibling overlays stacked above them.
+ */
+export function releaseOverlays(releases: ReadonlyArray<() => void>): void {
+  const keys = new Set<string>();
+  for (const fn of releases) {
+    const key = releaseKeyMap.get(fn);
+    if (key) keys.add(key);
+  }
+  removeOverlayKeys(keys);
+}
+
 /**
  * Register a mobile drawer, sheet or dialog. System back closes the topmost
  * overlay only; calling the returned release after closing in code removes the
@@ -199,25 +262,25 @@ export function pushOverlay(id: string, onClose: () => void): () => void {
   if (!isMobileNavViewport()) return () => {};
   ensureListener();
   const key = `${performance.timeOrigin}:${(overlaySeq += 1)}`;
-  overlays.push({ id, key, onClose });
+  const entry = { id, key, onClose };
+  overlays.push(entry);
   emitOverlayChange();
   afterMobileTraversal(() => {
-    const depth = overlays.findIndex((entry) => entry.key === key) + 1;
-    if (depth <= 0) return;
+    if (!overlays.includes(entry) || committedStack.includes(entry)) return;
+    committedStack.push(entry);
     history.pushState(
-      { ...baseState(), pierOverlay: id, pierOverlayKey: key, pierOverlayDepth: depth },
+      {
+        ...baseState(),
+        pierOverlay: id,
+        pierOverlayKey: key,
+        pierOverlayDepth: committedStack.length,
+      },
       '',
     );
   });
-  return () => {
-    const index = overlays.findIndex((entry) => entry.key === key);
-    if (index < 0) return;
-    const closing = overlays.splice(index);
-    emitOverlayChange();
-    for (const child of closing.slice(1).reverse()) child.onClose();
-    const top = closing[closing.length - 1];
-    if (readNavState(history.state).overlayKey === top.key) traverse(closing.length);
-  };
+  const release = () => removeOverlayKeys(new Set([key]));
+  releaseKeyMap.set(release, key);
+  return release;
 }
 
 let synthesized = false;

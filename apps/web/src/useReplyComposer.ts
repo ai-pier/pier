@@ -48,6 +48,7 @@ import { useComposerSettingsControls } from './useComposerSettingsControls.ts';
 import {
   SETTINGS_CONFLICT_CODE,
   compactReplySettings,
+  effectiveStagedSettings,
   isActiveTurnInput,
   resolveForcedQueueDelivery,
   resolveReplySubmission,
@@ -253,7 +254,34 @@ export function useReplyComposer({
       !!draft.images?.length ||
       !!draft.mentions?.length ||
       !!draftActions.readyAttachments.length);
-  const hasStagedSettings = !!compactReplySettings(draft.settings);
+  const stagedSettings = useMemo(
+    () => effectiveStagedSettings(draft.settings, detail.replySelection),
+    [draft.settings, detail.replySelection],
+  );
+  // Prune redundant staged settings from persisted drafts once the runtime has already
+  // applied matching settings (or after upgrading from versions that kept delivered settings).
+  useEffect(() => {
+    if (draft.requestId || draft.failedSend || !draft.settings) return;
+    const rawCompact = compactReplySettings(draft.settings);
+    const same =
+      rawCompact?.model === stagedSettings?.model &&
+      rawCompact?.effort === stagedSettings?.effort &&
+      rawCompact?.serviceTier === stagedSettings?.serviceTier &&
+      rawCompact?.permissionMode === stagedSettings?.permissionMode;
+    if (same) return;
+    const latestDraft = loadDraft(id);
+    if (latestDraft.requestId || latestDraft.failedSend || !latestDraft.settings) return;
+    const nextSettings = effectiveStagedSettings(latestDraft.settings, detail.replySelection);
+    write(id, { ...latestDraft, settings: nextSettings });
+  }, [
+    id,
+    draft.requestId,
+    draft.failedSend,
+    draft.settings,
+    stagedSettings,
+    detail.replySelection,
+  ]);
+  const hasStagedSettings = !!stagedSettings;
   const {
     occupied,
     occupiedBlocked,
@@ -354,7 +382,7 @@ export function useReplyComposer({
     preferQueue: queue,
     activityState: detail.session.activity.state,
     canConfigureReply: detail.canConfigureReply,
-    stagedSettings: draft.settings,
+    stagedSettings,
     requestSettings: draft.requestSettings,
     currentSettings: detail.replySelection,
   });
@@ -431,7 +459,7 @@ export function useReplyComposer({
       canConfigureReply: detail.canConfigureReply,
       preferQueue: forceQueue || queue,
       sendNowIfBusy: forceQueue ? false : interruptSend,
-      stagedSettings: current.settings,
+      stagedSettings: effectiveStagedSettings(current.settings, detail.replySelection),
       requestId: code === 'turn_changed' || forceQueue ? undefined : current.requestId,
       requestSettings: current.requestSettings,
       requestDelivery: forceQueue ? undefined : current.requestDelivery,

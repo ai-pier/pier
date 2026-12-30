@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Session } from '@ai-pier/core';
-import { pushOverlay, useMobileOverlay } from './useMobileNavStack.ts';
+import { pushOverlay, releaseOverlays, useMobileOverlay } from './useMobileNavStack.ts';
 
 export function useWorkspaceModalOverlays() {
   const [showDevices, setShowDevices] = useState(false);
@@ -86,7 +86,7 @@ export function useSidePaneNavigation({
       if (removed.length > 0) {
         releasingRef.current = true;
         try {
-          removed[0]();
+          releaseOverlays(removed);
         } finally {
           releasingRef.current = false;
         }
@@ -100,7 +100,7 @@ export function useSidePaneNavigation({
       if (releases.length > 0) {
         releasingRef.current = true;
         try {
-          releases[0]();
+          releaseOverlays(releases);
         } finally {
           releasingRef.current = false;
         }

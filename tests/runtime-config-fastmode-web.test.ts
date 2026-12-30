@@ -431,7 +431,7 @@ test(
       await panel.getByTestId('exec-service-tier-fast').waitFor();
       await panel.getByRole('button', { name: '高', exact: true }).click();
       await panel.getByTestId('exec-service-tier-fast').click();
-      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), '快速');
 
       // Zero-noise hide when model has no serviceTiers
       await panel.getByRole('button', { name: 'GPT-5.4 Mini' }).click();
@@ -476,7 +476,7 @@ test(
       );
       assert.deepEqual(steerSend.delivery, { mode: 'steer', turnId: 'turn-live' });
       assert.equal(steerSend.settings, undefined);
-      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), '快速');
 
       await page.getByTestId('composer-delivery-queue').click();
       assert.match(await page.locator('.compose-status').innerText(), /随排队轮次生效/);
@@ -513,7 +513,7 @@ test(
         await panel.getByTestId('exec-service-tier-fast').getAttribute('aria-pressed'),
         'true',
       );
-      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), '快速');
 
       await panel.getByRole('button', { name: '完成配置' }).click();
       // Steer stays settings-free
@@ -599,7 +599,7 @@ test(
       await panel.getByRole('button', { name: /Proxy Turbo/ }).click();
       await panel.getByRole('button', { name: '高' }).click();
       await panel.getByTestId('exec-service-tier-fast').click();
-      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      assert.equal(await page.getByTestId('exec-service-tier-tag').innerText(), '快速');
       await panel.getByRole('button', { name: '完成配置' }).click();
 
       await page.locator('#new-session-prompt').fill('用代理 Fast 新建会话');
@@ -661,7 +661,7 @@ test(
       await flipPanel.getByRole('button', { name: '高' }).click();
       await flipPanel.getByTestId('exec-service-tier-fast').click();
       await flipPanel.getByRole('button', { name: '完成配置' }).click();
-      assert.equal(await flipPage.getByTestId('exec-service-tier-tag').innerText(), 'Fast');
+      assert.equal(await flipPage.getByTestId('exec-service-tier-tag').innerText(), '快速');
       assert.match(await flipPage.locator('.compose-status').innerText(), /新设置已暂存/);
 
       await flipPage.evaluate(() =>

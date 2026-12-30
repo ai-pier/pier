@@ -469,8 +469,8 @@ test(
     });
     await assertNoHorizontalOverflow('mobile-light-drawer');
 
-    // Close drawer and verify second Blob URL is also revoked
-    await sidePane.getByTestId('side-pane-back').click();
+    // Close entire drawer (2 PDF tabs open: back steps to tab 1, close dismisses drawer) and verify second Blob URL is also revoked
+    await sidePane.getByTestId('side-pane-close').click();
     await sidePane.waitFor({ state: 'detached' });
 
     const revokedAfterClose = await page.evaluate(

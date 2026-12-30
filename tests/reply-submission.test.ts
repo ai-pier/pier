@@ -3,10 +3,12 @@ import test from 'node:test';
 import {
   buildModelSettings,
   compactReplySettings,
+  effectiveStagedSettings,
   isActiveTurnInput,
   resolveCurrentDelivery,
   resolveReplySubmission,
   SETTINGS_CONFLICT_CODE,
+  stripDeliveredSettings,
 } from '../apps/web/src/reply-submission.ts';
 import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
 import { deriveComposerStatusText } from '../apps/web/src/composer-send-state.ts';
@@ -30,7 +32,9 @@ import {
 } from '../apps/web/src/execution-labels.ts';
 import {
   compactReplySettings as compactEmbedReplySettings,
+  effectiveReplySettings as effectiveEmbedReplySettings,
   isEmbedActiveTurnInput,
+  stripDeliveredReplySettings as stripDeliveredEmbedReplySettings,
 } from '../packages/react/src/composer/headless.ts';
 
 const NEW_ID = 'req-new';
@@ -615,5 +619,61 @@ test('serviceTier: compactReplySettings, buildModelSettings dedupe, running stee
       isEn: false,
     }),
     '',
+  );
+});
+
+test('staged settings clear once delivered or already applied while preserving steer and cross-model overrides', () => {
+  // Already applied on the same model -> no longer staged (prevents sticky "新设置已暂存" hint)
+  assert.equal(
+    effectiveStagedSettings(
+      { model: 'gemini-neon', effort: 'xhigh', permissionMode: 'full-access' },
+      { model: 'gemini-neon', effort: 'xhigh', permissionMode: 'full-access' },
+    ),
+    undefined,
+  );
+  // Cross-model switch preserves explicit effort/serviceTier even if old model shared the same effort
+  assert.deepEqual(
+    effectiveStagedSettings(
+      { model: 'gpt-5.4-pro', effort: 'high', serviceTier: 'fast' },
+      { model: 'gpt-5.4', effort: 'high', serviceTier: 'fast' },
+    ),
+    { model: 'gpt-5.4-pro', effort: 'high', serviceTier: 'fast' },
+  );
+  // Delivered settings (idle / queue / interrupt) strip matching staged fields
+  assert.equal(
+    stripDeliveredSettings(
+      { model: 'gemini-neon', effort: 'xhigh' },
+      { model: 'gemini-neon', effort: 'xhigh' },
+    ),
+    undefined,
+  );
+  // Mid-flight edit differing from delivered requestSettings is preserved
+  assert.deepEqual(
+    stripDeliveredSettings(
+      { model: 'gemini-neon', effort: 'medium' },
+      { model: 'gemini-neon', effort: 'xhigh' },
+    ),
+    { effort: 'medium' },
+  );
+  // Steer send (no delivered settings) keeps staged settings untouched for the next turn
+  assert.deepEqual(stripDeliveredSettings({ model: 'gpt-5.4-pro', effort: 'high' }, undefined), {
+    model: 'gpt-5.4-pro',
+    effort: 'high',
+  });
+
+  // React EmbedComposer parity
+  assert.equal(
+    effectiveEmbedReplySettings(
+      { model: 'gemini-neon', effort: 'xhigh' },
+      { model: 'gemini-neon', effort: 'xhigh' },
+    ),
+    undefined,
+  );
+  assert.equal(
+    stripDeliveredEmbedReplySettings(
+      { model: 'gemini-neon', effort: 'xhigh' },
+      { model: 'gemini-neon', effort: 'xhigh' },
+    ),
+    undefined,
   );
 });

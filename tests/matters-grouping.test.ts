@@ -1511,8 +1511,14 @@ test('Web duplicate tasks support viewing, joining with undo, or staying standal
   await actions.waitFor();
   assert.equal(await actions.getByRole('button').count(), 3);
   await actions.getByTestId('matter-intake-view-duplicate').click();
-  await page.waitForURL((url) => url.hash.includes(lead.sessionId));
-  await open(joining);
+  const sidePane = page.getByTestId('pier-side-pane');
+  await sidePane.waitFor();
+  await sidePane
+    .locator(`[data-testid="side-pane-tab"][data-tab-id="session:${lead.sessionId}"]`)
+    .waitFor();
+  assert.ok(page.url().includes(encodeURIComponent(joining)));
+  await sidePane.getByTestId('side-pane-close').click();
+  await sidePane.waitFor({ state: 'detached' });
   await actions.getByTestId('matter-intake-continue-join').click();
   await page
     .getByTestId('matter-intake-undo-bar')

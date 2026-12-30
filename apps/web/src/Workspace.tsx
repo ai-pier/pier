@@ -228,6 +228,14 @@ export function Workspace({
   };
   const catalogLoaded = catalog.data !== undefined;
   useIdleThreadPrewarm(catalogLoaded);
+  const inSessionThread =
+    view === 'console' && Boolean(selected) && (!isMobileViewport || mobileLayer === 'detail');
+  const previewOrOpenSession = (targetSessionId: string) => {
+    if (!targetSessionId) return;
+    if (!inSessionThread) return openInConsole(targetSessionId);
+    if (targetSessionId === selected) return setActivePane('main');
+    openSessionSideTab(targetSessionId);
+  };
   const coordinatorAssist = useCoordinatorAssist({
     api,
     cache,
@@ -243,7 +251,7 @@ export function Workspace({
       if (installDialog) closeInstallDialog();
     },
     selectSession: openInConsole,
-    previewSession: openSessionSideTab,
+    previewSession: inSessionThread ? previewOrOpenSession : undefined,
     openNewSession,
   });
 
@@ -345,7 +353,7 @@ export function Workspace({
         }}
         actions={{
           selectSession: openInConsole,
-          previewSession: openSessionSideTab,
+          previewSession: previewOrOpenSession,
           refreshCatalog: refresh,
           openSidePaneTab: openPluginSideTab,
           openWorkspaceView: navigateView,

@@ -374,13 +374,22 @@ test(
     assert.equal(requests.length, 1);
     // An old device acknowledges an explicit steer only by its existing turn.
     // Even identical text and file count cannot take ownership of these photos.
+    // While the target turn is still active, the submission stays in awaiting-record instead of prematurely downgrading to unlinked.
     await sendPhotos();
-    await preview.getByText('已发送，暂未同步到对话记录').waitFor();
+    await preview.waitFor();
+    await thread
+      .getByTestId('submission-phase-awaiting-record')
+      .getByText('已插入当前轮，等待会话记录')
+      .waitFor();
     const nextId = requests[1];
     assert.ok(nextId && nextId !== inputId);
     assert.equal(journal.operation(nextId).state, 'completed');
     await page.reload();
-    await preview.getByText('已发送，暂未同步到对话记录').waitFor();
+    await preview.waitFor();
+    await thread
+      .getByTestId('submission-phase-awaiting-record')
+      .getByText('已插入当前轮，等待会话记录')
+      .waitFor();
     await preview.getByAltText('two.png').waitFor();
     assert.equal(await preview.locator('img').count(), 2);
     assert.equal(await group.locator('img[data-image-source="local"]').count(), 0);

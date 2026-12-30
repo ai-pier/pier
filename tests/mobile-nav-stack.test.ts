@@ -187,3 +187,55 @@ test('multi-layer stacked overlays persist overlayDepth and clean up atomically 
   r2();
   r1();
 });
+
+test('dismissing a lower launcher overlay preserves higher overlay and normalizes history depth', async () => {
+  mobile = true;
+  reset('', null);
+  nav.commitNavigation('session=a', false);
+  assert.equal(index, 1);
+
+  let lowerClosed = 0;
+  let higherClosed = 0;
+  const releaseTools = nav.pushOverlay('tools', () => {
+    lowerClosed += 1;
+  });
+  const releaseSidePane = nav.pushOverlay('side-pane-step-0', () => {
+    higherClosed += 1;
+  });
+  await settle();
+  assert.equal(index, 3);
+  assert.equal((fakeHistory.state as Record<string, unknown>).pierOverlayDepth, 2);
+
+  // Launcher dialog closes asynchronously AFTER opening side pane above it.
+  releaseTools();
+  await settle();
+  assert.equal(lowerClosed, 0);
+  assert.equal(higherClosed, 0, 'releasing lower launcher must NOT close higher side pane');
+  assert.equal(index, 2, 'history should hold only the surviving side-pane overlay');
+  assert.equal((fakeHistory.state as Record<string, unknown>).pierOverlay, 'side-pane-step-0');
+  assert.equal((fakeHistory.state as Record<string, unknown>).pierOverlayDepth, 1);
+
+  // One system Back closes the surviving side pane cleanly.
+  fakeHistory.go(-1);
+  await settle();
+  assert.equal(higherClosed, 1);
+  assert.equal(index, 1);
+  assert.deepEqual(fakeHistory.state, { pierBelow: 'list' });
+  releaseSidePane();
+});
+
+test('releaseOverlays unwinds multi-layer stack atomically in one traversal', async () => {
+  mobile = true;
+  reset('', null);
+  nav.commitNavigation('session=a', false);
+  const r1 = nav.pushOverlay('side-pane-step-0', () => assert.fail('must not invoke onClose'));
+  const r2 = nav.pushOverlay('side-pane-step-1', () => assert.fail('must not invoke onClose'));
+  const r3 = nav.pushOverlay('side-pane-step-2', () => assert.fail('must not invoke onClose'));
+  await settle();
+  assert.equal(index, 4);
+
+  nav.releaseOverlays([r1, r2, r3]);
+  await settle();
+  assert.equal(index, 1);
+  assert.deepEqual(fakeHistory.state, { pierBelow: 'list' });
+});

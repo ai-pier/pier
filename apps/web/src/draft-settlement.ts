@@ -7,6 +7,7 @@ import {
   removePendingReconcile,
 } from './draft-schema.ts';
 import { computeDraftContentSignature } from './send-in-progress-details.ts';
+import { stripDeliveredSettings } from './reply-submission.ts';
 
 const write = writeComposerDraft;
 
@@ -102,9 +103,10 @@ export function settleDraft(
     submittedAt: existingSent.submittedAt ?? effectiveSubmittedAt,
     acceptedAt: effectiveAcceptedAt,
   });
+  const remainingSettings = stripDeliveredSettings(current.settings, current.requestSettings);
   write(id, {
     text: '',
-    settings: current.settings,
+    ...(remainingSettings ? { settings: remainingSettings } : {}),
     ...(remainingReconciles ? { pendingReconciles: remainingReconciles } : {}),
   });
 }

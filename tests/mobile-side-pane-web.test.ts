@@ -168,17 +168,15 @@ test(
 
       // Open A -> B -> C -> @D on 390px drawer.
       await page.getByTestId('session-markdown-link').filter({ hasText: 'Tab B' }).click();
-      await page.getByTestId('side-pane-drawer-tabs').waitFor();
-      await page
-        .locator(
-          `.pier-side-pane [data-testid="side-pane-tab"][data-tab-id="session:${ids.b}"][data-active="true"]`,
-        )
-        .waitFor();
+      await page.getByTestId('pier-side-pane').waitFor();
+      await page.getByTestId('side-pane-tabs-trigger').getByText('Mobile Tab B').waitFor();
+      assert.equal(await page.getByTestId('side-pane-drawer-tabs').count(), 0);
 
       await page
         .locator('.pier-side-pane [data-testid="session-markdown-link"]')
         .filter({ hasText: 'Tab C' })
         .click();
+      await page.getByTestId('side-pane-drawer-tabs').waitFor();
       await page
         .locator(
           `.pier-side-pane [data-testid="side-pane-tab"][data-tab-id="session:${ids.c}"][data-active="true"]`,

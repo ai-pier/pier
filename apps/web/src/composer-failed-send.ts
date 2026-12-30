@@ -16,7 +16,7 @@ import {
   type Draft,
   type FailedSendRecord,
 } from './environment.ts';
-import { SETTINGS_CONFLICT_CODE } from './reply-submission.ts';
+import { SETTINGS_CONFLICT_CODE, stripDeliveredSettings } from './reply-submission.ts';
 import type { SettingsConflictErrorFact } from './composer-conflict.ts';
 import {
   parseBrokerBlockingDetails,
@@ -536,11 +536,12 @@ export function clearDeliveredFailedDraft(
   const current = loadDraft(id);
   if (current.requestId || current.failedSend?.requestId !== requestId) return;
   if (current.images?.length) void discardImages(current.images);
+  const remainingSettings = stripDeliveredSettings(current.settings, current.requestSettings);
   safeWriteComposerDraft(
     id,
     {
       text: '',
-      settings: current.settings,
+      ...(remainingSettings ? { settings: remainingSettings } : {}),
     },
     'delivered failed draft cleanup',
   );

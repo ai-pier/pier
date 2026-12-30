@@ -613,7 +613,7 @@ test('SidebarSessions prioritizes waitingApproval/waitingInput > running > revie
         summary={summary}
         sessionsById={sessions as never}
         isEn={false}
-        onSelectSession={(id) => {
+        onPreviewSession={(id) => {
           selected.push(id);
         }}
       />,

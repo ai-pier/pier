@@ -130,13 +130,16 @@ async function assertContainerLayout(
 }
 
 async function waitForReplyDraft(page: Page, expectedSubstring: string) {
-  const input = page.getByTestId('reply-input');
-  await input.waitFor({ state: 'visible', timeout: 10_000 });
+  const sideInput = page.getByTestId('side-pane-panel').getByTestId('reply-input');
+  const mainInput = page.getByRole('main').getByTestId('reply-input');
   const deadline = Date.now() + 10_000;
   let last = '';
   while (Date.now() < deadline) {
-    last = await editorRawValue(input);
-    if (last.includes(expectedSubstring)) return last;
+    const activeInput = (await sideInput.isVisible().catch(() => false)) ? sideInput : mainInput;
+    if (await activeInput.isVisible().catch(() => false)) {
+      last = await editorRawValue(activeInput);
+      if (last.includes(expectedSubstring)) return last;
+    }
     await page.waitForTimeout(100);
   }
   throw new Error(`Timed out waiting for draft to include "${expectedSubstring}", got: ${last}`);
@@ -321,6 +324,8 @@ test('Web E2E: matter & global memory soft budget bars, coordinator compaction d
     sentBeforeSingle,
     'single-coordinator compact must prefill draft and NEVER auto-send',
   );
+  await page.getByTestId('side-pane-close').click();
+  await page.getByTestId('pier-side-pane').waitFor({ state: 'detached' });
 
   // A2. Multi-coordinator warn-budget matter: shows friendly chooser + PierSelect -> prefills chosen 2nd coordinator without auto-sending
   drawer = await openMatterMemoryTab(multiCoordMatter.id, coordBeta1Id);
@@ -351,6 +356,8 @@ test('Web E2E: matter & global memory soft budget bars, coordinator compaction d
     sentBeforeMulti,
     'multi-coordinator compact must prefill draft and NEVER auto-send',
   );
+  await page.getByTestId('side-pane-close').click();
+  await page.getByTestId('pier-side-pane').waitFor({ state: 'detached' });
 
   // A3. Zero-coordinator ok-budget matter: shows friendly notice + one-click copy fallback
   drawer = await openMatterMemoryTab(noCoordMatter.id, memberSoloId);

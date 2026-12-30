@@ -325,6 +325,7 @@ export function formatEffortLabel(effort: string, locale: PierLocale = 'zh'): st
 
 const serviceTierLabelsZh: Record<string, string> = {
   fast: 'Fast',
+  ultrafast: '极速',
   flex: 'Flex',
   standard: '标准',
   priority: '优先',
@@ -333,6 +334,7 @@ const serviceTierLabelsZh: Record<string, string> = {
 
 const serviceTierLabelsEn: Record<string, string> = {
   fast: 'Fast',
+  ultrafast: 'Ultra Fast',
   flex: 'Flex',
   standard: 'Standard',
   priority: 'Priority',
@@ -400,6 +402,50 @@ export function compactReplySettings(settings?: ReplySettings): ReplySettings | 
   if (settings.serviceTier?.trim()) next.serviceTier = settings.serviceTier.trim();
   if (settings.permissionMode?.trim()) next.permissionMode = settings.permissionMode.trim();
   return Object.keys(next).length > 0 ? next : undefined;
+}
+
+/** Return only staged settings that differ from the session's currently applied selection. */
+export function effectiveReplySettings(
+  staged?: ReplySettings,
+  applied?: ReplySettings,
+): ReplySettings | undefined {
+  const compact = compactReplySettings(staged);
+  if (!compact) return undefined;
+  const current = compactReplySettings(applied);
+  const remaining: ReplySettings = { ...compact };
+  const sameModel = !remaining.model || current?.model === remaining.model;
+  if (remaining.model && current?.model === remaining.model) delete remaining.model;
+  if (sameModel) {
+    if (remaining.effort && current?.effort === remaining.effort) delete remaining.effort;
+    if (remaining.serviceTier && current?.serviceTier === remaining.serviceTier) {
+      delete remaining.serviceTier;
+    }
+  }
+  if (remaining.permissionMode && current?.permissionMode === remaining.permissionMode) {
+    delete remaining.permissionMode;
+  }
+  return compactReplySettings(remaining);
+}
+
+/** Strip fields from `staged` already delivered in `delivered`, preserving newer edits and steers. */
+export function stripDeliveredReplySettings(
+  staged?: ReplySettings,
+  delivered?: ReplySettings,
+): ReplySettings | undefined {
+  const compactStaged = compactReplySettings(staged);
+  if (!compactStaged) return undefined;
+  const compactDelivered = compactReplySettings(delivered);
+  if (!compactDelivered) return compactStaged;
+  const remaining: ReplySettings = { ...compactStaged };
+  if (remaining.model && remaining.model === compactDelivered.model) delete remaining.model;
+  if (remaining.effort && remaining.effort === compactDelivered.effort) delete remaining.effort;
+  if (remaining.serviceTier && remaining.serviceTier === compactDelivered.serviceTier) {
+    delete remaining.serviceTier;
+  }
+  if (remaining.permissionMode && remaining.permissionMode === compactDelivered.permissionMode) {
+    delete remaining.permissionMode;
+  }
+  return compactReplySettings(remaining);
 }
 
 /**

@@ -2908,12 +2908,14 @@ test(
       2,
     );
 
-    // Click child 1 link from supervisor card -> jumps to child 1 and shows child escalation card
+    // Click child 1 link from supervisor card -> opens child 1 in flat preview drawer while main stays on supervisor
     await page
       .locator(`[data-testid="thread-escalation-card"][data-delegation-id="${del1.id}"]`)
       .getByTestId('escalation-child-link')
       .click();
-    const child1Card = page.locator(
+    const sidePane = page.getByTestId('pier-side-pane');
+    await sidePane.waitFor();
+    const child1Card = sidePane.locator(
       `[data-testid="thread-escalation-card"][data-delegation-id="${del1.id}"][data-view-role="child"]`,
     );
     await child1Card.waitFor();
@@ -2928,7 +2930,16 @@ test(
     });
     await attentionTab.getByText('1', { exact: true }).waitFor();
     await expectMatterAlertInPicker(1);
-    assert.equal(await page.getByTestId('thread-escalation-strip').count(), 0);
+    assert.equal(await sidePane.getByTestId('thread-escalation-strip').count(), 0);
+    assert.equal(
+      await page
+        .getByRole('main')
+        .locator('[data-testid="thread-escalation-card"][data-view-role="supervisor"]')
+        .count(),
+      1,
+    );
+    await sidePane.getByTestId('side-pane-close').click();
+    await sidePane.waitFor({ state: 'detached' });
 
     // 4. Open child 2 and click 「标为已完成」 -> completes delegation and clears 待介入 to 0
     await page.locator(`[data-session-id="${child2Id}"]`).click();

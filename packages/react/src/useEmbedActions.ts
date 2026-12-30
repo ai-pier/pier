@@ -11,10 +11,12 @@ import type {
 import {
   addMentionItem,
   compactReplySettings,
+  effectiveReplySettings,
   insertMentionIntoText,
   isEmbedActiveTurnInput,
   readComposerImages,
   resolveTurnDelivery,
+  stripDeliveredReplySettings,
   toReplyImages,
   type ActiveMentionRange,
   type ComposerImageItem,
@@ -280,7 +282,8 @@ export function useEmbedActions(
     draft.trim() || (enableImages && images.length > 0) || (enableMentions && mentions.length > 0),
   );
 
-  const hasStagedSettings = Boolean(compactReplySettings(replySettings));
+  const effectiveStaged = effectiveReplySettings(replySettings, detail?.replySelection);
+  const hasStagedSettings = Boolean(effectiveStaged);
   const isActiveTurn = isEmbedActiveTurnInput({ activeDelivery, isRunning });
   const runningTurnNotice =
     enableReplyControls && detail?.canConfigureReply && isRunning
@@ -342,9 +345,11 @@ export function useEmbedActions(
         const allowModelSettings = activeDelivery
           ? detail?.canConfigureReply === true
           : detail?.canConfigureReply !== false;
-        const candidate: ReplySettings = allowModelSettings
-          ? replySettings
-          : { permissionMode: replySettings.permissionMode };
+        const candidate: ReplySettings | undefined = allowModelSettings
+          ? effectiveStaged
+          : effectiveStaged?.permissionMode
+            ? { permissionMode: effectiveStaged.permissionMode }
+            : undefined;
         const compact = compactReplySettings(candidate);
         if (compact) sendOptions.settings = compact;
       }
@@ -355,6 +360,9 @@ export function useEmbedActions(
       setDraft('');
       setImages([]);
       setMentions([]);
+      if (sendOptions.settings) {
+        setReplySettings((prev) => stripDeliveredReplySettings(prev, sendOptions.settings) ?? {});
+      }
       onSent?.(receipt);
       void loadDetail(true);
     } catch (cause) {
