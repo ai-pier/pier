@@ -834,18 +834,25 @@ test(
     await gotoSession(page, fx.address, otherSession.id, 'Spec notes');
     assert.ok(((await replyInput.innerText()) ?? '').includes('Keep session B draft intact'));
 
-    // Remote cross-runtime fork verifies boundCwd alignment & multiline handoff on remote DeviceNode
+    // Remote cross-runtime fork verifies boundCwd alignment, multiline handoff, and PNG delivery on remote DeviceNode
     const remoteSrc = fx.byNative('remote-claude-src');
     const remoteBefore = fx.remoteCreates.length;
     const remoteCross = await fx.client.fork(remoteSrc.id, randomUUID(), {
       agent: 'codex',
       text: 'Remote multiline\nline two',
+      images: [{ mediaType: 'image/png', data: ONE_PIXEL_PNG.toString('base64') }],
       settings: { provider: 'native' },
     });
     assert.ok(remoteCross.sessionId);
     assert.equal(fx.remoteCreates.length, remoteBefore + 1);
-    assert.equal(fx.remoteCreates.at(-1)!.cwd, fx.boundDir);
-    assert.ok(fx.remoteCreates.at(-1)!.text.includes('Remote multiline\nline two'));
+    const remoteDelivered = fx.remoteCreates.at(-1)!;
+    assert.equal(remoteDelivered.cwd, fx.boundDir);
+    assert.ok(remoteDelivered.text.includes('Remote multiline\nline two'));
+    assert.equal(remoteDelivered.images.length, 1);
+    assert.equal(
+      Buffer.from(remoteDelivered.images[0]!.data, 'base64').equals(ONE_PIXEL_PNG),
+      true,
+    );
 
     // Continue contract: summary + instruction only, never silently claims attachments were transferred
     const failedSrc = fx.byNative('local-fail-len-119');

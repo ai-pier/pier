@@ -105,6 +105,7 @@ export function registerDeviceSessionHandlers(
     'create',
     collaborativeCreationSchema.extend({
       session: localSessionId,
+      images: imagesSchema,
       maxPermissionMode: maxPermissionModeSchema.optional(),
       isolation: isolationInputSchema,
       explicitEffort: z.boolean().optional(),

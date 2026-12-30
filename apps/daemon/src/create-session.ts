@@ -15,6 +15,7 @@ export { collaborativeCreationSchema, type CollaborativeCreation };
 
 /** Security intent carried on the hub-to-node create wire, validated at the node boundary. */
 export type RemoteCreationSecurity = {
+  images?: ReplyImage[];
   maxPermissionMode?: string;
   isolation?: SetSessionIsolationInput;
   /** Preserves whether `settings.effort` was explicitly supplied by the caller vs inherited. */
