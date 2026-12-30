@@ -3,6 +3,8 @@ import { PierError, normalizeSourceIssueSeverity, type SourceIssue } from '@ai-p
 
 export const DEFAULT_MAX_PENDING_BACKFILL_PER_PASS = 8;
 export const DEFAULT_MAX_PENDING_BACKFILL_MS = 1_500;
+export const DEFAULT_MAX_HINTS_PER_PASS = 12;
+export const DEFAULT_MAX_HINTS_BUDGET_MS = 1_500;
 export const DEFAULT_COLLECT_SESSION_TIMEOUT_MS = 15_000;
 export const DEFAULT_BACKFILL_YIELD_MS = 250;
 
@@ -12,8 +14,232 @@ const MAX_BACKOFF_ENTRIES = 2_048;
 export interface NativeObserverOptions {
   maxPendingPerPass?: number;
   maxPendingBudgetMs?: number;
+  maxHintsPerPass?: number;
+  maxHintsBudgetMs?: number;
   collectSessionTimeoutMs?: number;
   backfillYieldMs?: number;
+}
+
+/**
+ * Drain hints in priority order (`createdHints` first) so a burst of passive
+ * file-watch hints can never starve newly created sessions or block a pass.
+ */
+export function drainPrioritizedHints(
+  hints: Set<string>,
+  createdHints: Set<string>,
+): { orderedHints: string[]; createdSnapshot: Set<string> } {
+  const createdSnapshot = new Set(createdHints);
+  const orderedHints: string[] = [];
+  for (const id of createdSnapshot) {
+    if (hints.has(id)) orderedHints.push(id);
+  }
+  for (const id of hints) {
+    if (!createdSnapshot.has(id)) orderedHints.push(id);
+  }
+  hints.clear();
+  createdHints.clear();
+  return { orderedHints, createdSnapshot };
+}
+
+export function requeueUnprocessedHints(
+  orderedHints: readonly string[],
+  startIndex: number,
+  createdSnapshot: ReadonlySet<string>,
+  hints: Set<string>,
+  createdHints: Set<string>,
+): void {
+  for (let i = startIndex; i < orderedHints.length; i += 1) {
+    const id = orderedHints[i]!;
+    hints.add(id);
+    if (createdSnapshot.has(id)) createdHints.add(id);
+  }
+}
+
+export interface BoundedHintPassContext {
+  orderedHints: readonly string[];
+  createdSnapshot: ReadonlySet<string>;
+  hints: Set<string>;
+  createdHints: Set<string>;
+  initialExcluded?: ReadonlySet<string>;
+  maxPerPass: number;
+  maxBudgetMs: number;
+  isClosed: () => boolean;
+  isRemote: (id: string) => boolean;
+  isKnown: (id: string) => Promise<boolean> | boolean;
+  collectOne: (id: string) => Promise<boolean>;
+  hasPendingExclusion: (id: string) => boolean;
+  flushNativeInline: () => Promise<void>;
+}
+
+export interface BoundedHintPassResult {
+  attempted: Set<string>;
+  unknownHints: string[];
+  hasExcludedHint: boolean;
+  startedAt: number;
+  processed: number;
+  deferredStart: number;
+  aborted: boolean;
+}
+
+export async function runBoundedHintPass(
+  ctx: BoundedHintPassContext,
+): Promise<BoundedHintPassResult> {
+  const attempted = new Set<string>();
+  const unknownHints: string[] = [];
+  let hasExcludedHint = false;
+  const startedAt = Date.now();
+  let processed = 0;
+  let deferredStart = ctx.orderedHints.length;
+  for (let i = 0; i < ctx.orderedHints.length; i += 1) {
+    const id = ctx.orderedHints[i]!;
+    if (ctx.isClosed()) {
+      return {
+        attempted,
+        unknownHints,
+        hasExcludedHint,
+        startedAt,
+        processed,
+        deferredStart,
+        aborted: true,
+      };
+    }
+    if (ctx.isRemote(id)) continue;
+    if (
+      processed > 0 &&
+      (processed >= ctx.maxPerPass || Date.now() - startedAt >= ctx.maxBudgetMs)
+    ) {
+      deferredStart = i;
+      requeueUnprocessedHints(
+        ctx.orderedHints,
+        i,
+        ctx.createdSnapshot,
+        ctx.hints,
+        ctx.createdHints,
+      );
+      break;
+    }
+    if (!(await ctx.isKnown(id))) {
+      if (!ctx.initialExcluded?.has(id)) unknownHints.push(id);
+      continue;
+    }
+    attempted.add(id);
+    await ctx.collectOne(id);
+    processed += 1;
+    if (ctx.hasPendingExclusion(id)) hasExcludedHint = true;
+    await ctx.flushNativeInline();
+  }
+  return {
+    attempted,
+    unknownHints,
+    hasExcludedHint,
+    startedAt,
+    processed,
+    deferredStart,
+    aborted: false,
+  };
+}
+
+export async function runBoundedPostCatalogHints(ctx: {
+  orderedHints: readonly string[];
+  deferredStart: number;
+  createdSnapshot: ReadonlySet<string>;
+  hints: Set<string>;
+  createdHints: Set<string>;
+  attempted: Set<string>;
+  startedAt: number;
+  processed: number;
+  maxPerPass: number;
+  maxBudgetMs: number;
+  isClosed: () => boolean;
+  isRemote: (id: string) => boolean;
+  collectOne: (id: string) => Promise<boolean>;
+  flushNative: () => Promise<void>;
+}): Promise<boolean> {
+  let processed = ctx.processed;
+  for (let i = 0; i < ctx.deferredStart; i += 1) {
+    const id = ctx.orderedHints[i]!;
+    if (ctx.isClosed()) return true;
+    if (ctx.isRemote(id) || ctx.attempted.has(id)) continue;
+    if (
+      processed > 0 &&
+      (processed >= ctx.maxPerPass || Date.now() - ctx.startedAt >= ctx.maxBudgetMs)
+    ) {
+      requeueUnprocessedHints(
+        ctx.orderedHints,
+        i,
+        ctx.createdSnapshot,
+        ctx.hints,
+        ctx.createdHints,
+      );
+      break;
+    }
+    ctx.attempted.add(id);
+    await ctx.collectOne(id);
+    processed += 1;
+    await ctx.flushNative();
+  }
+  return false;
+}
+
+export async function reconcileUnknownHints(ctx: {
+  unknownHints: readonly string[];
+  createdHints: ReadonlySet<string>;
+  attempted: Set<string>;
+  catalogReady: boolean;
+  initialReconcilePublished: boolean;
+  initialHasExcluded: boolean;
+  isClosed: () => boolean;
+  isKnown: (id: string) => Promise<boolean> | boolean;
+  hasPendingExclusion: (id: string) => boolean;
+  upsertHintedSession: (id: string) => Promise<'upserted' | 'excluded' | 'stale' | 'missing'>;
+  collectOne: (id: string) => Promise<boolean>;
+}): Promise<{
+  aborted: boolean;
+  hasUnknownHint: boolean;
+  forceReconcileHint: boolean;
+  hasExcludedHint: boolean;
+}> {
+  let hasUnknownHint = false;
+  let forceReconcileHint = false;
+  let hasExcludedHint = ctx.initialHasExcluded;
+  for (const id of ctx.unknownHints) {
+    if (ctx.isClosed()) {
+      return { aborted: true, hasUnknownHint, forceReconcileHint, hasExcludedHint };
+    }
+    if (!ctx.catalogReady) {
+      hasUnknownHint = true;
+      if (ctx.createdHints.has(id) || !ctx.initialReconcilePublished) forceReconcileHint = true;
+      continue;
+    }
+    const outcome = await ctx.upsertHintedSession(id);
+    if (outcome === 'upserted') {
+      ctx.attempted.add(id);
+      await ctx.collectOne(id);
+      if (ctx.hasPendingExclusion(id)) hasExcludedHint = true;
+    } else if (outcome === 'excluded') {
+      ctx.attempted.add(id);
+      if (await ctx.isKnown(id)) {
+        hasExcludedHint = true;
+        forceReconcileHint = true;
+      }
+    } else if (outcome === 'stale') {
+      if (ctx.hasPendingExclusion(id)) hasExcludedHint = true;
+      if (ctx.createdHints.has(id)) {
+        hasUnknownHint = true;
+        forceReconcileHint = true;
+      }
+    } else if (ctx.hasPendingExclusion(id)) {
+      ctx.attempted.add(id);
+      if (await ctx.isKnown(id)) {
+        hasExcludedHint = true;
+        forceReconcileHint = true;
+      }
+    } else {
+      hasUnknownHint = true;
+      if (ctx.createdHints.has(id)) forceReconcileHint = true;
+    }
+  }
+  return { aborted: false, hasUnknownHint, forceReconcileHint, hasExcludedHint };
 }
 
 interface FailureBackoffEntry {

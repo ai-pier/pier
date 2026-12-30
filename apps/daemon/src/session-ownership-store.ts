@@ -121,6 +121,10 @@ export class SqliteSessionOwnershipStore implements SessionOwnershipStore {
     return value;
   }
 
+  async loadGeneration(): Promise<number> {
+    return this.readGeneration();
+  }
+
   async loadSnapshot(): Promise<SessionOwnershipSnapshot> {
     this.db.exec('BEGIN');
     try {

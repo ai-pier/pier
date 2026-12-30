@@ -1,7 +1,15 @@
 import type { Adapter } from './adapter.ts';
 import type { SourceIssue } from './index.ts';
 import { PierError } from './error.ts';
-import { evidence, nativeId, validateOwnershipInventory } from './session-ownership-inventory.ts';
+import {
+  evidence,
+  nativeId,
+  nativeScope,
+  ownershipRefreshKey,
+  uniqueClaims,
+  validateOwnershipInventory,
+  validateStoredOwnershipState,
+} from './session-ownership-inventory.ts';
 import {
   ownerKey,
   refKey,
@@ -22,16 +30,6 @@ export interface OwnershipBinding {
   readonly source: string;
   readonly adapter: Adapter;
 }
-function uniqueClaims(claims: readonly StoredSessionClaim[]) {
-  return [...new Map(claims.map((claim) => [ownerKey(claim.owner), claim])).values()];
-}
-function nativeScope(scope: Omit<NativeSessionRef, 'nativeId'>) {
-  return {
-    family: scope.family,
-    storage: scope.storage,
-    ...(scope.scope !== undefined && { scope: scope.scope }),
-  };
-}
 
 /**
  * The ledger is the durable ownership fact; inventories only add explicit claims/releases.
@@ -49,6 +47,7 @@ export class SessionOwnershipRegistry {
   private bindings: readonly OwnershipBinding[];
   private readonly store?: SessionOwnershipStore;
   private generation?: number;
+  private durableRefreshKey?: string;
 
   constructor(bindings: readonly OwnershipBinding[], store?: SessionOwnershipStore) {
     this.bindings = [...bindings];
@@ -104,6 +103,14 @@ export class SessionOwnershipRegistry {
 
   private async reload() {
     if (!this.store) return;
+    if (
+      this.generation !== undefined &&
+      this.durableRefreshKey !== undefined &&
+      this.store.loadGeneration
+    ) {
+      const currentGeneration = await this.store.loadGeneration();
+      if (currentGeneration === this.generation) return;
+    }
     const snapshot = await this.store.loadSnapshot?.();
     const ledger = snapshot ? snapshot.claims : await this.store.load();
     const state = snapshot ? snapshot.state : await this.store.loadState?.();
@@ -119,34 +126,7 @@ export class SessionOwnershipRegistry {
       claims.set(claim.key, [...(claims.get(claim.key) ?? []), claim]);
     }
     if (state) {
-      for (const claim of state.conflicts ?? []) {
-        if (claim.key !== refKey(claim.ref))
-          throw new PierError(
-            'ownership_store_corrupt',
-            'Ownership conflict identity mismatch.',
-            503,
-          );
-        nativeId(claim.owner.nativeId);
-        evidence(claim.owner.source);
-        evidence(claim.evidenceVersion);
-        claims.set(claim.key, uniqueClaims([...(claims.get(claim.key) ?? []), claim]));
-      }
-      for (const item of state.reservations) {
-        scopeKey(item.scope);
-        nativeId(item.ownerNativeId);
-        evidence(item.source);
-        evidence(item.evidenceVersion);
-        if (!item.cwd || item.reason !== 'identity-pending')
-          throw new PierError('ownership_store_corrupt', 'Invalid ownership reservation.', 503);
-      }
-      for (const item of state.coverage) {
-        scopeKey(item.scope);
-        evidence(item.source);
-        if (item.state !== 'complete' && item.state !== 'incomplete')
-          throw new PierError('ownership_store_corrupt', 'Invalid ownership coverage.', 503);
-      }
-      if (state.known.some((key) => !/^[a-f0-9]{64}$/.test(key)))
-        throw new PierError('ownership_store_corrupt', 'Invalid published identity.', 503);
+      validateStoredOwnershipState(state, claims);
       this.reservations = state.reservations.map((entry) => ({
         ...entry,
         scope: nativeScope(entry.scope),
@@ -162,6 +142,13 @@ export class SessionOwnershipRegistry {
     }
     this.claims = claims;
     this.generation = snapshot?.generation;
+    const conflicts = [...claims.values()].filter((group) => group.length > 1).flat();
+    this.durableRefreshKey = ownershipRefreshKey(
+      this.claims,
+      this.reservations,
+      this.coverage,
+      conflicts,
+    );
   }
 
   private serialized<T>(run: () => Promise<T>): Promise<T> {
@@ -320,18 +307,23 @@ export class SessionOwnershipRegistry {
           'Conflicts require durable state storage.',
           503,
         );
-      await this.store?.commit({
-        upserts,
-        releases,
-        reservations,
-        coverage,
-        conflicts,
-        expectedGeneration: this.generation,
-      });
+      const nextKey = ownershipRefreshKey(claims, reservations, coverage, conflicts);
+      const changed = !this.store || releases.length > 0 || this.durableRefreshKey !== nextKey;
+      if (changed) {
+        await this.store?.commit({
+          upserts,
+          releases,
+          reservations,
+          coverage,
+          conflicts,
+          expectedGeneration: this.generation,
+        });
+        if (this.generation !== undefined) this.generation += 1;
+        this.durableRefreshKey = nextKey;
+      }
       this.claims = claims;
       this.reservations = reservations;
       this.coverage = coverage;
-      if (this.generation !== undefined) this.generation += 1;
       return issues;
     });
   }
@@ -356,6 +348,7 @@ export class SessionOwnershipRegistry {
       await this.initialize();
       await this.reload();
       const known = new Set(this.published);
+      let added = false;
       for (const candidate of candidates) {
         const key = refKey(candidate.ref);
         if (this.claims.has(key)) continue;
@@ -375,8 +368,12 @@ export class SessionOwnershipRegistry {
         )
           continue;
         if (this.hasUnscopedFailure()) continue;
-        known.add(key);
+        if (!known.has(key)) {
+          known.add(key);
+          added = true;
+        }
       }
+      if (!added) return;
       await this.store?.commit({
         upserts: [],
         releases: [],

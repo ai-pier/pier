@@ -18,6 +18,23 @@ export function sortSessionTimestamp(value: string | undefined): number {
   return Number.isNaN(parsed) ? -Infinity : parsed;
 }
 
+/**
+ * Return true when an already-indexed session timestamp is equal to or newer than
+ * the catalog's `expectedUpdatedAt` (e.g. indexed at `.693Z` while an integer-second
+ * catalog scan reports `.000Z`).
+ */
+export function isIndexedTimestampCurrent(
+  indexedUpdatedAt: string | undefined,
+  expectedUpdatedAt: string | undefined,
+): boolean {
+  if (!indexedUpdatedAt || !expectedUpdatedAt) return false;
+  if (indexedUpdatedAt === expectedUpdatedAt) return true;
+  const indexedMs = Date.parse(indexedUpdatedAt);
+  const expectedMs = Date.parse(expectedUpdatedAt);
+  if (Number.isNaN(indexedMs) || Number.isNaN(expectedMs)) return false;
+  return indexedMs >= expectedMs;
+}
+
 export function isSearchActivityEvent(type: string): boolean {
   return (
     type === 'turn.completed' ||

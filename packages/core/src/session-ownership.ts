@@ -97,6 +97,8 @@ export interface SessionOwnershipStore {
   loadState?(): Promise<SessionOwnershipState>;
   /** Read claims, auxiliary facts and generation in one database snapshot. */
   loadSnapshot?(): Promise<SessionOwnershipSnapshot>;
+  /** Lightweight generation probe so callers can skip full snapshot deserialization when unchanged. */
+  loadGeneration?(): Promise<number>;
   /** One transaction; competing owners must reject the entire commit. */
   commit(input: SessionOwnershipCommit): Promise<void>;
   close(): Promise<void>;

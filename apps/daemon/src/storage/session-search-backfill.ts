@@ -12,6 +12,7 @@ import {
   classifySearchEvent,
   createActivityDebounceScheduler,
   createPerSessionCoordinator,
+  isIndexedTimestampCurrent,
   isLocalSession,
   isRemoteSessionId,
   isTerminalSearchState,
@@ -271,8 +272,7 @@ export function createSessionSearchCoordinator(
       if (
         !req.forceCheck &&
         !needsRepairSessions.has(sessionId) &&
-        req.expectedUpdatedAt &&
-        cache.get(sessionId) === req.expectedUpdatedAt
+        isIndexedTimestampCurrent(cache.get(sessionId), req.expectedUpdatedAt)
       ) {
         return 'skipped';
       }
@@ -351,8 +351,7 @@ export function createSessionSearchCoordinator(
             const cache = await ensureIndexedCache();
             if (closed) return;
             if (
-              updatedAt &&
-              cache.get(sessionId) === updatedAt &&
+              isIndexedTimestampCurrent(cache.get(sessionId), updatedAt) &&
               !needsRepairSessions.has(sessionId)
             ) {
               return;
@@ -442,8 +441,7 @@ export function createSessionSearchCoordinator(
           if (closed) break;
           if (
             !needsRepairSessions.has(session.id) &&
-            session.updatedAt &&
-            cache.get(session.id) === session.updatedAt
+            isIndexedTimestampCurrent(cache.get(session.id), session.updatedAt)
           ) {
             skipped += 1;
             continue;
