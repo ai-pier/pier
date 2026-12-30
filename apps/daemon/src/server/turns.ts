@@ -138,7 +138,7 @@ export function registerTurnRoutes(
   );
   // Live permission-tier switch while a native approval wait is blocking the
   // composer. The adapter applies the source's real session mode protocol.
-  api.post<{ Params: { id: string }; Body: { mode: string } }>(
+  api.post<{ Params: { id: string }; Body: { mode: string; expectedRevision?: number } }>(
     '/sessions/:id/permission-mode',
     {
       schema: {
@@ -147,45 +147,95 @@ export function registerTurnRoutes(
           type: 'object',
           required: ['mode'],
           additionalProperties: false,
-          properties: { mode: { type: 'string', minLength: 1, maxLength: 64, pattern: '\\S' } },
+          properties: {
+            mode: { type: 'string', minLength: 1, maxLength: 64, pattern: '\\S' },
+            expectedRevision: { type: 'integer', minimum: 0 },
+          },
         },
       },
     },
-    async (req) => {
-      const { mode } = req.body;
+    async (req, reply) => {
+      const { mode, expectedRevision: requestedRevision } = req.body;
       const sessionId = req.params.id;
-      const result = await permissionModeQueue.run(sessionId, async () => {
-        const expectedPref = await journal.sessionPermissionPreference(sessionId);
-        const lock = await journal.sessionPermissionLock(sessionId);
-        if (lock && !isPermissionModeWithinCeiling(mode, lock.maxPermissionMode)) {
+      const abortController = new AbortController();
+      const abortRequest = () => {
+        if (!abortController.signal.aborted) abortController.abort();
+      };
+      const onReplyClose = () => {
+        if (!reply.raw.writableEnded) abortRequest();
+      };
+      if (shutdown.signal.aborted || reply.raw.destroyed) {
+        abortRequest();
+      }
+      shutdown.signal.addEventListener('abort', abortRequest, { once: true });
+      reply.raw.once('close', onReplyClose);
+      const assertRequestActive = () => {
+        if (abortController.signal.aborted || shutdown.signal.aborted || reply.raw.destroyed) {
           throw new PierError(
-            'permission_locked',
-            '该会话已锁定权限上限，不能切换到更高权限模式。',
-            403,
+            'permission_conflict',
+            '权限切换请求已取消或连接已断开，请刷新后重试。',
+            409,
           );
         }
-        const applied = await service.setSessionPermissionMode(sessionId, mode);
-        const postLock = await journal.sessionPermissionLock(sessionId);
-        if (
-          postLock &&
-          !isPermissionModeWithinCeiling(applied.permissionMode, postLock.maxPermissionMode)
-        ) {
-          throw new PierError(
-            'permission_locked',
-            '该会话已锁定权限上限，不能切换到更高权限模式。',
-            403,
-          );
-        }
-        const persisted = await journal.rememberSessionPermissionMode(
-          sessionId,
-          applied.permissionMode,
-          { expectedRevision: expectedPref.revision },
-        );
-        if (!persisted) {
-          const conflictLock = await journal.sessionPermissionLock(sessionId);
+      };
+      try {
+        const result = await permissionModeQueue.run(sessionId, async (queueCtx) => {
+          assertRequestActive();
+          const expectedPref = await journal.sessionPermissionPreference(sessionId);
+          if (requestedRevision !== undefined && expectedPref.revision !== requestedRevision) {
+            req.log.warn(
+              {
+                session: sessionId,
+                requestedMode: mode,
+                expectedRevision: requestedRevision,
+                currentRevision: expectedPref.revision,
+              },
+              'pier.permission_mode.revision_conflict',
+            );
+            throw new PierError(
+              'permission_conflict',
+              '该会话的权限模式已被其他请求更新，请刷新后重试。',
+              409,
+            );
+          }
+          const assertLockAndCeilingBeforeApply = async () => {
+            assertRequestActive();
+            await queueCtx.assertLockHeld();
+            const livePref = await journal.sessionPermissionPreference(sessionId);
+            if (livePref.revision !== expectedPref.revision) {
+              req.log.warn(
+                {
+                  session: sessionId,
+                  requestedMode: mode,
+                  expectedRevision: expectedPref.revision,
+                  currentRevision: livePref.revision,
+                },
+                'pier.permission_mode.revision_conflict',
+              );
+              throw new PierError(
+                'permission_conflict',
+                '该会话的权限模式已被其他请求更新，请刷新后重试。',
+                409,
+              );
+            }
+            const liveLock = await journal.sessionPermissionLock(sessionId);
+            if (liveLock && !isPermissionModeWithinCeiling(mode, liveLock.maxPermissionMode)) {
+              throw new PierError(
+                'permission_locked',
+                '该会话已锁定权限上限，不能切换到更高权限模式。',
+                403,
+              );
+            }
+          };
+          await assertLockAndCeilingBeforeApply();
+          const applied = await service.setSessionPermissionMode(sessionId, mode, {
+            signal: abortController.signal,
+            beforeApply: assertLockAndCeilingBeforeApply,
+          });
+          const postLock = await journal.sessionPermissionLock(sessionId);
           if (
-            conflictLock &&
-            !isPermissionModeWithinCeiling(applied.permissionMode, conflictLock.maxPermissionMode)
+            postLock &&
+            !isPermissionModeWithinCeiling(applied.permissionMode, postLock.maxPermissionMode)
           ) {
             throw new PierError(
               'permission_locked',
@@ -193,34 +243,55 @@ export function registerTurnRoutes(
               403,
             );
           }
+          const persisted = await journal.rememberSessionPermissionMode(
+            sessionId,
+            applied.permissionMode,
+            { expectedRevision: expectedPref.revision },
+          );
+          if (!persisted) {
+            const conflictLock = await journal.sessionPermissionLock(sessionId);
+            if (
+              conflictLock &&
+              !isPermissionModeWithinCeiling(applied.permissionMode, conflictLock.maxPermissionMode)
+            ) {
+              throw new PierError(
+                'permission_locked',
+                '该会话已锁定权限上限，不能切换到更高权限模式。',
+                403,
+              );
+            }
+            req.log.warn(
+              {
+                session: sessionId,
+                appliedMode: applied.permissionMode,
+                expectedRevision: expectedPref.revision,
+              },
+              'pier.permission_mode.revision_conflict',
+            );
+            throw new PierError(
+              'permission_conflict',
+              '该会话的权限模式已被其他请求更新，请刷新后重试。',
+              409,
+            );
+          }
+          return applied;
+        });
+        try {
+          await events.publishHints(new Map([[sessionId, 'session']]));
+        } catch (err) {
           req.log.warn(
             {
               session: sessionId,
-              appliedMode: applied.permissionMode,
-              expectedRevision: expectedPref.revision,
+              code: err instanceof PierError ? err.code : 'hint_publish_failed',
             },
-            'pier.permission_mode.revision_conflict',
-          );
-          throw new PierError(
-            'permission_conflict',
-            '该会话的权限模式已被其他请求更新，请刷新后重试。',
-            409,
+            'pier.permission_mode.hint_failed',
           );
         }
-        return applied;
-      });
-      try {
-        await events.publishHints(new Map([[sessionId, 'session']]));
-      } catch (err) {
-        req.log.warn(
-          {
-            session: sessionId,
-            code: err instanceof PierError ? err.code : 'hint_publish_failed',
-          },
-          'pier.permission_mode.hint_failed',
-        );
+        return result;
+      } finally {
+        shutdown.signal.removeEventListener('abort', abortRequest);
+        reply.raw.removeListener('close', onReplyClose);
       }
-      return result;
     },
   );
   function matchesWaitEvent(until: SessionWaitUntil, event: PierEvent): string | undefined {

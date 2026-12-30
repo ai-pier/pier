@@ -961,8 +961,19 @@ export class PierService {
   }
 
   /** Apply a permission tier to a live session; serialized per session so earlier calls never overwrite later ones. */
-  async setSessionPermissionMode(id: string, mode: string) {
+  async setSessionPermissionMode(
+    id: string,
+    mode: string,
+    options?: { signal?: AbortSignal; beforeApply?: () => Promise<void> | void },
+  ) {
     return this.serializeSessionPermission(id, async () => {
+      if (options?.signal?.aborted) {
+        throw new PierError(
+          'permission_conflict',
+          '权限切换请求已取消或连接已断开，请刷新后重试。',
+          409,
+        );
+      }
       const { adapter, nativeId } = await this.authorize(id, true);
       const modes = await resolveAdapterPermissionModes(
         adapter,
@@ -977,6 +988,16 @@ export class PierService {
           '该来源不支持在会话进行中切换权限模式。',
           409,
         );
+      if (options?.signal?.aborted) {
+        throw new PierError(
+          'permission_conflict',
+          '权限切换请求已取消或连接已断开，请刷新后重试。',
+          409,
+        );
+      }
+      if (options?.beforeApply) {
+        await options.beforeApply();
+      }
       const result = await adapter.setPermissionMode(nativeId, mode);
       return { permissionMode: result.permissionMode };
     });

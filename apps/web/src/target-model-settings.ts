@@ -140,6 +140,21 @@ export async function validateTargetModelSubmission(input: {
     loadCatalog: loadOnce,
   });
 
+  // Fail closed when a proxy auto-selected a catalog-default model (no explicit user entry and
+  // no provider defaultModel) and the catalog failed to load or became unavailable.
+  if (
+    isProxy &&
+    !explicitModel &&
+    !input.provider.defaultModel?.trim() &&
+    (catalogFailed || !cachedCatalog)
+  ) {
+    rejectTargetModelSetting(
+      input.isEn
+        ? 'Unable to verify the target model because the proxy model list failed to load.'
+        : '模型列表加载失败，无法验证当前代理通道的目标模型。',
+    );
+  }
+
   // Fail closed when the user explicitly selected a native model that cannot be verified
   // (catalog load failed/unavailable, runtime disables model selection, empty catalog, or unlisted).
   if (!isProxy && explicitModel && normalized?.model) {
@@ -188,10 +203,10 @@ export async function validateTargetModelSubmission(input: {
     const modelSupports = Boolean(
       selected?.serviceTiers?.some((entry) => entry.id === normalized.serviceTier),
     );
-    if (!isProxy && (catalogFailed || !cachedCatalog)) {
+    if (catalogFailed || !cachedCatalog) {
       rejectTargetModelSetting(
         input.isEn
-          ? `Unable to verify speed tier "${normalized.serviceTier}" because the runtime model list failed to load.`
+          ? `Unable to verify speed tier "${normalized.serviceTier}" because the model list failed to load.`
           : `模型列表加载失败，无法验证速度档位「${normalized.serviceTier}」。`,
       );
     }
@@ -216,10 +231,10 @@ export async function validateTargetModelSubmission(input: {
     const modelSupportsEffort = Boolean(
       selected?.efforts.some((entry) => entry.id === normalized.effort),
     );
-    if (!isProxy && (catalogFailed || !cachedCatalog)) {
+    if (catalogFailed || !cachedCatalog) {
       rejectTargetModelSetting(
         input.isEn
-          ? `Unable to verify reasoning effort "${normalized.effort}" because the runtime model list failed to load.`
+          ? `Unable to verify reasoning effort "${normalized.effort}" because the model list failed to load.`
           : `模型列表加载失败，无法验证思考深度「${normalized.effort}」。`,
       );
     }

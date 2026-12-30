@@ -1,5 +1,4 @@
-import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
 import {
   evaluatePermissionLockTransition,
@@ -18,45 +17,50 @@ import type {
   RememberPermissionOptions,
   SessionIsolationMetadata,
   SessionPermissionLock,
+  SessionPermissionLockContext,
   SessionPermissionLockOptions,
   SessionPermissionPreference,
   SetSessionIsolationInput,
   SqlExecutor,
 } from './types.ts';
 
-const PERMISSION_LOCK_KEY_PREFIX = 'perm-lock:';
-const DEFAULT_PERMISSION_LOCK_LEASE_MS = 15_000;
-const DEFAULT_PERMISSION_LOCK_WAIT_MS = 15_000;
-
-interface PermissionLockLease {
-  owner: string;
-  expiresAt: number;
+interface ActivePermissionTransaction {
+  tx: SqlExecutor;
+  sessionId: string;
+  ctx: SessionPermissionLockContext;
 }
 
-function parsePermissionLockLease(raw: string): PermissionLockLease | undefined {
-  try {
-    const parsed = JSON.parse(raw) as Partial<PermissionLockLease>;
-    if (
-      typeof parsed.owner === 'string' &&
-      parsed.owner.length > 0 &&
-      typeof parsed.expiresAt === 'number' &&
-      Number.isFinite(parsed.expiresAt)
-    ) {
-      return { owner: parsed.owner, expiresAt: parsed.expiresAt };
-    }
-    return undefined;
-  } catch (error) {
-    console.warn('[ai-pier] Ignoring malformed session permission lock lease:', error);
-    return undefined;
-  }
+function isPostgresLockTimeoutError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === '55P03'
+  );
 }
 
 export abstract class PostgresJournalSessions extends PostgresJournalAccess {
+  private readonly permissionTx = new AsyncLocalStorage<ActivePermissionTransaction>();
+
+  private activePermissionTx(sessionId: string): ActivePermissionTransaction | undefined {
+    const active = this.permissionTx.getStore();
+    return active && active.sessionId === sessionId ? active : undefined;
+  }
+
+  private sessionPermissionAdvisoryKey(sessionId: string): string {
+    return advisoryLockKey('ai-pier:session-permission', `${this.tables.schema}\0${sessionId}`);
+  }
+
   async rememberSessionPermissionMode(
     sessionId: string,
     mode: string,
     options?: RememberPermissionOptions,
   ): Promise<boolean> {
+    const id = sessionId.trim();
+    const active = id ? this.activePermissionTx(id) : undefined;
+    if (active) {
+      return this.rememberPermission(active.tx, sessionId, mode, options);
+    }
     return this.runner.transaction((tx) => this.rememberPermission(tx, sessionId, mode, options));
   }
 
@@ -71,7 +75,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     const permissionMode = mode.trim();
     if (!id || !permissionMode) return false;
     await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
-      advisoryLockKey('ai-pier:session-permission-write', `${this.tables.schema}\0${id}`),
+      this.sessionPermissionAdvisoryKey(id),
     ]);
     const lockRes = await tx.query<{ max_permission_mode: string }>(
       `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR SHARE`,
@@ -92,13 +96,14 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
 
     const now = new Date().toISOString();
     if (row) {
-      await tx.query(
+      const updated = await tx.query<{ revision: unknown }>(
         `UPDATE ${this.tables.sessionPermissions}
             SET permission_mode = $2, updated_at = $3, revision = $4
-          WHERE session_id = $1`,
-        [id, permissionMode, now, permissionRevision(revision + 1)],
+          WHERE session_id = $1 AND revision = $5
+         RETURNING revision`,
+        [id, permissionMode, now, permissionRevision(revision + 1), revision],
       );
-      return true;
+      return updated.rows.length > 0;
     }
     // A missing row cannot be locked. Only an unconditional write may replace a racing insert.
     const inserted = await tx.query<{ revision: unknown }>(
@@ -126,183 +131,117 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   async sessionPermissionPreference(sessionId: string): Promise<SessionPermissionPreference> {
     const id = sessionId.trim();
     if (!id) return { revision: 0 };
-    const res = await this.runner.query<{ permission_mode: string; revision: unknown }>(
-      `SELECT permission_mode, revision FROM ${this.tables.sessionPermissions} WHERE session_id = $1`,
-      [id],
-    );
+    const active = this.activePermissionTx(id);
+    const executor = active?.tx ?? this.runner;
+    const sql = active
+      ? `SELECT permission_mode, revision FROM ${this.tables.sessionPermissions} WHERE session_id = $1 FOR UPDATE`
+      : `SELECT permission_mode, revision FROM ${this.tables.sessionPermissions} WHERE session_id = $1`;
+    const res = await executor.query<{ permission_mode: string; revision: unknown }>(sql, [id]);
     const row = res.rows[0];
     if (!row) return { revision: 0 };
     return { mode: row.permission_mode, revision: permissionRevision(row.revision) };
   }
 
-  private async tryAcquireSessionPermissionLock(
-    settingKey: string,
-    advisoryKey: string,
-    owner: string,
-    leaseMs: number,
-  ): Promise<boolean> {
-    return this.runner.transaction(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [advisoryKey]);
-      const existing = await tx.query<{ value: string }>(
-        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
-        [settingKey],
-      );
-      const now = Date.now();
-      const raw = existing.rows[0]?.value;
-      if (raw) {
-        const lease = parsePermissionLockLease(raw);
-        if (lease && lease.owner !== owner && lease.expiresAt > now) {
-          return false;
-        }
-      }
-      const nextValue = JSON.stringify({ owner, expiresAt: now + leaseMs });
-      await tx.query(
-        `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-        [settingKey, nextValue],
-      );
-      return true;
-    });
-  }
-
-  private async renewSessionPermissionLock(
-    settingKey: string,
-    advisoryKey: string,
-    owner: string,
-    leaseMs: number,
-  ): Promise<boolean> {
-    return this.runner.transaction(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [advisoryKey]);
-      const existing = await tx.query<{ value: string }>(
-        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
-        [settingKey],
-      );
-      const raw = existing.rows[0]?.value;
-      const lease = raw ? parsePermissionLockLease(raw) : undefined;
-      if (!lease || lease.owner !== owner) return false;
-      const nextValue = JSON.stringify({ owner, expiresAt: Date.now() + leaseMs });
-      await tx.query(`UPDATE ${this.tables.journalSettings} SET value = $2 WHERE key = $1`, [
-        settingKey,
-        nextValue,
-      ]);
-      return true;
-    });
-  }
-
-  private async releaseSessionPermissionLock(
-    settingKey: string,
-    advisoryKey: string,
-    owner: string,
-  ): Promise<void> {
-    await this.runner.transaction(async (tx) => {
-      await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [advisoryKey]);
-      const existing = await tx.query<{ value: string }>(
-        `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1 FOR UPDATE`,
-        [settingKey],
-      );
-      const raw = existing.rows[0]?.value;
-      const lease = raw ? parsePermissionLockLease(raw) : undefined;
-      if (!lease || lease.owner !== owner) return;
-      await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [settingKey]);
-    });
-  }
-
   /**
-   * Serialize per-session live permission switches across Hub instances sharing PostgreSQL.
-   * Short transaction-scoped advisory locks protect atomic lease acquisition/renewal/release
-   * without holding a pool connection across the runtime RPC (safe even on `max: 1` pools
-   * and embedded PGlite multi-pool test setups).
+   * Serialize per-session live permission switches across Hub instances sharing PostgreSQL
+   * inside a single transaction holding `pg_advisory_xact_lock`. The lock stays held at the
+   * PostgreSQL engine level until `COMMIT`, `ROLLBACK`, or connection drop — eliminating
+   * TTL lease expiration split-brain windows while reusing the transaction connection via
+   * `AsyncLocalStorage` (safe on `max: 1` pools and embedded PGlite `SingleExecutorPgRunner`).
    */
   async withSessionPermissionLock<T>(
     sessionId: string,
-    fn: () => Promise<T>,
+    fn: (ctx: SessionPermissionLockContext) => Promise<T>,
     options?: SessionPermissionLockOptions,
   ): Promise<T> {
     const id = sessionId.trim();
-    if (!id) return fn();
-    const leaseMs = options?.leaseMs ?? DEFAULT_PERMISSION_LOCK_LEASE_MS;
-    const waitTimeoutMs = options?.waitTimeoutMs ?? DEFAULT_PERMISSION_LOCK_WAIT_MS;
-    const settingKey = PERMISSION_LOCK_KEY_PREFIX + id;
-    const advisoryKey = advisoryLockKey(
-      'ai-pier:session-permission',
-      `${this.tables.schema}\0${id}`,
-    );
-    const owner = randomUUID();
-    const deadline = Date.now() + waitTimeoutMs;
-    let pollMs = 15;
-
-    while (true) {
-      const acquired = await this.tryAcquireSessionPermissionLock(
-        settingKey,
-        advisoryKey,
-        owner,
-        leaseMs,
-      );
-      if (acquired) break;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) {
-        throw new PierError(
-          'permission_conflict',
-          '该会话的权限模式正在被其他请求更新，请稍后重试。',
-          409,
-        );
-      }
-      await delay(Math.min(pollMs, remaining));
-      pollMs = Math.min(50, Math.round(pollMs * 1.5));
+    if (!id) {
+      return fn({ assertLockHeld: async () => {} });
     }
-
-    const renewIntervalMs = Math.max(50, Math.floor(leaseMs / 3));
-    let stopped = false;
-    let renewTimer: ReturnType<typeof setTimeout> | undefined;
-    const scheduleRenew = () => {
-      if (stopped) return;
-      renewTimer = setTimeout(() => {
-        void (async () => {
-          try {
-            const stillOwned = await this.renewSessionPermissionLock(
-              settingKey,
-              advisoryKey,
-              owner,
-              leaseMs,
+    const existing = this.activePermissionTx(id);
+    if (existing) {
+      return fn(existing.ctx);
+    }
+    const waitTimeoutMs = options?.waitTimeoutMs;
+    const advisoryKey = this.sessionPermissionAdvisoryKey(id);
+    return this.runner.transaction(async (tx) => {
+      if (waitTimeoutMs !== undefined && Number.isFinite(waitTimeoutMs) && waitTimeoutMs > 0) {
+        await tx.query('SELECT set_config($1, $2, true)', [
+          'lock_timeout',
+          `${Math.ceil(waitTimeoutMs)}ms`,
+        ]);
+      }
+      try {
+        await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [advisoryKey]);
+      } catch (error) {
+        if (isPostgresLockTimeoutError(error)) {
+          throw new PierError(
+            'permission_conflict',
+            '该会话的权限模式正在被其他请求更新，请稍后重试。',
+            409,
+          );
+        }
+        throw error;
+      }
+      if (waitTimeoutMs !== undefined && Number.isFinite(waitTimeoutMs) && waitTimeoutMs > 0) {
+        await tx.query('SELECT set_config($1, $2, true)', ['lock_timeout', '0']);
+      }
+      let txAlive = true;
+      const ctx: SessionPermissionLockContext = {
+        assertLockHeld: async () => {
+          if (!txAlive) {
+            throw new PierError(
+              'permission_conflict',
+              '该会话的权限锁事务已中止，请刷新后重试。',
+              409,
             );
-            if (!stillOwned || stopped) {
-              stopped = true;
-              return;
+          }
+          try {
+            const probe = await tx.query<{ ok: number }>('SELECT 1 AS ok');
+            if (probe.rows.length === 0) {
+              txAlive = false;
+              throw new PierError(
+                'permission_conflict',
+                '该会话的权限锁事务已断开，请刷新后重试。',
+                409,
+              );
             }
           } catch (error) {
-            stopped = true;
-            console.warn('[ai-pier] Failed to renew session permission lock lease:', error);
-            return;
+            txAlive = false;
+            if (error instanceof PierError) throw error;
+            throw new PierError(
+              'permission_conflict',
+              '该会话的权限锁事务连接已断开，请刷新后重试。',
+              409,
+            );
           }
-          scheduleRenew();
-        })();
-      }, renewIntervalMs);
-      if (typeof renewTimer.unref === 'function') renewTimer.unref();
-    };
-    scheduleRenew();
-
-    try {
-      return await fn();
-    } finally {
-      stopped = true;
-      if (renewTimer) clearTimeout(renewTimer);
+        },
+      };
       try {
-        await this.releaseSessionPermissionLock(settingKey, advisoryKey, owner);
-      } catch (error) {
-        console.warn('[ai-pier] Failed to release session permission lock lease:', error);
+        return await this.permissionTx.run({ tx, sessionId: id, ctx }, () => fn(ctx));
+      } finally {
+        txAlive = false;
       }
-    }
+    });
   }
 
   async lockSessionPermissionMode(
     sessionId: string,
     maxPermissionMode: string,
   ): Promise<SessionPermissionLock> {
+    const id = sessionId.trim();
+    const active = id ? this.activePermissionTx(id) : undefined;
+    if (active) {
+      return this.lockPermission(active.tx, sessionId, maxPermissionMode);
+    }
     return this.runner.transaction((tx) => this.lockPermission(tx, sessionId, maxPermissionMode));
   }
 
   protected async lockPermission(tx: SqlExecutor, sessionId: string, maxPermissionMode: string) {
     const { id, mode } = validatePermissionLockInput(sessionId, maxPermissionMode);
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [
+      this.sessionPermissionAdvisoryKey(id),
+    ]);
     const existingRes = await tx.query<{ max_permission_mode: string; locked_at: string }>(
       `SELECT max_permission_mode, locked_at
          FROM ${this.tables.sessionPermissionLocks}
@@ -338,16 +277,21 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   async sessionPermissionLock(sessionId: string): Promise<SessionPermissionLock | undefined> {
     const id = sessionId.trim();
     if (!id) return undefined;
-    const res = await this.runner.query<{
+    const active = this.activePermissionTx(id);
+    const executor = active?.tx ?? this.runner;
+    const sql = active
+      ? `SELECT session_id, max_permission_mode, locked_at
+           FROM ${this.tables.sessionPermissionLocks}
+          WHERE session_id = $1
+          FOR SHARE`
+      : `SELECT session_id, max_permission_mode, locked_at
+           FROM ${this.tables.sessionPermissionLocks}
+          WHERE session_id = $1`;
+    const res = await executor.query<{
       session_id: string;
       max_permission_mode: string;
       locked_at: string;
-    }>(
-      `SELECT session_id, max_permission_mode, locked_at
-         FROM ${this.tables.sessionPermissionLocks}
-        WHERE session_id = $1`,
-      [id],
-    );
+    }>(sql, [id]);
     const row = res.rows[0];
     return row
       ? {

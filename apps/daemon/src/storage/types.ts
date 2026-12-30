@@ -133,10 +133,13 @@ export interface SessionPermissionPreference {
   revision: number;
 }
 
+export interface SessionPermissionLockContext {
+  /** Verify the backing database lock transaction is still active before mutating runtime. */
+  assertLockHeld(): Promise<void>;
+}
+
 export interface SessionPermissionLockOptions {
-  /** Lease TTL in milliseconds for a cross-instance session permission lock. */
-  leaseMs?: number;
-  /** Maximum time in milliseconds to wait for an active peer lock before throwing 409. */
+  /** Maximum time in milliseconds to wait to acquire the database lock before throwing 409. */
   waitTimeoutMs?: number;
 }
 
@@ -268,11 +271,12 @@ export interface JournalStorage {
   sessionPermissionPreference(sessionId: string): Promise<SessionPermissionPreference>;
   /**
    * Serialize a per-session live permission mutation across Hub replicas sharing
-   * the backing database. Single-process SQLite journals omit this method.
+   * the backing database inside a transaction-scoped lock (`pg_advisory_xact_lock`).
+   * Single-process SQLite journals omit this method.
    */
   withSessionPermissionLock?<T>(
     sessionId: string,
-    fn: () => Promise<T>,
+    fn: (ctx: SessionPermissionLockContext) => Promise<T>,
     options?: SessionPermissionLockOptions,
   ): Promise<T>;
   lockSessionPermissionMode(
@@ -433,7 +437,7 @@ export type JournalStoreInput =
       sessionPermissionPreference(sessionId: string): MaybePromise<SessionPermissionPreference>;
       withSessionPermissionLock?<T>(
         sessionId: string,
-        fn: () => Promise<T>,
+        fn: (ctx: SessionPermissionLockContext) => Promise<T>,
         options?: SessionPermissionLockOptions,
       ): Promise<T>;
       lockSessionPermissionMode(
