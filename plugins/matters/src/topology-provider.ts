@@ -11,7 +11,8 @@ import type {
   PluginSessionTopologyProvider,
   SessionTopologyInfo,
 } from '@ai-pier/core/plugin';
-import type { DelegationStatus, Matter, MatterDelegation } from './model.ts';
+import type { DelegationStatus } from './model.ts';
+import type { TopologyDelegationSummary, TopologyMatterSummary } from './store-topology.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 const OPEN_DELEGATION_STATUSES = new Set<DelegationStatus>([
@@ -44,9 +45,9 @@ function mapDelegationStatus(
 }
 
 async function collectAncestorGroupIds(
-  matter: Matter,
-  matterById: ReadonlyMap<string, Matter>,
-  canReadMatter: (candidate: Matter) => Promise<boolean>,
+  matter: TopologyMatterSummary,
+  matterById: ReadonlyMap<string, TopologyMatterSummary>,
+  canReadMatter: (candidate: TopologyMatterSummary) => Promise<boolean>,
 ): Promise<string[]> {
   const ancestors: string[] = [];
   const visited = new Set<string>([matter.id]);
@@ -64,9 +65,9 @@ async function collectAncestorGroupIds(
 }
 
 function pickPrimaryDelegationPerChild(
-  delegations: readonly MatterDelegation[],
-): Map<string, MatterDelegation> {
-  const chosen = new Map<string, MatterDelegation>();
+  delegations: readonly TopologyDelegationSummary[],
+): Map<string, TopologyDelegationSummary> {
+  const chosen = new Map<string, TopologyDelegationSummary>();
   for (const delegation of delegations) {
     if (!mapDelegationStatus(delegation.status)) continue;
     const prev = chosen.get(delegation.childSessionId);
@@ -108,7 +109,7 @@ export function createMatterTopologyProvider(
     }
 
     const accessCache = new Map<string, boolean>();
-    const canReadMatter = async (matter: Matter): Promise<boolean> => {
+    const canReadMatter = async (matter: TopologyMatterSummary): Promise<boolean> => {
       const cached = accessCache.get(matter.id);
       if (cached !== undefined) return cached;
       let allowed: boolean;
@@ -128,8 +129,12 @@ export function createMatterTopologyProvider(
       return allowed;
     };
 
-    const snapshot = await store.workspaceSnapshot();
-    const matterById = new Map(snapshot.matters.map((matter) => [matter.id, matter]));
+    const snapshot = store.readTopologySnapshot
+      ? await store.readTopologySnapshot()
+      : await store.workspaceSnapshot();
+    const matterById = new Map<string, TopologyMatterSummary>(
+      snapshot.matters.map((matter) => [matter.id, matter]),
+    );
     const topology = new Map<string, SessionTopologyInfo>();
 
     for (const binding of snapshot.bindings) {
@@ -152,7 +157,7 @@ export function createMatterTopologyProvider(
       });
     }
 
-    const authorizedDelegations: MatterDelegation[] = [];
+    const authorizedDelegations: TopologyDelegationSummary[] = [];
     for (const delegation of snapshot.delegations) {
       const matter = matterById.get(delegation.matterId);
       if (!matter || matter.status === 'archived') continue;

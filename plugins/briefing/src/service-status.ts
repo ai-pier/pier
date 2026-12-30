@@ -76,14 +76,21 @@ export async function buildCoordinatorSummaries(input: {
   visibleById: ReadonlyMap<string, Session>;
 }): Promise<BriefingCoordinatorSummary[]> {
   const summaries: BriefingCoordinatorSummary[] = [];
-  const readFallback = async (sessionId: string) => {
-    const principal = input.host.getRequestPrincipal(input.request);
-    if (principal?.role === 'user') {
-      const allowed = await input.host.authorizeSession(input.request, 'read', sessionId);
-      if (!allowed) return undefined;
-    }
-    const detail = await input.host.readSession(sessionId, 1);
-    return detail.session;
+  const principal = input.host.getRequestPrincipal(input.request);
+  const fallbackCache = new Map<string, Promise<Session | undefined>>();
+  const readFallback = (sessionId: string): Promise<Session | undefined> => {
+    const cached = fallbackCache.get(sessionId);
+    if (cached) return cached;
+    const task = (async () => {
+      if (principal?.role === 'user') {
+        const allowed = await input.host.authorizeSession(input.request, 'read', sessionId);
+        if (!allowed) return undefined;
+      }
+      const detail = await input.host.readSession(sessionId, 1);
+      return detail.session;
+    })();
+    fallbackCache.set(sessionId, task);
+    return task;
   };
   for (const coord of input.coordinators) {
     const [digest, queue, counts] = await Promise.all([
@@ -189,18 +196,33 @@ export async function buildBriefingStatusSnapshot(input: {
   const nowIso = new Date(nowMs).toISOString();
   await input.store.wakeSnoozedItems(input.ownerId, nowIso);
 
-  const [coordinators, prefs, visible, rules, queuedRoutes] = await Promise.all([
+  const principal = input.host.getRequestPrincipal(input.request);
+  const isUserPrincipal = principal?.role === 'user';
+  const directSessionId = input.coordinatorId
+    ? parseDirectTargetSessionId(input.coordinatorId)
+    : undefined;
+
+  const [coordinators, prefs, rules, queuedRoutes, userVisible] = await Promise.all([
     input.store.listCoordinators(input.ownerId),
     input.store.getOwnerPrefs(input.ownerId),
-    input.host.listSessionsForRequest(input.request),
     input.store.listInboxRules(input.ownerId),
     input.store.listDistinctQueuedCoordinators(),
+    isUserPrincipal ? input.host.listSessionsForRequest(input.request) : Promise.resolve(undefined),
   ]);
 
-  const principal = input.host.getRequestPrincipal(input.request);
-  const visibleById = new Map<string, Session>(visible.sessions.map((s) => [s.id, s]));
-  const visibleSessionIds =
-    principal?.role === 'user' ? visible.sessions.map((s) => s.id) : undefined;
+  const needsAdminSessionLookup =
+    !isUserPrincipal &&
+    (Boolean(directSessionId) || coordinators.some((c) => Boolean(c.coordinatorSessionId)));
+  const visible = isUserPrincipal
+    ? userVisible
+    : needsAdminSessionLookup
+      ? await input.host.listSessionsForRequest(input.request)
+      : undefined;
+
+  const visibleById = new Map<string, Session>((visible?.sessions ?? []).map((s) => [s.id, s]));
+  const visibleSessionIds = isUserPrincipal
+    ? (visible?.sessions ?? []).map((s) => s.id)
+    : undefined;
 
   const [totalCounts, summaries] = await Promise.all([
     input.store.countItemsScoped({
@@ -218,10 +240,6 @@ export async function buildBriefingStatusSnapshot(input: {
       visibleById,
     }),
   ]);
-
-  const directSessionId = input.coordinatorId
-    ? parseDirectTargetSessionId(input.coordinatorId)
-    : undefined;
 
   let activeSummary =
     input.coordinatorId && !directSessionId
@@ -246,13 +264,10 @@ export async function buildBriefingStatusSnapshot(input: {
     input.onboardingBacklogMs ?? briefingLimits.defaultOnboardingBacklogMs,
   );
 
-  const visibleUnarchivedIds = new Set(
-    visible.sessions.filter((s) => !s.archived).map((s) => s.id),
-  );
-  const availableGroups = deriveAvailableGroups(
-    input.topology,
-    principal?.role === 'user' ? visibleUnarchivedIds : undefined,
-  );
+  const visibleUnarchivedIds = isUserPrincipal
+    ? new Set((visible?.sessions ?? []).filter((s) => !s.archived).map((s) => s.id))
+    : undefined;
+  const availableGroups = deriveAvailableGroups(input.topology, visibleUnarchivedIds);
 
   const directRouteIds = new Set<string>();
   for (const r of queuedRoutes) {

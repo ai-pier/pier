@@ -8,12 +8,16 @@ import type { BriefingOnboardingHint, BriefingStatusSnapshot } from './types.ts'
 import { BriefingView } from './BriefingView.tsx';
 import { OverviewSettingsPanel } from './OverviewSettingsPanel.tsx';
 
+const CATALOG_POLL_DEBOUNCE_MS = 1_000;
+
 export function register(host: PierWebPluginHost) {
   let actionableCount = 0;
   let overviewEnabled = false;
   let onboardingHint: BriefingOnboardingHint | null = null;
   let lastCatalogRevision: number | undefined;
   let statusSeq = 0;
+  let activeViewCount = 0;
+  let inFlightStatusPromise: Promise<void> | null = null;
   const stateListeners = new Set<() => void>();
 
   const notifyListeners = () => {
@@ -50,9 +54,10 @@ export function register(host: PierWebPluginHost) {
   };
 
   const pollStatus = (fresh = false) => {
+    if (!fresh && inFlightStatusPromise) return;
     const seq = ++statusSeq;
     const url = fresh ? '/api/plugins/briefing/status?fresh=1' : '/api/plugins/briefing/status';
-    void host
+    const task = host
       .request<BriefingStatusSnapshot>(url)
       .then((snap) => {
         if (seq !== statusSeq) return;
@@ -64,7 +69,11 @@ export function register(host: PierWebPluginHost) {
           '[pier.briefing] Background status poll failed:',
           err instanceof Error ? err.message : String(err),
         );
+      })
+      .finally(() => {
+        if (inFlightStatusPromise === task) inFlightStatusPromise = null;
       });
+    inFlightStatusPromise = task;
   };
 
   const activateOverview = async (openAfter = true) => {
@@ -95,6 +104,7 @@ export function register(host: PierWebPluginHost) {
   };
 
   let pollDebounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let catalogDebounceTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingFreshPoll = false;
   const schedulePollStatus = (fresh = false) => {
     if (fresh) pendingFreshPoll = true;
@@ -106,18 +116,26 @@ export function register(host: PierWebPluginHost) {
       pollStatus(shouldFresh);
     }, 120);
   };
+  const scheduleCatalogPoll = () => {
+    if (catalogDebounceTimer !== undefined) clearTimeout(catalogDebounceTimer);
+    catalogDebounceTimer = setTimeout(() => {
+      catalogDebounceTimer = undefined;
+      if (activeViewCount > 0 || !overviewEnabled) return;
+      pollStatus(false);
+    }, CATALOG_POLL_DEBOUNCE_MS);
+  };
 
   pollStatus();
   const unsubStatus = host.subscribe(() => {
-    if (!overviewEnabled) return;
     const rev = host.getState().catalogRevision;
     if (rev !== lastCatalogRevision) {
       lastCatalogRevision = rev;
-      pollStatus();
+      if (!overviewEnabled || activeViewCount > 0) return;
+      scheduleCatalogPoll();
     }
   });
   const unsubEvents = host.onEvent?.((event) => {
-    if (!overviewEnabled) return;
+    if (!overviewEnabled || activeViewCount > 0) return;
     if (event.type === 'session.read_cursors.updated') {
       schedulePollStatus(true);
     }
@@ -192,6 +210,16 @@ export function register(host: PierWebPluginHost) {
     isVisible: () => overviewEnabled,
     getBadgeCount: () => actionableCount,
     mount(container, initialCtx) {
+      activeViewCount += 1;
+      if (catalogDebounceTimer !== undefined) {
+        clearTimeout(catalogDebounceTimer);
+        catalogDebounceTimer = undefined;
+      }
+      if (pollDebounceTimer !== undefined) {
+        clearTimeout(pollDebounceTimer);
+        pollDebounceTimer = undefined;
+        pendingFreshPoll = false;
+      }
       const root = createRoot(container, {
         onUncaughtError: () => console.error('Pier overview view render failed'),
       });
@@ -255,6 +283,7 @@ export function register(host: PierWebPluginHost) {
         },
         dispose() {
           disposed = true;
+          activeViewCount = Math.max(0, activeViewCount - 1);
           unsubscribe();
           queueMicrotask(() => root.unmount());
         },
@@ -273,6 +302,7 @@ export function register(host: PierWebPluginHost) {
 
   return () => {
     if (pollDebounceTimer !== undefined) clearTimeout(pollDebounceTimer);
+    if (catalogDebounceTimer !== undefined) clearTimeout(catalogDebounceTimer);
     unsubEvents?.();
     unsubStatus();
     unregisterSettings();
