@@ -28,10 +28,12 @@ import {
   type PierHubStorage,
 } from '../packages/hub/src/index.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
 import { PostgresJournalStorage } from '../apps/daemon/src/storage/postgres-journal.ts';
 import { postgresTables } from '../apps/daemon/src/storage/postgres-schema.ts';
 import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
 import { pairWithCode } from '../apps/daemon/src/device-pairing.ts';
+import { PierService } from '../packages/core/src/service.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -1448,3 +1450,220 @@ test('PG awaited session provenance exposes a durable write failure to the launc
     (error) => error instanceof AggregateError && error.errors[0] === failure,
   );
 });
+
+test(
+  'R2-P1-13b: Dual Hub instances sharing PostgreSQL serialize live permission switches and reject stale-revision writes with 409 permission_conflict without overwriting newer C with older B',
+  { timeout: 60_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-pg-perm-dual-hub-'));
+    const pg = await startEmbeddedPostgres();
+    t.after(async () => {
+      await pg.close();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    const dir1 = join(root, 'hub1');
+    const dir2 = join(root, 'hub2');
+    const schema = 'pier_perm_dual_hub';
+    const storage1 = createPostgresHubStorage({
+      stateDir: dir1,
+      connectionString: pg.connectionString,
+      schema,
+      max: 1,
+    });
+    const storage2 = createPostgresHubStorage({
+      stateDir: dir2,
+      connectionString: pg.connectionString,
+      schema,
+      max: 1,
+    });
+    await storage1.init();
+    await storage2.init();
+    t.after(async () => {
+      await storage2.close();
+      await storage1.close();
+    });
+
+    // Shared runtime backing both Hub instances
+    const nativeId = 'dual-hub-perm-s1';
+    let runtimeMode = 'ask-user';
+    const startedOrder: string[] = [];
+    const completedOrder: string[] = [];
+    let slowAutoReviewMs = 140;
+    const makeSharedAdapter = (): Adapter => ({
+      agent: 'codex',
+      permissionModes: async () => [
+        { id: 'ask-user', label: 'Ask', description: 'Ask', isDefault: true },
+        { id: 'auto-review', label: 'Auto', description: 'Auto' },
+        { id: 'read-only', label: 'Read Only', description: 'Read Only' },
+        { id: 'full-access', label: 'Full Access', description: 'Full Access' },
+      ],
+      setPermissionMode: async (_id, mode) => {
+        startedOrder.push(mode);
+        if (mode === 'auto-review' && slowAutoReviewMs > 0) {
+          await delay(slowAutoReviewMs);
+        } else {
+          await delay(5);
+        }
+        runtimeMode = mode;
+        completedOrder.push(mode);
+        return { permissionMode: mode };
+      },
+      list: async () => [
+        {
+          nativeId,
+          title: 'Dual Hub Permission Session',
+          cwd: root,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'running' },
+        },
+      ],
+      lookup: async (id) => {
+        if (id !== nativeId) throw new PierError('session_not_found', 'missing', 404);
+        return {
+          nativeId,
+          title: 'Dual Hub Permission Session',
+          cwd: root,
+          updatedAt: new Date().toISOString(),
+          activity: { state: 'running' },
+        };
+      },
+      read: async (id) => {
+        if (id !== nativeId) throw new PierError('session_not_found', 'missing', 404);
+        return {
+          session: {
+            nativeId,
+            title: 'Dual Hub Permission Session',
+            cwd: root,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'running' },
+          },
+          messages: [],
+          access: { mode: 'reply' as const },
+          canConfigureReply: true,
+          replySelection: { model: 'gpt-5.4', permissionMode: runtimeMode },
+        };
+      },
+      send: async (id) => ({ nativeId: id, turnId: 't-1' }),
+    });
+
+    const service1 = new PierService(
+      [{ adapter: makeSharedAdapter(), source: 'dual-codex', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const service2 = new PierService(
+      [{ adapter: makeSharedAdapter(), source: 'dual-codex', identityNamespace: 'codex' }],
+      () => true,
+    );
+    const sessionId = (await service1.list()).sessions[0]!.id;
+
+    // 1. Concurrent dual-Hub requests serialize via shared PostgreSQL session lock
+    const server1 = buildServer({ service: service1, journal: storage1.journal });
+    const server2 = buildServer({ service: service2, journal: storage2.journal });
+    const url1 = await server1.listen({ host: '127.0.0.1', port: 0 });
+    const url2 = await server2.listen({ host: '127.0.0.1', port: 0 });
+    t.after(async () => {
+      await server2.close();
+      await server1.close();
+    });
+
+    const client1 = new PierClient({ baseUrl: url1, token: storage1.journal.token });
+    const client2 = new PierClient({ baseUrl: url2, token: storage2.journal.token });
+
+    const reqB = client1.setSessionPermissionMode(sessionId, 'auto-review');
+    await delay(25);
+    const reqC = client2.setSessionPermissionMode(sessionId, 'read-only');
+    await Promise.all([reqB, reqC]);
+
+    assert.deepEqual(
+      startedOrder,
+      ['auto-review', 'read-only'],
+      'Dual Hubs sharing PostgreSQL MUST serialize per-session permission switches',
+    );
+    assert.deepEqual(completedOrder, ['auto-review', 'read-only']);
+    assert.equal(runtimeMode, 'read-only');
+    assert.deepEqual(await storage1.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 2,
+    });
+    assert.deepEqual(await storage2.journal.sessionPermissionPreference(sessionId), {
+      mode: 'read-only',
+      revision: 2,
+    });
+
+    // 2. Stale-revision CAS conflict: Hub 1 applies B and pauses before persisting while Hub 2 commits C.
+    //    When Hub 1 resumes with stale expectedRevision, it MUST NEVER re-read the new revision to overwrite C,
+    //    MUST return explicit 409 permission_conflict, and DB + runtime MUST strictly remain C!
+    slowAutoReviewMs = 0;
+    let bPausedAtPersist!: () => void;
+    const bReachedPersist = new Promise<void>((resolve) => {
+      bPausedAtPersist = resolve;
+    });
+    let resumeBPersist!: () => void;
+    const holdBPersist = new Promise<void>((resolve) => {
+      resumeBPersist = resolve;
+    });
+    let pauseNextPersistOnHub1 = true;
+
+    const pausedJournal1 = new Proxy(storage1.journal, {
+      get(target, prop) {
+        if (prop === 'withSessionPermissionLock') {
+          // Simulate B losing its distributed lock lease during the post-apply pause so Hub 2 can commit C
+          return async <T>(_sid: string, fn: () => Promise<T>) => fn();
+        }
+        if (prop === 'rememberSessionPermissionMode') {
+          return async (
+            sid: string,
+            mode: string,
+            options?: { expectedRevision?: number },
+          ): Promise<boolean> => {
+            if (pauseNextPersistOnHub1 && mode === 'auto-review') {
+              pauseNextPersistOnHub1 = false;
+              bPausedAtPersist();
+              await holdBPersist;
+            }
+            return target.rememberSessionPermissionMode(sid, mode, options);
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const raceServer1 = buildServer({ service: service1, journal: pausedJournal1 });
+    const raceUrl1 = await raceServer1.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => raceServer1.close());
+    const raceClient1 = new PierClient({ baseUrl: raceUrl1, token: storage1.journal.token });
+
+    const staleBReq = raceClient1.setSessionPermissionMode(sessionId, 'auto-review');
+    await bReachedPersist;
+
+    // Hub 2 commits C ('full-access') while Hub 1's B is paused before persisting
+    const winnerC = await client2.setSessionPermissionMode(sessionId, 'full-access');
+    assert.equal(winnerC.permissionMode, 'full-access');
+    assert.equal(runtimeMode, 'full-access');
+    assert.deepEqual(await storage2.journal.sessionPermissionPreference(sessionId), {
+      mode: 'full-access',
+      revision: 3,
+    });
+
+    // Resume B -> MUST fail with 409 permission_conflict and MUST NOT overwrite C with B!
+    resumeBPersist();
+    await assert.rejects(
+      () => staleBReq,
+      (err: unknown) =>
+        err instanceof PierClientError && err.status === 409 && err.code === 'permission_conflict',
+      'stale-revision permission write MUST fail with explicit 409 permission_conflict',
+    );
+    assert.equal(runtimeMode, 'full-access', 'runtime authoritative mode MUST strictly remain C');
+    assert.deepEqual(
+      await storage1.journal.sessionPermissionPreference(sessionId),
+      { mode: 'full-access', revision: 3 },
+      'PostgreSQL durable preference MUST strictly remain C at revision 3 (never overwritten by stale B)',
+    );
+    assert.deepEqual(await storage2.journal.sessionPermissionPreference(sessionId), {
+      mode: 'full-access',
+      revision: 3,
+    });
+  },
+);

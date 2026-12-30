@@ -255,7 +255,9 @@ export function sanitizeModelSettingsForCatalog(input: {
       catalog.controls?.effort !== false && (!isProxy || catalog.controls?.effort === true);
     const validEffort =
       catalogAllowsEffort &&
-      (selectedModel ? selectedModel.efforts.some((entry) => entry.id === next!.effort) : !isProxy);
+      (selectedModel
+        ? selectedModel.efforts.some((entry) => entry.id === next!.effort)
+        : !isProxy && catalog.models.length > 0);
     if (!validEffort) {
       const { effort: _dropped, ...rest } = next;
       next = Object.keys(rest).length > 0 ? rest : undefined;
@@ -267,7 +269,7 @@ export function sanitizeModelSettingsForCatalog(input: {
       catalogAllowsServiceTier &&
       (selectedModel
         ? Boolean(selectedModel.serviceTiers?.some((entry) => entry.id === next!.serviceTier))
-        : !isProxy);
+        : !isProxy && catalog.models.length > 0);
     if (!validTier) {
       const { serviceTier: _dropped, ...rest } = next;
       next = Object.keys(rest).length > 0 ? rest : undefined;
@@ -327,21 +329,17 @@ export async function resolveValidatedForkSettings(input: {
   try {
     catalog = await loadCatalog();
   } catch {
-    const fallbackModel =
-      trimmedModel ?? (isProxy ? provider.defaultModel?.trim() || undefined : undefined);
+    if (!isProxy) return {};
+    const fallbackModel = trimmedModel ?? (provider.defaultModel?.trim() || undefined);
     return {
       ...(fallbackModel && { model: fallbackModel }),
-      ...(!isProxy && effort && { effort }),
-      ...(!isProxy && trimmedTier && { serviceTier: trimmedTier }),
     };
   }
   if (!catalog) {
-    const fallbackModel =
-      trimmedModel ?? (isProxy ? provider.defaultModel?.trim() || undefined : undefined);
+    if (!isProxy) return {};
+    const fallbackModel = trimmedModel ?? (provider.defaultModel?.trim() || undefined);
     return {
       ...(fallbackModel && { model: fallbackModel }),
-      ...(!isProxy && effort && { effort }),
-      ...(!isProxy && trimmedTier && { serviceTier: trimmedTier }),
     };
   }
 
@@ -354,17 +352,24 @@ export async function resolveValidatedForkSettings(input: {
         }).model
       : undefined);
   if (
+    !isProxy &&
+    effectiveModel &&
+    (catalog.controls?.model === false ||
+      catalog.models.length === 0 ||
+      !findReplyModel(catalog.models, effectiveModel))
+  ) {
+    effectiveModel = undefined;
+  } else if (
+    isProxy &&
     allowModelFallback &&
     effectiveModel &&
     catalog.models.length > 0 &&
     !findReplyModel(catalog.models, effectiveModel)
   ) {
-    effectiveModel = isProxy
-      ? resolveCreationProxyModel({
-          providerDefaultModel: provider.defaultModel,
-          catalog,
-        }).model
-      : undefined;
+    effectiveModel = resolveCreationProxyModel({
+      providerDefaultModel: provider.defaultModel,
+      catalog,
+    }).model;
   }
 
   const lookupModelId =
@@ -429,9 +434,9 @@ export async function resolveValidatedForkEffort(input: {
   try {
     catalog = await loadCatalog();
   } catch {
-    return isProxy ? undefined : effort;
+    return undefined;
   }
-  if (!catalog) return isProxy ? undefined : effort;
+  if (!catalog) return undefined;
   const effectiveModelId =
     model?.trim() ||
     provider.defaultModel ||

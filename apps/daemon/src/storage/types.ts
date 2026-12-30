@@ -133,6 +133,13 @@ export interface SessionPermissionPreference {
   revision: number;
 }
 
+export interface SessionPermissionLockOptions {
+  /** Lease TTL in milliseconds for a cross-instance session permission lock. */
+  leaseMs?: number;
+  /** Maximum time in milliseconds to wait for an active peer lock before throwing 409. */
+  waitTimeoutMs?: number;
+}
+
 export type OperationOutcome =
   | { state: 'completed'; receipt: Receipt }
   | { state: 'failed' | 'unknown'; error: NonNullable<Operation['error']> };
@@ -259,6 +266,15 @@ export interface JournalStorage {
   ): Promise<boolean>;
   sessionPermissionMode(sessionId: string): Promise<string | undefined>;
   sessionPermissionPreference(sessionId: string): Promise<SessionPermissionPreference>;
+  /**
+   * Serialize a per-session live permission mutation across Hub replicas sharing
+   * the backing database. Single-process SQLite journals omit this method.
+   */
+  withSessionPermissionLock?<T>(
+    sessionId: string,
+    fn: () => Promise<T>,
+    options?: SessionPermissionLockOptions,
+  ): Promise<T>;
   lockSessionPermissionMode(
     sessionId: string,
     maxPermissionMode: string,
@@ -415,6 +431,11 @@ export type JournalStoreInput =
       ): MaybePromise<boolean>;
       sessionPermissionMode(sessionId: string): MaybePromise<string | undefined>;
       sessionPermissionPreference(sessionId: string): MaybePromise<SessionPermissionPreference>;
+      withSessionPermissionLock?<T>(
+        sessionId: string,
+        fn: () => Promise<T>,
+        options?: SessionPermissionLockOptions,
+      ): Promise<T>;
       lockSessionPermissionMode(
         sessionId: string,
         maxPermissionMode: string,

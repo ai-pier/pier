@@ -6,12 +6,15 @@ import test, { type TestContext } from 'node:test';
 import { chromium, type Browser, type Page, type Request } from 'playwright';
 import {
   PierError,
+  nativeProviderId,
   type Adapter,
   type NativeSession,
   type ReplyModels,
   type ReplySettings,
   type SessionTurnFailure,
 } from '../packages/core/src/index.ts';
+import { validateTargetModelSubmission } from '../apps/web/src/target-model-settings.ts';
+import { resolveValidatedForkSettings } from '../apps/web/src/execution-labels.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { DeviceHub } from '../apps/daemon/src/device-hub.ts';
 import { DeviceNode } from '../apps/daemon/src/device-node.ts';
@@ -1137,5 +1140,232 @@ test(
     assert.ok(((await page.getByTestId('home-prompt').textContent()) ?? '').includes(nativePrompt));
 
     await assertCleanLayout(page, 'E1-07', errors);
+  },
+);
+
+test(
+  'E1-08 (R2-P1-12): Explicit native model MUST fail closed with 0 writes when catalog fails, refreshes empty, or canListModels is false (while keeping proxy custom models)',
+  { timeout: 120_000 },
+  async (t) => {
+    // 1. Direct single-source-of-truth contract assertions (Create / Fork / Continue)
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: { model: 'native-explicit' },
+          provider: { id: nativeProviderId },
+          allowModelFallback: false,
+          explicit: { model: true, effort: false, serviceTier: false },
+          canListModels: true,
+          isEn: true,
+          loadCatalog: async () => {
+            throw new Error('upstream 502');
+          },
+        }),
+      /native-explicit|model|unavailable|verify/i,
+      'explicit native model MUST reject when catalog fails to load',
+    );
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: { model: 'native-explicit' },
+          provider: { id: nativeProviderId },
+          allowModelFallback: false,
+          explicit: { model: true, effort: false, serviceTier: false },
+          canListModels: true,
+          isEn: false,
+          loadCatalog: async () => ({
+            controls: { model: true, effort: true, serviceTier: true },
+            models: [],
+          }),
+        }),
+      /native-explicit|模型/,
+      'explicit native model MUST reject when catalog refreshes empty',
+    );
+    await assert.rejects(
+      () =>
+        validateTargetModelSubmission({
+          settings: { model: 'native-explicit' },
+          provider: { id: nativeProviderId },
+          allowModelFallback: false,
+          explicit: { model: true, effort: false, serviceTier: false },
+          canListModels: false,
+          isEn: false,
+          loadCatalog: async () => {
+            throw new Error('should not load when canListModels is false');
+          },
+        }),
+      /native-explicit|模型/,
+      'explicit native model MUST reject instead of silently dropping when canListModels is false',
+    );
+    // Non-explicit (inherited) native model degrades safely to {} when catalog fails or is empty
+    assert.deepEqual(
+      await resolveValidatedForkSettings({
+        model: 'inherited-native',
+        effort: 'high',
+        serviceTier: 'fast',
+        provider: { id: nativeProviderId },
+        allowModelFallback: true,
+        canListModels: true,
+        loadCatalog: async () => {
+          throw new Error('catalog offline');
+        },
+      }),
+      {},
+    );
+    // Proxy custom manual model (allowCustomModel) MUST remain allowed on empty/failed catalog
+    assert.deepEqual(
+      await validateTargetModelSubmission({
+        settings: { model: 'custom-proxy-manual' },
+        provider: { id: 'proxy-empty' },
+        allowModelFallback: false,
+        explicit: { model: true, effort: false, serviceTier: false },
+        canListModels: false,
+        isEn: true,
+        loadCatalog: async () => ({ controls: { model: true, effort: false }, models: [] }),
+      }),
+      { model: 'custom-proxy-manual' },
+    );
+
+    // 2. Full browser Create E2E covering empty refresh, catalog load failure, and canListModels: false
+    const fx = await createCatalogFixture(t);
+    fx.setNativeTiered(true);
+    fx.setTierMode('full');
+    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+
+    const { context, page, errors } = await openPage(browser, QUADRANTS[0]!, fx.token);
+    t.after(() => context.close());
+
+    let nativeCatalogMode: 'normal' | 'empty' | 'fail' = 'normal';
+    let forceCanListModelsFalse = false;
+
+    await page.route('**/api/sources/codex/create-models*', async (route) => {
+      if (nativeCatalogMode === 'empty') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            controls: { model: true, effort: true, serviceTier: true },
+            models: [],
+          }),
+        });
+        return;
+      }
+      if (nativeCatalogMode === 'fail') {
+        await route.fulfill({
+          status: 502,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'upstream_unavailable', message: 'Catalog failed' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+    await page.route('**/api/runtimes*', async (route) => {
+      if (!forceCanListModelsFalse) {
+        await route.continue();
+        return;
+      }
+      const resp = await route.fetch();
+      const list = (await resp.json()) as Array<Record<string, unknown>>;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(
+          list.map((rt) => (rt.id === 'codex' ? { ...rt, canListModels: false } : rt)),
+        ),
+      });
+    });
+
+    // Select explicit native model 'model-tier'
+    await page.goto(`${fx.address}/`);
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').click();
+    const panel = page.getByTestId('execution-panel');
+    await panel.waitFor({ state: 'visible' });
+    await panel.getByTestId('provider-option-native').click();
+    await panel.getByRole('button', { name: 'Model Tier', exact: true }).click();
+
+    // Case A: Catalog refreshes to empty -> block before dispatch, show alert, preserve draft, 0 writes
+    nativeCatalogMode = 'empty';
+    await panel.locator('button.model-catalog-refresh').click();
+    await page.waitForFunction(
+      () => !document.querySelector('button.model-catalog-refresh[aria-busy="true"]'),
+    );
+    await page.keyboard.press('Escape');
+    const draftText = 'Explicit native model draft must survive all verification blocks';
+    await page.getByTestId('home-prompt').click();
+    await page.keyboard.type(draftText);
+
+    const createdBeforeEmpty = fx.created.length;
+    await page.getByTestId('home-send').click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="failed-send-banner"]')?.textContent ?? '').includes(
+        '已不在当前运行时可用列表中',
+      ),
+    );
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeEmpty,
+      'Create MUST block with 0 writes when native catalog refreshes empty',
+    );
+    assert.ok(
+      ((await page.getByTestId('home-prompt').textContent()) ?? '').includes(draftText),
+      'draft text MUST be preserved after empty-catalog block',
+    );
+
+    // Case B: Catalog fails to load (502) after reload with preserved explicit draft -> block with 0 writes
+    nativeCatalogMode = 'fail';
+    await page.evaluate(() => {
+      for (const k of Object.keys(localStorage)) {
+        if (k.startsWith('pier:model-catalog:')) localStorage.removeItem(k);
+      }
+    });
+    await page.reload();
+    await page.getByTestId('home-prompt').waitFor({ state: 'visible' });
+    assert.ok(((await page.getByTestId('home-prompt').textContent()) ?? '').includes(draftText));
+    const createdBeforeFail = fx.created.length;
+    await page.getByTestId('failed-send-retry').click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="failed-send-banner"]')?.textContent ?? '').includes(
+        '模型列表加载失败',
+      ),
+    );
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeFail,
+      'Create MUST block with 0 writes when native catalog fails to load',
+    );
+    assert.ok(
+      ((await page.getByTestId('home-prompt').textContent()) ?? '').includes(draftText),
+      'draft text MUST be preserved after catalog-failure block',
+    );
+
+    // Case C: Runtime reports canListModels: false -> block instead of silently dropping explicit model
+    forceCanListModelsFalse = true;
+    await page.reload();
+    await page.getByTestId('home-prompt').waitFor({ state: 'visible' });
+    await page.getByTestId('new-session-exec-trigger').waitFor({ state: 'visible' });
+    const createdBeforeNoList = fx.created.length;
+    await page.getByTestId('failed-send-retry').click();
+    await page.waitForFunction(() =>
+      (document.querySelector('[data-testid="failed-send-banner"]')?.textContent ?? '').includes(
+        '目标运行时不支持指定模型',
+      ),
+    );
+    await page.waitForTimeout(250);
+    assert.equal(
+      fx.created.length,
+      createdBeforeNoList,
+      'Create MUST block with 0 writes when canListModels is false for explicit native model',
+    );
+    assert.ok(
+      ((await page.getByTestId('home-prompt').textContent()) ?? '').includes(draftText),
+      'draft text MUST be preserved when canListModels is false',
+    );
+
+    await assertCleanLayout(page, 'E1-08', errors);
   },
 );
