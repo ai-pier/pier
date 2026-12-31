@@ -31,9 +31,9 @@ export function registerGroupingRoutes(
   }
   async function enabled(req: unknown) {
     admin(req);
-    const exp = await store.getExperimentalSettings();
-    if (!exp.enabled || !exp.autoGroupEnabled)
-      throw new PierError('experimental_disabled', '领航模式未开启。', 409);
+    const matterSettings = await store.getSettings();
+    if (!matterSettings.autoGroupEnabled)
+      throw new PierError('pilot_mode_disabled', '领航模式未开启。', 409);
   }
   type Root = { Params: { matterId: string } };
   type Session = { Params: { sessionId: string } };

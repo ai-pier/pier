@@ -637,6 +637,7 @@ export function MatterDrawer({
             sessions={sessions}
             selectedSessionId={selectedSessionId}
             runtimes={runtimes}
+            coordinatorAgent={workspace.settings?.dispatchProfiles.coordinator?.agent}
             isEn={isEn}
             isAdmin={isAdmin}
             hostRequest={hostRequest}

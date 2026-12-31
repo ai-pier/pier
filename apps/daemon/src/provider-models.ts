@@ -305,6 +305,7 @@ export function assembleProviderModels(
     merged.set(id, {
       id,
       name,
+      ...(input.aliases?.length && { aliases: [...input.aliases] }),
       efforts,
       ...(defaultEffort && { defaultEffort }),
       ...(effortKinds && { effortKinds }),

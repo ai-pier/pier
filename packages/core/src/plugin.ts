@@ -324,6 +324,10 @@ export type PeerMessageContributor = (input: {
 export interface PierPluginServerHost extends PierPluginCapabilityHost {
   readonly stateDir: string;
   readonly options: Readonly<Record<string, unknown>>;
+  /** Publish JSON data under a consumer-defined key for the lifetime of this plugin. */
+  registerContribution?(key: string, value: unknown): void;
+  /** Read snapshots from enabled extensions. Consumers validate their own schema. */
+  readContributions?(key: string): readonly { pluginId: string; value: unknown }[];
   /** Current workspace identity and role (`hub` or paired `node`). */
   workspace(): PluginWorkspaceInfo;
   /** Subscribe to workspace changes, including role and session grouping plugin changes. */

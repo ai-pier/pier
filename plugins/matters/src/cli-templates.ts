@@ -85,7 +85,7 @@ export function registerStarterTemplatesCli(
         '自动以主控冷启动模式开工（先摸底目录/线索再确认偏好），无需手写 --prompt',
       ).conflicts('session'),
     )
-    .option('--agent <agent>', '配合 --prompt / --cold-start / --template 指定目标运行时')
+    .option('--agent <agent>', '启动新主控时指定运行时，省略时优先使用已启用的主控预设')
     .option('--cwd <dir>', '配合 --prompt / --cold-start / --template 指定工作目录（默认当前目录）')
     .option('--device <deviceId>', '配合 --prompt / --cold-start / --template 指定目标设备')
     .option(

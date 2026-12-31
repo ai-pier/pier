@@ -77,12 +77,11 @@ export function HomeContextPillSlot({
     raw?.contextMode === 'organize' ? 'organize' : 'collaborate';
   const rawMode = typeof raw?.mode === 'string' ? raw.mode : undefined;
 
-  const exp = workspace.experimental;
-  const canAutoGroup = Boolean(!deviceId && exp?.enabled && exp.autoGroupEnabled && Boolean(agent));
+  const canAutoGroup = Boolean(!deviceId && workspace.settings?.autoGroupEnabled && agent);
 
   const autoAppliedStandaloneRef = useRef(false);
 
-  // Respect explicit caller `standalone: true` requests (e.g. setup assist) so experimental
+  // Respect explicit caller `standalone: true` requests (e.g. setup assist) so
   // auto-grouping never hijacks them into `mode: 'auto'`; restore cleanly once cleared.
   useEffect(() => {
     if (busy) return;
@@ -134,7 +133,7 @@ export function HomeContextPillSlot({
       ? [
           {
             value: '__auto__',
-            label: isEn ? 'Pilot Mode (Experimental)' : '领航模式（实验）',
+            label: isEn ? 'Pilot Mode' : '领航模式',
             description: supportsPierMcp
               ? isEn
                 ? 'Coordinate tasks via Pier MCP with read-write access'

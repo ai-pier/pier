@@ -99,6 +99,7 @@ export function pluginServer(
       if (scopedShareHost) scopedShareHosts.add(scopedShareHost);
       // Embedded hosts can supply plugins directly, bypassing the manifest loader.
       const active: PierPlugin[] = [];
+      const contributions = new Map<string, Map<string, unknown>>();
       for (const plugin of plugins) {
         const candidateId =
           plugin && typeof plugin === 'object' && typeof plugin.id === 'string' && plugin.id.trim()
@@ -133,11 +134,20 @@ export function pluginServer(
             skill: !!plugin.skill,
             ...(plugin.node && { node: true }),
           };
+          const published = new Map<string, unknown>();
           const handle = await plugin.server?.({
             ...host,
             ...(scopedShareHost && {
               scopedShare: scopedShareHost.forPlugin(id, (off) => subscriptions.track(off)),
             }),
+            registerContribution(key, value) {
+              published.set(key, structuredClone(value));
+            },
+            readContributions(key) {
+              return Array.from(contributions).flatMap(([pluginId, entries]) =>
+                entries.has(key) ? [{ pluginId, value: structuredClone(entries.get(key)) }] : [],
+              );
+            },
             onPluginEvent(listener) {
               return subscriptions.track(
                 host.onPluginEvent(subscriptions.isolate('onPluginEvent', listener)),
@@ -395,6 +405,8 @@ export function pluginServer(
             }),
           });
           active.push(plugin);
+          contributions.set(id, published);
+          subscriptions.track(() => contributions.delete(id));
           const declaresGrouping = plugin.exclusiveCapabilities?.includes('session-grouping');
           if (declaresGrouping || isBuiltinGroupingPlugin(id)) {
             if (!declaresGrouping)

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
   MatterDelegation,
-  MatterExperimentalSettings,
+  MatterSettings,
   MatterSessionBinding,
   MatterWorkspaceSnapshot,
 } from './model.ts';
@@ -142,7 +142,7 @@ export class WorkspaceSnapshotCache {
   private cachedRev: number | undefined;
   private cachedBase: MatterWorkspaceSnapshot | undefined;
   private cachedCompactBase: MatterWorkspaceSnapshot | undefined;
-  private cachedExperimental: MatterExperimentalSettings | undefined;
+  private cachedSettings: MatterSettings | undefined;
   private variants = new Map<string, CachedVariant>();
 
   constructor(store: MattersStoreLike, supportsServerEscalationResolve: boolean) {
@@ -154,7 +154,7 @@ export class WorkspaceSnapshotCache {
     this.cachedRev = undefined;
     this.cachedBase = undefined;
     this.cachedCompactBase = undefined;
-    this.cachedExperimental = undefined;
+    this.cachedSettings = undefined;
     this.variants.clear();
   }
 
@@ -182,7 +182,7 @@ export class WorkspaceSnapshotCache {
     if (this.cachedRev !== revBefore) {
       this.cachedRev = revBefore;
       this.cachedCompactBase = undefined;
-      this.cachedExperimental = undefined;
+      this.cachedSettings = undefined;
       this.variants.clear();
     }
     this.cachedBase = base;
@@ -218,7 +218,7 @@ export class WorkspaceSnapshotCache {
       if (this.cachedRev !== revBefore) {
         this.cachedRev = revBefore;
         this.cachedBase = undefined;
-        this.cachedExperimental = undefined;
+        this.cachedSettings = undefined;
         this.variants.clear();
       }
       this.cachedCompactBase = compactBase;
@@ -247,18 +247,16 @@ export class WorkspaceSnapshotCache {
 
   async getAdminResponse(compact: boolean): Promise<SerializedWorkspaceResponse> {
     const { revision, snapshot, cacheable } = await this.getBaseSnapshot(compact);
-    const experimental =
-      cacheable && this.cachedExperimental
-        ? this.cachedExperimental
-        : await this.store.getExperimentalSettings();
-    const stillFreshAfterExp = cacheable && this.store.revision === revision;
-    if (stillFreshAfterExp && !this.cachedExperimental) {
-      this.cachedExperimental = experimental;
+    const settings =
+      cacheable && this.cachedSettings ? this.cachedSettings : await this.store.getSettings();
+    const stillFreshAfterSettings = cacheable && this.store.revision === revision;
+    if (stillFreshAfterSettings && !this.cachedSettings) {
+      this.cachedSettings = settings;
     }
-    const pilot = experimental.enabled && experimental.autoGroupEnabled;
+    const pilot = settings.autoGroupEnabled;
     const intakes = pilot ? await this.store.listActiveIntakes() : [];
     const coordinatorRevision = pilot ? this.store.coordinatorRevision : undefined;
-    const stillFresh = stillFreshAfterExp && this.store.revision === revision;
+    const stillFresh = stillFreshAfterSettings && this.store.revision === revision;
     const intakesDigest =
       intakes.length === 0 ? '0' : sha256Hex(JSON.stringify(intakes)).slice(0, 16);
     const variantKey = compact ? 'admin:compact' : 'admin:full';
@@ -279,7 +277,7 @@ export class WorkspaceSnapshotCache {
       : [];
     const payload: MatterWorkspaceSnapshot = {
       ...snapshot,
-      experimental,
+      settings,
       intakes,
       ...(unboundCoordinatorIds.length > 0 && { unboundCoordinatorIds }),
     };

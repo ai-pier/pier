@@ -381,7 +381,7 @@ test('SQLite pre-existing database without watchdog/done_when columns upgrades c
 });
 
 test('MCP tool list includes progress review and exposes doneWhen + stallTimeoutMs parameters', () => {
-  assert.equal(matterTools.length, 33);
+  assert.equal(matterTools.length, 37);
   assert.equal(matterTools.find((t) => t.name === 'matter_progress')?.access, 'read');
   assert.equal(matterTools.find((t) => t.name === 'matter_distill_submit')?.access, 'read-write');
   const dispatch = matterTools.find((t) => t.name === 'matter_dispatch');

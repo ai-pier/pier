@@ -40,6 +40,7 @@ import {
 } from './auth-session.ts';
 import { BrandMark } from './AgentLogo.tsx';
 import { getSharedRecoveryController } from './maintenance/recovery-controller.ts';
+import { pushOverlayLayer } from './workspace/overlay-layer-stack.ts';
 import { initPwaRuntime } from './pwa-install.ts';
 import { consumePairConfirmFromHash, type ParsedPairConfirmRequest } from './pair-url.ts';
 
@@ -392,6 +393,12 @@ function App() {
     <AccessGate message={access.message} opening={access.opening} onGranted={grantAccess} />
   );
 }
+
+document.addEventListener('pier:select-open', (event) => {
+  const { dismiss, signal } = (event as CustomEvent<{ dismiss: () => void; signal: AbortSignal }>)
+    .detail;
+  signal.addEventListener('abort', pushOverlayLayer(dismiss), { once: true });
+});
 
 clearAutoReloadLockOnBoot();
 const root = createRoot(document.getElementById('root')!);

@@ -1,3 +1,4 @@
+import type { PresetWrite, PresetLibrary } from './preset-store.ts';
 import type { ChildRound } from './child-round.ts';
 import type { MatterEventCursor } from './store-event-cursor.ts';
 import type { DelegationStallWatchdogState } from './stall-watchdog.ts';
@@ -38,7 +39,7 @@ import type {
   DelegationInput,
   DispatchMode,
   DispatchFacts,
-  MatterExperimentalSettings,
+  MatterSettings,
   MatterProjectRoot,
   MatterIntakeRecord,
   DelegationStatus,
@@ -366,10 +367,9 @@ export interface MattersStoreLike {
   readonly coordinatorRevision: number;
   init?(): MaybePromise<void>;
   close(): MaybePromise<void>;
-  getExperimentalSettings(): MaybePromise<MatterExperimentalSettings>;
-  updateExperimentalSettings(
-    patch: Partial<MatterExperimentalSettings>,
-  ): MaybePromise<MatterExperimentalSettings>;
+  getSettings(): MaybePromise<MatterSettings>;
+  getPresetLibrary(): MaybePromise<PresetLibrary>;
+  updateSettings(patch: Partial<MatterSettings>, write?: PresetWrite): MaybePromise<MatterSettings>;
   getEventCursor?(): MaybePromise<MatterEventCursor | undefined>;
   saveEventCursor?(cursor: MatterEventCursor): MaybePromise<void>;
   listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;

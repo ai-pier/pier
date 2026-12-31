@@ -5,9 +5,11 @@ import type {
   PluginExecutionPickerOptions,
   PluginExecutionPickerValue,
 } from '@ai-pier/core/plugin';
-import type { DispatchMode, MatterExperimentalSettings } from '../model.ts';
+import { rolePromptMaxLength, type MatterSettings, type ProfileRole } from '../model.ts';
 import type { MattersClient } from '../client.ts';
-import { DEFAULT_PILOT_BEHAVIOR } from '../intake.ts';
+import { sameProfile } from './preset-ui.ts';
+import { roles as ROLE_PROMPT_ITEMS } from './dispatch-roles.ts';
+import { DispatchPresets } from './DispatchPresets.tsx';
 import { Icon } from './Icon.tsx';
 import {
   readParallelTreeEnabled,
@@ -15,94 +17,8 @@ import {
   writeParallelTreeEnabled,
 } from './sidebar-storage.ts';
 
-type MatterRolePromptKey = 'coordinator' | DispatchMode;
-type MatterDispatchProfile = NonNullable<MatterExperimentalSettings['dispatchProfiles']['work']>;
-
-function defaultExperimentalSettings(): MatterExperimentalSettings {
-  return {
-    enabled: false,
-    autoGroupEnabled: false,
-    dispatchProfiles: {},
-    rolePrompts: {},
-  };
-}
-
-type SettingsResponse = MatterExperimentalSettings & {
-  defaultRolePrompts?: Partial<Record<MatterRolePromptKey, string>>;
-};
-
-const modeLabels = {
-  work: {
-    zh: '开发',
-    en: 'Implementation',
-    descZh: '修改代码并验证结果',
-    descEn: 'Implement and verify changes',
-  },
-  debug: {
-    zh: '故障排查',
-    en: 'Diagnosis',
-    descZh: '只读分析日志与代码，定位根因并提出修复建议',
-    descEn: 'Trace failures and recommend fixes without making changes',
-  },
-  plan: {
-    zh: '独立方案',
-    en: 'Planning',
-    descZh: '只读分析原始需求，独立提出方案',
-    descEn: 'Propose an independent plan from the original request, read-only',
-  },
-  architecture: {
-    zh: '架构设计',
-    en: 'Architecture',
-    descZh: '只读评估依赖、方案取舍和迁移风险',
-    descEn: 'Assess dependencies, trade-offs and migration risks, read-only',
-  },
-  review: {
-    zh: '审查核实',
-    en: 'Review',
-    descZh: '只读审查改动、方案或分析报告',
-    descEn: 'Review changes, proposals or reports, read-only',
-  },
-  triage: {
-    zh: '问题分诊',
-    en: 'Triage',
-    descZh: '只读收集事实，判断范围和优先级',
-    descEn: 'Collect facts and prioritize issues, read-only',
-  },
-  visual: {
-    zh: '视觉分析',
-    en: 'Visual analysis',
-    descZh: '只读检查截图和界面，需要支持图片的模型',
-    descEn: 'Inspect screenshots with an image-capable model, read-only',
-  },
-  fast: {
-    zh: '快速处理',
-    en: 'Quick tasks',
-    descZh: '范围明确的简单操作，按授权执行',
-    descEn: 'Run small, well-defined tasks within granted permissions',
-  },
-  general: {
-    zh: '通用任务',
-    en: 'General tasks',
-    descZh: '按授权处理其他任务',
-    descEn: 'Handle other tasks within granted permissions',
-  },
-} satisfies Record<DispatchMode, { zh: string; en: string; descZh: string; descEn: string }>;
-
-const DISPATCH_MODES = (Object.keys(modeLabels) as DispatchMode[]).map((key) => ({
-  key,
-  ...modeLabels[key],
-}));
-const ROLE_PROMPT_ITEMS = [
-  {
-    key: 'coordinator' as const,
-    zh: '主控',
-    en: 'Coordinator',
-    descZh: '沟通习惯、决策原则与验收要求。领航主控从首轮起遵循，协作细则按需读取。',
-    descEn:
-      'Communication, decisions and acceptance. Pilot leads get these from the first turn and read the workflow on demand.',
-  },
-  ...DISPATCH_MODES,
-];
+type SaveTarget = 'autoGroupEnabled' | 'autoWorktreeEnabled' | 'adjustments';
+type MatterDispatchProfile = NonNullable<MatterSettings['dispatchProfiles']['work']>;
 
 function MountedExecutionPicker({
   mountExecutionPicker,
@@ -193,13 +109,11 @@ function SidebarDisplaySettingsCard({
           <strong>{isEn ? 'Parallel matters tree view' : '并行事项层级树'}</strong>
           <p>
             {isEn
-              ? 'Off by default (keeps the single-matter dropdown focus view). When enabled, active matters, sub-matters, and sessions expand in parallel cards inside the sidebar.'
-              : '默认关闭（保持当前单事项下拉聚焦视图）。开启后在侧栏以树形卡片同屏展示多个并行推进中的事项、子事项与会话。'}
+              ? 'Expand multiple matters, sub-matters and sessions together in the sidebar.'
+              : '在侧栏同时展开多个事项、子事项和会话。关闭后一次聚焦一个事项。'}
           </p>
           <p className="matter-settings-note">
-            {isEn
-              ? 'Saved locally in this browser — desktop and mobile can be configured independently and take effect immediately.'
-              : '仅保存在当前浏览器，即时生效；桌面端与移动端可按屏幕习惯各自独立开关。'}
+            {isEn ? 'This browser only · Takes effect immediately' : '仅此浏览器 · 即时生效'}
           </p>
         </div>
         <button
@@ -223,53 +137,48 @@ export function SettingsPanel({
   context,
   refreshWorkspaceNow,
   onPreferenceChange,
+  devices,
 }: {
+  devices?: import('@ai-pier/core/plugin').PierWebState['devices'];
   client: MattersClient;
   context: PierWebSlotContexts['settings.plugin'];
   refreshWorkspaceNow(): Promise<void>;
   onPreferenceChange?: () => void;
 }) {
   const { isEn, mountExecutionPicker } = context;
+  const [savedState, setSavedState] = useState<MatterSettings>();
   const [loading, setLoading] = useState(true);
-  const [loaded, setLoaded] = useState(false);
   const [forbidden, setForbidden] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
-  const [saving, setSaving] = useState(false);
+  const [manualRevision, setManualRevision] = useState(0);
+  const [savingKey, setSavingKey] = useState<SaveTarget>();
+  const saving = !!savingKey;
   const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
-  const [promptsOpen, setPromptsOpen] = useState(false);
-  const [defaultRolePrompts, setDefaultRolePrompts] = useState<
-    Partial<Record<MatterRolePromptKey, string>>
-  >({});
-  const [draft, setDraft] = useState<MatterExperimentalSettings>(() =>
-    defaultExperimentalSettings(),
-  );
+  const [notice, setNotice] = useState<SaveTarget>();
+  const [expanded, setExpanded] = useState(false);
+  const [openPrompt, setOpenPrompt] = useState<ProfileRole>();
+  const [defaultRolePrompts, setDefaultRolePrompts] = useState<MatterSettings['rolePrompts']>({});
+  const [profiles, setProfiles] = useState<MatterSettings['dispatchProfiles']>({});
+  const [prompts, setPrompts] = useState<MatterSettings['rolePrompts']>({});
 
   useEffect(() => {
     let active = true;
     setLoading(true);
-    setLoaded(false);
+    setSavedState(undefined);
+    setNotice(undefined);
     setForbidden(false);
     setError('');
     client
-      .getExperimentalSettings()
-      .then((res) => {
+      .getSettings()
+      .then(({ defaultRolePrompts, ...settings }) => {
         if (!active) return;
-        const data = res as SettingsResponse;
-        setDraft({
-          enabled: Boolean(data.enabled),
-          autoGroupEnabled: data.autoGroupEnabled === true,
-          dispatchProfiles: { ...(data.dispatchProfiles ?? {}) },
-          rolePrompts: { ...(data.rolePrompts ?? {}) },
-        });
-        if (data.defaultRolePrompts) {
-          setDefaultRolePrompts(data.defaultRolePrompts);
-        }
-        setLoaded(true);
+        setSavedState(settings);
+        setProfiles(settings.dispatchProfiles);
+        setPrompts(settings.rolePrompts);
+        setDefaultRolePrompts(defaultRolePrompts);
       })
       .catch((err) => {
         if (!active) return;
-        setLoaded(false);
         if (isForbiddenError(err)) {
           setForbidden(true);
           return;
@@ -279,7 +188,7 @@ export function SettingsPanel({
             ? err.message
             : isEn
               ? 'Failed to load Matters settings.'
-              : '读取事项实验设置失败。',
+              : '读取事项设置失败。',
         );
       })
       .finally(() => {
@@ -290,41 +199,69 @@ export function SettingsPanel({
     };
   }, [client, isEn, reloadNonce]);
 
-  async function save(next: MatterExperimentalSettings) {
-    if (!loaded || saving) return;
-    setSaving(true);
+  async function save(key: SaveTarget) {
+    if (!savedState || saving) return;
+    setSavingKey(key);
     setError('');
-    setNotice('');
+    setNotice(undefined);
+    const patch =
+      key === 'adjustments'
+        ? {
+            dispatchProfiles: Object.fromEntries(
+              ROLE_PROMPT_ITEMS.map(({ key }) => [key, profiles[key] ?? {}]),
+            ),
+            rolePrompts: Object.fromEntries(
+              ROLE_PROMPT_ITEMS.map(({ key }) => [key, prompts[key]?.trim() ?? '']),
+            ),
+          }
+        : { [key]: !savedState[key] };
     try {
-      const saved = await client.updateExperimentalSettings({
-        enabled: next.enabled,
-        autoGroupEnabled: next.autoGroupEnabled,
-        dispatchProfiles: Object.fromEntries(
-          DISPATCH_MODES.map(({ key }) => [key, cleanProfile(next.dispatchProfiles[key]) ?? {}]),
-        ),
-        rolePrompts: Object.fromEntries(
-          ROLE_PROMPT_ITEMS.map(({ key }) => [key, next.rolePrompts[key]?.trim() ?? '']),
-        ),
-      });
-      setDraft({
-        enabled: Boolean(saved.enabled),
-        autoGroupEnabled: saved.autoGroupEnabled === true,
-        dispatchProfiles: { ...(saved.dispatchProfiles ?? {}) },
-        rolePrompts: { ...(saved.rolePrompts ?? {}) },
-      });
-      setNotice(isEn ? 'Settings saved.' : '设置已保存。');
-      await refreshWorkspaceNow();
+      const saved = await client.updateSettings({ expectedSettings: savedState, ...patch });
+      setSavedState(saved);
+      if (key === 'adjustments') {
+        setProfiles(saved.dispatchProfiles);
+        setPrompts(saved.rolePrompts);
+      }
+      setManualRevision((n) => n + 1);
+      void refreshWorkspaceNow();
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
           : isEn
-            ? 'Failed to save settings.'
-            : '保存设置失败，请重试。',
+            ? 'Save failed. Please retry.'
+            : '保存失败，请重试。',
       );
     } finally {
-      setSaving(false);
+      setNotice(key);
+      setSavingKey(undefined);
     }
+  }
+
+  function feedback(key: SaveTarget) {
+    if (savingKey === key)
+      return (
+        <span role="status" className="matter-settings-note">
+          {isEn ? 'Saving…' : '正在保存…'}
+        </span>
+      );
+    if (notice !== key) return null;
+    return error ? (
+      <div role="alert" className="matter-intake-error" data-testid="matters-settings-error">
+        {error}{' '}
+        <button
+          type="button"
+          className="matter-intake-btn"
+          onClick={() => setReloadNonce((n) => n + 1)}
+        >
+          {isEn ? 'Reload saved settings' : '重新加载已保存设置'}
+        </button>
+      </div>
+    ) : (
+      <span className="matter-settings-saved" role="status" data-testid={`matters-${key}-saved`}>
+        {isEn ? 'Saved' : '已保存'}
+      </span>
+    );
   }
 
   if (loading) {
@@ -338,16 +275,14 @@ export function SettingsPanel({
     );
   }
 
-  if (!loaded) {
+  if (!savedState) {
     return (
       <div className="matter-settings" data-testid="matters-settings-panel">
         <SidebarDisplaySettingsCard isEn={isEn} onPreferenceChange={onPreferenceChange} />
         {!forbidden && (
           <section className="matter-settings-card">
             <div className="matter-settings-copy">
-              <strong>
-                {isEn ? 'Unable to load Matters settings' : '暂时无法加载事项实验设置'}
-              </strong>
+              <strong>{isEn ? 'Unable to load Matters settings' : '暂时无法加载事项设置'}</strong>
               <p className="matter-intake-error" role="alert" data-testid="matters-settings-error">
                 {error ||
                   (isEn
@@ -371,283 +306,270 @@ export function SettingsPanel({
     );
   }
 
-  const customPromptCount = ROLE_PROMPT_ITEMS.filter(({ key }) =>
-    Boolean(draft.rolePrompts[key]?.trim()),
-  ).length;
+  const profilesDirty = ROLE_PROMPT_ITEMS.some(
+    ({ key }) => !sameProfile(profiles[key], savedState.dispatchProfiles[key]),
+  );
+  const promptsDirty = ROLE_PROMPT_ITEMS.some(
+    ({ key }) => (prompts[key]?.trim() ?? '') !== (savedState.rolePrompts[key] ?? ''),
+  );
+  const customPromptCount = ROLE_PROMPT_ITEMS.filter(({ key }) => prompts[key]?.trim()).length;
+  const manual = Object.keys(savedState.dispatchProfiles).length > 0;
+  const promptSummary = isEn
+    ? customPromptCount
+      ? `${customPromptCount} custom prompts`
+      : 'Default prompts'
+    : customPromptCount
+      ? `提示词：已自定义 ${customPromptCount} 岗`
+      : '提示词：全部默认';
+  const dirty = profilesDirty || promptsDirty;
+  const switches = [
+    {
+      key: 'autoGroupEnabled',
+      title: isEn ? 'Pilot Mode' : '领航模式',
+      description: isEn
+        ? 'New local chats coordinate work and group tasks automatically. On supported runtimes, new web chats start with read-write Pier MCP access.'
+        : '新建本机对话默认担任主控，按需归组和派发。网页新建时，支持 Pier MCP 的运行时默认开启读写权限。',
+    },
+    {
+      key: 'autoWorktreeEnabled',
+      title: isEn ? 'Automatic isolation (Git Worktree)' : '自动代码副本隔离（Git Worktree）',
+      description: isEn
+        ? 'Use a separate Git worktree for writable local delegations. Each dispatch can override this choice.'
+        : '本机可写托管任务默认从已提交代码创建工作树，已有独立工作树则复用。单次派发可另选策略。',
+    },
+  ] as const;
 
   return (
     <div className="matter-settings" data-testid="matters-settings-panel">
       <SidebarDisplaySettingsCard isEn={isEn} onPreferenceChange={onPreferenceChange} />
-      <section className="matter-settings-card">
-        <div className="matter-settings-switch-row">
-          <div className="matter-settings-copy">
-            <strong>{isEn ? 'Experimental enhancements' : '实验性增强开关'}</strong>
-            <p>
-              {isEn
-                ? 'Off by default. Enable to configure Pilot Mode, dispatch presets and role prompts.'
-                : '默认关闭。开启后可分别配置领航模式、子会话派发预设和角色提示词。'}
-            </p>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            className="settings-switch matter-settings-switch"
-            data-testid="matters-exp-enabled"
-            aria-checked={draft.enabled}
-            aria-label={isEn ? 'Experimental enhancements' : '实验性增强开关'}
-            disabled={saving}
-            onClick={() => {
-              setDraft({ ...draft, enabled: !draft.enabled });
-              setNotice('');
-            }}
-          >
-            <span
-              className="settings-switch-thumb matter-settings-switch-thumb"
-              aria-hidden="true"
-            />
-          </button>
-        </div>
-      </section>
-
-      {draft.enabled && (
-        <>
-          <section className="matter-settings-card">
-            <div className="matter-settings-switch-row">
-              <div className="matter-settings-copy">
-                <strong>{isEn ? 'Pilot Mode' : '领航模式'}</strong>
-                <p>
-                  {isEn
-                    ? 'New local chats in Pier act as leads. They answer questions directly and coordinate tasks through review. Local coding tasks dispatched by a Pilot lead use Git worktree isolation by default. Existing standalone chats stay independent.'
-                    : '通过 Pier 新建的本机普通对话默认担任主控。问答直接处理，独立需求按需归组、派发和验收。领航主控派发本机可写任务时，默认使用 Git Worktree 隔离。已有独立会话保持原样。'}
-                </p>
-                <p className="matter-settings-note">
-                  {isEn
-                    ? 'On supported runtimes, starting a Pilot Mode chat in the web app enables read-write Pier MCP access for cross-device collaboration by default.'
-                    : '在网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。'}
-                </p>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                className="settings-switch matter-settings-switch"
-                data-testid="matters-exp-autogroup"
-                aria-checked={draft.autoGroupEnabled}
-                aria-label={isEn ? 'Pilot Mode' : '领航模式'}
-                disabled={saving}
-                onClick={() => {
-                  setDraft({ ...draft, autoGroupEnabled: !draft.autoGroupEnabled });
-                  setNotice('');
-                }}
-              >
-                <span
-                  className="settings-switch-thumb matter-settings-switch-thumb"
-                  aria-hidden="true"
-                />
-              </button>
-            </div>
-          </section>
-
-          <section className="matter-settings-card">
+      {switches.map(({ key, title, description }) => (
+        <section key={key} className="matter-settings-card">
+          <div className="matter-settings-switch-row">
             <div className="matter-settings-copy">
-              <strong>
-                {isEn ? 'Dispatch runtime & model presets' : '子会话分工模式默认模型（可选）'}
-              </strong>
-              <p>
-                {isEn
-                  ? 'Choose a runtime, provider, model and effort per mode. Leave a mode blank for automatic routing on delegated tasks. Explicit selections take priority.'
-                  : '按分工设置运行时、通道、模型和思考强度。留空时主控托管任务走智能路由，派发时指定的选项优先。'}
-              </p>
+              <strong>{title}</strong>
+              <p>{description}</p>
+              <div className="matter-settings-note">
+                {isEn ? 'Workspace · ' : '整个工作区 · '}
+                {feedback(key) ?? (isEn ? 'Saves automatically' : '自动保存')}
+              </div>
             </div>
-
-            <div className="matter-settings-modes">
-              {DISPATCH_MODES.map((item) => {
-                const current = draft.dispatchProfiles[item.key];
-                return (
-                  <div
-                    key={item.key}
-                    className="matter-settings-mode-row"
-                    data-testid={`matters-profile-${item.key}`}
-                  >
-                    <div className="matter-settings-mode-meta">
-                      <strong>
-                        {isEn ? item.en : item.zh} ({item.key})
-                      </strong>
-                      <small>{isEn ? item.descEn : item.descZh}</small>
-                    </div>
-                    {mountExecutionPicker ? (
-                      <MountedExecutionPicker
-                        mountExecutionPicker={mountExecutionPicker}
-                        options={{
-                          value: current,
-                          placeholder: isEn ? 'Automatic routing' : '智能路由',
-                          clearLabel: isEn ? 'Reset' : '恢复默认',
-                          disabled: saving,
-                          testId: `matters-profile-picker-${item.key}`,
-                          onChange: (nextVal) => {
-                            setDraft((prev) => ({
-                              ...prev,
-                              dispatchProfiles: {
-                                ...prev.dispatchProfiles,
-                                [item.key]: cleanProfile(nextVal),
-                              },
-                            }));
-                            setNotice('');
-                          },
-                        }}
-                      />
-                    ) : (
-                      <span className="matter-settings-note">
-                        {current?.agent
-                          ? [current.agent, current.provider, current.model, current.effort]
-                              .filter(Boolean)
-                              .join(' · ')
-                          : isEn
-                            ? 'Automatic routing'
-                            : '智能路由'}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          <section className="matter-settings-card">
+            <button
+              type="button"
+              role="switch"
+              className="settings-switch matter-settings-switch"
+              aria-checked={savingKey === key ? !savedState[key] : savedState[key]}
+              aria-label={title}
+              disabled={saving}
+              onClick={() => void save(key)}
+            >
+              <span
+                className="settings-switch-thumb matter-settings-switch-thumb"
+                aria-hidden="true"
+              />
+            </button>
+          </div>
+        </section>
+      ))}
+      <DispatchPresets
+        settingsRevision={manualRevision}
+        client={client}
+        devices={devices}
+        isEn={isEn}
+        dirty={profilesDirty}
+        disabled={saving}
+        onApplied={(settings) => {
+          setSavedState(settings);
+          setProfiles(settings.dispatchProfiles);
+          if (!promptsDirty) setPrompts(settings.rolePrompts);
+          setNotice(undefined);
+          void refreshWorkspaceNow();
+        }}
+        renderAdjustments={(activeName) => (
+          <div className="matter-adjustments">
             <button
               type="button"
               className="matter-settings-collapse-trigger"
-              data-testid="matters-role-prompts-toggle"
-              aria-expanded={promptsOpen}
-              onClick={() => setPromptsOpen((v) => !v)}
+              data-testid="matters-adjustments-toggle"
+              aria-expanded={expanded}
+              onClick={() => setExpanded(!expanded)}
             >
               <span className="matter-settings-collapse-title">
-                <Icon name={promptsOpen ? 'chevronDown' : 'chevronRight'} size={14} />
-                <strong>{isEn ? 'Role prompts (optional)' : '角色提示词（可选）'}</strong>
-                {customPromptCount > 0 && (
-                  <span className="matter-settings-badge">
-                    {isEn ? `${customPromptCount} customized` : `已自定义 ${customPromptCount} 项`}
-                  </span>
+                <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={16} />
+                <strong>
+                  {isEn ? 'Adjust models and prompts by role' : '按岗位微调模型与提示词'}
+                </strong>
+                {dirty && (
+                  <span className="matter-settings-badge">{isEn ? 'Unsaved' : '未保存'}</span>
                 )}
               </span>
-              <small>
+              <span className="matter-settings-note">
                 {isEn
-                  ? 'Leave blank to use built-in collaboration prompts'
-                  : '留空使用内置默认规范；只读硬边界与协议不可覆写'}
-              </small>
+                  ? (activeName ?? (manual ? 'Manual adjustments' : 'Automatic routing'))
+                  : '模型：' +
+                    (activeName
+                      ? `沿用「${activeName}」`
+                      : manual
+                        ? '已自定义微调'
+                        : '默认自动路由')}
+                {' · '}
+                {promptSummary}
+              </span>
             </button>
-
-            {promptsOpen && (
-              <div className="matter-settings-prompts" data-testid="matters-role-prompts-body">
+            {expanded && (
+              <div className="matter-settings-modes">
                 <p className="matter-settings-note">
                   {isEn
-                    ? 'Custom text replaces only the behavioral guidelines for each role. System boundaries (matter identity, read-only locks, Git baselines) stay enforced. Keep repo-specific rules in matter shared memory.'
-                    : '自定义文本仅替换各角色的行为纪律段，系统硬边界（事项身份、只读禁写锁、Git 基线与待审上下文）始终由插件保护。项目专属规则建议放事项共享记忆。'}
+                    ? 'Role prompts are saved separately from model presets. Switching presets keeps your prompts. Blank prompts use built-in guidance. Read-only and protocol rules always apply.'
+                    : '角色提示词独立于上方搭配方案持久保留，切换模型搭配不会覆盖已写的提示词。留空使用内置规范，只读限制和协作协议始终生效。'}
                 </p>
                 {ROLE_PROMPT_ITEMS.map((item) => {
-                  const val = draft.rolePrompts[item.key] ?? '';
-                  const builtIn =
-                    item.key === 'coordinator' && draft.autoGroupEnabled
-                      ? DEFAULT_PILOT_BEHAVIOR
-                      : (defaultRolePrompts[item.key] ?? '');
+                  const current = profiles[item.key];
+                  const val = prompts[item.key] ?? '';
+                  const builtIn = defaultRolePrompts[item.key];
+                  const open = openPrompt === item.key;
+                  const title = isEn ? item.en : item.zh;
                   return (
-                    <div key={item.key} className="matter-settings-prompt-field">
-                      <div className="matter-settings-prompt-head">
-                        <div>
-                          <strong>
-                            {isEn ? item.en : item.zh} ({item.key})
-                          </strong>
-                          <small>{isEn ? item.descEn : item.descZh}</small>
-                        </div>
-                        <div className="matter-settings-prompt-actions">
-                          {builtIn && !val.trim() && (
-                            <button
-                              type="button"
-                              className="matter-intake-btn"
-                              data-testid={`matters-prompt-fill-${item.key}`}
-                              disabled={saving}
-                              onClick={() => {
-                                setDraft((prev) => ({
-                                  ...prev,
-                                  rolePrompts: { ...prev.rolePrompts, [item.key]: builtIn },
-                                }));
-                                setNotice('');
-                              }}
-                            >
-                              {isEn ? 'Fill default' : '填入内置默认'}
-                            </button>
-                          )}
-                          {val.trim() && (
-                            <button
-                              type="button"
-                              className="matter-intake-btn"
-                              data-testid={`matters-prompt-reset-${item.key}`}
-                              disabled={saving}
-                              onClick={() => {
-                                setDraft((prev) => ({
-                                  ...prev,
-                                  rolePrompts: { ...prev.rolePrompts, [item.key]: '' },
-                                }));
-                                setNotice('');
-                              }}
-                            >
-                              {isEn ? 'Reset to default' : '恢复默认'}
-                            </button>
-                          )}
-                        </div>
+                    <div
+                      key={item.key}
+                      className="matter-settings-mode-row"
+                      data-testid={`matters-profile-${item.key}`}
+                    >
+                      <div className="matter-settings-mode-meta">
+                        <strong>
+                          {title} ({item.key})
+                        </strong>
+                        <small>{isEn ? item.descEn : item.descZh}</small>
                       </div>
-                      <textarea
-                        rows={4}
-                        maxLength={4000}
-                        data-testid={`matters-prompt-input-${item.key}`}
-                        placeholder={
-                          isEn
-                            ? 'Blank = use built-in role discipline prompt…'
-                            : '留空即使用内置默认角色提示词…'
-                        }
-                        value={val}
-                        disabled={saving}
-                        onChange={(e) => {
-                          setDraft((prev) => ({
-                            ...prev,
-                            rolePrompts: { ...prev.rolePrompts, [item.key]: e.target.value },
-                          }));
-                          setNotice('');
-                        }}
-                      />
+                      {mountExecutionPicker ? (
+                        <MountedExecutionPicker
+                          mountExecutionPicker={mountExecutionPicker}
+                          options={{
+                            value: current,
+                            placeholder: isEn ? 'Automatic routing' : '智能路由',
+                            clearLabel: isEn ? 'Reset' : '恢复默认',
+                            disabled: saving,
+                            testId: `matters-profile-picker-${item.key}`,
+                            onChange: (nextVal) => {
+                              setProfiles((prev) => ({
+                                ...prev,
+                                [item.key]: cleanProfile(nextVal),
+                              }));
+                              setNotice(undefined);
+                            },
+                          }}
+                        />
+                      ) : (
+                        <span className="matter-settings-note">
+                          {current?.agent
+                            ? [current.agent, current.provider, current.model, current.effort]
+                                .filter(Boolean)
+                                .join(' · ')
+                            : isEn
+                              ? 'Automatic routing'
+                              : '智能路由'}
+                        </span>
+                      )}
+
+                      <button
+                        type="button"
+                        className="matter-intake-btn matter-prompt-toggle"
+                        data-testid={`matters-prompt-toggle-${item.key}`}
+                        aria-expanded={open}
+                        aria-label={isEn ? title + ' prompt' : title + '提示词'}
+                        onClick={() => setOpenPrompt(open ? undefined : item.key)}
+                      >
+                        {val.trim() ? (
+                          <span className="matter-settings-badge">
+                            {isEn ? 'Custom prompt' : '已自定义'}
+                          </span>
+                        ) : isEn ? (
+                          'Prompt'
+                        ) : (
+                          '提示词'
+                        )}
+                        <Icon name={open ? 'chevronDown' : 'chevronRight'} size={13} />
+                      </button>
+                      {open && (
+                        <div className="matter-settings-prompt-field">
+                          <div className="matter-settings-prompt-head">
+                            <span>
+                              <label htmlFor={`matter-prompt-${item.key}`}>
+                                {isEn ? title + ' prompt' : title + '提示词'}
+                              </label>{' '}
+                              <output
+                                className="matter-settings-note"
+                                htmlFor={`matter-prompt-${item.key}`}
+                              >
+                                {val.length} / {rolePromptMaxLength}
+                              </output>
+                            </span>
+                            <button
+                              type="button"
+                              className="matter-intake-btn"
+                              data-testid={`matters-prompt-${val.trim() ? 'reset' : 'fill'}-${item.key}`}
+                              disabled={saving || !builtIn}
+                              onClick={() => {
+                                setPrompts({ ...prompts, [item.key]: val.trim() ? '' : builtIn });
+                                setNotice(undefined);
+                              }}
+                            >
+                              {val.trim()
+                                ? isEn
+                                  ? 'Restore default'
+                                  : '恢复内置默认'
+                                : item.key === 'coordinator'
+                                  ? isEn
+                                    ? 'Fill full guidance'
+                                    : '填入完整主控规范'
+                                  : isEn
+                                    ? 'Fill default'
+                                    : '填入内置默认'}
+                            </button>
+                          </div>
+                          {item.key === 'coordinator' && (
+                            <small className="matter-settings-note">
+                              {isEn
+                                ? 'When blank, regular coordinators use the full guidance and Pilot chats start with a short version. Custom guidance applies to both.'
+                                : '留空时，普通主控使用完整规范，领航对话首轮使用精简版。自定义后两者共用。'}
+                            </small>
+                          )}
+                          <textarea
+                            id={`matter-prompt-${item.key}`}
+                            rows={4}
+                            maxLength={rolePromptMaxLength}
+                            data-testid={`matters-prompt-input-${item.key}`}
+                            placeholder={
+                              isEn ? 'Leave blank for built-in guidance' : '留空使用内置规范'
+                            }
+                            value={val}
+                            disabled={saving}
+                            onChange={(e) => {
+                              setPrompts({ ...prompts, [item.key]: e.target.value });
+                              setNotice(undefined);
+                            }}
+                          />
+                        </div>
+                      )}
                     </div>
                   );
                 })}
+                <div className="matter-settings-footer">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    data-testid="matters-adjustments-save"
+                    disabled={saving || !dirty}
+                    onClick={() => void save('adjustments')}
+                  >
+                    {isEn ? 'Save adjustments' : '保存微调'}
+                  </button>
+                  {feedback('adjustments')}
+                </div>
               </div>
             )}
-          </section>
-        </>
-      )}
-
-      <div className="matter-settings-footer">
-        <button
-          type="button"
-          className="btn primary"
-          data-testid="matters-settings-save"
-          disabled={saving}
-          onClick={() => void save(draft)}
-        >
-          {saving ? (isEn ? 'Saving…' : '正在保存…') : isEn ? 'Save settings' : '保存设置'}
-        </button>
-        {notice && (
-          <span
-            className="matter-settings-saved"
-            role="status"
-            data-testid="matters-settings-saved"
-          >
-            {notice}
-          </span>
+          </div>
         )}
-        {error && (
-          <span className="matter-intake-error" role="alert" data-testid="matters-settings-error">
-            {error}
-          </span>
-        )}
-      </div>
+      />
     </div>
   );
 }

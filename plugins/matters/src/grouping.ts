@@ -208,8 +208,8 @@ export class Grouping {
     }
   }
   async enabled() {
-    const exp = await this.store.getExperimentalSettings();
-    return exp.enabled && exp.autoGroupEnabled;
+    const matterSettings = await this.store.getSettings();
+    return matterSettings.autoGroupEnabled;
   }
 
   async prepare(
@@ -223,11 +223,11 @@ export class Grouping {
       !eligible(binding)
     )
       return;
-    const exp = await this.store.getExperimentalSettings();
-    if (!exp.enabled || !exp.autoGroupEnabled) return;
+    const matterSettings = await this.store.getSettings();
+    if (!matterSettings.autoGroupEnabled) return;
     const { sessionId, requestId } = input;
     const text = await this.run(sessionId, () =>
-      prepareCoordinator(this.store, input, binding, exp),
+      prepareCoordinator(this.store, input, binding, matterSettings),
     );
     if (text === undefined) return;
     return {
@@ -794,12 +794,8 @@ export class Grouping {
       if (!i || i.manualOverride || i.undoneAt || i.lockedStandalone) return;
       if (i.sessionId && i.sessionId !== sessionId) stale();
       if (!i.sessionId) i = await this.store.saveIntake({ ...i, sessionId });
-      const settings = await this.store.getExperimentalSettings();
-      if (
-        settings.enabled &&
-        settings.autoGroupEnabled &&
-        !(await this.store.getCoordinator(sessionId))
-      ) {
+      const settings = await this.store.getSettings();
+      if (settings.autoGroupEnabled && !(await this.store.getCoordinator(sessionId))) {
         await this.store.putCoordinator({
           sessionId,
           entryId: requestId,
@@ -816,8 +812,8 @@ export class Grouping {
         return;
       }
       if (i.pending) {
-        const exp = await this.store.getExperimentalSettings();
-        if (!exp.enabled || !exp.autoGroupEnabled) return;
+        const matterSettings = await this.store.getSettings();
+        if (!matterSettings.autoGroupEnabled) return;
         try {
           await this.decide(i, i.pending, 'pending');
         } catch (error) {
@@ -1124,8 +1120,8 @@ export class Grouping {
           return;
         }
         if (state !== 'idle' || !observing(i) || i.inputRev !== record.inputRev) return;
-        const settings = await this.store.getExperimentalSettings();
-        if (!settings.enabled || !settings.autoGroupEnabled) return;
+        const settings = await this.store.getSettings();
+        if (!settings.autoGroupEnabled) return;
         if (!wrote && (!turnId || !wroteFiles(await this.host.readSession(sessionId, 1), turnId)))
           return;
         if (!this.closed) await this.decide(i, { decision: 'suggest_only' }, 'after_turn');

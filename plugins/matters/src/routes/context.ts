@@ -355,10 +355,10 @@ export function createMatterRouteContext(
     if (matter.status !== 'active') return { markedIntroduced: false };
     const caller = host.getTrustedCallerSession?.(req) ?? host.getMcpCaller?.(req);
     const hasMcp = Boolean(caller) || (await sessionSupportsMcp(sessionId));
-    const [rawAncestors, memory, experimental] = await Promise.all([
+    const [rawAncestors, memory, matterSettings] = await Promise.all([
       store.ancestorChain(matter.id),
       buildEffectiveMemoryForRequest(matter.id, req),
-      store.getExperimentalSettings(),
+      store.getSettings(),
     ]);
     const principal = host.getRequestPrincipal(req);
     const visibleAncestors =
@@ -381,9 +381,7 @@ export function createMatterRouteContext(
       )
       .map((entry) => entry.key);
     const briefCoordinator =
-      experimental.enabled &&
-      experimental.autoGroupEnabled &&
-      isPilotCoordinator(await store.getCoordinator(sessionId));
+      matterSettings.autoGroupEnabled && isPilotCoordinator(await store.getCoordinator(sessionId));
     const instruction = collaborationPrompt(
       '你已升级为本事项主控，请立即按以下协议与角色要求推进（先查询事项上下文，再按分工原则统筹派发与验收）：',
       {
@@ -396,7 +394,7 @@ export function createMatterRouteContext(
         coordinatorHintAddon: options.addon,
         hasMcp,
       },
-      { experimental, briefCoordinator },
+      { matterSettings, briefCoordinator },
       false,
     );
     // Mark introduced immediately only when the caller IS the promoted session itself

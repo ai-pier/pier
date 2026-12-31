@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { agentIdPattern, providerIdPattern } from '@ai-pier/core';
+import {
+  agentIdPattern,
+  providerIdPattern,
+  replyImageLimits,
+  type ReplyImage,
+} from '@ai-pier/core';
 
 export const captainScopeSchema = z.strictObject({
   kind: z.enum(['all', 'groups']),
@@ -52,10 +57,29 @@ export const startCaptainBodySchema = z.strictObject({
   scope: captainScopeSchema.optional(),
 });
 
-export const sendCaptainMessageBodySchema = z.strictObject({
-  text: z.string().min(1).max(16_000),
-  requestId: z.string().uuid().optional(),
+const replyImageSchema = z.strictObject({
+  mediaType: z.enum(['image/png', 'image/jpeg', 'image/webp', 'image/gif']),
+  data: z
+    .string()
+    .min(4)
+    .max(Math.ceil(replyImageLimits.bytesPerImage / 3) * 4),
 });
+
+export const sendCaptainMessageBodySchema = z
+  .strictObject({
+    text: z.string().max(16_000).optional(),
+    // Bound the array before parsing items. The session route validates and decodes the bytes.
+    images: z
+      .custom<readonly ReplyImage[]>((images) => {
+        if (!Array.isArray(images) || images.length > replyImageLimits.count) return false;
+        return images.every((image) => replyImageSchema.safeParse(image).success);
+      })
+      .optional(),
+    requestId: z.string().uuid().optional(),
+  })
+  .refine(({ text, images }) => Boolean(text?.trim() || images?.length));
+
+export type SendCaptainMessageInput = z.infer<typeof sendCaptainMessageBodySchema>;
 
 export const updateCaptainBodySchema = z.strictObject({
   name: z.string().min(1).max(80).optional(),

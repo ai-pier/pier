@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { AppliedProfileRecord } from '../model.ts';
 import type { EvalRunReport } from '../report.ts';
 
@@ -12,7 +12,7 @@ export interface ApplyProfileViewProps {
     tier: 'cost_efficient' | 'high_performance';
     confirm: boolean;
     preserveExisting: boolean;
-  }): Promise<void>;
+  }): Promise<AppliedProfileRecord | undefined>;
 }
 
 export function ApplyProfileView({
@@ -27,8 +27,19 @@ export function ApplyProfileView({
   const [preserveExisting, setPreserveExisting] = useState(true);
   const [confirmed, setConfirmed] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [result, setResult] = useState<AppliedProfileRecord>();
+  const selected =
+    tier === 'cost_efficient'
+      ? report?.recommendations.costEfficient
+      : report?.recommendations.highPerformance;
+  const jsonPayload = JSON.stringify({ profiles: selected?.profiles, preserveExisting }, null, 2);
 
-  if (!report) {
+  useEffect(() => {
+    setConfirmed(false);
+    setResult(undefined);
+  }, [report?.runId, tier, jsonPayload]);
+
+  if (!report || report.status !== 'completed' || !selected) {
     return (
       <div className="peval-empty">
         {isZh
@@ -37,17 +48,6 @@ export function ApplyProfileView({
       </div>
     );
   }
-
-  const selected =
-    tier === 'cost_efficient'
-      ? report.recommendations.costEfficient
-      : report.recommendations.highPerformance;
-  const jsonPayload = JSON.stringify(
-    { enabled: true, dispatchProfiles: selected.profiles },
-    null,
-    2,
-  );
-  const cliCommand = `pier matter settings --set '${JSON.stringify({ enabled: true, dispatchProfiles: selected.profiles })}'`;
 
   const handleCopy = async () => {
     try {
@@ -62,10 +62,11 @@ export function ApplyProfileView({
   return (
     <div className="peval-grid-2">
       <section className="peval-card">
-        <h3>{isZh ? 'dispatchProfiles JSON 预览与一键复制' : 'dispatchProfiles JSON Preview'}</h3>
+        <h3>{isZh ? '推荐搭配 JSON' : 'Recommended profiles JSON'}</h3>
         <div className="peval-segmented">
           <button
             type="button"
+            disabled={busy}
             className={tier === 'cost_efficient' ? 'is-active' : ''}
             onClick={() => setTier('cost_efficient')}
           >
@@ -73,6 +74,7 @@ export function ApplyProfileView({
           </button>
           <button
             type="button"
+            disabled={busy}
             className={tier === 'high_performance' ? 'is-active' : ''}
             onClick={() => setTier('high_performance')}
           >
@@ -96,18 +98,17 @@ export function ApplyProfileView({
       </section>
 
       <section className="peval-card">
-        <h3>
-          {isZh ? '显式确认应用（共存不静默覆写）' : 'Explicit Confirm Apply (Coexistence Safe)'}
-        </h3>
+        <h3>{isZh ? '应用推荐搭配' : 'Apply recommended profiles'}</h3>
         <p className="peval-muted">
           {isZh
-            ? '遵循共存原则：默认仅填充尚未自定义的角色，绝不静默覆盖用户已手动配置的模型。'
-            : 'Follows coexistence guardrails: preserves existing user-customized role bindings by default and never overwrites silently.'}
+            ? 'Matters 会先预览并校验整套推荐。默认跳过已手动配置的角色。未启用 Matters 时仅导出 JSON。'
+            : 'Matters previews and validates the whole recommendation first. Custom roles are skipped by default. Without Matters, only JSON is exported.'}
         </p>
 
         <label className="peval-checkbox">
           <input
             type="checkbox"
+            disabled={busy}
             checked={preserveExisting}
             onChange={(e) => setPreserveExisting(e.target.checked)}
           />
@@ -121,28 +122,24 @@ export function ApplyProfileView({
         <label className="peval-checkbox">
           <input
             type="checkbox"
+            disabled={busy}
             checked={confirmed}
             onChange={(e) => setConfirmed(e.target.checked)}
           />
-          <span>
-            {isZh
-              ? `我已核对上方 ${tier} 档位 JSON，显式确认应用`
-              : `I have reviewed the ${tier} JSON above and explicitly confirm applying it`}
-          </span>
+          <span>{isZh ? '我确认应用所选搭配。' : 'I approve applying these profiles.'}</span>
         </label>
 
         <button
           type="button"
           className="peval-btn peval-btn-primary peval-btn-full"
-          disabled={!confirmed || busy}
-          onClick={() =>
-            void onApply({
-              runId: report.runId,
-              tier,
-              confirm: confirmed,
-              preserveExisting,
-            })
-          }
+          disabled={!confirmed || busy || !Object.keys(selected.profiles).length}
+          onClick={async () => {
+            setConfirmed(false);
+            setResult(undefined);
+            setResult(
+              await onApply({ runId: report.runId, tier, confirm: confirmed, preserveExisting }),
+            );
+          }}
         >
           {busy
             ? isZh
@@ -153,10 +150,22 @@ export function ApplyProfileView({
               : 'Confirm & Apply Profile'}
         </button>
 
-        <h4 className="peval-subhead">
-          {isZh ? 'CLI 一键命令（未安装 Matters 时可手动执行）' : 'CLI Fallback Command'}
-        </h4>
-        <pre className="peval-code-block">{cliCommand}</pre>
+        {result ? (
+          <p role="status">
+            {result.applyMode === 'applied_live'
+              ? (isZh ? '已应用 ' : 'Applied ') + Object.keys(result.appliedProfiles).join(', ')
+              : result.applyMode === 'exported_only'
+                ? isZh
+                  ? '仅导出 JSON，未写入设置。'
+                  : 'Exported JSON only. No settings changed.'
+                : isZh
+                  ? '设置未变更。'
+                  : 'No settings changed.'}
+            {result.skippedRoles.length
+              ? (isZh ? ' 已跳过 ' : ' Skipped ') + result.skippedRoles.join(', ')
+              : null}
+          </p>
+        ) : null}
 
         <h4 className="peval-subhead">{isZh ? '最近应用记录' : 'Recent Apply History'}</h4>
         {history.length === 0 ? (
@@ -167,7 +176,8 @@ export function ApplyProfileView({
               <li key={h.id}>
                 <span>
                   <strong>{h.tier}</strong> <em className="peval-badge">{h.applyMode}</em> ·{' '}
-                  {h.runId} · {Object.keys(h.appliedProfiles).join(', ') || 'none'}
+                  {h.runId} ·{' '}
+                  {Object.keys(h.exportedProfiles ?? h.appliedProfiles).join(', ') || 'none'}
                 </span>
                 <small>{h.appliedAt}</small>
               </li>

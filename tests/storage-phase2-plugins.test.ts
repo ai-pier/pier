@@ -217,7 +217,7 @@ async function runCronStoreContract(
 }
 
 async function groupingContract(store: MattersStoreLike) {
-  await store.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  await store.updateSettings({ autoGroupEnabled: true });
   const project = await store.createMatter({ title: 'Project' });
   const id = project.id;
   await store.addProjectRoot(id, 'manual', '/manual');
@@ -388,14 +388,13 @@ async function runMattersStoreContract(
     }
   };
   try {
-    assert.equal((await store.getExperimentalSettings()).enabled, false);
+    assert.equal((await store.getSettings()).autoWorktreeEnabled, false);
     const work = { agent: 'demo', provider: 'local', model: 'small', effort: 'high' };
-    await store.updateExperimentalSettings({
-      enabled: true,
+    await store.updateSettings({
       dispatchProfiles: { work, plan: { agent: 'temp' } },
       rolePrompts: { work: 'Check', plan: 'Old' },
     });
-    const merged = await store.updateExperimentalSettings({
+    const merged = await store.updateSettings({
       dispatchProfiles: { plan: {} },
       rolePrompts: { review: 'Report', plan: '' },
     });
@@ -905,7 +904,7 @@ async function runMattersStoreContract(
     await closeInitial();
     const reopened = await reopen();
     try {
-      assert.deepEqual(await reopened.getExperimentalSettings(), merged);
+      assert.deepEqual(await reopened.getSettings(), merged);
       const restored = await reopened.requireDelegation(del.id);
       assert.deepEqual(restored, { ...restored, ...dispatch });
       await reopened.markWorktreeCleaned(del.id);
@@ -1304,11 +1303,11 @@ test(
       await mattersPgDb.query(`SELECT * FROM pier_plugin_matters.pier_matters_${name} LIMIT 0`);
     }
     await mattersPgDb.query(
-      "UPDATE pier_plugin_matters.pier_matters_settings SET value='bad-json' WHERE key='experimental_settings'",
+      "UPDATE pier_plugin_matters.pier_matters_settings SET value='bad-json' WHERE key='matters_settings'",
     );
     const reopened = new PostgresMattersStore(mattersPgDb);
     await reopened.init();
-    assert.equal((await reopened.getExperimentalSettings()).enabled, false);
+    assert.equal((await reopened.getSettings()).autoWorktreeEnabled, false);
     await reopened.close();
     const usageDir = join(root, 'usage-sqlite');
     await mkdir(usageDir, { mode: 0o700 });

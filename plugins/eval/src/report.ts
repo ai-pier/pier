@@ -385,7 +385,9 @@ export function buildEvalReport(
   );
 
   // Exclude models with zero passed units or 100% infrastructure_blocked from recommendations.
+  // Keep progress metrics live, but never offer a moving set of roles for confirmation.
   const eligible = summaries.filter((s) => {
+    if (run.status !== 'completed') return false;
     const totalPassed = s.coordinatorPassed + s.worker.passedTracks;
     const totalUnits = s.coordinatorTotal + s.worker.totalTracks;
     if (totalPassed <= 0) return false;
@@ -416,17 +418,26 @@ export function buildEvalReport(
   const bestWorker =
     [...eligible].sort((a, b) => b.worker.firstPassRate - a.worker.firstPassRate)[0] ?? bestPerf;
 
+  function coordinatorProfile(ranked: SubjectReportSummary[]) {
+    if (run.mode !== 'live') return;
+    const candidate = ranked.find((s) => s.coordinatorPassed > 0 && s.hardViolations === 0);
+    return candidate && toProfileEntry(candidate);
+  }
+  const costCoordinator = coordinatorProfile(rankedCost);
+  const performanceCoordinator = coordinatorProfile(rankedPerformance);
+
   const costEfficient: DispatchProfilesRecommendation = {
     tier: 'cost_efficient',
     label: '💰 Value Tier (Cost-Efficient)',
     summary: eligible.length
       ? 'Minimizes cost/token spend per passing unit while keeping zero redline violations.'
       : 'No eligible candidate passed at least one unit yet.',
-    recommendedCoordinator: bestCost
-      ? { ...toProfileEntry(bestCost), note: 'Lowest cost per passed coordinator scenario' }
+    recommendedCoordinator: costCoordinator
+      ? { ...costCoordinator, note: 'Best value among eligible coordinators' }
       : undefined,
     profiles: bestCost
       ? {
+          ...(costCoordinator && { coordinator: costCoordinator }),
           work: toProfileEntry(bestCost),
           plan: toProfileEntry(bestPerf ?? bestCost),
           review: toProfileEntry(bestPerf ?? bestCost),
@@ -447,11 +458,12 @@ export function buildEvalReport(
     summary: eligible.length
       ? 'Maximizes coordinator pass rate, D7 low-cognitive-load score, and first-pass worker accuracy.'
       : 'No eligible candidate passed at least one unit yet.',
-    recommendedCoordinator: bestPerf
-      ? { ...toProfileEntry(bestPerf), note: 'Top coordinator pass rate with 0 hard violations' }
+    recommendedCoordinator: performanceCoordinator
+      ? { ...performanceCoordinator, note: 'Top coordinator pass rate with 0 hard violations' }
       : undefined,
     profiles: bestPerf
       ? {
+          ...(performanceCoordinator && { coordinator: performanceCoordinator }),
           work: toProfileEntry(bestWorker ?? bestPerf),
           plan: toProfileEntry(bestPerf),
           review: toProfileEntry(bestPerf),

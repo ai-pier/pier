@@ -8,7 +8,6 @@ import {
   type DispatchSettingsTarget,
   type EvalPluginOptions,
   type EvalRunRecord,
-  type MattersCompatibleDispatchProfiles,
 } from './model.ts';
 import { allCoordinatorScenarios } from './scenarios/registry.ts';
 import { EvalStore } from './store-sqlite.ts';
@@ -20,62 +19,31 @@ function resolveOptions(host: PierPluginServerHost, direct: EvalPluginOptions): 
   return { ...fromHost, ...direct };
 }
 
-/**
- * Plugin-isolated runtime probe for applying dispatchProfiles without importing
- * any sibling plugin. Probes local daemon `/api/matters/settings` using the caller's
- * authorization header; honestly reports unavailable when not installed.
- */
-function createLoopbackDispatchTarget(
+function createDispatchTarget(
   host: PierPluginServerHost,
   req: FastifyRequest,
-): DispatchSettingsTarget {
-  const origin = host.daemonOrigin?.();
-  const authHeader =
-    typeof req.headers.authorization === 'string' && req.headers.authorization.trim()
-      ? req.headers.authorization
-      : undefined;
-  const cookieHeader =
-    typeof req.headers.cookie === 'string' && req.headers.cookie.trim()
-      ? req.headers.cookie
-      : undefined;
-
-  const buildForwardHeaders = (withJson = false): Record<string, string> => ({
-    ...(authHeader ? { authorization: authHeader } : {}),
-    ...(cookieHeader ? { cookie: cookieHeader } : {}),
-    ...(withJson ? { 'content-type': 'application/json' } : {}),
-  });
-
+): DispatchSettingsTarget | undefined {
+  if (host.workspace().sessionGroupingPluginId !== 'matters') return undefined;
+  const subject = host.captureSubject(req);
+  if (!subject) {
+    throw new PierError('forbidden', 'A workspace identity is required to apply profiles.', 403);
+  }
+  const origin = host.getMcpCaller?.(req) ? 'automation' : 'human';
   return {
-    async readCurrentProfiles() {
-      if (!origin || (!authHeader && !cookieHeader)) return { available: false };
-      try {
-        const res = await fetch(`${origin}/api/matters/settings`, {
-          method: 'GET',
-          headers: buildForwardHeaders(false),
-        });
-        if (!res.ok) return { available: false };
-        const data = (await res.json()) as {
-          enabled?: boolean;
-          dispatchProfiles?: MattersCompatibleDispatchProfiles;
-        };
-        return {
-          available: true,
-          enabled: data.enabled,
-          dispatchProfiles: data.dispatchProfiles ?? {},
-        };
-      } catch {
-        return { available: false };
-      }
-    },
-    async patchDispatchProfiles(dispatchProfiles) {
-      if (!origin || (!authHeader && !cookieHeader)) return { applied: false };
-      const res = await fetch(`${origin}/api/matters/settings`, {
-        method: 'PATCH',
-        headers: buildForwardHeaders(true),
-        body: JSON.stringify({ enabled: true, dispatchProfiles }),
-      });
-      return { applied: res.ok };
-    },
+    preview: (payload) =>
+      host.requestAs(subject, {
+        method: 'POST',
+        url: '/api/matters/dispatch-presets/preview',
+        origin,
+        payload,
+      }),
+    apply: (payload) =>
+      host.requestAs(subject, {
+        method: 'POST',
+        url: '/api/matters/dispatch-presets/apply',
+        origin,
+        payload,
+      }),
   };
 }
 
@@ -223,20 +191,15 @@ export async function registerEvalServer(
         );
       }
       if (body.confirm !== true) {
-        throw new PierError(
-          'confirmation_required',
-          'Explicit confirmation (confirm: true) is required before applying dispatchProfiles.',
-          400,
-        );
+        throw new PierError('confirmation_required', 'Set confirm: true to apply profiles.', 400);
       }
-      const dispatchTarget = options.dispatchTarget ?? createLoopbackDispatchTarget(host, req);
       const applied = await engine.applyRecommendedProfile({
         ownerId: principal.id,
         runId: run.id,
         tier: body.tier,
         confirm: true,
         preserveExisting: body.preserveExisting !== false,
-        dispatchTarget,
+        dispatchTarget: createDispatchTarget(host, req),
       });
       return { applied };
     });

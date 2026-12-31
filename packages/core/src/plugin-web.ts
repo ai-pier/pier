@@ -261,7 +261,30 @@ export interface PierWorkspaceViewSelectSessionOptions {
 
 export type PierHostViewTarget = 'sessions' | 'plugins' | 'settings';
 
+/** Optional host editor. The embedding view owns its draft, attachments and delivery. */
+export interface PierComposerEditor {
+  readonly markdown: boolean;
+  mount(container: PierWebContainer): {
+    update(options: {
+      value: string;
+      ariaLabel: string;
+      testId: string;
+      placeholder: string;
+      disabled: boolean;
+      acceptsImages: boolean;
+      onChange(value: string, caret: number): void;
+      onSelectionChange?(value: string, caret: number): void;
+      onMentionKeyDown?(event: KeyboardEvent): boolean;
+      onSubmit(): void;
+    }): void;
+    getCaret(): number | undefined;
+    focusAt(caret: number): void;
+    dispose(): void;
+  };
+}
+
 export interface PierWorkspaceViewContext {
+  composerEditor?: PierComposerEditor;
   client: PierSidePaneClient;
   locale: 'zh' | 'en';
   isEn: boolean;

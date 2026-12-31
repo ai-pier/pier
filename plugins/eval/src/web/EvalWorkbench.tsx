@@ -138,13 +138,16 @@ export function EvalWorkbench({
     setBusy(true);
     try {
       setError(null);
-      await api.applyProfile(input.runId, {
+      const { applied } = await api.applyProfile(input.runId, {
         tier: input.tier,
         confirm: input.confirm,
         preserveExisting: input.preserveExisting,
       });
-      const { history } = await api.listAppliedProfiles();
-      setAppliedHistory(history);
+      if (applied.applyMode !== 'unchanged') {
+        const { history } = await api.listAppliedProfiles();
+        setAppliedHistory(history);
+      }
+      return applied;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -240,8 +243,9 @@ export function EvalWorkbench({
         {tab === 'report' ? <ReportView locale={locale} report={report} /> : null}
         {tab === 'apply' ? (
           <ApplyProfileView
+            key={selectedRunId}
             locale={locale}
-            report={report}
+            report={report?.runId === selectedRunId ? report : null}
             history={appliedHistory}
             busy={busy}
             onApply={handleApplyProfile}

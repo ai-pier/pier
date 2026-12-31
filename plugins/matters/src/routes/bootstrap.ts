@@ -17,6 +17,7 @@ import {
   type BootstrapMatterInput,
   type BootstrapMatterMemoryInput,
   type BootstrapMatterResult,
+  type MatterSettings,
   type MatterMemoryEntry,
   type MatterPolicyInput,
   type UpsertMatterMemoryInput,
@@ -32,6 +33,7 @@ import {
 } from '../starter-templates.ts';
 import { launchBootstrapCoordinator } from './bootstrap-launch.ts';
 import type { MatterRouteContext } from './context.ts';
+import { resolveDispatchProfile } from './dispatch.ts';
 import { sessionIdParam, createMatterProperties } from './schemas.ts';
 
 function normalizeMemoryInput(
@@ -162,6 +164,7 @@ export function registerBootstrapRoute(
     assertMatterAccess,
     assertNoMatterGrant,
     buildCoordinatorPromotionInstruction,
+    dispatchPrompts,
     resolveCreationOwner,
     resolvePierMcp,
   }: MatterRouteContext,
@@ -183,6 +186,7 @@ export function registerBootstrapRoute(
             launchCoordinator: { type: 'boolean' },
             locale: { type: 'string', enum: [...coldStartLocales] },
             agent: { type: 'string', pattern: agentIdPattern.source },
+            fallbackAgent: { type: 'string', pattern: agentIdPattern.source },
             cwd: { type: 'string', minLength: 1, maxLength: 4096 },
             deviceId: { type: 'string', minLength: 1, maxLength: 128 },
             permissionMode: { type: 'string', minLength: 1, maxLength: 64 },
@@ -265,6 +269,7 @@ export function registerBootstrapRoute(
         launchCoordinator,
         locale,
         agent: rawAgent,
+        fallbackAgent,
         cwd: rawCwd,
         deviceId,
         permissionMode,
@@ -346,6 +351,7 @@ export function registerBootstrapRoute(
       }
       const hasLaunchOptions = Boolean(
         rawAgent !== undefined ||
+        fallbackAgent !== undefined ||
         rawCwd !== undefined ||
         deviceId !== undefined ||
         permissionMode !== undefined ||
@@ -358,7 +364,7 @@ export function registerBootstrapRoute(
       if (!wantsLaunch && hasLaunchOptions) {
         throw new PierError(
           'invalid_request',
-          '仅在提供 prompt 或开启 launchCoordinator 启动新主控会话时可指定 agent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
+          '仅在提供 prompt 或开启 launchCoordinator 启动新主控会话时可指定 agent、fallbackAgent、cwd、deviceId、permissionMode、provider、settings 或 pierMcp。',
           400,
         );
       }
@@ -401,6 +407,7 @@ export function registerBootstrapRoute(
             agent: Agent;
             cwd: string;
             deviceId?: string;
+            matterSettings: MatterSettings;
             settings?: ReplySettings;
             pierMcp?: PierMcpAccess;
           }
@@ -410,7 +417,20 @@ export function registerBootstrapRoute(
         if (!cwd) {
           throw new PierError('invalid_request', '启动新主控会话时请指定工作目录 cwd。', 400);
         }
-        let targetAgent = rawAgent;
+        const matterSettings = await store.getSettings();
+        const overrides: ReplySettings = {
+          ...rawSettings,
+          ...(provider !== undefined && { provider }),
+          ...(model !== undefined && { model }),
+          ...(effort !== undefined && { effort }),
+          ...(permissionMode !== undefined && { permissionMode }),
+        };
+        const { agent, settings } = resolveDispatchProfile(
+          matterSettings,
+          { agent: rawAgent, settings: overrides },
+          'coordinator',
+        );
+        let targetAgent = agent ?? fallbackAgent;
         if (!targetAgent && !deviceId) {
           const uniqueAgents = [...new Set(host.listRuntimeRoots().map((r) => r.agent))];
           targetAgent = uniqueAgents[0];
@@ -425,21 +445,15 @@ export function registerBootstrapRoute(
         if (!targetAgent) {
           throw new PierError('invalid_request', '无法自动推断默认运行时，请指定 agent。', 400);
         }
-        const mergedSettings: ReplySettings = {
-          ...(rawSettings ?? {}),
-          ...(provider !== undefined && { provider }),
-          ...(model !== undefined && { model }),
-          ...(effort !== undefined && { effort }),
-          ...(permissionMode !== undefined && { permissionMode }),
-        };
         // The matter policy tier is contributed through the generic permission
         // resolver during host.createSession and mapped to the target runtime.
         const effectivePierMcp = await resolvePierMcp(pierMcp, targetAgent, deviceId);
         launchTarget = {
           agent: targetAgent,
           cwd,
+          matterSettings,
           ...(deviceId && { deviceId }),
-          ...(Object.keys(mergedSettings).length && { settings: mergedSettings }),
+          ...(Object.keys(settings).length && { settings }),
           ...(effectivePierMcp && { pierMcp: effectivePierMcp }),
         };
       }
@@ -508,7 +522,7 @@ export function registerBootstrapRoute(
         }
         if (wantsLaunch && launchTarget) {
           return await launchBootstrapCoordinator({
-            ctx: { host, store, worktreeBase },
+            ctx: { host, store, worktreeBase, dispatchPrompts },
             req,
             matter,
             requestId,

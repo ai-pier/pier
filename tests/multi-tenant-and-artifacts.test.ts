@@ -308,20 +308,20 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
   const aliceMatters = new MattersClient(aliceClient);
   const bobMatters = new MattersClient(bobClient);
 
-  assert.deepEqual(await adminMatters.getExperimentalSettings(), {
-    enabled: false,
+  assert.deepEqual(await adminMatters.getSettings(), {
+    autoWorktreeEnabled: false,
     autoGroupEnabled: false,
     dispatchProfiles: {},
     rolePrompts: {},
     defaultRolePrompts: DEFAULT_ROLE_PROMPTS,
   });
-  await assert.rejects(() => aliceMatters.getExperimentalSettings(), { status: 403 });
-  await assert.rejects(() => aliceMatters.updateExperimentalSettings({ enabled: true }), {
+  await assert.rejects(() => aliceMatters.getSettings(), { status: 403 });
+  await assert.rejects(() => aliceMatters.updateSettings({ autoWorktreeEnabled: true }), {
     status: 403,
   });
   for (const body of [
     { enabled: 'true' },
-    { experimental: true },
+    { unknownSetting: true },
     { rolePrompts: { plan: '字'.repeat(4001) } },
     { rolePrompts: { admin: 'no' } },
     { dispatchProfiles: { work: { token: 'no' } } },
@@ -337,8 +337,8 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
     );
   }
   assert.equal(
-    (await adminMatters.updateExperimentalSettings({ rolePrompts: { work: '字'.repeat(4000) } }))
-      .enabled,
+    (await adminMatters.updateSettings({ rolePrompts: { work: '字'.repeat(4000) } }))
+      .autoGroupEnabled,
     false,
   );
 
@@ -375,7 +375,7 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
     [aliceMatter.id],
   );
   const bobWorkspace = await bobMatters.mattersWorkspace();
-  assert.equal(bobWorkspace.experimental, undefined);
+  assert.equal(bobWorkspace.settings, undefined);
   assert.equal(bobWorkspace.intakes, undefined);
   await assert.rejects(bobMatters.listProjectRoots(bobMatter.id), { status: 403 });
   await assert.rejects(bobMatters.intakeCandidates(randomUUID()), { status: 403 });
@@ -448,8 +448,8 @@ test('Task 1: generic resource ACL, Matters multi-tenant isolation, legacy SQLit
 
   const roClient = new PierClient({ baseUrl, token: roGrant.token });
   const roMatters = new MattersClient(roClient);
-  await assert.rejects(() => roMatters.getExperimentalSettings(), { status: 403 });
-  await assert.rejects(() => roMatters.updateExperimentalSettings({ enabled: true }), {
+  await assert.rejects(() => roMatters.getSettings(), { status: 403 });
+  await assert.rejects(() => roMatters.updateSettings({ autoWorktreeEnabled: true }), {
     status: 403,
   });
   // Read granted matter & memory succeeds

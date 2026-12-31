@@ -1,6 +1,8 @@
 import {
   Activity,
+  createRef,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -8,14 +10,18 @@ import {
   useState,
   type ReactNode,
 } from 'react';
+import { createRoot } from 'react-dom/client';
 import type { PierEvent } from '@ai-pier/core';
 import type {
+  PierComposerEditor,
   PierHostViewTarget,
   PierWorkspaceViewCleanup,
   PierWorkspaceViewContext,
   PierWorkspaceViewSelectSessionOptions,
 } from '@ai-pier/core/plugin';
 import type { RegisteredWorkspaceView } from '@ai-pier/sdk';
+import { UserBubbleMarkdown } from '@ai-pier/react/shell';
+import { MarkdownEditor, type EditorHandle } from '../MarkdownEditor.tsx';
 import { usePlugins } from '../plugin-host.ts';
 import type { ThemeMode } from '../orchestration.ts';
 import { createScopedOverlayStack } from './overlay-layer-stack.ts';
@@ -29,6 +35,37 @@ import {
   type HostSessionPortalRegistry,
   type HostSessionSharedPaneProps,
 } from './HostSessionPortalHost.tsx';
+
+function createComposerEditor(markdown: boolean): PierComposerEditor {
+  return {
+    markdown,
+    mount(container) {
+      const root = createRoot(container);
+      const ref = createRef<EditorHandle>();
+      return {
+        update(options) {
+          root.render(
+            <MarkdownEditor
+              {...options}
+              ref={ref}
+              markdown={markdown}
+              variant="composer"
+              rows={2}
+              acceptsFiles={options.acceptsImages}
+              submitOnEnter
+            />,
+          );
+        },
+        getCaret: () => ref.current?.getCaret(),
+        focusAt(caret) {
+          ref.current?.focus();
+          ref.current?.setCaret(caret);
+        },
+        dispose: () => queueMicrotask(() => root.unmount()),
+      };
+    },
+  };
+}
 
 function disposeWorkspaceViewHandle(handle: PierWorkspaceViewCleanup): void {
   if (typeof handle === 'function') handle();
@@ -235,6 +272,8 @@ export function PluginWorkspaceViewOutlet({
   paneActive?: boolean;
 }) {
   const plugins = usePlugins();
+  const markdown = useContext(UserBubbleMarkdown);
+  const composerEditor = useMemo(() => createComposerEditor(markdown), [markdown]);
   const isPluginView = Boolean(viewKey);
   const activeEntry = viewKey ? plugins.getWorkspaceView(viewKey) : undefined;
   const availableKeyList = plugins.workspaceViews.map((item) => item.key);
@@ -312,6 +351,7 @@ export function PluginWorkspaceViewOutlet({
   const baseContext = useMemo(
     () => ({
       client: sidePaneClient,
+      composerEditor,
       locale,
       isEn: locale === 'en',
       theme,
@@ -325,6 +365,7 @@ export function PluginWorkspaceViewOutlet({
     }),
     [
       sidePaneClient,
+      composerEditor,
       locale,
       theme,
       selectSession,

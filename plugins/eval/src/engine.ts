@@ -263,10 +263,10 @@ export class EvalEngine {
       tier: options.tier,
       confirm: options.confirm,
       preserveExisting: options.preserveExisting,
-      target: options.dispatchTarget ?? this.options.dispatchTarget,
+      target: options.dispatchTarget,
       now: () => this.now(),
     });
-    this.store.recordAppliedProfile(record);
+    if (record.applyMode !== 'unchanged') this.store.recordAppliedProfile(record);
     return record;
   }
 

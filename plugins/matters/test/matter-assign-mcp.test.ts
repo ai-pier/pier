@@ -12,7 +12,7 @@ import type { Adapter, NativeSession } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
 import { SendJournal } from '../../../apps/daemon/src/journal.ts';
 import { buildServer } from '../../../apps/daemon/src/server.ts';
-import { createMattersPlugin, DEFAULT_ROLE_PROMPTS, MattersClient } from '../src/index.ts';
+import { createMattersPlugin, DEFAULT_ROLE_PROMPTS } from '../src/index.ts';
 import { PierClient } from '@ai-pier/sdk';
 
 const cliEntry = fileURLToPath(new URL('../../../apps/daemon/src/cli.ts', import.meta.url));
@@ -233,10 +233,7 @@ test('Self-promoting via MCP matter_bootstrap and matter_assign immediately retu
   const port = new URL(base).port;
   const sessionId = (await service.list()).sessions[0]!.id;
 
-  // Enable experimental role prompts so full DEFAULT_ROLE_PROMPTS.coordinator is active
   const pierClient = new PierClient({ baseUrl: base, token: journal.token });
-  const matters = new MattersClient(pierClient);
-  await matters.updateExperimentalSettings({ enabled: true });
 
   // Launch stdio MCP WITH PIER_SESSION_ID set to the promoting session itself
   const transport = new StdioClientTransport({

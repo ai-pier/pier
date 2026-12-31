@@ -17,7 +17,8 @@ Evaluate coordinator and worker models across **15 deterministic coordinator sce
 
 1. **Dry-Run by Default**: `pier eval run` and `eval_run_start` default to offline `dry-run` with zero outbound network requests. Only pass `--live` / `mode: "live"` when explicitly authorized.
 2. **Hard Runtime Guardrails**: Per-model single-turn mutual exclusion across harnesses, sliding-window RPM rate limit, immediate batch halt on first HTTP `403`/`429` or confirmed quota exhaustion, and 5-minute sliding-window HTTP `5xx` circuit breaker.
-3. **Coexistence Before Overwrite**: Applying recommended `dispatchProfiles` always requires explicit confirmation (`confirm: true` / `--confirm`) and preserves existing custom role configurations by default (`preserveExisting: true`).
+3. **Explicit consent.** Before using `--confirm` or `confirm: true`, obtain permission to change workspace settings and proceed even if login status is unverified. Check the relevant accounts first. A dry-run report is synthetic and applying its profiles can still change real settings. Only completed live evaluations with a passed coordinator scenario and no hard violations qualify a candidate for `coordinator`.
+4. **Preserve custom roles.** Review the tier with `pier eval report <runId> --json`. Keep `preserveExisting: true` unless the user explicitly authorizes replacing the recommended roles (`--overwrite`). Matters previews the entire candidate set before applying. Report blocked roles and stale previews to the user. Never bypass preview or automatically retry a stale application.
 
 ## CLI Commands
 
@@ -40,4 +41,4 @@ pier eval apply <runId> --tier cost_efficient --confirm
 - `eval_run_get`: Inspect run telemetry matrix and two-tier Value vs Performance report.
 - `eval_run_start`: Launch a Quick / Standard / Full evaluation run (dry-run by default).
 - `eval_run_cancel`: Safely cancel a running evaluation.
-- `eval_apply_profiles`: Explicitly apply Value Tier or Performance Tier `dispatchProfiles` while preserving existing custom roles.
+- `eval_apply_profiles` previews and applies the selected tier through Matters. Report only roles in `appliedProfiles` when `applyMode` is `applied_live`. Report `skippedRoles` separately. Both `unchanged` and `exported_only` mean no settings changed. Without Matters, return the exported JSON in `exportedProfiles`.

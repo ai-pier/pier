@@ -1,6 +1,7 @@
 import { coordinatorColumns } from './store-intake.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { migrateBootstrapOpsPostgresV33 } from './store-bootstrap-ops.ts';
+import { migrateSettingsPostgres } from './settings-migration.ts';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { matterLimits } from './model.ts';
 import { extractLegacyHandledRequestIds } from './rearm-meta.ts';
@@ -645,6 +646,7 @@ export async function migrateMattersPostgresSchema(
       );
     }
     await migrateBootstrapOpsPostgresV33(tx, tables, db.schema);
+    await migrateSettingsPostgres(tx, tables.settings);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,
       [new Date().toISOString()],

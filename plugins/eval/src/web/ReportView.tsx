@@ -45,7 +45,7 @@ export function ReportView({ locale, report }: ReportViewProps) {
           </li>
         ) : null}
         {Object.entries(tier.profiles).map(([role, entry]) =>
-          entry ? (
+          entry && role !== 'coordinator' ? (
             <li key={role}>
               <strong>{role}</strong>
               <code>

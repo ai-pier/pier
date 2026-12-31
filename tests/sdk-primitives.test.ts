@@ -600,14 +600,16 @@ test(
         const client = useMemo(() => new PierClient({ baseUrl: cfg.hubUrl, token: cfg.token }), []);
         const stream = useMemo(() => createSharedEventStream(client), [client]);
         const [lastEvent, setLastEvent] = useState('');
+        const [enableImages, setEnableImages] = useState(true);
         return createElement('div', { style: { display: 'grid', gap: '16px', padding: '16px', maxWidth: '960px' } },
           createElement('output', { 'data-testid': 'event-log' }, lastEvent),
+          createElement('button', { 'data-testid': 'toggle-images', onClick: () => setEnableImages(!enableImages) }, 'Toggle images'),
           createElement(PierSessionEmbed, {
             client,
             eventStream: stream,
             sessionId: cfg.mainSessionId,
             enableMentions: true,
-            enableImages: true,
+            enableImages,
             enableReplyControls: true,
             onOpenMention: (m) => setLastEvent('mention:' + m.sessionId),
             onSent: (r) => setLastEvent('sent:' + (r.turnId || r.nativeId)),
@@ -864,6 +866,17 @@ test(
     assert.equal(mock.sends[0].images?.[0].mediaType, 'image/png');
     assert.equal(mock.sends[0].settings?.model, 'gpt-5.2-pro');
     assert.equal(mock.sends[0].settings?.permissionMode, 'full-access');
+
+    await input.fill('text only');
+    await embed.getByTestId('pier-embed-image-input').setInputFiles(join(workRoot, 'sample.png'));
+    await imageStrip.waitFor();
+    await page.getByTestId('toggle-images').click();
+    await imageStrip.waitFor({ state: 'detached' });
+    assert.equal(await input.inputValue(), 'text only');
+    await embed.getByTestId('pier-embed-send-btn').click();
+    await log.filter({ hasText: 'sent:t-3' }).waitFor();
+    assert.equal(mock.sends[1].text, 'text only');
+    assert.equal(mock.sends[1].images?.length ?? 0, 0);
 
     // 1b. PierAttentionList: shows waiting-approval, failed, AND plugin needs-human; click callback & dismiss failed
     const attention = page.locator('[data-pier-primitive="attention-list"]');

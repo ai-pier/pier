@@ -13,6 +13,7 @@ import {
   type Agent,
   type ProviderCapabilities,
   type ProviderDefaults,
+  type ProviderProfile,
   type ProviderRemoteCompactionMode,
   type ProviderWireApi,
   type UpsertProviderInput,
@@ -30,6 +31,7 @@ export interface StoredProvider {
   apiKey?: string;
   agents?: Agent[];
   capabilities?: ProviderCapabilities;
+  modelTiers?: ProviderProfile['modelTiers'];
 }
 
 export const envNamePattern = /^[A-Z_][A-Z0-9_]{1,127}$/;

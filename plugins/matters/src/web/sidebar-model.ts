@@ -79,8 +79,7 @@ export function model(mattersWorkspace: MatterWorkspaceSnapshot) {
   for (const siblings of childrenByParent.values()) {
     siblings.sort(compareMattersFixed);
   }
-  const pilotEnabled =
-    mattersWorkspace?.experimental?.enabled && mattersWorkspace.experimental.autoGroupEnabled;
+  const pilotEnabled = mattersWorkspace?.settings?.autoGroupEnabled;
   const coordinatorIds = new Set(pilotEnabled ? mattersWorkspace.unboundCoordinatorIds : []);
   // The active, focused tree is only a subset of all sessions that belong to matters.
   const nonStandaloneIds = new Set(mattersWorkspace?.pendingSessionIds);

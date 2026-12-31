@@ -54,8 +54,8 @@ export async function inheritSessionLineage(
       !info.sourceSessionId
     )
       return;
-    const settings = await store.getExperimentalSettings();
-    if (!settings.enabled || !settings.autoGroupEnabled) return;
+    const settings = await store.getSettings();
+    if (!settings.autoGroupEnabled) return;
     const source = await store.getCoordinator(info.sourceSessionId);
     if (!isPilotCoordinator(source) || (await store.getCoordinator(newSessionId))) return;
     await store.putCoordinator({

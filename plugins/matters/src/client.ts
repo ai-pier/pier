@@ -1,7 +1,7 @@
 import { wrapWriteTransportError } from '@ai-pier/sdk';
 import type { WorktreeInfo } from './worktree.ts';
 import type { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
-import type { Agent, Receipt } from '@ai-pier/core';
+import type { Agent, Receipt, ReplyModels } from '@ai-pier/core';
 import type { MatterContextPacks } from './context-pack.ts';
 import type {
   AssignMatterSessionInput,
@@ -19,7 +19,7 @@ import type {
   MatterContextFilter,
   MatterContextSnapshot,
   MatterDelegation,
-  MatterExperimentalSettings,
+  MatterSettings,
   MatterIntakeRecord,
   MatterIntakeCandidates,
   MatterIntakeRouteInput,
@@ -46,6 +46,7 @@ import type {
 } from './native-groups.ts';
 import type { MatterStarterTemplate } from './starter-templates.ts';
 import type { AtomicUndoDeleteGuard } from './store-undo-delete.ts';
+import type { PresetList, PresetPreview, CustomInput, PreviewInput } from './dispatch-presets.ts';
 interface JsonClient {
   readonly baseUrl?: string;
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
@@ -154,16 +155,58 @@ export class MattersClient {
       { signal },
     );
   }
-  getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
+  getPresetModels(agent: string, provider: string, deviceId: string, signal: AbortSignal) {
+    const search = new URLSearchParams({ provider, deviceId });
+    return this.api.requestJson<ReplyModels>(
+      '/api/sources/' + encodeURIComponent(agent) + '/create-models?' + search,
+      { signal },
+    );
+  }
+  listDispatchPresets(
+    deviceId?: string,
+    options: { signal?: AbortSignal; providers?: Record<string, string> } = {},
+  ) {
+    const search = new URLSearchParams();
+    if (deviceId) search.set('deviceId', deviceId);
+    if (options.providers && Object.keys(options.providers).length)
+      search.set('providers', JSON.stringify(options.providers));
+    return this.api.requestJson<PresetList>(
+      '/api/matters/dispatch-presets' + (search.size ? '?' + search : ''),
+      { signal: options.signal },
+    );
+  }
+  previewDispatchPreset(input: PreviewInput, options: { signal?: AbortSignal } = {}) {
+    return this.json<
+      PresetPreview & {
+        current: PresetList['current'];
+        version: string;
+      }
+    >('POST', '/api/matters/dispatch-presets/preview', input, options);
+  }
+  applyDispatchPreset(input: PreviewInput & { token: string; confirm: true }) {
+    return this.json<{ applied: boolean; settings: MatterSettings }>(
+      'POST',
+      '/api/matters/dispatch-presets/apply',
+      input,
+    );
+  }
+  editDispatchPreset(input: CustomInput) {
+    return this.json<{
+      id: string;
+      action: CustomInput['action'];
+      settings?: MatterSettings;
+    }>('POST', '/api/matters/dispatch-presets/custom', input);
+  }
+  getSettings(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<
-      MatterExperimentalSettings & { readonly defaultRolePrompts: typeof DEFAULT_ROLE_PROMPTS }
+      MatterSettings & { readonly defaultRolePrompts: typeof DEFAULT_ROLE_PROMPTS }
     >('/api/matters/settings', options);
   }
-  updateExperimentalSettings(
-    patch: Partial<MatterExperimentalSettings>,
+  updateSettings(
+    patch: Partial<MatterSettings> & { expectedSettings?: MatterSettings },
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.json<MatterExperimentalSettings>('PATCH', '/api/matters/settings', patch, options);
+    return this.json<MatterSettings>('PATCH', '/api/matters/settings', patch, options);
   }
   mattersWorkspace(options: { signal?: AbortSignal; compact?: boolean } = {}) {
     const path = options.compact ? '/api/matters/workspace?compact=1' : '/api/matters/workspace';

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -5,7 +6,14 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium, type Page } from 'playwright';
 import { editorValue } from './fixtures/editor.ts';
-import type { Adapter, Detail, NativeSession, Session } from '../packages/core/src/index.ts';
+import type {
+  Adapter,
+  Detail,
+  Message,
+  NativeSession,
+  ReplyImage,
+  Session,
+} from '../packages/core/src/index.ts';
 import { PierError } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
@@ -23,7 +31,7 @@ interface FakeSessionRecord {
   cwd: string;
   createdAt: string;
   updatedAt: string;
-  messages: Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string }>;
+  messages: Message[];
   turns: Array<{ id: string; status: 'completed' | 'running' | 'failed' }>;
   activityState: Session['activity']['state'];
 }
@@ -32,6 +40,9 @@ class CaptainWebAdapter implements Adapter {
   readonly agent = 'codex' as const;
   readonly supportsPierMcp = true;
   readonly sessions = new Map<string, FakeSessionRecord>();
+  readonly supportsImageInput = true;
+  readonly supportsTurnDelivery = true;
+  readonly pictures = new Map<string, Buffer>();
   readonly sentTexts = new Map<string, string[]>();
   private seq = 0;
 
@@ -118,13 +129,14 @@ class CaptainWebAdapter implements Adapter {
       } as unknown as Session,
       access: { mode: 'reply' },
       messages: s.messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        turnId: m.turnId,
+        ...m,
         at: s.updatedAt,
       })),
       turns: s.turns,
+      ...(s.turns.at(-1)?.status === 'running' && {
+        steerableTurnId: s.turns.at(-1)!.id,
+        queueableTurnId: s.turns.at(-1)!.id,
+      }),
       approvals: [],
       questions: [],
     } as unknown as Detail;
@@ -156,12 +168,30 @@ class CaptainWebAdapter implements Adapter {
     return { nativeId: id, turnId };
   }
 
-  async send(nativeId: string, text: string) {
+  async readImage(_nativeId: string, key: string) {
+    return this.pictures.get(key)!;
+  }
+
+  async send(nativeId: string, text: string, images?: readonly ReplyImage[]) {
     const s = this.sessions.get(nativeId);
     if (!s) throw new PierError('not_found', `Not found: ${nativeId}`, 404);
     const turnId = `turn-${++this.seq}`;
-    s.messages.push({ id: `u-${this.seq}`, role: 'user', text, turnId });
-    s.turns.push({ id: turnId, status: 'completed' });
+    const input = { role: 'user' as const, turnId, sourceMessageId: `u-${this.seq}` };
+    s.messages.push({ ...input, id: input.sourceMessageId, text });
+    for (const image of images ?? []) {
+      const bytes = Buffer.from(image.data, 'base64');
+      const imageKey = createHash('sha256').update(bytes).digest('hex');
+      this.pictures.set(imageKey, bytes);
+      s.messages.push({
+        ...input,
+        id: `attachment-${++this.seq}`,
+        text: '',
+        presentation: { kind: 'attachment', imageSource: 'input', imageKey, name: 'sent.png' },
+      });
+    }
+    const running = Boolean(images?.length && text);
+    s.activityState = running ? 'running' : 'idle';
+    s.turns.push({ id: turnId, status: running ? 'running' : 'completed' });
     s.updatedAt = new Date().toISOString();
     const list = this.sentTexts.get(nativeId) ?? [];
     list.push(text);
@@ -288,6 +318,7 @@ test(
           !msg
             .text()
             .includes('Failed to load resource: the server responded with a status of 404') &&
+          !(msg.location().url.endsWith('/messages') && msg.text().includes('status of 400')) &&
           !msg.text().includes('net::ERR_ABORTED') &&
           !msg.text().includes('net::ERR_NETWORK_CHANGED')
         ) {
@@ -589,6 +620,9 @@ test(
       'Inline reply must arrive directly at target matter lead session',
     );
 
+    // --- 5b. Native Captain v2 Composer: Markdown + image attachment delivery ---
+    await exerciseNativeCaptainComposer(desktop, portalRoot, adapter, capNativeId);
+
     // --- 6. Open Running & Digest (Daily Log) trays (routine progress goes to Digest, not Decisions) ---
     await portalRoot.getByTestId('captain-capsule-running').click();
     await portalRoot.getByTestId('captain-running-panel').waitFor({ state: 'visible' });
@@ -666,6 +700,19 @@ test(
       'Isolated exclusion tier must persist across full page reload',
     );
     await desktop.getByTestId('captain-policy-drawer-close').click();
+
+    // Verify workspace Markdown preference toggle applies to Captain v2 native Composer
+    await desktop.evaluate(() => localStorage.setItem('ai-pier.editor-markdown', 'false'));
+    await desktop.reload();
+    await desktop.locator('[data-workspace-view-tab="captain"]').first().click();
+    const plainPortal = desktop.getByTestId('host-session-portal');
+    await plainPortal.waitFor({ state: 'visible' });
+    const plainInput = plainPortal.locator('textarea[data-testid="reply-input"]');
+    await plainInput.waitFor({ state: 'visible' });
+    await plainInput.fill('plain-mode-check');
+    assert.equal(await plainInput.inputValue(), 'plain-mode-check');
+    assert.equal(await plainPortal.locator('.flow-user-words.is-markdown').count(), 0);
+    await plainInput.fill('');
     await desktop.close();
 
     // Verify isolated matter does NOT produce pending decisions, while non-excluded matter does for mobile
@@ -790,3 +837,49 @@ test(
     await page.close();
   },
 );
+
+async function exerciseNativeCaptainComposer(
+  page: Page,
+  portalRoot: ReturnType<Page['getByTestId']>,
+  adapter: CaptainWebAdapter,
+  nativeId: string,
+) {
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGN49fo/AAWXAtVD+Hx3AAAAAElFTkSuQmCC',
+    'base64',
+  );
+  const editor = portalRoot.getByTestId('reply-input');
+  const send = portalRoot.getByTestId('send');
+  const fileInput = portalRoot.locator('input[type="file"]');
+
+  await editor.waitFor({ state: 'visible' });
+  await fileInput.setInputFiles({ name: 'captain-upload.png', mimeType: 'image/png', buffer: png });
+  await portalRoot.locator('.draft-photos img[alt="captain-upload.png"]').waitFor();
+
+  const text = '**Captain Image**\n\n<details><summary>more</summary>\n\nsafe\n\n</details>';
+  await editor.fill(text);
+  const sentReq = page.waitForResponse(
+    (res) => res.url().endsWith('/messages') && res.request().method() === 'POST',
+  );
+  await send.click();
+  const res = await sentReq;
+  assert.equal(res.status(), 200);
+  await portalRoot.locator('.draft-photos').waitFor({ state: 'detached' });
+  assert.equal(adapter.sentForNative(nativeId).at(-1), text);
+  assert.deepEqual([...adapter.pictures.values()], [png]);
+
+  // Mark the simulated turn completed so subsequent steps run on an idle Captain session
+  const session = adapter.sessions.get(nativeId)!;
+  const turn = session.turns.at(-1)!;
+  turn.status = 'completed';
+  session.activityState = 'idle';
+
+  const gallery = portalRoot.getByTestId('turn-images').last();
+  await gallery.locator('img[data-image-source="native"]').waitFor();
+  const userMsg = portalRoot
+    .locator('[data-role="user"]')
+    .filter({ hasText: 'Captain Image' })
+    .last();
+  await userMsg.locator('details.markdown-details summary').waitFor({ state: 'attached' });
+  assert.equal(await userMsg.locator('script, [onclick]').count(), 0);
+}

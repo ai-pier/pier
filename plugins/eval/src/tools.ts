@@ -168,7 +168,7 @@ export const evalTools: readonly PluginAgentToolDefinition[] = [
     name: 'eval_apply_profiles',
     title: 'Apply Recommended Dispatch Profiles',
     description:
-      'Persistently apply a Value Tier or Performance Tier dispatchProfiles recommendation with explicit user confirmation (confirm: true) and coexistence protection.',
+      'Preview and apply a tier through Matters. Obtain explicit user consent (confirm: true) to apply the selected profiles. Existing roles are protected by default. Without Matters, only JSON is exported.',
     access: 'read-write',
     inputSchema: {
       type: 'object',

@@ -35,6 +35,7 @@ export interface MatterCreateFormProps {
   sessions: readonly Session[];
   selectedSessionId?: string;
   runtimes: readonly RuntimeSource[];
+  coordinatorAgent?: string;
   isEn: boolean;
   isAdmin?: boolean;
   hostRequest?: WorkspaceJsonRequester;
@@ -55,6 +56,7 @@ export function MatterCreateForm({
   sessions,
   selectedSessionId,
   runtimes,
+  coordinatorAgent,
   isEn,
   isAdmin,
   hostRequest,
@@ -86,7 +88,14 @@ export function MatterCreateForm({
   const [newStallTimeoutMs, setNewStallTimeoutMs] = useState<number | undefined>(undefined);
   const [launchCoordinator, setLaunchCoordinator] = useState(false);
   const [launchPrompt, setLaunchPrompt] = useState('');
-  const [launchAgent, setLaunchAgent] = useState(defaultAgent);
+  const [launchAgent, setLaunchAgent] = useState('');
+  const presetLabel = agentOptions.find((option) => option.id === coordinatorAgent)?.label;
+  const showAutomatic = Boolean(coordinatorAgent) || !isAdmin;
+  const automaticLabel = coordinatorAgent
+    ? (isEn ? 'Lead preset · ' : '主控预设 · ') + (presetLabel ?? coordinatorAgent)
+    : isEn
+      ? 'Automatic'
+      : '自动选择';
   const [launchCwd, setLaunchCwd] = useState(defaultCwd);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string | null>(null);
   const [templateMemories, setTemplateMemories] = useState<EditableTemplateMemory[]>([]);
@@ -219,9 +228,6 @@ export function MatterCreateForm({
 
   useEffect(() => setNewParentId(createParentId ?? ''), [createParentId]);
   useEffect(() => {
-    if (!launchAgent && defaultAgent) setLaunchAgent(defaultAgent);
-  }, [defaultAgent, launchAgent]);
-  useEffect(() => {
     if (!launchCwd && defaultCwd) setLaunchCwd(defaultCwd);
   }, [defaultCwd, launchCwd]);
 
@@ -243,7 +249,7 @@ export function MatterCreateForm({
       const inheritedDeviceId =
         launchCoordinator &&
         currentSession?.device?.id &&
-        launchAgent === currentSession.agent &&
+        (launchAgent || defaultAgent) === currentSession.agent &&
         trimmedCwd === (currentSession.cwd ?? '')
           ? currentSession.device.id
           : undefined;
@@ -269,7 +275,9 @@ export function MatterCreateForm({
         },
         ...(launchCoordinator && {
           ...(trimmedPrompt ? { prompt: trimmedPrompt } : { launchCoordinator: true, locale }),
-          ...(launchAgent && { agent: launchAgent }),
+          ...(launchAgent
+            ? { agent: launchAgent }
+            : defaultAgent && { fallbackAgent: defaultAgent }),
           cwd: trimmedCwd,
           ...(inheritedDeviceId && { deviceId: inheritedDeviceId }),
         }),
@@ -284,6 +292,7 @@ export function MatterCreateForm({
       setNewStallTimeoutMs(undefined);
       setLaunchCoordinator(false);
       setLaunchPrompt('');
+      setLaunchAgent('');
       setSelectedTemplateId(null);
       setTemplateMemories([]);
       lastTemplateSummaryRef.current = null;
@@ -455,9 +464,11 @@ export function MatterCreateForm({
             isEn={isEn}
             launchCoordinator={launchCoordinator}
             launchPrompt={launchPrompt}
-            launchAgent={launchAgent}
+            launchAgent={launchAgent || (showAutomatic ? '' : defaultAgent)}
             launchCwd={launchCwd}
-            agentOptions={agentOptions}
+            agentOptions={
+              showAutomatic ? [{ id: '', label: automaticLabel }, ...agentOptions] : agentOptions
+            }
             recentCwds={recentCwds}
             canQuickSubmit={Boolean(canSubmit && launchCoordinator)}
             onToggleLaunch={setLaunchCoordinator}

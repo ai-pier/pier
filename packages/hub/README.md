@@ -204,7 +204,7 @@ await node.enroll({ origin: 'https://hub.example.com', authToken: ssoToken });
 
 ## 全栈插件
 
-嵌入式 Hub 由宿主显式注册插件，如 `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心 MCP 只读 7 个工具、读写 16 个；启用 Matters 插件（注册 33 个事项工具：12 读 + 21 读写）后分别为只读 19 个和读写 49 个。详见 [PierPlugin v1](../../docs/plugins.md)。
+嵌入式 Hub 由宿主显式注册插件，如 `await createPierHub({ stateDir, plugins: [createMattersPlugin()] })`。Web 端的独立设置与插件管理仅适用于 CLI 工作区。核心完整 MCP 列表只读 9 个工具、读写 21 个；启用 Matters 插件（注册 37 个事项工具：14 读 + 23 读写）后分别为只读 23 个和读写 58 个。详见 [PierPlugin v1](../../docs/plugins.md)。
 
 ## Full-stack plugins
 

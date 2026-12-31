@@ -39,7 +39,7 @@ export const matterDispatchInputSchema = z.strictObject({
     .enum(worktreePolicies)
     .optional()
     .describe(
-      '领航主控派发本机可写任务时默认 auto 自动隔离，其余默认 none 复用目录。create 要求新建 Git 工作副本。',
+      '开启自动代码副本隔离后，本机可写托管任务时默认 auto 自动隔离，其余默认 none 复用目录。create 要求新建 Git 工作副本。',
     ),
   branch: z
     .string()
@@ -61,7 +61,7 @@ export const matterDispatchInputSchema = z.strictObject({
     .boolean()
     .optional()
     .describe('默认 true 自动建立托管与完成回调；显式传 false 可跳过托管。'),
-  agent: z.string().regex(agentIdPattern).optional().describe('默认继承主控运行时。'),
+  agent: z.string().regex(agentIdPattern).optional().describe('可选，覆盖预设运行时。'),
   cwd: z.string().min(1).max(4096).optional().describe('默认继承主控工作目录。'),
   text: z.string().min(1).max(64_000).describe('发给子会话的首条任务指令。'),
   goal: z.string().min(1).max(matterLimits.goalChars).describe('任务目标一句话摘要。'),
@@ -83,10 +83,10 @@ export const matterDispatchInputSchema = z.strictObject({
   childRole: z
     .enum(matterSessionRoles)
     .default('member')
-    .describe('子会话角色：普通执行者用 member，下级分线主控用 coordinator（支持无限递归托管）。'),
+    .describe('普通成员用 member。下级主控用 coordinator，优先用主控预设，未配置时按 mode 选择。'),
   role: routingRoleSchema
     .optional()
-    .describe('仅覆盖路由与上下文角色。分工预设和权限由 mode 决定，默认按 mode 路由。'),
+    .describe('仅覆盖路由与上下文角色。权限由 mode 决定，默认按 mode 路由。'),
   risk: z.enum(routingRiskLevels).optional().describe('可选任务风险等级：low / medium / high。'),
   needs: z
     .array(z.enum(routingNeeds))

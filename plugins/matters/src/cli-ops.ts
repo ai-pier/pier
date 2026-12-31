@@ -1,11 +1,6 @@
 import { type Command, InvalidArgumentError, Option } from 'commander';
 import type { MattersClient } from './client.ts';
-import {
-  dispatchModes,
-  experimentalSettingsPatch,
-  intakeDecisions,
-  intakeRouteSchema,
-} from './model.ts';
+import { dispatchModes, matterSettingsPatch, intakeDecisions, intakeRouteSchema } from './model.ts';
 
 export function registerMatterOpsCli(
   matterCommand: Command,
@@ -70,38 +65,107 @@ export function registerMatterOpsCli(
       output(await client().routeIntake(id, intakeRouteSchema.parse(routeOpts)));
     });
 
+  const presets = matterCommand
+    .command('preset')
+    .description('查看和切换工作区协作模型搭配（管理员）');
+  presets
+    .command('list')
+    .option('--device <id>', '校验目标设备')
+    .action(async ({ device }) => output(await client().listDispatchPresets(device)));
+  for (const op of ['preview', 'apply']) {
+    const cmd = presets
+      .command(op + ' [id]')
+      .description('指定搭配 ID 或 undo 撤销。通过 --profiles 预览或应用评测推荐。')
+      .option('--device <id>', '校验目标设备')
+      .option('--providers <json>', '按运行时指定官方搭配的通道，如 {"codex":"team"}')
+      .option('--profiles <json>', '角色配置')
+      .option('--preserve-existing', '保留已配置的角色');
+    if (op === 'apply')
+      cmd
+        .requiredOption('--token <token>', '预览返回的 token')
+        .requiredOption('--confirm', '确认应用协作模型搭配');
+    cmd.action(async (id, opts) => {
+      const input = {
+        id,
+        deviceId: opts.device,
+        providers: opts.providers ? JSON.parse(opts.providers) : undefined,
+        profiles: opts.profiles ? JSON.parse(opts.profiles) : undefined,
+        preserveExisting: opts.preserveExisting,
+      };
+      output(
+        op === 'preview'
+          ? await client().previewDispatchPreset(input)
+          : await client().applyDispatchPreset({
+              ...input,
+              token: opts.token,
+              confirm: opts.confirm,
+            }),
+      );
+    });
+  }
+  for (const action of ['save', 'update', 'rename', 'delete'] as const) {
+    const cmd = presets
+      .command(action)
+      .requiredOption('--version <version>', 'list 返回的配置版本');
+    if (action !== 'save') cmd.argument('<id>');
+    if (action !== 'delete') cmd.argument(action === 'update' ? '[name]' : '<name>');
+    if (action === 'save' || action === 'update')
+      cmd
+        .option(
+          '--profiles <json>',
+          '完整角色快照，{} 为全自动。省略时新建保存当前设置，编辑保留原配置',
+        )
+        .option('--description <text>', '搭配备注，最多 200 字，空串清除');
+    cmd.action(async (...args) => {
+      const [first, second] = args;
+      const { version, profiles, description } = cmd.opts();
+      output(
+        await client().editDispatchPreset({
+          action,
+          version,
+          id: action === 'save' ? undefined : first,
+          name: action === 'delete' ? undefined : action === 'save' ? first : second,
+          profiles: profiles === undefined ? undefined : JSON.parse(profiles),
+          description,
+        }),
+      );
+    });
+  }
   matterCommand
     .command('settings')
-    .description('读取或更新事项实验设置（仅管理员）')
-    .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
+    .description('读取或更新事项设置（仅管理员）')
+    .addOption(
+      new Option('--auto-worktree <mode>', '自动隔离本机可写托管任务的 Git 工作副本').choices([
+        'on',
+        'off',
+      ]),
+    )
     .addOption(new Option('--auto-group <mode>', '领航模式').choices(['on', 'off']))
-    .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
+    .option('--set <json>', '部分更新事项设置，可传 rolePrompts 和 dispatchProfiles')
     .option(
       '--role-prompts <json>',
       `按角色更新 coordinator / ${dispatchModes.join(' / ')} 行为提示词，空串恢复默认`,
     )
     .action(
       async (opts: {
-        experimental?: string;
+        autoWorktree?: string;
         autoGroup?: string;
         set?: string;
         rolePrompts?: string;
       }) => {
-        const patch = experimentalSettingsPatch.parse(
-          opts.set === undefined ? {} : JSON.parse(opts.set),
-        );
+        const patch = matterSettingsPatch.parse(opts.set === undefined ? {} : JSON.parse(opts.set));
         if (opts.rolePrompts !== undefined) {
-          const { rolePrompts } = experimentalSettingsPatch.parse({
+          const { rolePrompts } = matterSettingsPatch.parse({
             rolePrompts: JSON.parse(opts.rolePrompts),
           });
           patch.rolePrompts = { ...patch.rolePrompts, ...rolePrompts };
         }
-        if (opts.experimental) patch.enabled = opts.experimental === 'on';
+        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
         if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
         output(
           Object.keys(patch).length
-            ? await client().updateExperimentalSettings(patch)
-            : await client().getExperimentalSettings(),
+            ? await client().updateSettings(patch)
+            : await client().getSettings(),
         );
       },
     );

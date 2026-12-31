@@ -77,6 +77,15 @@ export function providerAllowsAgent(
   return allowed.includes(agent);
 }
 
+/** A runtime's catalog IDs, aliases or slash-delimited suffixes. Each must match one model. */
+export interface ProviderModelTiers {
+  readonly flagship?: string;
+  readonly balanced?: string;
+  readonly fast?: string;
+  readonly referenceUrl?: string;
+  readonly referenceDate?: string;
+}
+
 /** Public model gateway profile metadata (never exposes secret API keys). */
 export interface ProviderProfile {
   id: string;
@@ -85,6 +94,7 @@ export interface ProviderProfile {
   /** Where this gateway came from: built-in native, installed provider extension, or user custom config. */
   source?: 'native' | 'extension' | 'custom';
   extensionId?: string;
+  readonly modelTiers?: Readonly<Record<Agent, ProviderModelTiers>>;
   wireApi?: ProviderWireApi;
   baseUrl?: string;
   defaultModel?: string;

@@ -14,6 +14,7 @@ import type {
   CaptainStatusResponse,
   CaptainTriagePolicy,
 } from './model.ts';
+import type { SendCaptainMessageInput } from './schemas.ts';
 
 export interface CaptainRequester {
   request<T>(path: string, init?: RequestInit): Promise<T>;
@@ -60,8 +61,8 @@ export class CaptainClient {
 
   sendMessage(
     captainId: string,
-    input: { text: string; requestId?: string },
-  ): Promise<{ turnId: string; requestId: string; receipt: Receipt }> {
+    input: SendCaptainMessageInput,
+  ): Promise<{ turnId?: string; requestId: string; receipt: Receipt }> {
     return this.transport.request(
       `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/messages`,
       {

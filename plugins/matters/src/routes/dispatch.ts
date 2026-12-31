@@ -8,7 +8,6 @@ import {
   prepareWorktree,
 } from '../worktree.ts';
 import { needsConfirmation } from '../grouping.ts';
-import { isPilotCoordinator } from '../coordinator.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -46,6 +45,8 @@ import {
   type DispatchMatterInput,
   type DispatchFacts,
   type MatterDelegation,
+  type MatterSettings,
+  type MatterSessionRole,
 } from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
@@ -59,6 +60,26 @@ import { applyDispatchContextPreamble } from './dispatch-context.ts';
 type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
+
+export function resolveDispatchProfile(
+  { dispatchProfiles: profiles }: MatterSettings,
+  { agent, settings }: Pick<DispatchMatterInput, 'agent' | 'settings'>,
+  role: MatterSessionRole,
+  mode?: DispatchMode,
+) {
+  const coordinator = role === 'coordinator' ? profiles.coordinator : undefined;
+  const { agent: presetAgent, ...preset } = coordinator ?? (mode && profiles[mode]) ?? {};
+  if (agent && presetAgent && agent !== presetAgent) {
+    return { agent, settings: { ...settings } };
+  }
+  if (settings?.provider && settings.provider !== preset.provider) {
+    delete preset.model;
+    delete preset.effort;
+  } else if (settings?.model && settings.model !== preset.model) {
+    delete preset.effort;
+  }
+  return { agent: agent ?? presetAgent, settings: { ...preset, ...settings } };
+}
 
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
 // Permission mode is resolved by the daemon's shared creation chain from the
@@ -109,13 +130,10 @@ export function dispatchTarget(
 /**
  * Resolve the concrete permission mode for analysis tasks or execution with read-only permissions.
  *
- * Runtimes with a native `read-only` sandbox (e.g. Codex) always stay inside that
- * non-interactive sandbox. Runtimes that only expose `plan` (e.g. Agy/Claude) stall or
- * fail on read-only shell commands (`git status`/`diff`/`grep`). Only existing plan and
- * review dispatches retain the following exception. When the supervisor or
- * matter already authorizes full-access (and the caller did not explicitly request a
- * narrower mode or use a read-only credential), inherit the target's full-access mode
- * while callers still enforce read-only prompts and `pierMcp='read'`.
+ * On runtimes with `plan` but no native `read-only` sandbox, even read-only shell
+ * commands can stall in `plan`. All analysis modes may inherit existing full access
+ * there unless the caller narrows permissions or uses a read-only credential.
+ * The task remains read-only for prompts, automatic worktrees and Pier MCP.
  */
 export function resolveReadOnlyDispatchPermissionMode(input: {
   mode: DispatchMode;
@@ -128,11 +146,10 @@ export function resolveReadOnlyDispatchPermissionMode(input: {
 }): string {
   const { mode, preferred, modes, ceiling, requested, matterDefaultMode, callerAccess } = input;
   const hasReadOnlySandbox = modes.some((entry) => entry.id === 'read-only');
-  const hasPlanOnlyReadOnly =
-    !hasReadOnlySandbox && modes.some((entry) => isReadOnlyPermissionMode(entry.id));
+  const hasPlanOnlyReadOnly = !hasReadOnlySandbox && modes.some((entry) => entry.id === 'plan');
   const inheritedAuthority = ceiling ?? matterDefaultMode;
   if (
-    (mode === 'plan' || mode === 'review') &&
+    !isExecutionMode(mode) &&
     hasPlanOnlyReadOnly &&
     callerAccess !== 'read' &&
     (!requested || permissionSemanticTier(requested) === 'full') &&
@@ -276,8 +293,8 @@ export function registerDispatchRoute(
       } = req.body;
       const trustedCaller = host.getTrustedCallerSession?.(req);
       const caller = trustedCaller ?? host.getMcpCaller?.(req);
-      const experimental = await store.getExperimentalSettings();
-      const pilotEnabled = experimental.enabled && experimental.autoGroupEnabled;
+      const matterSettings = await store.getSettings();
+      const pilotEnabled = matterSettings.autoGroupEnabled;
       async function checkConfirmation(id: string, creation = false) {
         if (!pilotEnabled) return;
         const first = creation ? await store.getIntake(id) : undefined;
@@ -365,20 +382,12 @@ export function registerDispatchRoute(
       }
       if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
         await checkConfirmation(effectiveSupervisorId);
-      const { agent: presetAgent, ...preset } =
-        (experimental.enabled && experimental.dispatchProfiles[mode]) || {};
-      const agent = req.body.agent ?? presetAgent;
-      const overrides = req.body.settings;
-      if (req.body.agent && presetAgent && req.body.agent !== presetAgent) {
-        delete preset.provider;
-        delete preset.model;
-        delete preset.effort;
-      } else if (overrides?.provider && overrides.provider !== preset.provider) {
-        delete preset.model;
-        delete preset.effort;
-      } else if (overrides?.model && overrides.model !== preset.model) {
-        delete preset.effort;
-      }
+      const { agent, settings: explicitSettings } = resolveDispatchProfile(
+        matterSettings,
+        req.body,
+        childRole,
+        mode,
+      );
       if (!effectiveSupervisorId && req.body.worktree === 'create')
         throw new PierError('invalid_request', '创建托管工作副本需要关联主控托管单。', 400);
       let review: MatterDelegation | undefined;
@@ -420,7 +429,6 @@ export function registerDispatchRoute(
       const targetDeviceId =
         req.body.deviceId ?? (review ? review.deviceId : lead?.session.device?.id);
       const targetCwd = req.body.cwd ?? review?.cwd ?? lead?.session.cwd;
-      const explicitSettings = { ...preset, ...overrides };
       const ancestors = await store.ancestorChain(matterId);
       const ancestorScopeIds = [...ancestors].reverse().map((ancestor) => ancestor.id);
 
@@ -440,8 +448,9 @@ export function registerDispatchRoute(
         };
         const leadProvider =
           lead.provider ?? lead.session.provider ?? lead.replySelection?.provider;
-        const sameDeviceHint = targetDeviceId === lead.session.device?.id;
-        const inheritedHint = sameDeviceHint
+        const canInherit =
+          targetDeviceId === lead.session.device?.id && (!agent || agent === lead.session.agent);
+        const inheritedHint = canInherit
           ? {
               agent: lead.session.agent,
               ...(leadProvider && { provider: leadProvider }),
@@ -526,22 +535,12 @@ export function registerDispatchRoute(
         });
         target.settings = { ...target.settings, permissionMode };
       }
-      let worktreePolicy = effectiveSupervisorId ? (req.body.worktree ?? 'none') : 'none';
-      if (
-        pilotEnabled &&
-        effectiveSupervisorId &&
-        !req.body.worktree &&
-        execution &&
-        !readOnly &&
-        !remote
-      ) {
-        const binding = bindings.find((b) => b.sessionId === effectiveSupervisorId);
-        if (
-          binding &&
-          isPilotCoordinator(await store.getCoordinator(effectiveSupervisorId), binding)
-        )
-          worktreePolicy = 'auto';
-      }
+      const worktreePolicy = effectiveSupervisorId
+        ? (req.body.worktree ??
+          (matterSettings.autoWorktreeEnabled && execution && !readOnly && !remote
+            ? 'auto'
+            : 'none'))
+        : 'none';
       if (
         !readOnly &&
         pierMcp &&
@@ -557,7 +556,7 @@ export function registerDispatchRoute(
       );
       const effectivePierMcp = readOnly && mcp ? 'read' : mcp;
       const authorizeDirectory = host.authorizeDirectory?.bind(host);
-      const prompt: DispatchPrompt = { experimental, mode, readOnly };
+      const prompt: DispatchPrompt = { matterSettings, mode, readOnly };
       if (review) {
         const context: NonNullable<DispatchPrompt['reviewTarget']> = { delegation: review };
         if (review.dispatchMode && !isExecutionMode(review.dispatchMode)) {

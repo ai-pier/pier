@@ -203,6 +203,10 @@ export function PierSelectList({
             value={query}
             placeholder={searchPlaceholder}
             aria-label={searchPlaceholder}
+            aria-controls={listboxId}
+            aria-activedescendant={
+              filteredOptions[highlighted] ? listboxId + '-opt-' + highlighted : undefined
+            }
             data-testid={testId ? `${testId}-search` : undefined}
             onChange={(event) => {
               onQueryChange(event.target.value);
@@ -266,10 +270,10 @@ export function PierSelectList({
                   className={
                     'pier-select-option' +
                     (isSelected ? ' is-selected' : '') +
-                    (!isMobile && isHighlighted ? ' is-highlighted' : '')
+                    (isHighlighted ? ' is-highlighted' : '')
                   }
-                  onMouseEnter={() => {
-                    if (!isMobile && !option.disabled) onHighlight(index);
+                  onMouseMove={() => {
+                    if (!isMobile && !option.disabled && !isHighlighted) onHighlight(index);
                   }}
                   onClick={() => onSelect(option)}
                 >

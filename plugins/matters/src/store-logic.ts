@@ -7,10 +7,10 @@ import { parseStoredDeliveryReceipt } from './delivery-receipt.ts';
 import { parseStoredDoneWhen } from './done-when.ts';
 import { parseStoredStallWatchdog, stallWatchdogLimits } from './stall-watchdog.ts';
 import {
-  dispatchModes,
-  experimentalSettingsSchema,
-  experimentalSettingsPatch,
-  type MatterExperimentalSettings,
+  profileRoles,
+  matterSettingsSchema,
+  matterSettingsPatch,
+  type MatterSettings,
   type AssignMatterSessionInput,
   type DelegationInput,
   defaultMatterContextMode,
@@ -44,32 +44,34 @@ import type {
   MemoryRow,
 } from './store-types.ts';
 
-export function parseExperimentalSettings(raw?: string): MatterExperimentalSettings {
-  if (raw) {
-    try {
-      const saved = JSON.parse(raw);
-      // Retire the old switch without invalidating unrelated presets in the strict schema.
-      if (saved && typeof saved === 'object') delete saved.autoWorktreeEnabled;
-      return experimentalSettingsSchema.parse(saved);
-    } catch {
-      // Invalid or incomplete settings must never opt a workspace in.
-    }
+export function decodeSettingsJson(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return undefined;
   }
+}
+
+export function parseSettings(raw?: string): MatterSettings {
+  const saved = raw && matterSettingsSchema.safeParse(decodeSettingsJson(raw)).data;
+  if (saved) return saved;
+  // Invalid or incomplete settings must never opt a workspace in.
   return {
-    enabled: false,
     autoGroupEnabled: false,
+    autoWorktreeEnabled: false,
     dispatchProfiles: {},
     rolePrompts: {},
   };
 }
 
-export function mergeExperimentalSettings(
-  current: MatterExperimentalSettings,
-  input: Partial<MatterExperimentalSettings>,
-) {
-  const patch = experimentalSettingsPatch.parse(input);
-  const dispatchProfiles: MatterExperimentalSettings['dispatchProfiles'] = {};
-  for (const mode of dispatchModes) {
+export function mergeSettings(
+  current: MatterSettings,
+  input: Partial<MatterSettings>,
+): MatterSettings {
+  const patch = matterSettingsPatch.parse(input);
+  const dispatchProfiles: MatterSettings['dispatchProfiles'] = {};
+  for (const mode of profileRoles) {
     const raw =
       patch.dispatchProfiles && mode in patch.dispatchProfiles
         ? patch.dispatchProfiles[mode]
@@ -84,8 +86,8 @@ export function mergeExperimentalSettings(
       if (Object.keys(cleaned).length > 0) dispatchProfiles[mode] = cleaned;
     }
   }
-  const rolePrompts: MatterExperimentalSettings['rolePrompts'] = {};
-  for (const role of ['coordinator', ...dispatchModes] as const) {
+  const rolePrompts: MatterSettings['rolePrompts'] = {};
+  for (const role of profileRoles) {
     const raw =
       patch.rolePrompts && role in patch.rolePrompts
         ? patch.rolePrompts[role]
@@ -94,8 +96,8 @@ export function mergeExperimentalSettings(
     if (trimmed) rolePrompts[role] = trimmed;
   }
   return {
-    ...current,
-    ...patch,
+    autoGroupEnabled: patch.autoGroupEnabled ?? current.autoGroupEnabled,
+    autoWorktreeEnabled: patch.autoWorktreeEnabled ?? current.autoWorktreeEnabled,
     dispatchProfiles,
     rolePrompts,
   };

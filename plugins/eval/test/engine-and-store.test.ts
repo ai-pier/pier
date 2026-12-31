@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { EvalEngine } from '../src/engine.ts';
-import { coordinatorScenarioCodes, workerTrackCodes } from '../src/model.ts';
+import {
+  coordinatorScenarioCodes,
+  workerTrackCodes,
+  type DispatchSettingsTarget,
+} from '../src/model.ts';
 import { discoverProviders } from '../src/provider-discovery.ts';
 import {
   allCoordinatorScenarios,
@@ -157,62 +161,75 @@ test('EvalEngine full dry-run persists to SQLite, generates dual-tier report, an
     assert.ok(report.recommendations.costEfficient.profiles.work);
     assert.ok(report.recommendations.highPerformance.profiles.review);
 
-    // Explicit confirmation & coexistence check via live dispatchTarget mock.
-    await assert.rejects(() =>
-      freshEngine.applyRecommendedProfile({
-        ownerId: 'admin',
-        runId: run.id,
-        tier: 'cost_efficient',
-        confirm: false,
-        preserveExisting: true,
-      }),
-    );
-
-    let patchedPayload: Record<string, unknown> | null = null;
-    const applied = await freshEngine.applyRecommendedProfile({
-      ownerId: 'admin',
-      runId: run.id,
-      tier: 'cost_efficient',
-      confirm: true,
-      preserveExisting: true,
-      dispatchTarget: {
-        async readCurrentProfiles() {
-          return {
-            available: true,
-            enabled: true,
-            dispatchProfiles: {
-              work: {
-                agent: 'codex',
-                provider: 'custom-user',
-                model: 'pinned-work',
-                effort: 'high',
-              },
-            },
-          };
-        },
-        async patchDispatchProfiles(profiles) {
-          patchedPayload = profiles as Record<string, unknown>;
-          return { applied: true };
-        },
-      },
-    });
-    assert.equal(applied.applyMode, 'applied_live');
-    assert.deepEqual(applied.skippedRoles, ['work']);
-    assert.equal(applied.appliedProfiles.work, undefined);
-    assert.ok(applied.appliedProfiles.review);
-    assert.ok(patchedPayload);
-    assert.equal((patchedPayload as { work?: { model?: string } }).work?.model, 'pinned-work');
-
-    // When target unavailable, honestly report exported_only with CLI fallback command.
-    const exported = await freshEngine.applyRecommendedProfile({
+    assert.equal(report.recommendations.costEfficient.profiles.coordinator, undefined);
+    const options = {
       ownerId: 'admin',
       runId: run.id,
       tier: 'high_performance',
       confirm: true,
       preserveExisting: true,
+    } as const;
+    const { profiles } = report.recommendations.highPerformance;
+    const preview = {
+      profiles,
+      token: 'token',
+      skippedRoles: [],
+      status: 'ready' as const,
+      issues: [],
+    };
+    const apply = (dispatchTarget: DispatchSettingsTarget) =>
+      freshEngine.applyRecommendedProfile({ ...options, dispatchTarget });
+    const unexpectedApply = async (): Promise<never> => assert.fail('Apply must not be called');
+    await assert.rejects(freshEngine.applyRecommendedProfile({ ...options, confirm: false }), {
+      code: 'confirmation_required',
     });
+    await assert.rejects(
+      apply({
+        preview: async () => {
+          throw new Error('Preview request denied');
+        },
+        apply: unexpectedApply,
+      }),
+      /Preview request denied/,
+    );
+    for (const status of ['partial', 'unavailable'] as const) {
+      await assert.rejects(
+        apply({
+          preview: async () => ({
+            ...preview,
+            status,
+            issues: [{ message: 'Runtime missing' }],
+          }),
+          apply: unexpectedApply,
+        }),
+        { code: 'preset_unavailable', message: 'Runtime missing' },
+      );
+    }
+    await assert.rejects(
+      apply({ preview: async () => ({ ...preview, token: '' }), apply: unexpectedApply }),
+      { code: 'invalid_preview' },
+    );
+    await assert.rejects(
+      apply({
+        preview: async () => preview,
+        apply: async () => ({ applied: true, profiles: {}, skippedRoles: [] }),
+      }),
+      { code: 'invalid_apply_result' },
+    );
+    const unchanged = await apply({
+      preview: async () => preview,
+      apply: async () => ({ applied: false, profiles, skippedRoles: ['plan'] }),
+    });
+    assert.equal(unchanged.applyMode, 'unchanged');
+    assert.deepEqual(unchanged.appliedProfiles, {});
+    assert.deepEqual(unchanged.skippedRoles, ['plan']);
+    assert.deepEqual(freshStore.listAppliedProfiles(), []);
+
+    const exported = await freshEngine.applyRecommendedProfile(options);
     assert.equal(exported.applyMode, 'exported_only');
-    assert.ok(exported.cliCommand.startsWith('pier matter settings --set '));
+    assert.deepEqual(exported.appliedProfiles, {});
+    assert.deepEqual(exported.exportedProfiles, profiles);
+    assert.deepEqual(freshStore.listAppliedProfiles(), [exported]);
 
     // Interrupted run recovery check.
     freshStore.updateRunState(run.id, { status: 'running' });

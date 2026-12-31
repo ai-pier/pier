@@ -423,8 +423,7 @@ test('review refuses missing, duplicate and foreign evidence and never scans ano
 
 test('Pilot succession includes the current role once and keeps the successor enrolled', async (t) => {
   const h = await setupAdapterHarness(t, { distillBehavior: 'complete' });
-  h.store.updateExperimentalSettings({
-    enabled: true,
+  h.store.updateSettings({
     autoGroupEnabled: true,
     rolePrompts: { coordinator: '接班后继续简短汇报' },
   });

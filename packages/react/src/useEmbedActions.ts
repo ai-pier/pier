@@ -8,6 +8,7 @@ import type {
   SessionMention,
   TurnDelivery,
 } from '@ai-pier/core';
+import type { PierComposerEditor } from '@ai-pier/core/plugin';
 import {
   addMentionItem,
   compactReplySettings,
@@ -33,6 +34,7 @@ export function useEmbedActions(
     mentionRanks: explicitMentionRanks,
     sessionId,
     mode = 'auto',
+    composerEditor,
     enableMentions = false,
     enableImages = false,
     enableReplyControls = false,
@@ -58,6 +60,7 @@ export function useEmbedActions(
   const [decidingKey, setDecidingKey] = useState('');
   // Progressive composer state (only active when the corresponding flag is true).
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<ReturnType<PierComposerEditor['mount']> | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pluginHost = usePluginRuntime(host);
   const [mentions, setMentions] = useState<SessionMention[]>([]);
@@ -69,6 +72,9 @@ export function useEmbedActions(
   );
 
   const [images, setImages] = useState<ComposerImageItem[]>([]);
+  const [composerError, setComposerError] = useState('');
+  const [readingImages, setReadingImages] = useState(false);
+  const pendingFiles = useRef<File[] | null>(null);
   const [draggingFiles, setDraggingFiles] = useState(false);
 
   const [replyCatalog, setReplyCatalog] = useState<ReplyModels | undefined>(undefined);
@@ -83,14 +89,20 @@ export function useEmbedActions(
     setMentionRange(null);
     setMentionManualOpen(false);
     setMentionIndex(0);
-    setImages([]);
-    setDraggingFiles(false);
     setControlsOpen(false);
     setReplySettings({});
     setReplyCatalog(undefined);
     setPermissionModes([]);
     setDeliveryMode('steer');
   }, [sessionId]);
+
+  useEffect(() => {
+    setImages([]);
+    pendingFiles.current = null;
+    setReadingImages(false);
+    setComposerError('');
+    setDraggingFiles(false);
+  }, [sessionId, enableImages]);
 
   const detailAgent = detail?.session.agent;
   const detailDeviceId = detail?.session.device?.id;
@@ -174,7 +186,11 @@ export function useEmbedActions(
   const canCompose = canReply || Boolean(activeDelivery);
   const canAttachImages = enableImages && detail?.acceptsImages !== false;
   const hasEnhancedComposer =
-    enableMentions || enableImages || enableReplyControls || Boolean(activeDelivery);
+    Boolean(composerEditor) ||
+    enableMentions ||
+    enableImages ||
+    enableReplyControls ||
+    Boolean(activeDelivery);
 
   const selectedMentionIds = useMemo(() => new Set(mentions.map((m) => m.sessionId)), [mentions]);
   const mentionPopoverOpen = enableMentions && (!!mentionRange || mentionManualOpen);
@@ -236,7 +252,8 @@ export function useEmbedActions(
 
   const pickMention = useCallback(
     (target: Session) => {
-      const caret = textareaRef.current?.selectionStart ?? draft.length;
+      const caret =
+        editorRef.current?.getCaret() ?? textareaRef.current?.selectionStart ?? draft.length;
       const { nextText, nextCaret } = insertMentionIntoText(
         draft,
         mentionRange,
@@ -250,6 +267,7 @@ export function useEmbedActions(
       setMentionManualOpen(false);
       setMentionIndex(0);
       requestAnimationFrame(() => {
+        editorRef.current?.focusAt(nextCaret);
         if (textareaRef.current) {
           textareaRef.current.focus();
           textareaRef.current.setSelectionRange(nextCaret, nextCaret);
@@ -261,26 +279,47 @@ export function useEmbedActions(
 
   const attachFiles = useCallback(
     async (files: File[]) => {
-      if (!canAttachImages || !files.length || sending) return;
-      setError('');
+      if (!files.length || sending) return;
+      if (!canAttachImages) {
+        setComposerError(isEn ? 'This session does not accept images' : '当前会话不支持图片输入');
+        return;
+      }
+      if (pendingFiles.current) {
+        setComposerError(
+          isEn
+            ? 'Wait for the current images to load, then add more.'
+            : '请等当前图片读取完成后再添加。',
+        );
+        return;
+      }
+      pendingFiles.current = files;
+      setReadingImages(true);
+      setComposerError('');
       try {
         const added = await readComposerImages(images, files, locale);
-        setImages((prev) => [...prev, ...added]);
+        if (pendingFiles.current === files) setImages((prev) => [...prev, ...added]);
       } catch (cause) {
+        if (pendingFiles.current !== files) return;
         const err =
           cause instanceof Error
             ? cause
             : new Error(isEn ? 'Failed to attach image' : '添加图片失败');
-        setError(err.message);
+        setComposerError(err.message);
         onError?.(err);
+      } finally {
+        if (pendingFiles.current === files) {
+          pendingFiles.current = null;
+          setReadingImages(false);
+        }
       }
     },
     [canAttachImages, sending, images, locale, isEn, onError],
   );
 
-  const canSendPayload = Boolean(
-    draft.trim() || (enableImages && images.length > 0) || (enableMentions && mentions.length > 0),
-  );
+  const canSendPayload =
+    !readingImages &&
+    (!images.length || canAttachImages) &&
+    Boolean(draft.trim() || images.length || (enableMentions && mentions.length > 0));
 
   const effectiveStaged = effectiveReplySettings(replySettings, detail?.replySelection);
   const hasStagedSettings = Boolean(effectiveStaged);
@@ -319,9 +358,10 @@ export function useEmbedActions(
       : undefined;
 
   const handleSend = async () => {
-    const text = draft.trim();
-    if (!canSendPayload || sending || !canCompose) return;
+    const text = composerEditor ? draft : draft.trim();
+    if (!canSendPayload || pendingFiles.current || sending || !canCompose) return;
     setSending(true);
+    setComposerError('');
     setError('');
     setMentionRange(null);
     setMentionManualOpen(false);
@@ -369,7 +409,7 @@ export function useEmbedActions(
       if (await handleAuthError(cause)) return;
       const err =
         cause instanceof Error ? cause : new Error(isEn ? 'Failed to send reply' : '发送消息失败');
-      setError(err.message);
+      setComposerError(err.message);
       onError?.(err);
     } finally {
       setSending(false);
@@ -424,9 +464,13 @@ export function useEmbedActions(
       ? isEn
         ? 'Write a reply… Type @ to mention a session (Cmd/Ctrl + Enter to send)'
         : '输入追问内容，输入 @ 可引用会话（Cmd/Ctrl + Enter 发送）…'
-      : isEn
-        ? 'Write a reply (Cmd/Ctrl + Enter to send)…'
-        : '输入追问内容（Cmd/Ctrl + Enter 发送）…';
+      : composerEditor
+        ? isEn
+          ? 'What shall we work on?'
+          : '今天我们来做些什么？'
+        : isEn
+          ? 'Write a reply (Cmd/Ctrl + Enter to send)…'
+          : '输入追问内容（Cmd/Ctrl + Enter 发送）…';
 
   const sendButtonLabel = sending
     ? isEn
@@ -451,6 +495,10 @@ export function useEmbedActions(
     interrupting,
     decidingKey,
     textareaRef,
+    editorRef,
+    readingImages,
+    composerError,
+    setComposerError,
     fileInputRef,
     mentions,
     setMentions,

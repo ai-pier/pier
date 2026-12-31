@@ -509,7 +509,6 @@ test('Matters dispatch with a mode preset uses routing engine, avoids xhigh inhe
       url: '/api/matters/settings',
       headers: harness.auth,
       payload: {
-        enabled: true,
         dispatchProfiles: { work: { provider: 'native', model: 'model-alpha' } },
       },
     });

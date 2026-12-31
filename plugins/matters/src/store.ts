@@ -1,3 +1,5 @@
+import { assertPresetVersion, parseLibrary, type PresetWrite } from './preset-store.ts';
+import { migrateSettingsSqlite } from './settings-migration.ts';
 import type { ProgressCommit, ProgressCheckpoint } from './store-types.ts';
 import {
   loadSettlementInputsSqlite,
@@ -84,7 +86,7 @@ import {
   type MatterGrantMode,
   type MatterGrantSummary,
   type MatterMemoryEntry,
-  type MatterExperimentalSettings,
+  type MatterSettings,
   type MatterPolicy,
   type MatterSessionBinding,
   type MatterSessionRole,
@@ -99,8 +101,8 @@ import { requirePrivateStateDirectory } from '@ai-pier/core/local';
 import {
   assertArchivable,
   memoryKeyCandidate,
-  parseExperimentalSettings,
-  mergeExperimentalSettings,
+  parseSettings,
+  mergeSettings,
   mapDelegationInput,
   delegationInputValues,
   dispatchValues,
@@ -799,6 +801,7 @@ export class MattersStore {
     );
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      migrateSettingsSqlite(this.db);
       const columns = this.db.prepare("PRAGMA table_info('matter_delegations')").all();
       for (const [name, type] of Object.entries({
         dispatch_mode: "TEXT NOT NULL DEFAULT 'work'",
@@ -1237,11 +1240,11 @@ export class MattersStore {
     return this.requireMatter(id);
   }
 
-  getExperimentalSettings() {
+  getSettings() {
     const row = this.db
-      .prepare("SELECT value FROM matter_settings WHERE key = 'experimental_settings'")
+      .prepare("SELECT value FROM matter_settings WHERE key = 'matters_settings'")
       .get();
-    return parseExperimentalSettings(row?.value as string | undefined);
+    return parseSettings(row?.value as string | undefined);
   }
 
   getEventCursor(): MatterEventCursor | undefined {
@@ -1252,13 +1255,32 @@ export class MattersStore {
     saveEventCursorSqlite(this.db, cursor);
   }
 
-  updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {
+  private presetLibraryRow() {
+    return this.db.prepare("SELECT value FROM matter_settings WHERE key='dispatch_presets'").get()
+      ?.value as string | undefined;
+  }
+
+  getPresetLibrary() {
+    return parseLibrary(this.presetLibraryRow());
+  }
+
+  updateSettings(patch: Partial<MatterSettings>, write?: PresetWrite) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const settings = mergeExperimentalSettings(this.getExperimentalSettings(), patch);
+      const current = this.getSettings();
+      if (write) {
+        assertPresetVersion(current, this.presetLibraryRow(), write);
+        this.db
+          .prepare(
+            `INSERT INTO matter_settings(key,value) VALUES ('dispatch_presets',?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+          )
+          .run(JSON.stringify(write.library));
+      }
+      const settings = mergeSettings(current, patch);
       this.db
         .prepare(
-          `INSERT INTO matter_settings(key, value) VALUES ('experimental_settings', ?)
+          `INSERT INTO matter_settings(key, value) VALUES ('matters_settings', ?)
         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
         )
         .run(JSON.stringify(settings));

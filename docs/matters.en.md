@@ -452,20 +452,54 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP Tools (19) & HTTP Endpoints
+### Collaboration models
 
-With `@ai-pier/plugin-matters` installed, the MCP server registers 19 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
+Administrators can open Settings → Plugins → Matters → Configure, or use “Switch collaboration models” in the command palette. Choose High performance, Balanced, Cost efficient or Single runtime. Each strategy defines how runtimes share the work. Select a provider per runtime or leave it on Auto. Changing providers previews the models for each official preset. The top of the page continues to show the active assignments.
+
+Auto keeps a single provider already used by that runtime. Otherwise it prefers the device default and asks you to confirm a unique available alternative. Conflicting assignments require an explicit choice. If a selected or saved provider fails validation, choose another one or fix the connection. Review the resolved models and effort before applying. Missing tiers use the provider or catalog default, then the first catalog entry with confirmation. Unsupported effort preferences are left unset for automatic selection at dispatch. Custom snapshots and evaluation results retain their exact settings.
+
+In settings, choose “New custom preset” to start with a blank form, copy any preset, or edit a custom preset in place. Choose a runtime, provider, model and effort per role. Leave a role blank for automatic selection. Each workspace supports up to 32 custom presets with a note of up to 200 characters each. Select “Apply immediately after saving” to save and switch together once validation succeeds. Leave it unchecked to save only.
+
+Changes apply to future coordinators and delegated sessions. Existing sessions, promotions and ordinary chats stay unchanged. Deleting a preset keeps the active configuration. Undo restores the previous configuration and keeps saved presets. Applying another preset with identical settings changes the active name and preserves the previous undo. Manual adjustments invalidate undo.
+
+Use the latest list `version` to edit custom presets and the matching preview `token` to switch. Read again after each write. Replace `team` with a provider ID from `channels` or omit `--providers` for Auto.
+
+```sh
+pier matter preset list
+pier matter preset preview official:balanced --providers '{"codex":"team"}'
+pier matter preset apply official:balanced --providers '{"codex":"team"}' --token <token> --confirm
+pier matter preset save "Team" --version <version>
+pier matter preset save "Blank" --profiles '{}' --version <version>
+pier matter preset update <id> "Daily" --profiles '{"work":{"agent":"codex","provider":"team"}}' --description "Daily development" --version <version>
+pier matter preset rename <id> "Team A" --version <version>
+pier matter preset delete <id> --version <version>
+pier matter preset preview undo
+pier matter preset apply undo --token <token> --confirm
+```
+
+MCP offers `matter_preset_list` and `matter_preset_preview` for reads, and `matter_preset_apply` to switch. The `save` and `update` actions of `matter_preset_custom` accept `profiles` and `description`, equivalent to CLI `--profiles` and `--description`. Supplying profiles replaces the entire snapshot. Omitted roles use automatic selection. Without profiles, `save` captures the current assignments and `update` keeps the saved assignments. An empty string clears the note.
+
+### MCP Tools & HTTP Endpoints
+
+With `@ai-pier/plugin-matters` installed, the MCP server registers Matters tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
 
 - **Read (`read` / `read-write`)**: `matters_list`, `matter_context`, `matter_intake_candidates`, `matter_context_pack_get`, `matter_native_groups_list`
 - **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`
 
+### Independent settings
+
+In Settings → Plugins → Matters, anyone can toggle the parallel tree in the current browser. Administrators can switch Pilot Mode and automatic Git worktree isolation independently. Both default to off and save immediately across the workspace.
+
+- Use `pier matter settings --auto-worktree on` to default writable local delegations (`work`, `general`, `fast`) to `worktree=auto`. Pier creates a worktree from committed code in the main checkout and reuses an existing linked worktree. Override one dispatch with `--worktree none|auto|create`.
+- In Collaboration models and roles, apply a preset immediately, reset all roles to automatic routing or undo the last switch. Switching presets keeps role prompts. The command palette also offers preset switching.
+- Expand **Adjust models and prompts by role** below the presets. Each of the ten rows lets you configure a model and edit its prompt. Use **Save adjustments** to save both. Reset a row and save to clear its model. Blank prompts use built-in guidance. Read-only and protocol rules always apply. Organize-only sessions receive no instructions.
+- Upgrades preserve active profiles, prompts and Pilot Mode, initializing automatic isolation from the previous Pilot setting. For previously disabled configurations, both switches remain off, prompts and active profiles are cleared, and any saved profiles become an inactive backup preset.
+
 ### Pilot Mode
 
-New installations default to off. Turn on both experimental enhancements and Pilot Mode in Matters settings or use `pier matter settings --experimental on --auto-group on`. Turning Pilot Mode off keeps manual assignments, ordinary role prompts, delegation and callbacks available.
+Turn on Pilot Mode in Matters settings or use `pier matter settings --auto-group on`. Turning Pilot Mode off keeps manual assignments, ordinary role prompts, delegation and callbacks available.
 
 On supported runtimes, starting a Pilot Mode chat in the web app enables read-write Pier MCP access for cross-device collaboration by default. Without MCP, the lead uses the local Pier CLI. Dispatch presets and role prompts can be configured separately.
-
-Pilot leads default to `worktree=auto` for writable `work` tasks on the local device. From the main Git checkout, Pier creates a worktree from committed code, leaving uncommitted edits behind. In a linked worktree, Pier reuses it. Other leads and all leads with Pilot Mode off default to `none`. Use `--worktree none|auto|create` to override the default for one dispatch.
 
 Once enabled, new local chats started by an administrator through Pier default to the coordinator role. Existing standalone chats, including those created in a native client, stay independent when resumed. Manual assignment remains available. Explicitly independent, organize-only, read-only and delegated sessions keep their existing behavior. Ordinary questions require no matter. Once the user requests a deliverable, query `matter_intake_candidates` with the coordinator entry ID or run `pier matter intake candidates --current` with `PIER_SESSION_ID` set. Use the **returned** `intakeId` with `matter_route`. Give separate deliverables in one message distinct `itemKey` values. Use `join_as_coordinator` to associate or refocus an existing matter, `skip_task` for a one-off operation and `standalone` for explicit opt-out. Pause only the work that needs confirmation.
 
