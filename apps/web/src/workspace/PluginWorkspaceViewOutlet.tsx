@@ -1,13 +1,56 @@
-import { useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
+import {
+  createRef,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from 'react';
+import { createRoot } from 'react-dom/client';
 import type { PierEvent } from '@ai-pier/core';
 import type {
+  PierComposerEditor,
   PierHostViewTarget,
   PierWorkspaceViewContext,
   PierWorkspaceViewSelectSessionOptions,
 } from '@ai-pier/core/plugin';
+import { UserBubbleMarkdown } from '@ai-pier/react/shell';
+import { MarkdownEditor, type EditorHandle } from '../MarkdownEditor.tsx';
 import { PluginWorkspaceViewMount, usePlugins } from '../plugin-host.ts';
 import type { ThemeMode } from '../orchestration.ts';
 import { createScopedOverlayStack } from './overlay-layer-stack.ts';
+
+function createComposerEditor(markdown: boolean): PierComposerEditor {
+  return {
+    markdown,
+    mount(container) {
+      const root = createRoot(container);
+      const ref = createRef<EditorHandle>();
+      return {
+        update(options) {
+          root.render(
+            <MarkdownEditor
+              {...options}
+              ref={ref}
+              markdown={markdown}
+              variant="composer"
+              rows={2}
+              acceptsFiles={options.acceptsImages}
+              submitOnEnter
+            />,
+          );
+        },
+        getCaret: () => ref.current?.getCaret(),
+        focusAt(caret) {
+          ref.current?.focus();
+          ref.current?.setCaret(caret);
+        },
+        dispose: () => queueMicrotask(() => root.unmount()),
+      };
+    },
+  };
+}
 
 /** Mounts the active plugin workspace view next to the shared side pane. */
 export function PluginWorkspaceViewOutlet({
@@ -30,6 +73,8 @@ export function PluginWorkspaceViewOutlet({
   sidePaneElement: ReactNode;
 }) {
   const plugins = usePlugins();
+  const markdown = useContext(UserBubbleMarkdown);
+  const composerEditor = useMemo(() => createComposerEditor(markdown), [markdown]);
   const entry = plugins.getWorkspaceView(viewKey);
   useEffect(() => {
     plugins.prioritizeView(viewKey);
@@ -113,6 +158,7 @@ export function PluginWorkspaceViewOutlet({
   const context = useMemo<PierWorkspaceViewContext>(
     () => ({
       client: sidePaneClient,
+      composerEditor,
       locale,
       isEn: locale === 'en',
       theme,
@@ -130,6 +176,7 @@ export function PluginWorkspaceViewOutlet({
     }),
     [
       sidePaneClient,
+      composerEditor,
       locale,
       theme,
       selectSession,

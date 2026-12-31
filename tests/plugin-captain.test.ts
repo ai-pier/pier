@@ -2,26 +2,32 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
-import type {
-  Adapter,
-  Detail,
-  NativeSession,
-  PierEvent,
-  Session,
+import {
+  replyImageLimits,
+  type Adapter,
+  type Detail,
+  type NativeSession,
+  type PierEvent,
+  type ReplyImage,
+  type Session,
 } from '../packages/core/src/index.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import type { SessionMcpCredentials } from '../apps/daemon/src/storage/session-mcp-credentials.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
-import { buildServer } from '../apps/daemon/src/server.ts';
+import { buildServer, type ServerDependencies } from '../apps/daemon/src/server.ts';
 import { createPostgresHubStorage } from '../apps/daemon/src/storage/postgres.ts';
 import { createBriefingPlugin } from '../plugins/briefing/src/index.ts';
 import {
+  CaptainClient,
+  SqliteCaptainStore,
   STATIC_CAPTAIN_ROLE_POINTER,
   createCaptainPlugin,
   type CaptainCandidate,
@@ -38,7 +44,13 @@ interface FakeSessionRecord {
   cwd: string;
   createdAt: string;
   updatedAt: string;
-  messages: Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string }>;
+  messages: Array<{
+    id: string;
+    role: 'user' | 'assistant';
+    text: string;
+    turnId: string;
+    images?: readonly ReplyImage[];
+  }>;
   turns: Array<{ id: string; status: 'completed' | 'running' | 'failed' }>;
   activityState: Session['activity']['state'];
 }
@@ -46,6 +58,7 @@ interface FakeSessionRecord {
 class ControlledAdapter implements Adapter {
   readonly agent = 'codex' as const;
   readonly supportsPierMcp = true;
+  supportsImageInput = false;
   readonly sessions = new Map<string, FakeSessionRecord>();
   readonly sentTexts = new Map<string, string[]>();
   private seq = 0;
@@ -175,12 +188,12 @@ class ControlledAdapter implements Adapter {
     return { nativeId: id, turnId };
   }
 
-  async send(nativeId: string, text: string) {
+  async send(nativeId: string, text: string, images?: readonly ReplyImage[]) {
     const s = this.sessions.get(nativeId);
     if (!s) throw new Error(`Session not found: ${nativeId}`);
     const turnId = `turn-${++this.seq}`;
     const now = new Date().toISOString();
-    s.messages.push({ id: `u-${this.seq}`, role: 'user', text, turnId });
+    s.messages.push({ id: `u-${this.seq}`, role: 'user', text, turnId, images });
     s.turns.push({ id: turnId, status: 'completed' });
     s.updatedAt = now;
     const list = this.sentTexts.get(nativeId) ?? [];
@@ -212,6 +225,7 @@ async function startTestHub(opts: {
   adapter: ControlledAdapter;
   plugins: PierPlugin[];
   pglite?: PGlite;
+  policy?: ServerDependencies['policy'];
 }) {
   const storage = opts.pglite
     ? createPostgresHubStorage({
@@ -229,6 +243,7 @@ async function startTestHub(opts: {
     journal,
     events,
     plugins: opts.plugins,
+    policy: opts.policy,
     ...(storage && { storage }),
     onEvent(event) {
       emittedEvents.push(event);
@@ -738,6 +753,124 @@ test('Captain full Hub E2E (SQLite): static pointer, 0-byte turns, split routes 
 
 test('Captain full Hub E2E (PGlite / PostgreSQL): full parity across routing, inbox, projection, and anti-loop', async () => {
   await runCoreCaptainHubFlow('postgres');
+});
+
+test('Captain HTTP messages preserve image-only and mixed turns, ACL, receipts and image limits', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-captain-images-'));
+  const adapter = new ControlledAdapter();
+  adapter.supportsImageInput = true;
+  const hub = await startTestHub({
+    dir,
+    adapter,
+    plugins: [createCaptainPlugin()],
+    policy: {
+      resolvePrincipal: (req) =>
+        req.headers.authorization === 'Bearer other' ? { id: 'other', role: 'user' } : undefined,
+    },
+  });
+  const store = new SqliteCaptainStore(dir);
+  t.after(async () => {
+    store.close();
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const baseUrl = await hub.app.listen({ host: '127.0.0.1', port: 0 });
+  const api = new PierClient({ baseUrl, token: hub.journal.token });
+  const client = new CaptainClient({ request: api.requestJson.bind(api) });
+  const id = 'cap-images';
+  const started = await client.startCaptain({ id, agent: 'codex', cwd: dir });
+  const session = adapter.sessions.get(started.receipt!.nativeId)!;
+  const photo: ReplyImage = {
+    mediaType: 'image/png',
+    data: 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGMQa3KGIwbiOABhUw2xXNfuuQAAAABJRU5ErkJggg==',
+  };
+  const requestId = randomUUID();
+  const pure = await client.sendMessage(id, { images: [photo], requestId });
+  assert.equal(pure.requestId, requestId);
+  assert.equal(pure.turnId, session.messages.at(-1)!.turnId);
+  assert.equal(pure.receipt.turnId, pure.turnId);
+  assert.deepEqual((await api.operation(requestId)).receipt, pure.receipt);
+  assert.equal(session.messages.at(-1)!.text, '');
+  assert.deepEqual(session.messages.at(-1)!.images, [photo]);
+  const turn = store.getTurnByRequestId(requestId);
+  assert.equal(turn?.sourceTurnId, pure.turnId);
+  assert.equal(turn?.inputRef, 'session-turn');
+  assert.deepEqual(await client.sendMessage(id, { text: '', images: [photo], requestId }), pure);
+  await assert.rejects(client.sendMessage(id, { images: [photo, photo], requestId }), {
+    code: 'request_conflict',
+  });
+
+  // Uncompressed PNG above the daemon's default 512 KiB body limit. Three fit the
+  // message route's wire budget but exceed the aggregate decoded image budget.
+  const sharp = createRequire(new URL('../apps/daemon/package.json', import.meta.url))('sharp');
+  const png: Buffer = await sharp({
+    create: { width: 1024, height: 912, channels: 3, background: 'blue' },
+  })
+    .png({ compressionLevel: 0 })
+    .toBuffer();
+  const large: ReplyImage = { mediaType: 'image/png', data: png.toString('base64') };
+  const text = '  **看看这两张图**\n\n- 保留空格  ';
+  const mixed = await client.sendMessage(id, { text, images: [large, photo] });
+  assert.notEqual(mixed.turnId, pure.turnId);
+  assert.equal(session.messages.at(-1)!.text, text);
+  assert.deepEqual(session.messages.at(-1)!.images, [large, photo]);
+  assert.equal(store.getTurnByRequestId(mixed.requestId)?.inputRef, text);
+
+  const other = new PierClient({ baseUrl, token: 'other' });
+  const outsider = new CaptainClient({ request: other.requestJson.bind(other) });
+  await assert.rejects(outsider.sendMessage(id, { images: [photo] }), {
+    status: 404,
+    code: 'captain_not_found',
+  });
+  await assert.rejects(client.sendMessage(id, { text: '  ', images: [] }), { status: 400 });
+  await assert.rejects(client.sendMessage(id, { text: 'x'.repeat(16_001), images: [photo] }), {
+    status: 400,
+  });
+  await assert.rejects(
+    client.sendMessage(id, { images: Array(replyImageLimits.count + 1).fill(photo) }),
+    { status: 400 },
+  );
+  // One extra decoded byte still fits the per-image base64 length bound.
+  const overLimit = Buffer.alloc(replyImageLimits.bytesPerImage + 1).toString('base64');
+  for (const images of [[{ ...photo, data: overLimit }], [large, large, large]]) {
+    await assert.rejects(client.sendMessage(id, { images }), {
+      status: 413,
+      code: 'image_too_large',
+    });
+  }
+  for (const invalid of [
+    { ...photo, data: '!!!!' },
+    { ...photo, mediaType: 'image/jpeg' as const },
+  ]) {
+    const failedId = randomUUID();
+    await assert.rejects(client.sendMessage(id, { text, images: [invalid], requestId: failedId }), {
+      status: 400,
+      code: 'invalid_image',
+    });
+    assert.equal(store.getTurnByRequestId(failedId), undefined);
+  }
+  adapter.supportsImageInput = false;
+  await assert.rejects(client.sendMessage(id, { text, images: [photo] }), {
+    status: 409,
+    code: 'image_input_unavailable',
+  });
+  assert.equal(
+    session.messages.length,
+    3,
+    'only the initial, image-only and mixed turns reached the adapter',
+  );
+
+  adapter.supportsImageInput = true;
+  session.activityState = 'running';
+  const waiting = await api.send(started.sessionId, 'wait', randomUUID(), {
+    delivery: { mode: 'queue' },
+  });
+  assert.equal(waiting.queued, true);
+  const queued = await client.sendMessage(id, { images: [photo] });
+  assert.equal(queued.receipt.queued, true);
+  assert.equal(queued.turnId, undefined);
+  assert.equal(store.getTurnByRequestId(queued.requestId), undefined);
+  assert.equal(store.getLatestTurn(id, started.generation)?.sourceTurnId, mixed.turnId);
 });
 
 test('Captain graceful degradation when Matters is not installed', async () => {

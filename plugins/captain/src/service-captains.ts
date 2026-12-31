@@ -11,6 +11,7 @@ import {
   type CaptainScope,
 } from './model.ts';
 import { formatCaptainFirstTurnText } from './role-pointer.ts';
+import type { SendCaptainMessageInput } from './schemas.ts';
 import { normalizeCaptainScope } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
 
@@ -203,8 +204,8 @@ export class CaptainInstanceService {
   async sendMessage(
     req: unknown,
     captainId: string,
-    input: { text: string; requestId?: string },
-  ): Promise<{ turnId: string; requestId: string; receipt: Receipt }> {
+    input: SendCaptainMessageInput,
+  ): Promise<{ turnId?: string; requestId: string; receipt: Receipt }> {
     const workspaceId = this.host.workspace().id;
     const ownerId = resolveOwnerId(this.host, req);
     const captain = await this.store.getCaptain(workspaceId, ownerId, captainId);
@@ -219,17 +220,20 @@ export class CaptainInstanceService {
     const subject = captureRecoverableSubject(this.host, req);
     await this.store.saveSubject(captain.id, subject);
 
-    // Strictly pass `input.text` verbatim (0 bytes added!).
+    const text = input.text ?? '';
     const receipt = await this.host.requestAs<Receipt>(subject, {
       origin: 'human',
       method: 'POST',
       url: `/api/sessions/${encodeURIComponent(captain.sessionId)}/messages`,
       payload: {
-        text: input.text,
+        text,
+        ...(input.images?.length && { images: input.images }),
         requestId,
       },
     });
 
+    // The active turn still owns routing until the queued input reaches native history.
+    if (receipt.queued) return { requestId, receipt };
     const sourceTurnId = receipt.turnId ?? `turn-${requestId}`;
     await this.store.createTurn({
       id: randomUUID(),
@@ -237,7 +241,7 @@ export class CaptainInstanceService {
       generation: captain.generation,
       sourceTurnId,
       inputRequestId: requestId,
-      inputRef: input.text.slice(0, 200),
+      inputRef: text.trim() ? text.slice(0, 200) : 'session-turn',
       state: 'open',
     });
 

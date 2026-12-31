@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useState } from 'react';
 import type { PierEvent, RuntimeSource, Session } from '@ai-pier/core';
-import type { PierSidePaneClient } from '@ai-pier/core/plugin';
+import type { PierComposerEditor, PierSidePaneClient } from '@ai-pier/core/plugin';
 import { CaptainConversation } from './CaptainConversation.tsx';
 import { CaptainHeader } from './CaptainHeader.tsx';
 import { CaptainOnboarding } from './CaptainOnboarding.tsx';
@@ -15,6 +15,7 @@ import { useCaptainState } from './useCaptainState.ts';
 export interface CaptainViewProps {
   client: PierSidePaneClient;
   sdkClient?: PierSessionEmbedClient;
+  composerEditor?: PierComposerEditor;
   locale: CaptainLocale;
   theme: 'light' | 'dark';
   sessions: readonly Session[];
@@ -30,6 +31,7 @@ export interface CaptainViewProps {
 export function CaptainView({
   client,
   sdkClient,
+  composerEditor,
   locale,
   theme,
   sessions,
@@ -248,6 +250,7 @@ export function CaptainView({
             <CaptainConversation
               captain={state.activeCaptain}
               sdkClient={sdkClient}
+              composerEditor={composerEditor}
               locale={locale}
               copy={copy}
               routes={state.routes}

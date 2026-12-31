@@ -356,8 +356,13 @@
   overflow: hidden;
 }
 
+.pier-cap-choice-dock,
+.pier-cap-recent-routes-strip {
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .pier-cap-choice-dock {
-  flex-shrink: 0;
   padding: 10px 18px 8px;
   border-bottom: 1px solid var(--cap-border);
   background: var(--cap-surface-subtle);
@@ -416,7 +421,6 @@
 }
 
 .pier-cap-recent-routes-strip {
-  flex-shrink: 0;
   padding: 8px 18px;
   border-bottom: 1px solid var(--cap-border);
   background: var(--cap-surface);
@@ -504,7 +508,8 @@
 }
 
 .pier-cap-embed-host {
-  flex: 1;
+  container-type: size;
+  flex: 1 0 min(80%, 270px);
   min-width: 0;
   min-height: 0;
   display: flex;
@@ -513,12 +518,98 @@
 }
 
 .pier-cap-session-embed {
+  --pier-editor-max-height: clamp(40px, 100cqh - 220px, 220px);
+  overflow-y: auto;
   flex: 1;
   min-height: 0;
   height: 100%;
   border: none !important;
   border-radius: 0 !important;
   background: var(--cap-surface) !important;
+}
+
+.pier-cap-session-embed .dlg-embed-reading,
+.pier-cap-session-embed .pier-embed-composer-rich {
+  width: 100%;
+  max-width: 780px;
+  margin-inline: auto;
+}
+
+.pier-cap-session-embed .pier-embed-composer-rich {
+  gap: 6px;
+  padding: 11px 13px 9px;
+  border: 1px solid var(--cap-border);
+  border-radius: var(--radius-lg, 14px);
+  background: var(--bg-elevated, var(--cap-surface));
+  box-shadow: var(--cap-shadow-sm);
+}
+
+.pier-cap-session-embed .pier-embed-composer-rich:focus-within {
+  border-color: var(--cap-border-strong);
+  box-shadow: var(--shadow-sm, var(--cap-shadow-sm));
+}
+
+.pier-cap-session-embed .pier-embed-composer-rich textarea {
+  width: 100%;
+  min-height: 40px;
+  max-height: var(--pier-editor-max-height, 220px);
+  field-sizing: content;
+  resize: none;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.pier-cap-session-embed .pier-composer-toolbar {
+  align-items: center;
+  border-top: 1px solid var(--border-subtle, var(--cap-border));
+  padding-top: 8px;
+}
+
+.pier-cap-session-embed .pier-composer-images {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 2px;
+}
+
+.pier-cap-session-embed .pier-image-thumb {
+  flex-shrink: 0;
+}
+
+.pier-cap-session-embed .pier-composer-toolbar .dlg-embed-btn {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-width: 30px;
+  min-height: 30px;
+  margin-left: auto;
+  border-radius: 20px;
+  font-weight: 600;
+}
+
+.pier-cap-session-embed .pier-composer-toolbar .dlg-embed-btn:has(svg) {
+  padding: 0;
+}
+
+.pier-cap-session-embed .pier-composer-toolbar .dlg-embed-btn:disabled {
+  border-color: transparent;
+  background: var(--cap-surface-subtle);
+  color: var(--ink-faint, var(--cap-text-muted));
+  opacity: 1;
+}
+
+.pier-cap-session-embed .pier-tool-btn:has(svg) {
+  justify-content: center;
+  min-width: 28px;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--cap-text-muted);
 }
 
 /* Degraded & Error Banners */

@@ -113,7 +113,11 @@ export function registerCaptainCli(ctx: PierPluginCliContext): void {
         console.log(JSON.stringify(res, null, 2));
         return;
       }
-      console.log(`Sent to captain ${captainId} (turn=${res.turnId})`);
+      console.log(
+        res.receipt.queued
+          ? `Queued for captain ${captainId} (request=${res.requestId})`
+          : `Sent to captain ${captainId} (turn=${res.turnId})`,
+      );
     });
 
   cmd

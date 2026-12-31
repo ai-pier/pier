@@ -7,7 +7,11 @@ import type {
 } from '@ai-pier/core/plugin';
 import type { CaptainStatusResponse } from '../model.ts';
 import { CaptainView } from './CaptainView.tsx';
-import { BubbleTransformer, type PierSessionEmbedClient } from './pier-react.ts';
+import {
+  BubbleTransformer,
+  UserBubbleMarkdown,
+  type PierSessionEmbedClient,
+} from './pier-react.ts';
 
 const CAPTAIN_ENVELOPE_RE = /<pier-captain\b[^>]*>[\s\S]*?<\/pier-captain>/gi;
 
@@ -117,20 +121,23 @@ export function register(host: PierWebPluginHost): () => void {
         if (disposed) return;
         root.render(
           <BubbleTransformer.Provider value={bubbleTransform}>
-            <CaptainView
-              client={currentCtx.client}
-              sdkClient={sdkClient}
-              locale={currentCtx.locale}
-              theme={currentCtx.theme}
-              sessions={currentState.sessions}
-              runtimes={currentState.runtimes}
-              principalRole={currentState.principalRole}
-              onPreviewSession={hasHostPreview ? stablePreview : undefined}
-              pushOverlayLayer={currentCtx.pushOverlayLayer}
-              onEvent={currentCtx.onEvent ?? host.onEvent}
-              onPluginEvent={currentCtx.onPluginEvent ?? host.onPluginEvent}
-              onPendingCountChange={updateBadge}
-            />
+            <UserBubbleMarkdown.Provider value={currentCtx.composerEditor?.markdown ?? true}>
+              <CaptainView
+                composerEditor={currentCtx.composerEditor}
+                client={currentCtx.client}
+                sdkClient={sdkClient}
+                locale={currentCtx.locale}
+                theme={currentCtx.theme}
+                sessions={currentState.sessions}
+                runtimes={currentState.runtimes}
+                principalRole={currentState.principalRole}
+                onPreviewSession={hasHostPreview ? stablePreview : undefined}
+                pushOverlayLayer={currentCtx.pushOverlayLayer}
+                onEvent={currentCtx.onEvent ?? host.onEvent}
+                onPluginEvent={currentCtx.onPluginEvent ?? host.onPluginEvent}
+                onPendingCountChange={updateBadge}
+              />
+            </UserBubbleMarkdown.Provider>
           </BubbleTransformer.Provider>,
         );
       };

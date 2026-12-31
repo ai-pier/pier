@@ -1,16 +1,25 @@
+import { createHash } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { chromium, type Page } from 'playwright';
-import type { Adapter, Detail, NativeSession, Session } from '../packages/core/src/index.ts';
+import type {
+  Adapter,
+  Detail,
+  Message,
+  NativeSession,
+  ReplyImage,
+  Session,
+} from '../packages/core/src/index.ts';
 import { PierError } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { SessionMcpCredentials } from '../apps/daemon/src/storage/session-mcp-credentials.ts';
+import { editorRawValue } from './fixtures/editor.ts';
 import { createCaptainPlugin } from '../plugins/captain/src/index.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
@@ -22,7 +31,7 @@ interface FakeSessionRecord {
   cwd: string;
   createdAt: string;
   updatedAt: string;
-  messages: Array<{ id: string; role: 'user' | 'assistant'; text: string; turnId: string }>;
+  messages: Message[];
   turns: Array<{ id: string; status: 'completed' | 'running' | 'failed' }>;
   activityState: Session['activity']['state'];
 }
@@ -31,6 +40,9 @@ class CaptainWebAdapter implements Adapter {
   readonly agent = 'codex' as const;
   readonly supportsPierMcp = true;
   readonly sessions = new Map<string, FakeSessionRecord>();
+  readonly supportsImageInput = true;
+  readonly supportsTurnDelivery = true;
+  readonly pictures = new Map<string, Buffer>();
   readonly sentTexts = new Map<string, string[]>();
   private seq = 0;
 
@@ -117,13 +129,14 @@ class CaptainWebAdapter implements Adapter {
       } as unknown as Session,
       access: { mode: 'reply' },
       messages: s.messages.map((m) => ({
-        id: m.id,
-        role: m.role,
-        text: m.text,
-        turnId: m.turnId,
+        ...m,
         at: s.updatedAt,
       })),
       turns: s.turns,
+      ...(s.turns.at(-1)?.status === 'running' && {
+        steerableTurnId: s.turns.at(-1)!.id,
+        queueableTurnId: s.turns.at(-1)!.id,
+      }),
       approvals: [],
       questions: [],
     } as unknown as Detail;
@@ -155,12 +168,30 @@ class CaptainWebAdapter implements Adapter {
     return { nativeId: id, turnId };
   }
 
-  async send(nativeId: string, text: string) {
+  async readImage(_nativeId: string, key: string) {
+    return this.pictures.get(key)!;
+  }
+
+  async send(nativeId: string, text: string, images?: readonly ReplyImage[]) {
     const s = this.sessions.get(nativeId);
     if (!s) throw new PierError('not_found', `Not found: ${nativeId}`, 404);
     const turnId = `turn-${++this.seq}`;
-    s.messages.push({ id: `u-${this.seq}`, role: 'user', text, turnId });
-    s.turns.push({ id: turnId, status: 'completed' });
+    const input = { role: 'user' as const, turnId, sourceMessageId: `u-${this.seq}` };
+    s.messages.push({ ...input, id: input.sourceMessageId, text });
+    for (const image of images ?? []) {
+      const bytes = Buffer.from(image.data, 'base64');
+      const imageKey = createHash('sha256').update(bytes).digest('hex');
+      this.pictures.set(imageKey, bytes);
+      s.messages.push({
+        ...input,
+        id: `attachment-${++this.seq}`,
+        text: '',
+        presentation: { kind: 'attachment', imageSource: 'input', imageKey, name: 'sent.png' },
+      });
+    }
+    const running = Boolean(images?.length && text);
+    s.activityState = running ? 'running' : 'idle';
+    s.turns.push({ id: turnId, status: running ? 'running' : 'completed' });
     s.updatedAt = new Date().toISOString();
     const list = this.sentTexts.get(nativeId) ?? [];
     list.push(text);
@@ -287,6 +318,7 @@ test(
           !msg
             .text()
             .includes('Failed to load resource: the server responded with a status of 404') &&
+          !(msg.location().url.endsWith('/messages') && msg.text().includes('status of 400')) &&
           !msg.text().includes('net::ERR_ABORTED') &&
           !msg.text().includes('net::ERR_NETWORK_CHANGED')
         ) {
@@ -549,6 +581,8 @@ test(
       'Inline reply must bypass Captain context completely',
     );
 
+    await exerciseComposer(desktop, adapter, capNativeId, events, captain.sessionId);
+
     // --- 6. Switch to Running & Daily Log tabs ---
     await desktop.getByTestId('captain-tab-running').click();
     await desktop.getByTestId('captain-running-list').waitFor();
@@ -583,6 +617,18 @@ test(
       'Matter exclusion tier must persist across full page reload',
     );
     await desktop.getByTestId('captain-settings-close').click();
+    await desktop.evaluate(() => localStorage.setItem('ai-pier.editor-markdown', 'false'));
+    await desktop.reload();
+    await desktop.locator('[data-workspace-view-tab="captain"]').click();
+    const plain = desktop.locator(
+      '.pier-cap-session-embed textarea[data-testid="pier-embed-input"]',
+    );
+    await plain.pressSequentially('plain');
+    assert.equal(await plain.inputValue(), 'plain');
+    assert.equal(
+      await desktop.locator('.pier-cap-session-embed .flow-user-words.is-markdown').count(),
+      0,
+    );
     await desktop.close();
 
     // Seed 1 fresh pending decision card for mobile Bottom Sheet inspection
@@ -621,6 +667,14 @@ test(
     );
     await assertNoHorizontalOverflow(mobile, 'mobile-light-closed');
 
+    await assertComposerLayout(mobile);
+    const mobileEditor = mobile.locator('.pier-cap-session-embed .cm-content');
+    await mobileEditor.pressSequentially('line');
+    await mobileEditor.press('Enter');
+    await mobileEditor.locator('.cm-line').nth(1).waitFor();
+    if (screenshotDir)
+      await mobile.screenshot({ path: join(screenshotDir, 'mobile-composer.png') });
+
     // Open Bottom Sheet
     await mobile.getByTestId('captain-mobile-strip').click();
     await mobile.getByTestId('captain-mobile-sheet').waitFor();
@@ -648,6 +702,24 @@ test(
       undefined,
       { timeout: 5_000 },
     );
+    await assertComposerLayout(mobile);
+    if (screenshotDir)
+      await mobile.screenshot({ path: join(screenshotDir, 'mobile-composer-dark.png') });
+    await mobile.setViewportSize({ width: 760, height: 740 });
+    await assertComposerLayout(mobile);
+    if (screenshotDir) await mobile.screenshot({ path: join(screenshotDir, 'tablet.png') });
+    await mobile.setViewportSize({ width: 390, height: 444 });
+    await mobile.getByTestId('pier-embed-image-input').setInputFiles({
+      name: 'wide-name.png',
+      mimeType: 'image/png',
+      buffer: [...adapter.pictures.values()][0],
+    });
+    await mobile.getByTestId('pier-embed-image-strip').waitFor();
+    await mobileEditor.press('Enter');
+    await mobileEditor.press('Enter');
+    await mobileEditor.pressSequentially('Review this image');
+    if (screenshotDir) await mobile.screenshot({ path: join(screenshotDir, 'mobile-short.png') });
+    await assertComposerLayout(mobile);
     await mobile.close();
 
     assert.deepEqual(errors, [], `Unexpected browser console/page errors:\n${errors.join('\n')}`);
@@ -693,3 +765,207 @@ test(
     await page.close();
   },
 );
+
+async function assertComposerLayout(page: Page) {
+  const stage = page.getByTestId('captain-conversation');
+  const gallery = stage.getByTestId('turn-images').last();
+  await gallery.scrollIntoViewIfNeeded();
+  await gallery.locator('img[data-image-source="native"]').waitFor();
+  const send = stage.getByTestId('pier-embed-send-btn');
+  assert.ok(
+    await send.evaluate((el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+    }),
+    'Send button must remain reachable above navigation',
+  );
+  for (const role of ['user', 'assistant']) {
+    const message = stage
+      .locator(`[data-role="${role}"]`)
+      .filter({ hasText: 'TableHeader' })
+      .last();
+    await message.locator('details.markdown-details summary').waitFor({ state: 'attached' });
+    assert.equal(await message.locator('script, [onclick]').count(), 0);
+    for (const selector of ['strong', 'blockquote', 'ul li', 'pre code']) {
+      assert.ok(await message.locator(selector).count(), `${role} ${selector}`);
+    }
+    const table = message.locator('.markdown-table-wrap');
+    assert.ok(
+      await table.evaluate(
+        (el) => el.scrollWidth > el.clientWidth && getComputedStyle(el).overflowX === 'auto',
+      ),
+    );
+  }
+  for (const selector of ['.dlg-embed-body', '.pier-embed-composer-rich']) {
+    assert.ok(
+      await stage.locator(selector).evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      selector,
+    );
+  }
+}
+
+async function exerciseComposer(
+  page: Page,
+  adapter: CaptainWebAdapter,
+  nativeId: string,
+  events: EventStore,
+  sessionId: string,
+) {
+  const stage = page.getByTestId('captain-conversation');
+  const editor = stage.locator('.cm-content[data-testid="pier-embed-input"]');
+  const send = stage.getByTestId('pier-embed-send-btn');
+  const strip = stage.getByTestId('pier-embed-image-strip');
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGN49fo/AAWXAtVD+Hx3AAAAAElFTkSuQmCC',
+    'base64',
+  );
+  const file = { name: 'upload.png', mimeType: 'image/png', buffer: png };
+  const input = stage.getByTestId('pier-embed-image-input');
+  const transfer = async (kind: 'paste' | 'drop', text = '') => {
+    await editor.evaluate(
+      (el, { kind, data, text }) => {
+        const transfer = new DataTransfer();
+        if (text) transfer.setData('text/plain', text);
+        else
+          transfer.items.add(
+            new File([Uint8Array.from(atob(data), (c) => c.charCodeAt(0))], kind + '.png', {
+              type: 'image/png',
+            }),
+          );
+        const options = { bubbles: true, cancelable: true };
+        el.dispatchEvent(
+          kind === 'paste'
+            ? new ClipboardEvent(kind, { ...options, clipboardData: transfer })
+            : new DragEvent(kind, { ...options, dataTransfer: transfer }),
+        );
+      },
+      { kind, data: png.toString('base64'), text },
+    );
+  };
+  await editor.waitFor();
+  assert.equal(await send.isDisabled(), true);
+  const initialHeight = (await editor.boundingBox())!.height;
+  await editor.pressSequentially('Title');
+  await editor.press('Control+a');
+  await editor.press('Control+b');
+  await editor.press('End');
+  await editor.press('Shift+Enter');
+  const columns = Array(12).fill('TableHeader');
+  const body = [
+    '',
+    columns.join(' | '),
+    columns.map(() => '---').join(' | '),
+    columns.join(' | '),
+    '',
+    '> quote',
+    '',
+    '- list',
+    '',
+    '```js',
+    'const k = 1;',
+    '```',
+    '',
+    '<details><summary>more</summary>',
+    '',
+    'safe',
+    '',
+    '</details>',
+    '',
+    '<b onclick="evil()">unsafe</b>',
+  ].join('\n');
+  await transfer('paste', body);
+  assert.ok((await editor.boundingBox())!.height > initialHeight);
+  await editor.dispatchEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true });
+  assert.equal(adapter.sentForNative(nativeId).at(-1)?.includes('Title'), false);
+
+  await input.setInputFiles({ ...file, buffer: Buffer.from('not a png') });
+  await strip.waitFor();
+  const rejected = page.waitForResponse((r) => r.url().endsWith('/messages') && r.status() === 400);
+  await send.click();
+  await rejected;
+  await stage.getByRole('alert').waitFor();
+  assert.equal(await editorRawValue(editor), '**Title**\n' + body);
+  await strip.locator('.pier-image-thumb-rm').click();
+  const picker = page.waitForEvent('filechooser');
+  await stage.getByTestId('pier-embed-image-btn').click();
+  await (await picker).setFiles(file);
+  await strip.getByAltText('upload.png').waitFor();
+  await transfer('paste');
+  await strip.getByAltText('paste.png').waitFor();
+  await transfer('drop');
+  await strip.getByAltText('drop.png').waitFor();
+  await strip.locator('.pier-image-thumb-preview').first().click();
+  await page.getByRole('dialog').waitFor();
+  await page.keyboard.press('Escape');
+  for (const [files, warning] of [
+    [[file, file], /4 (张|images)/],
+    [[{ ...file, mimeType: 'text/plain', name: 'bad.txt' }], /PNG/],
+    [[{ ...file, buffer: Buffer.alloc(4 * 1024 * 1024 + 1) }], /4 MiB/],
+  ] as const) {
+    await input.setInputFiles([...files]);
+    await stage.getByRole('alert').filter({ hasText: warning }).waitFor();
+    assert.equal(await strip.locator('img').count(), 3);
+  }
+  await strip.locator('.pier-image-thumb-rm').first().click();
+  await strip.locator('.pier-image-thumb-rm').last().click();
+  await strip.getByAltText('paste.png').waitFor();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(
+    '**/api/sessions/*/messages',
+    async (route) => {
+      await hold;
+      await route.continue();
+    },
+    { times: 1 },
+  );
+  await editor.press('Control+Enter');
+  try {
+    await stage.locator('[data-testid="pier-embed-input"][aria-disabled="true"]').waitFor();
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await strip.locator('.pier-image-thumb-rm').isDisabled(), true);
+  } finally {
+    release();
+  }
+  await strip.waitFor({ state: 'detached' });
+  assert.equal(adapter.sentForNative(nativeId).at(-1), '**Title**\n' + body);
+  assert.deepEqual([...adapter.pictures.values()], [png]);
+  const session = adapter.sessions.get(nativeId)!;
+  const turn = session.turns.at(-1)!;
+  await stage.getByTestId('pier-embed-delivery-queue').click();
+  const reply = '**Streaming**\n' + body;
+  events.nativeText(
+    { id: sessionId, agent: 'codex', cwd: session.cwd },
+    {
+      turnId: turn.id,
+      itemId: 'answer',
+      observerId: 'test',
+      fromStart: true,
+      text: reply,
+    },
+  );
+  await stage.locator('[data-role="assistant"] strong').filter({ hasText: 'Streaming' }).waitFor();
+  await assertComposerLayout(page);
+  await input.setInputFiles(file);
+  await strip.waitFor();
+  const queued = page.waitForRequest(
+    (req) => req.url().endsWith('/messages') && req.method() === 'POST',
+  );
+  await send.click();
+  assert.deepEqual((await queued).postDataJSON().delivery, { mode: 'queue', turnId: turn.id });
+  await strip.waitFor({ state: 'detached' });
+  turn.status = 'completed';
+  session.messages.splice(session.messages.findLastIndex((m) => m.turnId === turn.id) + 1, 0, {
+    id: 'answer',
+    sourceMessageId: 'answer',
+    role: 'assistant',
+    text: reply,
+    turnId: turn.id,
+  });
+  events.queueNative(sessionId, { type: 'turn.completed', turnId: turn.id });
+  events.publishNative();
+  assert.equal(adapter.sentForNative(nativeId).at(-1), '');
+  await stage.getByTestId('turn-images').nth(1).waitFor();
+}

@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { PierError, type Agent } from '@ai-pier/core';
+import { PierError, replyImageLimits, type Agent } from '@ai-pier/core';
 import {
   muteOrIsolateBodySchema,
   sendCaptainMessageBodySchema,
@@ -27,6 +27,7 @@ export function registerCaptainInstanceRoutes(api: FastifyInstance, service: Cap
 
   api.post<{ Params: { id: string }; Body: unknown }>(
     '/plugins/captain/captains/:id/messages',
+    { bodyLimit: Math.ceil(replyImageLimits.totalBytes / 3) * 4 + 400_000 },
     async (req) => {
       const parsed = sendCaptainMessageBodySchema.safeParse(req.body);
       if (!parsed.success) {

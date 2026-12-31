@@ -17,6 +17,7 @@ import { parsePromptEnvelopes, type Message, type ParsedSessionMention } from '@
 import { HighlightedCode } from './HighlightedCode.tsx';
 import { markdownTableComponents } from './MarkdownTable.tsx';
 import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
+import { remarkSafeHtml } from './rich-content/safe-html.ts';
 import { cardReply } from './rich-content/action.ts';
 import { Disclosure } from './Steps.tsx';
 import { isInteractiveTarget, useLongPress } from './useLongPress.ts';
@@ -394,7 +395,12 @@ export function UserBubble({
     const element = Markdown({
       children: body,
       components: userMarkdownComponents as Components,
-      remarkPlugins: [remarkGfm, createRemarkUserMentions(matcher, matchedIds), remarkSoftBreaks],
+      remarkPlugins: [
+        remarkGfm,
+        remarkSafeHtml,
+        createRemarkUserMentions(matcher, matchedIds),
+        remarkSoftBreaks,
+      ],
       urlTransform: defaultUrlTransform,
     });
     return { element, matchedIds };

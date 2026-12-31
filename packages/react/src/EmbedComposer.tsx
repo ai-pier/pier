@@ -1,3 +1,5 @@
+import { useLayoutEffect, useRef } from 'react';
+import { Icon } from './sidebar/Icon.tsx';
 import { ACCEPT_COMPOSER_IMAGES, findActiveMentionQuery } from './composer/headless.ts';
 import {
   ComposerImageStrip,
@@ -23,6 +25,7 @@ export function EmbedComposer({
   onNavigateSession: (sessionId: string, reason: 'fork' | 'runtime') => void;
 }) {
   const {
+    composerEditor,
     enableMentions = false,
     enableImages = false,
     enableReplyControls = false,
@@ -35,6 +38,10 @@ export function EmbedComposer({
     setDraft,
     sending,
     textareaRef,
+    editorRef,
+    readingImages,
+    composerError,
+    setComposerError,
     fileInputRef,
     mentions,
     setMentions,
@@ -78,14 +85,82 @@ export function EmbedComposer({
     composerPlaceholder,
     sendButtonLabel,
   } = actions;
+  const imageLabel = canAttachImages
+    ? isEn
+      ? 'Attach images (or paste / drop)'
+      : '添加图片（支持粘贴或拖拽）'
+    : isEn
+      ? 'This session does not accept images'
+      : '当前会话不支持图片输入';
+  const ariaLabel = isEn ? 'Reply to session' : '回复当前会话';
+  const warning = enableImages && images.length && !canAttachImages ? imageLabel : composerError;
+  const trackMention = (text: string, caret: number) => {
+    if (!enableMentions) return;
+    const active = findActiveMentionQuery(text, caret);
+    setMentionRange(active);
+    if (active) {
+      setMentionManualOpen(false);
+      setMentionIndex(0);
+      if (workspaceSessions.length === 0) void loadWorkspaceSessions();
+    }
+  };
+  const changeText = (text: string, caret: number) => {
+    setDraft(text);
+    trackMention(text, caret);
+  };
+  const handleMentionKey = (event: KeyboardEvent) => {
+    if (!mentionPopoverOpen) return false;
+    const count = mentionCandidates.length;
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && count) {
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      setMentionIndex((prev) => (prev + step + count) % count);
+    } else if ((event.key === 'Enter' || event.key === 'Tab') && count) {
+      pickMention(mentionCandidates[Math.min(mentionIndex, count - 1)]);
+    } else if (event.key === 'Escape') {
+      setMentionRange(null);
+      setMentionManualOpen(false);
+    } else return false;
+    event.preventDefault();
+    return true;
+  };
+  const editorHost = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!composerEditor || !editorHost.current) return;
+    const editor = composerEditor.mount(editorHost.current);
+    editorRef.current = editor;
+    return () => {
+      editorRef.current = null;
+      editor.dispose();
+    };
+  }, [composerEditor, canCompose, editorRef]);
+  useLayoutEffect(() => {
+    editorRef.current?.update({
+      value: draft,
+      ariaLabel,
+      testId: 'pier-embed-input',
+      placeholder: composerPlaceholder,
+      disabled: sending,
+      acceptsImages: canAttachImages,
+      onChange: changeText,
+      onSelectionChange: enableMentions ? trackMention : undefined,
+      onMentionKeyDown: enableMentions ? handleMentionKey : undefined,
+      onSubmit: handleSend,
+    });
+  });
   return (
     <>
+      {warning && (
+        <div className="dlg-embed-error" role="alert">
+          {warning}
+        </div>
+      )}
       {canCompose ? (
         hasEnhancedComposer ? (
           <footer
             className={'pier-embed-composer-rich' + (draggingFiles ? ' is-dragging' : '')}
             onPaste={(e) => {
-              if (!canAttachImages) return;
+              if (!enableImages || (!canAttachImages && e.clipboardData.getData('text/plain')))
+                return;
               const files = Array.from(e.clipboardData.files);
               if (files.length) {
                 e.preventDefault();
@@ -93,10 +168,10 @@ export function EmbedComposer({
               }
             }}
             onDragOver={(e) => {
-              if (!canAttachImages) return;
+              if (!enableImages) return;
               if (e.dataTransfer.types.includes('Files')) {
                 e.preventDefault();
-                setDraggingFiles(true);
+                setDraggingFiles(canAttachImages && !sending);
               }
             }}
             onDragLeave={(e) => {
@@ -106,7 +181,7 @@ export function EmbedComposer({
             }}
             onDrop={(e) => {
               setDraggingFiles(false);
-              if (!canAttachImages) return;
+              if (!enableImages) return;
               const files = Array.from(e.dataTransfer.files);
               if (files.length) {
                 e.preventDefault();
@@ -153,76 +228,40 @@ export function EmbedComposer({
                 images={images}
                 locale={locale}
                 disabled={sending}
-                onRemove={(id) => setImages((prev) => prev.filter((item) => item.id !== id))}
+                onRemove={(id) => {
+                  setComposerError('');
+                  setImages((prev) => prev.filter((item) => item.id !== id));
+                }}
               />
             )}
 
-            <textarea
-              ref={textareaRef}
-              className="dlg-embed-input"
-              data-testid="pier-embed-input"
-              rows={2}
-              value={draft}
-              placeholder={composerPlaceholder}
-              disabled={sending}
-              onChange={(e) => {
-                const nextText = e.target.value;
-                const caret = e.currentTarget.selectionStart ?? nextText.length;
-                setDraft(nextText);
-                if (enableMentions) {
-                  const active = findActiveMentionQuery(nextText, caret);
-                  setMentionRange(active);
-                  if (active) {
-                    setMentionManualOpen(false);
-                    setMentionIndex(0);
-                    if (workspaceSessions.length === 0) void loadWorkspaceSessions();
-                  }
-                }
-              }}
-              onClick={(e) => {
-                if (!enableMentions) return;
-                const caret = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
-                setMentionRange(findActiveMentionQuery(e.currentTarget.value, caret));
-              }}
-              onKeyDown={(e) => {
-                if (mentionPopoverOpen && enableMentions) {
-                  if (e.key === 'ArrowDown' && mentionCandidates.length > 0) {
+            {composerEditor ? (
+              <div ref={editorHost} className="pier-embed-editor" />
+            ) : (
+              <textarea
+                ref={textareaRef}
+                className="dlg-embed-input"
+                data-testid="pier-embed-input"
+                aria-label={ariaLabel}
+                rows={2}
+                value={draft}
+                placeholder={composerPlaceholder}
+                disabled={sending}
+                onChange={(e) => changeText(e.target.value, e.currentTarget.selectionStart)}
+                onClick={(e) => trackMention(e.currentTarget.value, e.currentTarget.selectionStart)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+                  if (handleMentionKey(e.nativeEvent)) return;
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                     e.preventDefault();
-                    setMentionIndex((prev) => (prev + 1) % mentionCandidates.length);
-                    return;
+                    void handleSend();
                   }
-                  if (e.key === 'ArrowUp' && mentionCandidates.length > 0) {
-                    e.preventDefault();
-                    setMentionIndex(
-                      (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
-                    );
-                    return;
-                  }
-                  if (
-                    (e.key === 'Enter' || e.key === 'Tab') &&
-                    !e.nativeEvent.isComposing &&
-                    mentionCandidates.length > 0
-                  ) {
-                    e.preventDefault();
-                    const picked =
-                      mentionCandidates[Math.min(mentionIndex, mentionCandidates.length - 1)];
-                    if (picked) pickMention(picked);
-                    return;
-                  }
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    setMentionRange(null);
-                    setMentionManualOpen(false);
-                    return;
-                  }
-                }
-                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                  e.preventDefault();
-                  void handleSend();
-                }
-              }}
-            />
-
+                }}
+              />
+            )}
+            {readingImages && (
+              <span role="status">{isEn ? 'Loading images…' : '正在读取图片…'}</span>
+            )}
             <div className="pier-composer-toolbar">
               <div className="pier-composer-tools">
                 {enableImages && (
@@ -243,20 +282,13 @@ export function EmbedComposer({
                     <button
                       type="button"
                       className="pier-tool-btn"
-                      disabled={sending || !canAttachImages}
-                      title={
-                        canAttachImages
-                          ? isEn
-                            ? 'Attach images (or paste / drop)'
-                            : '添加图片（支持粘贴或拖拽）'
-                          : isEn
-                            ? 'This session does not accept images'
-                            : '当前会话不支持图片输入'
-                      }
+                      disabled={sending || readingImages || !canAttachImages}
+                      aria-label={imageLabel}
+                      title={imageLabel}
                       data-testid="pier-embed-image-btn"
                       onClick={() => fileInputRef.current?.click()}
                     >
-                      {isEn ? 'Image' : '图片'}
+                      {composerEditor ? <Icon name="plus" size={15} /> : isEn ? 'Image' : '图片'}
                     </button>
                   </>
                 )}
@@ -371,11 +403,17 @@ export function EmbedComposer({
                 type="button"
                 className="dlg-embed-btn is-primary"
                 data-testid="pier-embed-send-btn"
+                aria-label={sendButtonLabel}
+                title={sendButtonLabel}
                 data-delivery-mode={activeDelivery?.mode ?? 'normal'}
                 disabled={sending || !canSendPayload}
                 onClick={() => void handleSend()}
               >
-                {sendButtonLabel}
+                {composerEditor && !sending && !activeDelivery ? (
+                  <Icon name="up" size={15} />
+                ) : (
+                  sendButtonLabel
+                )}
               </button>
             </div>
 
@@ -417,6 +455,7 @@ export function EmbedComposer({
               disabled={sending}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                 if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                   e.preventDefault();
                   void handleSend();

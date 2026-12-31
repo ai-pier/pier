@@ -120,3 +120,24 @@
     max-height: 92%;
   }
 }
+
+@media (max-width: 760px) {
+  .pier-cap-session-embed {
+    padding: 8px 10px max(8px, var(--pier-safe-bottom, 0px));
+  }
+
+  .pier-cap-session-embed .pier-embed-composer-rich {
+    padding: 9px 10px 8px;
+  }
+
+  .pier-cap-session-embed
+    :is(
+      .pier-image-thumb-rm,
+      .pier-tool-btn:has(svg),
+      .pier-ctrl-trigger,
+      .pier-composer-toolbar .dlg-embed-btn
+    ) {
+    min-height: 36px;
+    min-width: 36px;
+  }
+}

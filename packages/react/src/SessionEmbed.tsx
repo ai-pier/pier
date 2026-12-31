@@ -7,7 +7,7 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
-import type { MentionRanks } from '@ai-pier/core/plugin';
+import type { MentionRanks, PierComposerEditor } from '@ai-pier/core/plugin';
 import { PierClient, type PierWebPluginRuntime, type SharedEventStream } from '@ai-pier/sdk';
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
@@ -95,6 +95,8 @@ export interface PierSessionEmbedProps {
   renderers?: MessageRenderers;
   /** Render compact header with title, status pill, and refresh action (default true). */
   showHeader?: boolean;
+  /** Use the host's session editor and keyboard shortcuts in place of the textarea. */
+  composerEditor?: PierComposerEditor;
   /** Progressive enhancement: enable `@` workspace session mention autocomplete (default false). */
   enableMentions?: boolean;
   /** Progressive enhancement: enable file picker / paste / drag-and-drop image attachments (default false). */

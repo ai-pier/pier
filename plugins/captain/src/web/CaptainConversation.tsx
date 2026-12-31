@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import type { PierComposerEditor } from '@ai-pier/core/plugin';
 import type { CaptainChoiceRecord, CaptainInstance, CaptainRouteRecord } from '../model.ts';
 import { ChoicePills } from './ChoicePills.tsx';
 import type { CaptainCopy, CaptainLocale } from './i18n.ts';
@@ -12,6 +13,7 @@ import { RouteReceiptCard } from './RouteReceiptCard.tsx';
 export interface CaptainConversationProps {
   captain: CaptainInstance;
   sdkClient?: PierSessionEmbedClient;
+  composerEditor?: PierComposerEditor;
   locale: CaptainLocale;
   copy: CaptainCopy;
   routes: readonly CaptainRouteRecord[];
@@ -24,6 +26,7 @@ export interface CaptainConversationProps {
 export function CaptainConversation({
   captain,
   sdkClient,
+  composerEditor,
   locale,
   copy,
   routes,
@@ -114,6 +117,8 @@ export function CaptainConversation({
           sessionId={captain.sessionId}
           mode="reply"
           showHeader={false}
+          composerEditor={composerEditor}
+          enableImages
           enableReplyControls
           enableDeliveryControls
           enableQuestions
