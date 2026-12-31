@@ -10,21 +10,37 @@ import {
 } from './plan-steps.ts';
 export * from './plan-steps.ts';
 
+function provisionalOnlyTurnIds(messages: readonly Message[]): Set<string> {
+  const provisional = new Set<string>();
+  const committed = new Set<string>();
+  for (const msg of messages) {
+    if (!msg.turnId) continue;
+    if (msg.provisional) provisional.add(msg.turnId);
+    else committed.add(msg.turnId);
+  }
+  for (const id of committed) provisional.delete(id);
+  return provisional;
+}
+
 /** A new latest window replaces the overlapping suffix. An exact source turn is the continuity proof. */
 export function advanceTranscript(
   previous: TranscriptPage,
   latest: TranscriptPage,
 ): TranscriptPage {
-  const first = latest.turns?.[0];
-  if (!latest.history?.before || !previous.history || !first || !previous.turns) return latest;
+  if (!latest.history?.before || !previous.history || !latest.turns?.length || !previous.turns)
+    return latest;
+  const latestProvisional = provisionalOnlyTurnIds(latest.messages);
+  const first = latest.turns.find(({ id }) => !latestProvisional.has(id));
+  if (!first) return latest;
   const boundary = previous.turns.findIndex(({ id }) => id === first.id);
   if (boundary <= 0 || previous.turns[boundary].previousRevision !== first.previousRevision)
     return latest;
-  const prefix = previous.turns.slice(0, boundary);
+  const prevProvisional = provisionalOnlyTurnIds(previous.messages);
+  const prefix = previous.turns.slice(0, boundary).filter(({ id }) => !prevProvisional.has(id));
   const ids = new Set(prefix.map(({ id }) => id));
   return {
     ...(latest.latestPlan && { latestPlan: latest.latestPlan }),
-    turns: [...prefix, ...latest.turns!],
+    turns: [...prefix, ...latest.turns],
     messages: [
       ...previous.messages.filter(
         ({ turnId, provisional }) => turnId && ids.has(turnId) && !provisional,

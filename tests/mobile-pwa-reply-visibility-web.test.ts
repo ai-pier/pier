@@ -1022,3 +1022,453 @@ test('Web Boundary 3: consecutive user-only turns sharing a trailing batch reply
   assert.deepEqual(sameTextBatch.settledRequestIds, [dup1, dup2]);
   assert.equal(sameTextBatch.settledRequestIds.includes(dup3), false);
 });
+
+test(
+  'Mobile PWA 390px golden timeline E2E: windowed recentTurns=4 with consecutive prompts, image-bearing pending, and Watchdog shows replies BEFORE pending TTL expiry and stays invariant after TTL removal',
+  { timeout: 120_000 },
+  async (t) => {
+    const state = await mkdtemp(join(tmpdir(), 'pier-mobile-golden-2240-'));
+    const nativeId = 'golden-timeline-2240';
+    const baseAt = Date.now() - 80_000;
+    const t49 = baseAt;
+    const t59 = baseAt + 15_000;
+    const t63 = baseAt + 30_000;
+    const t70 = baseAt + 45_000; // image prompt
+    const t89 = baseAt + 60_000;
+    const askReqId = 'ace331ec-d49a-49a7-bc60-e7531cdf3a13';
+    const imgReqId = '64575abe-d49a-49a7-bc60-e7531cdf3a13';
+
+    const watchdogWaiting: NonNullable<Activity['waiting']> = [
+      {
+        kind: 'task',
+        count: 1,
+        label: 'Watchdog tick: monitor 22:26..22:40 shards',
+        since: iso(t49),
+        id: `${nativeId}/watchdog`,
+      },
+    ];
+
+    const realTurns: TurnSummary[] = [
+      {
+        id: 'turn-23949',
+        status: 'completed',
+        startedAt: iso(t49),
+        completedAt: iso(t49 + 5_000),
+        previousRevision: 'rev-0',
+      },
+      {
+        id: 'turn-23959',
+        status: 'completed',
+        startedAt: iso(t59),
+        completedAt: iso(t59 + 8_000),
+        previousRevision: 'rev-1',
+      },
+      {
+        id: 'turn-23963',
+        status: 'completed',
+        startedAt: iso(t63),
+        completedAt: iso(t63 + 8_000),
+        previousRevision: 'rev-2',
+      },
+      {
+        id: 'turn-23970',
+        status: 'completed',
+        startedAt: iso(t70),
+        completedAt: iso(t70 + 9_000),
+        previousRevision: 'rev-3',
+      },
+      {
+        id: 'turn-23989',
+        status: 'completed',
+        startedAt: iso(t89),
+        completedAt: iso(t89 + 6_000),
+        previousRevision: 'rev-4',
+      },
+    ];
+
+    const tinyPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dcAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const nativeImgKey = 'a'.repeat(64);
+    const pendingImgKey = 'b'.repeat(64);
+
+    const realMessages: Message[] = [
+      {
+        id: 'turn-23949/step-23949',
+        turnId: 'turn-23949',
+        role: 'user',
+        text: '22:19 跨会话诊断汇报',
+        at: iso(t49),
+      },
+      {
+        id: 'turn-23949/step-23952',
+        turnId: 'turn-23949',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '22:19 已并入故障记录。',
+        at: iso(t49 + 5_000),
+      },
+      {
+        id: 'turn-23959/step-23959',
+        turnId: 'turn-23959',
+        role: 'user',
+        text: '目前你恢复执行了吗',
+        at: iso(t59),
+      },
+      {
+        id: 'turn-23959/step-23962',
+        turnId: 'turn-23959',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '22:23:21 完整回复：已经完全恢复正常执行。',
+        at: iso(t59 + 8_000),
+      },
+      {
+        id: 'turn-23963/step-23963',
+        turnId: 'turn-23963',
+        role: 'system',
+        text: '后台任务唤醒',
+        presentation: { kind: 'notice', title: '后台任务唤醒' },
+        at: iso(t63),
+      },
+      {
+        id: 'turn-23963/step-23969',
+        turnId: 'turn-23963',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '22:26:12 完整回复：全部回归分片正常。',
+        at: iso(t63 + 8_000),
+      },
+      {
+        id: 'turn-23970/step-23970',
+        turnId: 'turn-23970',
+        role: 'user',
+        text: '手机端看不到回复，附真机截图',
+        at: iso(t70),
+      },
+      {
+        id: 'turn-23970/step-23970/image-0',
+        turnId: 'turn-23970',
+        role: 'user',
+        nativeType: 'userImage',
+        text: 'pier-1798727343489-0-c36b90c2.png',
+        at: iso(t70),
+        presentation: {
+          kind: 'attachment',
+          name: 'pier-1798727343489-0-c36b90c2.png',
+          mediaType: 'image/png',
+          imageKey: nativeImgKey,
+          imageSource: 'input',
+        },
+      },
+      {
+        id: 'turn-23970/step-23988',
+        turnId: 'turn-23970',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '22:31:03 带图提问完整回复：已定位并派修。',
+        at: iso(t70 + 9_000),
+      },
+      {
+        id: 'turn-23989/step-23989',
+        turnId: 'turn-23989',
+        role: 'system',
+        text: '后台任务唤醒',
+        presentation: { kind: 'notice', title: '后台任务唤醒' },
+        at: iso(t89),
+      },
+      {
+        id: 'turn-23989/step-23995',
+        turnId: 'turn-23989',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '22:33:30 最新巡检回复：持续推进中。',
+        at: iso(t89 + 6_000),
+      },
+    ];
+
+    // Phase 1: 3 runtime pending-* turns alive BEFORE 10m TTL expiry (eating 3/4 slots of recentTurns=4!).
+    let pendingTurns: TurnSummary[] = [
+      { id: 'pending-1788b66f', status: 'running', startedAt: iso(t49 + 300) },
+      { id: 'pending-74bef5f6', status: 'running', startedAt: iso(t59 + 800) },
+      { id: 'pending-64575abe', status: 'running', startedAt: iso(t70 + 700) },
+    ];
+    let pendingMessages: Message[] = [
+      {
+        id: 'pending-1788b66f/user',
+        turnId: 'pending-1788b66f',
+        sourceMessageId: '11111111-1111-4111-8111-111111111111',
+        role: 'user',
+        text: '22:19 跨会话诊断汇报',
+        at: iso(t49 + 300),
+        provisional: true,
+      },
+      {
+        id: 'pending-74bef5f6/user',
+        turnId: 'pending-74bef5f6',
+        sourceMessageId: askReqId,
+        role: 'user',
+        text: '目前你恢复执行了吗',
+        at: iso(t59 + 800),
+        provisional: true,
+      },
+      {
+        id: 'pending-64575abe/user',
+        turnId: 'pending-64575abe',
+        sourceMessageId: imgReqId,
+        role: 'user',
+        text: '手机端看不到回复，附真机截图',
+        at: iso(t70 + 700),
+        provisional: true,
+      },
+      {
+        id: 'pending-64575abe/image-0',
+        turnId: 'pending-64575abe',
+        sourceMessageId: imgReqId,
+        role: 'user',
+        nativeType: 'userImage',
+        text: 'mobile-shot.png',
+        at: iso(t70 + 700),
+        provisional: true,
+        presentation: {
+          kind: 'attachment',
+          name: 'mobile-shot.png',
+          mediaType: 'image/png',
+          imageKey: pendingImgKey,
+          imageSource: 'input',
+        },
+      },
+    ];
+
+    let publish!: (change: NativeChange) => void;
+    const sessionObj = (): NativeSession => ({
+      nativeId,
+      title: '22:40 黄金时间线回归',
+      cwd: state,
+      updatedAt: iso(Date.now()),
+      activity: {
+        state: pendingTurns.length ? 'running' : 'idle',
+        ...(pendingTurns.length ? { since: pendingTurns[0]!.startedAt } : {}),
+        waiting: watchdogWaiting,
+      },
+    });
+
+    const adapter: Adapter = {
+      agent: 'agy-app',
+      supportsTurnDelivery: true,
+      supportsImageInput: true,
+      async observe(notify) {
+        publish = notify;
+        return () => {};
+      },
+      async list() {
+        return [sessionObj()];
+      },
+      async lookup(id) {
+        if (id !== nativeId) throw new Error('not_found');
+        return sessionObj();
+      },
+      async read(id, options) {
+        if (id !== nativeId) throw new Error('not_found');
+        const allTurns = [...realTurns, ...pendingTurns];
+        const allMessages = [...realMessages, ...pendingMessages];
+        const limit = options?.recentTurns;
+        const startIdx = limit !== undefined ? Math.max(0, allTurns.length - limit) : 0;
+        const selectedTurns = allTurns.slice(startIdx);
+        const selectedIds = new Set(selectedTurns.map((turn) => turn.id));
+        return {
+          session: sessionObj(),
+          access: { mode: 'reply' },
+          messages: allMessages.filter((m) => m.turnId && selectedIds.has(m.turnId)),
+          turns: selectedTurns,
+          ...(pendingTurns.length ? { steerableTurnId: pendingTurns.at(-1)!.id } : {}),
+          history: startIdx > 0 ? { before: `${nativeId}.${selectedTurns[0]!.id}` } : {},
+        };
+      },
+      async readImage(id, key) {
+        if (id !== nativeId || (key !== nativeImgKey && key !== pendingImgKey)) {
+          throw new Error('not_found');
+        }
+        return tinyPng;
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+
+    const journal = new SendJournal(state);
+    const service = new PierService([{ adapter, source: 'e2e' }], () => true, {
+      inputBindings: journal.inputBindings,
+    });
+    const server = buildServer({ service, journal, webRoot });
+    t.after(async () => {
+      await server.close();
+      await rm(state, { recursive: true, force: true });
+    });
+
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+      locale: 'zh-CN',
+    });
+    page.setDefaultTimeout(12_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Seed phone local staged copy (distinct from runtime pending-*) + real unsent composer draft.
+    await page.addInitScript(
+      ({ token, sid, reqId, sentAt }) => {
+        sessionStorage.setItem('ai-pier.token', token);
+        if (!sessionStorage.getItem('__pier_golden_seeded')) {
+          sessionStorage.setItem('__pier_golden_seeded', '1');
+          localStorage.setItem(
+            `ai-pier.draft.sent:${sid}:${reqId}`,
+            JSON.stringify({
+              requestId: reqId,
+              text: '目前你恢复执行了吗',
+              receiptClientId: reqId,
+              deliveryMode: 'steer',
+              submittedAt: sentAt,
+              acceptedAt: sentAt + 200,
+            }),
+          );
+          localStorage.setItem(
+            `ai-pier.draft.${sid}`,
+            JSON.stringify({ text: '真实草稿不被误清' }),
+          );
+        }
+      },
+      { token: journal.token, sid: sessionId, reqId: askReqId, sentAt: t59 },
+    );
+
+    await page.goto(`${baseUrl}/?lang=zh#session=${encodeURIComponent(sessionId)}`);
+    const transcript = page.getByTestId('transcript');
+
+    // 1. BEFORE pending-* TTL expiry: ALL real replies (22:23:21, 22:26:12, 22:31:03 image reply, 22:33:30)
+    //    must ALREADY be present in DOM and latest replies visible inside the 390px viewport!
+    await transcript.locator('[data-message-id="turn-23959/step-23962"]').waitFor({
+      state: 'visible',
+    });
+    await transcript.locator('[data-message-id="turn-23970/step-23988"]').waitFor({
+      state: 'visible',
+    });
+    await transcript.locator('[data-message-id="turn-23989/step-23995"]').waitFor({
+      state: 'visible',
+    });
+    await assertElementInViewport(
+      page,
+      '[data-testid="transcript"] [data-message-id="turn-23989/step-23995"]',
+      '390px latest reply BEFORE pending TTL expiry',
+    );
+    await assertElementInViewport(
+      page,
+      '[data-testid="transcript"] [data-message-id="turn-23970/step-23988"]',
+      '390px image-turn reply BEFORE pending TTL expiry',
+    );
+
+    // Phone local staged copy auto-clears while unsent composer draft remains intact; zero ghost pending-*!
+    await waitForZeroSentDrafts(page, sessionId);
+    assert.equal(await transcript.getByTestId('unlinked-copies').count(), 0);
+    assert.equal((await page.getByTestId('reply-input').textContent())?.trim(), '真实草稿不被误清');
+    assert.equal(await transcript.locator('[data-message-id^="pending-"]').count(), 0);
+
+    const readRenderedIds = () =>
+      transcript.evaluate((root) =>
+        [...root.querySelectorAll('[data-message-id]')].map(
+          (el) => el.getAttribute('data-message-id') ?? '',
+        ),
+      );
+    const idsBeforeTtl = await readRenderedIds();
+    assert.ok(idsBeforeTtl.includes('turn-23959/step-23962'));
+    assert.ok(idsBeforeTtl.includes('turn-23963/step-23969'));
+    assert.ok(idsBeforeTtl.includes('turn-23970/step-23988'));
+    assert.ok(idsBeforeTtl.includes('turn-23989/step-23995'));
+
+    // 2. Simulate 22:33:13 (pending-74bef5f6) and 22:39:08 (pending-64575abe + image) 10m TTL removals:
+    //    Zero jump, zero reordering, zero duplication, exact same reply IDs & order!
+    pendingTurns = pendingTurns.filter((turn) => turn.id === 'pending-64575abe');
+    pendingMessages = pendingMessages.filter((m) => m.turnId === 'pending-64575abe');
+    publish({ nativeId, scope: 'messages' });
+    await page.waitForTimeout(250);
+    assert.deepEqual(await readRenderedIds(), idsBeforeTtl);
+
+    pendingTurns = [];
+    pendingMessages = [];
+    publish({ nativeId, scope: 'messages' });
+    await page.waitForTimeout(250);
+    assert.deepEqual(await readRenderedIds(), idsBeforeTtl);
+
+    // 3. Genuine unlanded older pending+image (NOT yet committed, NOT yet expired) while newer real
+    //    replies exist on a windowed recentTurns=4 adapter: newer real replies stay visible at bottom
+    //    BEFORE pending removal, and removing pending afterwards leaves real replies unchanged!
+    const stuckAt = t63 + 1_000;
+    pendingTurns = [{ id: 'pending-unlanded-img', status: 'running', startedAt: iso(stuckAt) }];
+    pendingMessages = [
+      {
+        id: 'pending-unlanded-img/user',
+        turnId: 'pending-unlanded-img',
+        sourceMessageId: '99999999-9999-4999-8999-999999999999',
+        role: 'user',
+        text: '尚未落盘的旧带图追问',
+        at: iso(stuckAt),
+        provisional: true,
+      },
+      {
+        id: 'pending-unlanded-img/image-0',
+        turnId: 'pending-unlanded-img',
+        sourceMessageId: '99999999-9999-4999-8999-999999999999',
+        role: 'user',
+        nativeType: 'userImage',
+        text: 'stuck.png',
+        at: iso(stuckAt),
+        provisional: true,
+        presentation: {
+          kind: 'attachment',
+          name: 'stuck.png',
+          mediaType: 'image/png',
+          imageKey: pendingImgKey,
+          imageSource: 'input',
+        },
+      },
+    ];
+    publish({ nativeId, scope: 'messages' });
+    await transcript.locator('[data-message-id="pending-unlanded-img/user"]').waitFor({
+      state: 'visible',
+    });
+
+    // Real replies after stuckAt (turn-23970/step-23988 and turn-23989/step-23995) MUST stay AFTER
+    // pending-unlanded-img and visible inside the 390px viewport!
+    const idsWithUnlanded = await readRenderedIds();
+    assert.ok(
+      idsWithUnlanded.indexOf('pending-unlanded-img/user') <
+        idsWithUnlanded.indexOf('turn-23970/step-23988'),
+      'Older unlanded pending+image must sit chronologically ahead of newer committed replies',
+    );
+    assert.ok(
+      idsWithUnlanded.indexOf('turn-23970/step-23988') <
+        idsWithUnlanded.indexOf('turn-23989/step-23995'),
+    );
+    await assertElementInViewport(
+      page,
+      '[data-testid="transcript"] [data-message-id="turn-23989/step-23995"]',
+      '390px latest reply visible even while unlanded pending+image exists',
+    );
+
+    // Once the unlanded pending is removed, real reply sequence returns cleanly with zero duplicates!
+    pendingTurns = [];
+    pendingMessages = [];
+    publish({ nativeId, scope: 'messages' });
+    await transcript.locator('[data-message-id="pending-unlanded-img/user"]').waitFor({
+      state: 'detached',
+    });
+    assert.deepEqual(await readRenderedIds(), idsBeforeTtl);
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);

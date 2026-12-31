@@ -10,6 +10,19 @@ function isTerminalTurnStatus(status: TurnSummary['status'] | undefined): boolea
   return status === 'completed' || status === 'failed' || status === 'interrupted';
 }
 
+/** Count standalone turns consisting solely of provisional user input messages. */
+export function countProvisionalOnlyTurns(messages: readonly Message[]): number {
+  const provisionalTurns = new Set<string>();
+  const committedTurns = new Set<string>();
+  for (const msg of messages) {
+    if (!msg.turnId) continue;
+    if (msg.provisional && isUserInputMessage(msg)) provisionalTurns.add(msg.turnId);
+    else committedTurns.add(msg.turnId);
+  }
+  for (const id of committedTurns) provisionalTurns.delete(id);
+  return provisionalTurns.size;
+}
+
 /**
  * Synchronize `detail.turns`, active turn pointers, and ghost provisional `activity`
  * after `messages` projection drops or reorders standalone provisional user turns.

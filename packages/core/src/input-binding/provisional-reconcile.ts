@@ -20,6 +20,7 @@ interface GroupAttachments {
   readonly count: number;
   readonly keys: ReadonlySet<string>;
   readonly names: ReadonlySet<string>;
+  readonly mediaTypes: readonly string[];
 }
 
 interface CommittedUserGroup {
@@ -110,6 +111,7 @@ function summarizeGroupSlice(
   let count = 0;
   const keys = new Set<string>();
   const names = new Set<string>();
+  const mediaTypes: string[] = [];
   const operationIds = new Set<string>();
   const sourceIds = new Set<string>();
   let at: ParsedTime | undefined;
@@ -132,6 +134,11 @@ function summarizeGroupSlice(
           : msg.text;
       const base = attachmentBasename(rawName);
       if (base) names.add(base);
+      const mediaType =
+        msg.presentation?.kind === 'attachment' && msg.presentation.mediaType
+          ? msg.presentation.mediaType.trim().toLowerCase()
+          : '';
+      if (mediaType) mediaTypes.push(mediaType);
       continue;
     }
     if (!foundText) {
@@ -141,10 +148,11 @@ function summarizeGroupSlice(
     }
   }
 
+  mediaTypes.sort();
   return {
     normalizedText,
     strippedNormalizedText,
-    attachments: { count, keys, names },
+    attachments: { count, keys, names, mediaTypes },
     operationIds,
     sourceIds,
     at,
@@ -255,7 +263,11 @@ function collectUserGroups(messages: readonly Message[]): {
   return { committed, provisional };
 }
 
-function attachmentsMatch(committed: GroupAttachments, provisional: GroupAttachments): boolean {
+function attachmentsMatch(
+  committed: GroupAttachments,
+  provisional: GroupAttachments,
+  hasNonEmptyText: boolean,
+): boolean {
   if (committed.count !== provisional.count) return false;
   if (provisional.count === 0) return true;
   if (provisional.keys.size === provisional.count) {
@@ -269,10 +281,26 @@ function attachmentsMatch(committed: GroupAttachments, provisional: GroupAttachm
     if (allKeys) return true;
   }
   if (provisional.names.size === provisional.count) {
+    let allNames = true;
     for (const name of provisional.names) {
-      if (!committed.names.has(name)) return false;
+      if (!committed.names.has(name)) {
+        allNames = false;
+        break;
+      }
     }
-    return true;
+    if (allNames) return true;
+  }
+  // When a text+image upload is persisted under a generated native filename (and an adapter
+  // uses a different provisional key), non-empty text match + materialized native image count
+  // + matching mediaType multiset safely confirms the landed attachments.
+  if (hasNonEmptyText && committed.keys.size === committed.count) {
+    if (
+      provisional.mediaTypes.length === provisional.count &&
+      committed.mediaTypes.length === committed.count
+    ) {
+      return provisional.mediaTypes.every((type, idx) => committed.mediaTypes[idx] === type);
+    }
+    return provisional.mediaTypes.length === 0 || committed.mediaTypes.length === 0;
   }
   return false;
 }
@@ -455,8 +483,10 @@ export function reconcileStaleProvisionalUserMessages(messages: readonly Message
       const comm = committed[cIdx]!;
       if (!comm.hasCommittedReply || !comm.at) continue;
       if (hasIdentityConflict(comm, prov, allProvisionalSourceOwners)) continue;
-      if (!attachmentsMatch(comm.attachments, prov.attachments)) continue;
       if (!textMatches(comm, prov)) continue;
+      if (!attachmentsMatch(comm.attachments, prov.attachments, prov.normalizedText.length > 0)) {
+        continue;
+      }
       if (
         comm.at.ms < pFloorSec - PROVISIONAL_BEFORE_COMMIT_MS ||
         comm.at.ms > prov.at.ms + PROVISIONAL_AFTER_COMMIT_MS

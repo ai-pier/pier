@@ -4,12 +4,15 @@ import {
   deduplicateProjectedUserInputs,
   reconcileProjectedDetailMetadata,
   reconcileStaleProvisionalUserMessages,
+  type Adapter,
   type Detail,
   type Message,
   type TurnSummary,
 } from '../src/index.ts';
+import { PierService } from '../src/service.ts';
 import { selectConversation } from '../src/agent-view.ts';
 import { applyLiveConversation } from '../src/live.ts';
+import { advanceTranscript } from '../src/timeline.ts';
 
 const T0 = Date.UTC(2026, 11, 31, 14, 19, 21, 0); // 22:19:21+08:00
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -624,4 +627,428 @@ test('drained multi-user batch sharing a trailing turn reply retires stale provi
     deduplicateProjectedUserInputs(postBatchSameText).map((m) => m.id),
     ['turn-1/u', 'turn-2/u', 'turn-2/a', 'pending-new/user'],
   );
+});
+
+test('windowed recentTurns=4 expands past trailing provisional turns (including text+image with generated native filename) and stays stable after TTL removal', async () => {
+  const t49 = T0; // 22:19:21
+  const t59 = T0 + 226_000; // 22:23:07
+  const t63 = t59 + 159_000; // 22:25:46
+  const t70 = t59 + 356_000; // 22:29:03 (image prompt)
+  const t89 = t70 + 240_000; // 22:33:03
+
+  const realTurns: TurnSummary[] = [
+    {
+      id: 'turn-23949',
+      status: 'completed',
+      startedAt: iso(t49),
+      completedAt: iso(t49 + 19_000),
+      previousRevision: 'rev-0',
+    },
+    {
+      id: 'turn-23959',
+      status: 'completed',
+      startedAt: iso(t59),
+      completedAt: iso(t59 + 14_000),
+      previousRevision: 'rev-1',
+    },
+    {
+      id: 'turn-23963',
+      status: 'completed',
+      startedAt: iso(t63),
+      completedAt: iso(t63 + 26_000),
+      previousRevision: 'rev-2',
+    },
+    {
+      id: 'turn-23970',
+      status: 'completed',
+      startedAt: iso(t70),
+      completedAt: iso(t70 + 120_000),
+      previousRevision: 'rev-3',
+    },
+    {
+      id: 'turn-23989',
+      status: 'completed',
+      startedAt: iso(t89),
+      completedAt: iso(t89 + 27_000),
+      previousRevision: 'rev-4',
+    },
+  ];
+  const realMessages: Message[] = [
+    {
+      id: 'turn-23949/u',
+      turnId: 'turn-23949',
+      role: 'user',
+      text: '22:19 同步消息',
+      at: iso(t49),
+    },
+    {
+      id: 'turn-23949/a',
+      turnId: 'turn-23949',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '22:19 已收到。',
+      at: iso(t49 + 19_000),
+    },
+    {
+      id: 'turn-23959/step-23959',
+      turnId: 'turn-23959',
+      role: 'user',
+      text: '目前你恢复执行了吗',
+      at: iso(t59),
+    },
+    {
+      id: 'turn-23959/step-23962',
+      turnId: 'turn-23959',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '已经恢复正常执行。',
+      at: iso(t59 + 14_000),
+    },
+    {
+      id: 'turn-23963/step-23963',
+      turnId: 'turn-23963',
+      role: 'system',
+      text: '后台任务唤醒',
+      presentation: { kind: 'notice', title: '后台任务唤醒' },
+      at: iso(t63),
+    },
+    {
+      id: 'turn-23963/step-23969',
+      turnId: 'turn-23963',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '22:26:12 巡检汇报。',
+      at: iso(t63 + 26_000),
+    },
+    {
+      id: 'turn-23970/step-23970',
+      turnId: 'turn-23970',
+      role: 'user',
+      text: '帮我看看这张手机截图',
+      at: iso(t70),
+    },
+    {
+      id: 'turn-23970/step-23970/image-0',
+      turnId: 'turn-23970',
+      role: 'user',
+      nativeType: 'userImage',
+      text: 'pier-1798727343489-0-c36b90c2.webp',
+      at: iso(t70),
+      presentation: {
+        kind: 'attachment',
+        name: 'pier-1798727343489-0-c36b90c2.webp',
+        mediaType: 'image/webp',
+        imageKey: 'native-path-hash-webp-0',
+        imageSource: 'input',
+      },
+    },
+    {
+      id: 'turn-23970/step-23988',
+      turnId: 'turn-23970',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '已看到截图并定位原因。',
+      at: iso(t70 + 120_000),
+    },
+    {
+      id: 'turn-23989/step-23989',
+      turnId: 'turn-23989',
+      role: 'system',
+      text: '后台任务唤醒',
+      presentation: { kind: 'notice', title: '后台任务唤醒' },
+      at: iso(t89),
+    },
+    {
+      id: 'turn-23989/step-23995',
+      turnId: 'turn-23989',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '22:33:30 全部正常推进。',
+      at: iso(t89 + 27_000),
+    },
+  ];
+
+  // Three ghost runtime pending turns appended at the tail (mirroring 22:29..22:39 before 10m TTL expiry).
+  let pendingTurns: TurnSummary[] = [
+    { id: 'pending-1788b66f', status: 'running', startedAt: iso(t49 + 300) },
+    { id: 'pending-74bef5f6', status: 'running', startedAt: iso(t59 + 800) },
+    { id: 'pending-64575abe', status: 'running', startedAt: iso(t70 + 600) },
+  ];
+  let pendingMessages: Message[] = [
+    {
+      id: 'pending-1788b66f/user',
+      turnId: 'pending-1788b66f',
+      sourceMessageId: '11111111-1111-4111-8111-111111111111',
+      role: 'user',
+      text: '22:19 同步消息',
+      at: iso(t49 + 300),
+      provisional: true,
+    },
+    {
+      id: 'pending-74bef5f6/user',
+      turnId: 'pending-74bef5f6',
+      sourceMessageId: '22222222-2222-4222-8222-222222222222',
+      role: 'user',
+      text: '目前你恢复执行了吗',
+      at: iso(t59 + 800),
+      provisional: true,
+    },
+    {
+      id: 'pending-64575abe/user',
+      turnId: 'pending-64575abe',
+      sourceMessageId: '33333333-3333-4333-8333-333333333333',
+      role: 'user',
+      text: '帮我看看这张手机截图',
+      at: iso(t70 + 600),
+      provisional: true,
+    },
+    {
+      id: 'pending-64575abe/image-0',
+      turnId: 'pending-64575abe',
+      sourceMessageId: '33333333-3333-4333-8333-333333333333',
+      role: 'user',
+      nativeType: 'userImage',
+      text: 'shot.webp',
+      at: iso(t70 + 600),
+      provisional: true,
+      presentation: {
+        kind: 'attachment',
+        name: 'shot.webp',
+        mediaType: 'image/webp',
+        imageKey: 'upload-sha256-different-key',
+        imageSource: 'input',
+      },
+    },
+  ];
+
+  const requestedTurnCounts: number[] = [];
+  const nativeId = 'windowed-session-1';
+  const adapter: Adapter = {
+    agent: 'agy-app',
+    async list() {
+      return [
+        {
+          nativeId,
+          title: 'Windowed Test',
+          cwd: '/tmp/workspace',
+          updatedAt: iso(t89 + 27_000),
+          activity: { state: 'idle' },
+        },
+      ];
+    },
+    async lookup(id) {
+      if (id !== nativeId) throw new Error('not_found');
+      return {
+        nativeId,
+        title: 'Windowed Test',
+        cwd: '/tmp/workspace',
+        updatedAt: iso(t89 + 27_000),
+        activity: { state: 'idle' },
+      };
+    },
+    async read(id, options) {
+      if (id !== nativeId) throw new Error('not_found');
+      const allTurns = [...realTurns, ...pendingTurns];
+      const allMessages = [...realMessages, ...pendingMessages];
+      const limit = options?.recentTurns;
+      if (limit !== undefined) requestedTurnCounts.push(limit);
+      const startIdx = limit !== undefined ? Math.max(0, allTurns.length - limit) : 0;
+      const selectedTurns = allTurns.slice(startIdx);
+      const selectedIds = new Set(selectedTurns.map((t) => t.id));
+      return {
+        session: {
+          nativeId,
+          title: 'Windowed Test',
+          cwd: '/tmp/workspace',
+          updatedAt: iso(t89 + 27_000),
+          activity: {
+            state: pendingTurns.length ? 'running' : 'idle',
+            ...(pendingTurns.length ? { since: pendingTurns[0]!.startedAt } : {}),
+            waiting: [{ kind: 'task', count: 1, label: 'Watchdog tick', since: iso(t59) }],
+          },
+        },
+        access: { mode: 'reply' },
+        messages: allMessages.filter((m) => m.turnId && selectedIds.has(m.turnId)),
+        turns: selectedTurns,
+        history: startIdx > 0 ? { before: `${nativeId}.${selectedTurns[0]!.id}` } : {},
+      };
+    },
+    async send(id) {
+      return { nativeId: id };
+    },
+  };
+
+  const service = new PierService([{ adapter, source: 'test' }], () => true);
+  const sid = (await service.list()).sessions[0]!.id;
+
+  // Before 10m TTL expiry: client asks for recentTurns=4. Without expansion, 3 ghost pending turns
+  // would evict turn-23959/23963/23970. Core expands once, retires all 3 ghosts (including image
+  // turn with generated pier-*.webp filename!), and returns all real replies immediately!
+  const beforeTtl = await service.read(sid, { recentTurns: 4 });
+  assert.deepEqual(requestedTurnCounts, [4, 13]);
+  assert.equal(
+    beforeTtl.messages.some((m) => m.provisional),
+    false,
+    'All 3 ghost provisional turns (including image turn) must retire before TTL expiry',
+  );
+  assert.deepEqual(
+    beforeTtl.turns?.map((t) => t.id),
+    ['turn-23949', 'turn-23959', 'turn-23963', 'turn-23970', 'turn-23989'],
+  );
+  assert.equal(beforeTtl.session.activity.state, 'idle');
+  assert.equal(beforeTtl.session.activity.waiting?.length, 1);
+
+  // Now simulate 22:33 & 22:39 TTL expiration removing all pending-* turns from adapter.
+  pendingTurns = [];
+  pendingMessages = [];
+  const afterTtl = await service.read(sid, { recentTurns: 4 });
+  // Zero extra reads when no provisional turns remain!
+  assert.deepEqual(requestedTurnCounts, [4, 13, 4]);
+  assert.deepEqual(
+    afterTtl.turns?.map((t) => t.id),
+    ['turn-23959', 'turn-23963', 'turn-23970', 'turn-23989'],
+  );
+
+  // advanceTranscript merges smoothly with zero duplicates or reordering!
+  const merged = advanceTranscript(beforeTtl, afterTtl);
+  assert.deepEqual(
+    merged.turns?.map((t) => t.id),
+    ['turn-23949', 'turn-23959', 'turn-23963', 'turn-23970', 'turn-23989'],
+  );
+  assert.deepEqual(
+    merged.messages.map((m) => m.id),
+    beforeTtl.messages.map((m) => m.id),
+  );
+
+  // advanceTranscript also preserves earlier history when an unreconciled old provisional sits at turns[0]
+  // and cleanly drops it from prefix turns once the provisional expires.
+  const leadingProvisionalLatest = {
+    history: { before: 'before-23959' },
+    turns: [
+      { id: 'pending-old', status: 'running' as const, startedAt: iso(t49 + 500) },
+      realTurns[1]!,
+      realTurns[2]!,
+    ],
+    messages: [
+      {
+        id: 'pending-old/user',
+        turnId: 'pending-old',
+        role: 'user' as const,
+        text: '旧未落盘消息',
+        at: iso(t49 + 500),
+        provisional: true,
+      },
+      ...realMessages.filter((m) => m.turnId === 'turn-23959' || m.turnId === 'turn-23963'),
+    ],
+  };
+  const withLeadingPending = advanceTranscript(beforeTtl, leadingProvisionalLatest);
+  assert.deepEqual(
+    withLeadingPending.turns?.map((t) => t.id),
+    ['turn-23949', 'pending-old', 'turn-23959', 'turn-23963'],
+  );
+  const afterPendingCleared = advanceTranscript(withLeadingPending, afterTtl);
+  assert.deepEqual(
+    afterPendingCleared.turns?.map((t) => t.id),
+    ['turn-23949', 'turn-23959', 'turn-23963', 'turn-23970', 'turn-23989'],
+  );
+
+  // Guard: pure-image provisional (no text) with mismatched key & filename still stays fail-closed,
+  // and text+image provisional with mismatched mediaType stays fail-closed.
+  const pureImageMismatch: Message[] = [
+    {
+      id: 'turn-img/image-0',
+      turnId: 'turn-img',
+      role: 'user',
+      nativeType: 'userImage',
+      text: 'pier-123.webp',
+      at: iso(t70),
+      presentation: {
+        kind: 'attachment',
+        name: 'pier-123.webp',
+        mediaType: 'image/webp',
+        imageKey: 'native-key-a',
+        imageSource: 'input',
+      },
+    },
+    {
+      id: 'turn-img/a',
+      turnId: 'turn-img',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '收到图片',
+      at: iso(t70 + 5_000),
+    },
+    {
+      id: 'pending-pure/image-0',
+      turnId: 'pending-pure',
+      sourceMessageId: '44444444-4444-4444-8444-444444444444',
+      role: 'user',
+      nativeType: 'userImage',
+      text: 'other.webp',
+      at: iso(t70 + 200),
+      provisional: true,
+      presentation: {
+        kind: 'attachment',
+        name: 'other.webp',
+        mediaType: 'image/webp',
+        imageKey: 'different-key-b',
+        imageSource: 'input',
+      },
+    },
+  ];
+  assert.equal(deduplicateProjectedUserInputs(pureImageMismatch).length, 3);
+
+  const mediaTypeMismatch: Message[] = [
+    { id: 'turn-m/u', turnId: 'turn-m', role: 'user', text: '看图', at: iso(t70) },
+    {
+      id: 'turn-m/image-0',
+      turnId: 'turn-m',
+      role: 'user',
+      nativeType: 'userImage',
+      text: 'pier-1.png',
+      at: iso(t70),
+      presentation: {
+        kind: 'attachment',
+        name: 'pier-1.png',
+        mediaType: 'image/png',
+        imageKey: 'native-png',
+        imageSource: 'input',
+      },
+    },
+    {
+      id: 'turn-m/a',
+      turnId: 'turn-m',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '看完了',
+      at: iso(t70 + 4_000),
+    },
+    {
+      id: 'pending-m/user',
+      turnId: 'pending-m',
+      sourceMessageId: '55555555-5555-4555-8555-555555555555',
+      role: 'user',
+      text: '看图',
+      at: iso(t70 + 200),
+      provisional: true,
+    },
+    {
+      id: 'pending-m/image-0',
+      turnId: 'pending-m',
+      sourceMessageId: '55555555-5555-4555-8555-555555555555',
+      role: 'user',
+      nativeType: 'userImage',
+      text: 'shot.webp',
+      at: iso(t70 + 200),
+      provisional: true,
+      presentation: {
+        kind: 'attachment',
+        name: 'shot.webp',
+        mediaType: 'image/webp',
+        imageKey: 'upload-webp',
+        imageSource: 'input',
+      },
+    },
+  ];
+  assert.equal(deduplicateProjectedUserInputs(mediaTypeMismatch).length, 5);
 });
