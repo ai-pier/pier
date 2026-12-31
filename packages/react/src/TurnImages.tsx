@@ -3,12 +3,27 @@ import { ImageLightboxDialog } from './ImageLightbox.tsx';
 import { ImageViewport } from './ImageViewport.tsx';
 import { stepLightboxIndex } from './image-lightbox-helpers.ts';
 import type { PierImageLoader, TurnImage } from './image-loader.ts';
+import {
+  classifyImageLoadError,
+  isUnmaterializedImageKey,
+  shouldKeepLocalPreviewOnError,
+  type ImageLoadErrorKind,
+} from './attachment-handoff/handoff-state.ts';
+import { waitForImageDecodeAndPaint } from './attachment-handoff/decode.ts';
 
 export interface TurnImagesProps {
   client: PierImageLoader;
   sessionId: string;
   images: readonly TurnImage[];
 }
+
+const SUPPORTED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
 
 function NativeImage({
   client,
@@ -24,39 +39,65 @@ function NativeImage({
   const full = !!gallery;
   const [mime, setMime] = useState('');
   const box = useRef<HTMLSpanElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
   const [src, setSrc] = useState('');
-  const [error, setError] = useState(false);
+  const [errorKind, setErrorKind] = useState<ImageLoadErrorKind | null>(null);
   const preview = full ? undefined : picture.preview;
+  const unmaterialized = isUnmaterializedImageKey(picture.imageKey);
   const justSubmitted = useRef(!!preview);
+
   useEffect(() => {
     const abort = new AbortController();
     let url = '';
     let watcher: IntersectionObserver | undefined;
     setSrc('');
-    setError(false);
+    setErrorKind(null);
+
+    // Unmaterialized/staged attachment slots without a server key yet stay on the
+    // local preview layer without issuing a doomed HTTP GET.
+    if (unmaterialized) {
+      if (!preview?.src) setErrorKind('not-found');
+      return () => {
+        abort.abort();
+      };
+    }
+
     async function load() {
       try {
         const blob = await client.image(sessionId, picture.imageKey, {
           size: full ? 'full' : 'thumb',
           signal: abort.signal,
         });
-        const mime = blob.type.split(';', 1)[0].toLowerCase();
-        if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif'].includes(mime))
+        const detectedMime = blob.type.split(';', 1)[0]!.toLowerCase();
+        if (!SUPPORTED_IMAGE_MIMES.has(detectedMime)) {
           throw new Error('Unsupported image format');
+        }
         if (abort.signal.aborted) return;
         url = URL.createObjectURL(blob);
         const decoded = new Image();
         decoded.src = url;
         await decoded.decode();
-        if (abort.signal.aborted) return;
-        setMime(mime);
+        if (abort.signal.aborted) {
+          URL.revokeObjectURL(url);
+          url = '';
+          return;
+        }
+        setMime(detectedMime);
         setSrc(url);
-      } catch {
-        if (!abort.signal.aborted) setError(true);
+      } catch (err) {
+        if (url) {
+          URL.revokeObjectURL(url);
+          url = '';
+        }
+        if (!abort.signal.aborted) {
+          setErrorKind(classifyImageLoadError(err));
+        }
       }
     }
-    if (full || justSubmitted.current || !('IntersectionObserver' in window)) void load();
-    else if (box.current) {
+
+    if (full || justSubmitted.current || !('IntersectionObserver' in window)) {
+      void load();
+    } else if (box.current) {
       watcher = new IntersectionObserver(
         (entries) => {
           if (entries.some((e) => e.isIntersecting)) {
@@ -68,39 +109,55 @@ function NativeImage({
       );
       watcher.observe(box.current);
     }
+
     return () => {
       abort.abort();
       watcher?.disconnect();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [client, sessionId, picture.imageKey, full]);
-  const nativeSrc = !error && src;
+  }, [client, sessionId, picture.imageKey, unmaterialized, full]);
+
+  const nativeSrc = !errorKind && src ? src : '';
+  const allowLocalFallback = shouldKeepLocalPreviewOnError(errorKind, Boolean(preview?.src));
+  const displayed = nativeSrc || (allowLocalFallback ? preview?.src : undefined);
+
   useEffect(() => {
-    if (nativeSrc) preview?.onNativeReady?.();
+    if (!nativeSrc || !preview?.onNativeReady) return;
+    const abort = new AbortController();
+    void waitForImageDecodeAndPaint(imgRef.current, abort.signal).then((ready) => {
+      if (ready && !abort.signal.aborted) {
+        preview.onNativeReady?.();
+      }
+    });
+    return () => abort.abort();
   }, [nativeSrc, preview]);
-  const displayed = nativeSrc || preview?.src;
-  if (gallery && src)
+
+  if (gallery && nativeSrc) {
     return (
       <ImageViewport
-        src={src}
+        src={nativeSrc}
         mime={mime}
         name={picture.name || '会话图片'}
         page={gallery.page}
         close={gallery.close}
       />
     );
+  }
+
   return (
     <span ref={box} className={full ? 'turn-image-full' : 'turn-image-thumb'}>
       {displayed ? (
         <img
+          ref={imgRef}
           src={displayed}
           alt={picture.name || '会话图片'}
           data-image-source={nativeSrc ? 'native' : 'local'}
-          onError={nativeSrc ? () => setError(true) : undefined}
+          data-image-key={picture.imageKey}
+          onError={nativeSrc ? () => setErrorKind('invalid-format') : undefined}
         />
       ) : (
-        <span className="turn-image-status" role="status">
-          {error ? '图片不可用' : '载入图片…'}
+        <span className="turn-image-status" role="status" data-image-error={errorKind ?? undefined}>
+          {errorKind ? '图片不可用' : '载入图片…'}
         </span>
       )}
     </span>
@@ -112,7 +169,7 @@ export function TurnImages({ client, sessionId, images }: TurnImagesProps) {
   const visible = open !== null && !!images[open];
   if (!images.length) return null;
   const index = open ?? 0;
-  const item = images[index];
+  const item = images[index]!;
   function close() {
     setOpen(null);
   }

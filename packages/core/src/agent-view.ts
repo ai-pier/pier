@@ -187,10 +187,24 @@ export interface ConversationMessage {
   truncated?: true;
   peer?: PeerMessageMeta;
   mentions?: ParsedSessionMention[];
+  /** Optional source correlation identity exposed only to authorized non-share callers. */
+  sourceMessageId?: string;
+  /** Native input group identifier kept separate from Pier `operationId`. */
+  nativeGroupId?: string;
+  /** Proven Pier operation identifier exposed only to authorized non-share callers on user inputs. */
+  operationId?: string;
   provisional?: true;
   provisionalFrom?: 'mid-message';
   /** The producer stopped streaming without confirming this output. */
   streamInterrupted?: true;
+}
+
+export interface SelectConversationOptions {
+  /**
+   * Preserve optional `sourceMessageId` / `nativeGroupId` / `operationId` on authorized views.
+   * Defaults to `false` (fail-closed) so share views never leak operation identifiers.
+   */
+  includeSourceIdentity?: boolean;
 }
 export interface ConversationExchange {
   id: string;
@@ -253,6 +267,7 @@ function visible(m: Message) {
 function compactExchange(
   { rows, turn, terminalNotice }: ReturnType<typeof summaryExchange>,
   active: boolean,
+  includeSourceIdentity: boolean,
 ): ConversationExchange | undefined {
   const candidates = rows.filter(visible);
   if (!candidates.length) return;
@@ -318,6 +333,11 @@ function compactExchange(
         ...(m.provisional && { provisional: true as const }),
         ...(m.streamInterrupted && { streamInterrupted: true as const }),
         ...(m.provisionalFrom && { provisionalFrom: m.provisionalFrom }),
+        ...(includeSourceIdentity && m.sourceMessageId && { sourceMessageId: m.sourceMessageId }),
+        ...(includeSourceIdentity && m.nativeGroupId && { nativeGroupId: m.nativeGroupId }),
+        ...(includeSourceIdentity &&
+          m.role === 'user' &&
+          m.operationId && { operationId: m.operationId }),
         ...((p?.kind === 'tool' || p?.kind === 'notice') && p.status && { status: p.status }),
         ...(prompt?.peer && {
           peer: prompt.peer,
@@ -341,15 +361,21 @@ function compactExchange(
 export function selectConversation(
   detail: Detail,
   turns: number = conversationLimits.defaultTurns,
+  options?: SelectConversationOptions,
 ): Conversation {
   const limit = bounded(turns, conversationLimits.defaultTurns, conversationLimits.maxTurns);
+  const includeSourceIdentity = options?.includeSourceIdentity === true;
   const exchanges: ConversationExchange[] = [];
   const state = detail.session.activity.state;
   const active = state === 'running' || state === 'waiting-input' || state === 'waiting-approval';
   let end = detail.messages.length;
   while (end > 0 && exchanges.length < limit) {
     const segment = summaryExchange(detail, end);
-    const exchange = compactExchange(segment, active && end === detail.messages.length);
+    const exchange = compactExchange(
+      segment,
+      active && end === detail.messages.length,
+      includeSourceIdentity,
+    );
     if (exchange) exchanges.push(exchange);
     end = segment.start;
   }

@@ -1,69 +1,39 @@
-import { useCallback, useEffect, useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import { useMutation, useMutationState, useQueries, useQueryClient } from '@tanstack/react-query';
 import type { PierClient, ReplySettings } from '@ai-pier/sdk';
-import {
-  type Detail,
-  type Receipt,
-  type ReplyImage,
-  type SessionMention,
-  type TurnDelivery,
-} from '@ai-pier/core';
-import type { LocalImagePreview } from '@ai-pier/react';
+import { type Detail, type Receipt, type ReplyImage } from '@ai-pier/core';
 
 import { usePierKeys } from './pier-cache.ts';
 import { requestComposerFocus, subscribeSentDrafts, writeComposerDraft } from './composer-draft.ts';
-import { loadDraft, sentDraftId, sentDrafts } from './environment.ts';
+import { getDraftStorageNamespace, loadDraft, sentDraftId, sentDrafts } from './environment.ts';
+import { discardImages, draftImageOptions, draftImageUrl } from './draft-images.ts';
+import { buildRestoredComposerDraft, canCancelPendingSubmission } from './submission-reconcile.ts';
 import {
-  discardImages,
-  draftImageOptions,
-  draftImageUrl,
-  type DraftImage,
-} from './draft-images.ts';
-import type { PersistedDraftAttachment } from './draft-attachments.ts';
-import {
-  buildRestoredComposerDraft,
-  buildSubmissionMessageIndex,
-  canCancelPendingSubmission,
-  evaluateAttachmentsOnlySync,
-  evaluateUnlinkedSubmission,
-  findEarliestMessageTimestamp,
-  matchSubmissionFromIndex,
-  type SubmissionReconcilePhase,
-} from './submission-reconcile.ts';
-import { collectActiveTurnIds } from './submission-evidence.ts';
+  captureSubmissionBaseline,
+  projectSubmissions,
+  readSessionBaselines,
+  releaseSubmissionBaseline,
+  type SubmissionInputEntry,
+  type SubmissionLifecycleStage,
+  type SubmissionOutgoingPayload,
+  type SubmissionPreviewItem,
+} from './submission/index.ts';
 
-export interface Outgoing {
-  storageNamespace?: string;
-  delivery?: TurnDelivery;
-  sendNowIfBusy?: boolean;
-  images?: DraftImage[];
-  attachments?: PersistedDraftAttachment[];
-  mentions?: SessionMention[];
-  requestId: string;
-  text: string;
-  /** Original user-authored text before appending attachment blocks (for restore/cancel). */
-  rawText?: string;
-  settings?: ReplySettings;
-}
+export type Outgoing = SubmissionOutgoingPayload;
+export type { SubmissionPreviewItem };
 
 interface AcceptedSend {
   receipt: Receipt;
   acceptedAt: number;
   images?: ReplyImage[];
   cancelled?: boolean;
-}
-
-export interface SubmissionPreviewItem {
-  outgoing: Outgoing;
-  status: 'pending' | 'success';
-  at?: number;
-  acceptedAt?: number;
-  reconcilePhase?: SubmissionReconcilePhase;
-  unlinked?: boolean;
-  attachmentsOnly?: boolean;
-  cancelSend?: () => void;
-  restoreToComposer?: () => void;
-  removeCopy?: () => void;
 }
 
 interface InflightSendEntry {
@@ -107,19 +77,12 @@ export function registerInflightSend(
   };
 }
 
-/** Only a native input with this request identity takes over a local copy.
- * The receipt alone never identifies which user message opened a turn. */
+/**
+ * Single-projection hook reconciling in-flight mutations, persisted sent drafts,
+ * queue state, and transcript messages into zero-duplicate previews and image handoffs.
+ */
 export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedAt?: number }) {
-  const {
-    messages,
-    session,
-    access,
-    steerableTurnId,
-    queueableTurnId,
-    queueable,
-    queuedMessages = [],
-  } = detail;
-  const activeTurnIds = collectActiveTurnIds(detail);
+  const { session, access, steerableTurnId, queueableTurnId, queueable } = detail;
   const cache = useQueryClient();
   const [decoded, setDecoded] = useState(() => new Set<string>());
   const [clockTick, setClockTick] = useState(0);
@@ -128,6 +91,25 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
     access.mode === 'reply' ||
     access.reasonCode === 'session_in_use' ||
     Boolean(steerableTurnId || queueableTurnId || queueable);
+
+  const scopeSignature = `${session.id}\0${getDraftStorageNamespace()}`;
+  const scopeStateRef = useRef({ signature: scopeSignature, epoch: 1 });
+  const monotonicStagesRef = useRef(new Map<string, SubmissionLifecycleStage>());
+  if (scopeStateRef.current.signature !== scopeSignature) {
+    scopeStateRef.current = {
+      signature: scopeSignature,
+      epoch: scopeStateRef.current.epoch + 1,
+    };
+    monotonicStagesRef.current = new Map<string, SubmissionLifecycleStage>();
+  }
+  const scopeEpoch = scopeStateRef.current.epoch;
+
+  useEffect(() => {
+    setDecoded(new Set());
+    return () => {
+      monotonicStagesRef.current.clear();
+    };
+  }, [scopeSignature]);
 
   const mutations = useMutationState({
     filters: { mutationKey: ['reply', session.id], exact: true },
@@ -144,17 +126,11 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
     [session.id],
   );
   const keys = useSyncExternalStore(subscribeSent, () => JSON.stringify(sentDrafts(session.id)));
-  type Send = SubmissionPreviewItem & {
+
+  type SendRecord = SubmissionInputEntry & {
     mutation?: (typeof mutations)[number]['mutation'];
-    clientId?: string;
-    receiptTurnId?: string;
-    deliveryMode?: 'steer' | 'queue';
-    images?: ReplyImage[];
-    stored?: boolean;
-    queuedReceipt?: boolean;
-    queuedId?: string;
   };
-  const sends = new Map<string, Send>();
+  const sends = new Map<string, SendRecord>();
   for (const key of JSON.parse(keys) as string[]) {
     const {
       requestId,
@@ -171,7 +147,7 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
       submittedAt,
       acceptedAt,
     } = loadDraft(key);
-    if (requestId && key === sentDraftId(session.id, requestId))
+    if (requestId && key === sentDraftId(session.id, requestId)) {
       sends.set(requestId, {
         outgoing: { requestId, text, rawText, images, attachments, mentions },
         status: 'success',
@@ -183,7 +159,9 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
         deliveryMode,
         queuedReceipt: Boolean(queued || queuedId),
         queuedId,
+        hasLiveMutation: false,
       });
+    }
   }
   for (const { mutation, outgoing, status, result, at } of mutations) {
     if (status !== 'success' && status !== 'pending') continue;
@@ -213,36 +191,39 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
       stored: Boolean(prev?.stored),
       queuedReceipt: receiptQueued,
       queuedId: receiptQueued ? (result?.receipt.queuedId ?? prev?.queuedId) : undefined,
+      hasLiveMutation: true,
     });
   }
+
   const photos = [...sends.values()].flatMap((s) => s.outgoing.images ?? []);
   const loaded = useQueries({ queries: photos.map(draftImageOptions) });
-  const locals = new Map(photos.map((photo, i) => [photo.key, loaded[i].data]));
-  const imagePreviews = new Map<string, LocalImagePreview>();
-  const photosInThread = new Set<string>();
-  const pending: SubmissionPreviewItem[] = [];
-  const copies: SubmissionPreviewItem[] = [];
-  const settled: Send[] = [];
+  const locals = new Map(photos.map((photo, i) => [photo.key, loaded[i]?.data]));
 
-  function release({ mutation, outgoing, stored }: Send, options?: { preserveImages?: boolean }) {
-    if (mutation) cache.getMutationCache().remove(mutation);
-    if (stored) {
-      writeComposerDraft(sentDraftId(session.id, outgoing.requestId), { text: '' });
-      if (!options?.preserveImages && outgoing.images?.length) {
+  function release(send: SendRecord, releaseOptions?: { preserveImages?: boolean }) {
+    if (send.mutation) cache.getMutationCache().remove(send.mutation);
+    if (send.stored) {
+      writeComposerDraft(sentDraftId(session.id, send.outgoing.requestId), { text: '' });
+      if (!releaseOptions?.preserveImages && send.outgoing.images?.length) {
         const activeDraftKeys = new Set(
           (loadDraft(session.id).images ?? []).map((image) => image.key),
         );
-        const unreferenced = outgoing.images.filter((image) => !activeDraftKeys.has(image.key));
+        const unreferenced = send.outgoing.images.filter(
+          (image) => !activeDraftKeys.has(image.key),
+        );
         if (unreferenced.length) void discardImages(unreferenced);
       }
     }
-    if (!options?.preserveImages) {
-      for (const photo of outgoing.images ?? [])
+    if (!releaseOptions?.preserveImages) {
+      for (const photo of send.outgoing.images ?? []) {
         cache.removeQueries({ queryKey: draftImageOptions(photo).queryKey, exact: true });
+      }
     }
+    releaseSubmissionBaseline(session.id, send.outgoing.requestId);
   }
 
-  function restoreCopyToComposer(send: Send) {
+  function restoreCopyToComposer(requestId: string) {
+    const send = sends.get(requestId);
+    if (!send) return;
     const current = loadDraft(session.id);
     const nextDraft = buildRestoredComposerDraft(current, {
       requestId: send.outgoing.requestId,
@@ -256,7 +237,9 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
     requestComposerFocus(session.id);
   }
 
-  function cancelPendingSend(send: Send) {
+  function cancelPendingSend(requestId: string) {
+    const send = sends.get(requestId);
+    if (!send) return;
     const entry = inflightSends.get(inflightKey(session.id, send.outgoing.requestId));
     if (
       !canCancelPendingSubmission({
@@ -273,10 +256,8 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
     if (send.mutation) {
       cache.getMutationCache().remove(send.mutation);
     }
+    releaseSubmissionBaseline(session.id, send.outgoing.requestId);
     const current = loadDraft(session.id);
-    // Preserve `requestId` so `useReplyComposer` reconciles `/api/operations/:id` before
-    // releasing the lock: if the server already claimed it (`submitted`), we inform the user
-    // and auto-clear once completed; if `operation_not_found`, the lock releases immediately.
     const nextDraft = buildRestoredComposerDraft(
       current,
       {
@@ -292,194 +273,73 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
     requestComposerFocus(session.id);
   }
 
-  // Pass 1: build O(M) message & queue lookup indices, then resolve exact-ID matches in O(P + M)
-  // so provisional overlays never destroy durable local copies and auto-reconcile never double-claims.
-  const messageIndex = buildSubmissionMessageIndex(messages);
-  const queuedClientIds = new Set<string>();
-  const queuedIds = new Set<string>();
-  for (const item of queuedMessages) {
-    if (item.clientMessageId) queuedClientIds.add(item.clientMessageId);
-    if (item.id) queuedIds.add(item.id);
-  }
-  const exactMatches = new Map<
-    string,
-    { input: readonly Detail['messages'][number][]; linked: boolean; provisionalVisible: boolean }
-  >();
-  const claimedMessageIds = new Set<string>();
-  const allLocalRequestIds = new Set<string>(sends.keys());
-  for (const send of sends.values()) {
-    const { requestId, text } = send.outgoing;
-    const match = matchSubmissionFromIndex(messageIndex, {
-      requestId,
-      text,
-      clientId: send.clientId,
-    });
-    exactMatches.set(requestId, match);
-    if (match.linked) {
-      for (const message of match.input) claimedMessageIds.add(message.id);
-    }
-  }
-
-  const earliestMessageAt = findEarliestMessageTimestamp(messages);
-  let nextDeadline: number | undefined;
-  function trackDeadline(deadline: number | undefined) {
-    if (deadline === undefined) return;
-    nextDeadline = nextDeadline === undefined ? deadline : Math.min(nextDeadline, deadline);
-  }
-
-  // Pass 2: reconcile, classify, and attach actions.
-  for (const send of sends.values()) {
-    const { status, outgoing, clientId } = send;
-    const { requestId, images = [] } = outgoing;
-    const isQueuedSend = outgoing.delivery?.mode === 'queue' || Boolean(send.queuedReceipt);
-    const exact = exactMatches.get(requestId);
-    const input = exact?.input ?? [];
-    const linked = exact?.linked ?? false;
-    const provisionalVisible = exact?.provisionalVisible ?? false;
-
-    if (isQueuedSend) {
-      const inAuthoritativeQueue =
-        queuedClientIds.has(requestId) ||
-        (Boolean(clientId) && queuedClientIds.has(clientId!)) ||
-        (Boolean(send.queuedId) && queuedIds.has(send.queuedId!));
-      if (status === 'success' && (inAuthoritativeQueue || linked)) {
-        settled.push(send);
-        continue;
-      }
-      // Still pending or waiting for `detail.queuedMessages` / committed transcript handoff:
-      // fall through to standard preview & bounded reconcile so queued messages never vanish.
-    }
-
-    for (const photo of images) photosInThread.add(photo.key);
-    const attachments = input.flatMap((m) =>
-      m.presentation?.kind === 'attachment' && m.presentation.imageKey
-        ? [m.presentation.imageKey]
-        : [],
-    );
-
-    if (!linked) {
-      if (status === 'pending') {
-        pending.push({
-          ...send,
-          reconcilePhase: 'sending',
-          attachmentsOnly: false,
-          unlinked: false,
-          cancelSend: () => cancelPendingSend(send),
-        });
-        continue;
-      }
-
-      // A transient provisional overlay is currently visible in the transcript for this send:
-      // keep the durable local copy intact (never release/evict it) while avoiding a duplicate
-      // text bubble on screen; if the provisional overlay expires before commit, this local copy
-      // seamlessly takes over immediately.
-      if (!isQueuedSend && provisionalVisible && !images.length) {
-        continue;
-      }
-
-      const otherLocalRequestIds = new Set<string>();
-      for (const localId of allLocalRequestIds) {
-        if (localId !== requestId) otherLocalRequestIds.add(localId);
-      }
-      const evaluation = evaluateUnlinkedSubmission({
-        candidate: {
-          requestId,
-          text: outgoing.text,
-          imageCount: images.length,
-          status,
-          at: send.at,
-          acceptedAt: send.acceptedAt,
-          clientId,
-          receiptTurnId: send.receiptTurnId,
-          deliveryMode: send.deliveryMode,
-          stored: send.stored,
-        },
-        messages,
-        earliestMessageAt,
-        otherLocalRequestIds,
-        claimedMessageIds,
-        activeTurnIds,
-        sessionActivityState: session.activity.state,
-        authoritativeHistoryUpdatedAt: options?.detailUpdatedAt,
-        now,
-      });
-
-      if (evaluation.autoSettled) {
-        if (evaluation.matchedMessageId) claimedMessageIds.add(evaluation.matchedMessageId);
-        settled.push(send);
-        continue;
-      }
-
-      trackDeadline(evaluation.nextDeadline);
-      const list = evaluation.phase === 'unlinked' && !images.length ? copies : pending;
-      list.push({
-        ...send,
-        reconcilePhase: evaluation.phase,
-        attachmentsOnly: false,
-        unlinked: evaluation.unlinked,
-        removeCopy: evaluation.canManage ? () => release(send) : undefined,
-        restoreToComposer:
-          evaluation.canManage && canCompose ? () => restoreCopyToComposer(send) : undefined,
-      });
-      continue;
-    }
-
-    if (images.length && attachments.length !== images.length) {
-      const partialEval = evaluateAttachmentsOnlySync({
-        status,
-        at: send.at,
-        acceptedAt: send.acceptedAt,
-        requestId,
-        clientId,
-        receiptTurnId: send.receiptTurnId,
-        deliveryMode: send.deliveryMode,
-        activeTurnIds,
-        sessionActivityState: session.activity.state,
-        authoritativeHistoryUpdatedAt: options?.detailUpdatedAt,
-        stored: send.stored,
-        now,
-      });
-      trackDeadline(partialEval.nextDeadline);
-      pending.push({
-        ...send,
-        reconcilePhase: partialEval.phase,
-        attachmentsOnly: true,
-        unlinked: partialEval.unlinked,
-        removeCopy: partialEval.canManage ? () => release(send) : undefined,
-      });
-      continue;
-    }
-
-    let handoff = false;
-    images.forEach((photo, index) => {
-      const imageKey = attachments[index];
-      const key = JSON.stringify([session.id, requestId, imageKey]);
-      if (decoded.has(key)) return;
-      handoff = true;
-      const local = send.images?.[index] ?? locals.get(photo.key);
-      if (!local) return;
-      imagePreviews.set(imageKey, {
-        sourceMessageId: requestId,
-        src: draftImageUrl(local),
-        onNativeReady: () =>
-          setDecoded((current) => (current.has(key) ? current : new Set(current).add(key))),
-      });
-    });
-    if (status === 'success' && !handoff) settled.push(send);
-  }
-
-  useEffect(() => {
-    if (nextDeadline === undefined) return;
-    const delay = Math.max(1, nextDeadline - Date.now());
-    const timer = window.setTimeout(() => setClockTick((tick) => tick + 1), delay);
-    return () => window.clearTimeout(timer);
-  }, [nextDeadline, clockTick]);
-
-  useLayoutEffect(() => {
-    for (const send of settled) release(send);
+  const projection = projectSubmissions({
+    sessionId: session.id,
+    scopeEpoch,
+    detail,
+    detailUpdatedAt: options?.detailUpdatedAt,
+    sends,
+    localImages: locals,
+    decodedKeys: decoded,
+    baselines: readSessionBaselines(session.id),
+    monotonicStages: monotonicStagesRef.current,
+    canCompose,
+    now,
+    resolvePreviewUrl: (_photoKey, local) => draftImageUrl(local),
+    onNativeImageReady: (decodedKey) =>
+      setDecoded((current) =>
+        current.has(decodedKey) ? current : new Set(current).add(decodedKey),
+      ),
+    onCancelPending: cancelPendingSend,
+    onRestoreCopy: restoreCopyToComposer,
+    onRemoveCopy: (requestId) => {
+      const send = sends.get(requestId);
+      if (send) release(send);
+    },
   });
 
-  return { pending, copies, imagePreviews, photosInThread };
+  useEffect(() => {
+    if (projection.nextDeadline === undefined) return;
+    const delay = Math.max(1, projection.nextDeadline - Date.now());
+    const timer = window.setTimeout(() => setClockTick((tick) => tick + 1), delay);
+    return () => window.clearTimeout(timer);
+  }, [projection.nextDeadline, clockTick]);
+
+  useLayoutEffect(() => {
+    for (const [key, stage] of projection.nextStages) {
+      monotonicStagesRef.current.set(key, stage);
+    }
+    if (projection.settledRequestIds.length > 0) {
+      const settledPrefixes = projection.settledRequestIds.map(
+        (reqId) => JSON.stringify([session.id, reqId]).slice(0, -1) + ',',
+      );
+      for (const reqId of projection.settledRequestIds) {
+        const send = sends.get(reqId);
+        if (send) release(send);
+      }
+      setDecoded((current) => {
+        if (current.size === 0) return current;
+        let changed = false;
+        const next = new Set<string>();
+        for (const item of current) {
+          if (settledPrefixes.some((prefix) => item.startsWith(prefix))) {
+            changed = true;
+            continue;
+          }
+          next.add(item);
+        }
+        return changed ? next : current;
+      });
+    }
+  });
+
+  return {
+    pending: projection.pending,
+    copies: projection.copies,
+    unconfirmed: projection.unconfirmed,
+    imagePreviews: projection.imagePreviews,
+    photosInThread: projection.photosInThread,
+  };
 }
 
 /** Both the composer and protocol cards deliver through the same session-scoped mutation and receipt. */
@@ -508,6 +368,9 @@ export function useSessionSend(
       delivery,
       sendNowIfBusy,
     }: Outgoing): Promise<AcceptedSend> => {
+      const latestMessages =
+        cache.getQueryData<Detail>(keys.session(id))?.messages ?? detail.messages;
+      captureSubmissionBaseline(id, requestId, latestMessages);
       const { entry, cleanup } = registerInflightSend(id, requestId);
       try {
         const inputImages = images?.length
@@ -539,7 +402,6 @@ export function useSessionSend(
     },
     onSuccess: ({ receipt, acceptedAt, cancelled }, outgoing) => {
       if (cancelled) return;
-      // Trigger immediate session state refresh on successful accept (especially steer).
       void cache.invalidateQueries({ queryKey: keys.session(id) });
       if (acknowledged) {
         const mutation = cache.getMutationCache().find({
@@ -555,8 +417,6 @@ export function useSessionSend(
       failed?.(outgoing, error);
     },
     onSettled: () => {
-      // Refresh after the outcome. A slow inventory read must not hold the
-      // send in the pending state after the native result has arrived.
       void Promise.all([
         cache.invalidateQueries({ queryKey: keys.session(id) }),
         cache.invalidateQueries({ queryKey: keys.catalog }),
@@ -572,6 +432,10 @@ export function useDirectSessionSend(sessionId: string, client: PierClient) {
   return useMutation({
     mutationKey: ['reply', sessionId],
     mutationFn: async ({ text, requestId }: { text: string; requestId: string }) => {
+      const latestMessages = cache.getQueryData<Detail>(keys.session(sessionId))?.messages;
+      if (latestMessages) {
+        captureSubmissionBaseline(sessionId, requestId, latestMessages);
+      }
       const { entry, cleanup } = registerInflightSend(sessionId, requestId);
       try {
         const receipt = await client.send(sessionId, text, requestId, {

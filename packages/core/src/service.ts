@@ -14,6 +14,7 @@ import type {
   AdapterDetailReadOptions,
   Agent,
   CatalogScan,
+  ControlledAssetRef,
   Decision,
   Detail,
   DetailReadOptions,
@@ -22,6 +23,9 @@ import type {
   HistoryPage,
   HistoryObservationRequest,
   HistoryRequest,
+  InputBindingLookup,
+  InputIdentityCapability,
+  Message,
   NativeChange,
   NativeDetail,
   NativeObservation,
@@ -66,9 +70,14 @@ import {
 } from './service-resolve.ts';
 import { assertAdapterSupportsDisallowedTools, normalizeReplySettings } from './tool-policy.ts';
 import { assertNativeReplySettingsAllowed } from './service-settings-validation.ts';
+import {
+  deduplicateProjectedUserInputs,
+  projectInputBindingsOntoMessages,
+} from './input-binding/projection.ts';
 
 export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
+  inputBindings?: InputBindingLookup;
   startupIssues?: readonly SourceIssue[];
   roots?: readonly string[] | null;
   /** Bound a single runtime's catalog enumeration. Defaults to the core timeout. */
@@ -183,9 +192,11 @@ export class PierService {
   private catalogScanCompleted = false;
   private readonly discoveryRoots: readonly string[];
   private readonly catalogSourceTimeoutMs?: number;
+  private inputBindings?: InputBindingLookup;
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
+    this.inputBindings = options.inputBindings;
     this.startupIssues = (options.startupIssues ?? []).map((issue) => {
       const severity =
         issue.severity ??
@@ -428,6 +439,41 @@ export class PierService {
 
   get sourceAgents() {
     return [...this.bindings].map(([prefix, { agent }]) => ({ prefix, agent }));
+  }
+
+  /** Explicitly connect a persistent `InputBindingLookup` store at server startup. */
+  attachInputBindings(lookup: InputBindingLookup): void {
+    this.inputBindings = lookup;
+  }
+
+  /** Point lookup for a session's Pier MCP access without reading the full catalog. */
+  sessionMcpAccess(id: string): PierMcpAccess | undefined {
+    const split = id.lastIndexOf('.');
+    if (split <= 0) return undefined;
+    const key = id.slice(0, split);
+    const nativeId = id.slice(split + 1);
+    const adapter = this.bindings.get(key);
+    if (!adapter || !nativeIdPattern.test(nativeId)) return undefined;
+    return adapterMcpAccess(adapter, nativeId);
+  }
+
+  /** Read the adapter's declared user-input causal identity capability without agent-name branching. */
+  sessionInputIdentityCapability(id: string): InputIdentityCapability {
+    const split = id.lastIndexOf('.');
+    if (split <= 0) return 'unsupported';
+    const key = id.slice(0, split);
+    const nativeId = id.slice(split + 1);
+    const adapter = this.bindings.get(key);
+    if (!adapter || !nativeIdPattern.test(nativeId)) return 'unsupported';
+    return adapter.inputIdentityCapability ?? 'unsupported';
+  }
+
+  private async projectBoundMessages(id: string, messages: readonly Message[]): Promise<Message[]> {
+    if (!messages.length) return [];
+    const bindings = this.inputBindings ? await this.inputBindings.listBySession(id) : [];
+    return bindings.length
+      ? projectInputBindingsOntoMessages(messages, bindings)
+      : deduplicateProjectedUserInputs(messages);
   }
 
   supportsNativeTurnDelivery(id: string): boolean {
@@ -791,6 +837,8 @@ export class PierService {
       options ? adapter.read(nativeId, options) : adapter.read(nativeId),
     );
     const scoped = this.scopedDetail(id, adapter, nativeId, detail);
+    const projectedMessages = await this.projectBoundMessages(id, scoped.messages);
+    if (projectedMessages !== scoped.messages) scoped.messages = projectedMessages;
     // Windowed sources own this projection. Never walk older pages on a bounded read.
     // Prose-only maintenance reads skip tool/plan parsing and never need `latestPlan`.
     if (!options?.proseOnly && !scoped.latestPlan && !scoped.history?.before) {
@@ -809,7 +857,10 @@ export class PierService {
           ? adapter.readObserved(nativeId, request)
           : { detail: await adapter.read(nativeId) },
     );
-    return { ...observation, detail: this.scopedDetail(id, adapter, nativeId, observation.detail) };
+    const scoped = this.scopedDetail(id, adapter, nativeId, observation.detail);
+    const projectedMessages = await this.projectBoundMessages(id, scoped.messages);
+    if (projectedMessages !== scoped.messages) scoped.messages = projectedMessages;
+    return { ...observation, detail: scoped };
   }
 
   private scopedDetail(
@@ -858,7 +909,8 @@ export class PierService {
     if (source.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(source)) return notFound();
-    return { ...page, sessionId: id };
+    const projectedMessages = await this.projectBoundMessages(id, page.messages);
+    return { ...page, messages: projectedMessages, sessionId: id };
   }
   async readToolBody(id: string, ref: ToolBodyRef) {
     const { adapter, nativeId } = await this.authorize(id);
@@ -882,8 +934,13 @@ export class PierService {
 
   async readImage(id: string, key: string) {
     const { adapter, nativeId } = await this.authorize(id);
-    if (!adapter.readImage || !/^[a-f0-9]{64}$/.test(key))
+    if (!/^[a-f0-9]{64}$/.test(key))
       throw new PierError('image_unavailable', '这段会话中没有该图片。', 404);
+    if (this.inputBindings?.resolveReadableAsset) {
+      const controlled = await this.inputBindings.resolveReadableAsset(id, key);
+      if (controlled) return controlled;
+    }
+    if (!adapter.readImage) throw new PierError('image_unavailable', '这段会话中没有该图片。', 404);
     return mcpScope.run({ nativeId, sessionId: id }, () => adapter.readImage!(nativeId, key));
   }
 
@@ -1235,6 +1292,7 @@ export class PierService {
     settings?: ReplySettings,
     requestId?: string,
     delivery?: TurnDelivery,
+    assets?: readonly ControlledAssetRef[],
   ) {
     let normalizedSettings = normalizeReplySettings(settings);
     const { adapter, nativeId, session } = await this.authorize(id, true);
@@ -1263,7 +1321,11 @@ export class PierService {
     return {
       cwd: session.cwd,
       agent: adapter.agent,
-      deliver: async (onStream?: (update: NativeStreamUpdate) => void) => {
+      deliver: async (
+        onStream?: (update: NativeStreamUpdate) => void,
+        runtimeAssets?: readonly ControlledAssetRef[],
+      ) => {
+        const effectiveAssets = runtimeAssets ?? assets;
         await this.authorize(id, true);
         if (delivery && (!adapter.supportsTurnDelivery || !requestId || !delivery.turnId?.trim()))
           throw new PierError('delivery_unavailable', '当前来源不支持指定的投递方式。', 409);
@@ -1312,6 +1374,7 @@ export class PierService {
                 requestId,
                 ...(delivery && { delivery }),
                 ...(onStream && { onStream }),
+                ...(effectiveAssets?.length && { assets: effectiveAssets }),
               })
             : normalizedSettings
               ? adapter.send(nativeId, text, images, normalizedSettings)

@@ -79,6 +79,8 @@ import { PostgresSessionReadCursorStore } from './postgres-read-cursors.ts';
 import type { SessionReadCursorStore } from './read-cursors.ts';
 import { PostgresPluginStateStore } from './postgres-plugin-state.ts';
 import type { PluginStateStore } from './plugin-state-store.ts';
+import { PostgresInputBindingStore, registerJournalInputBindings } from './input-binding/index.ts';
+import { commitOperationReceiptBinding } from '../input-delivery/binding-lifecycle.ts';
 
 export class PostgresJournalStorage extends PostgresJournalSessions implements JournalStorage {
   readonly directory: string;
@@ -86,6 +88,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
   readonly sessionQueue: SessionQueueStore;
   readonly readCursors: SessionReadCursorStore;
   readonly pluginState: PluginStateStore;
+  readonly inputBindings: PostgresInputBindingStore;
   private credentials!: SessionMcpCredentials;
   get sessionCredentials() {
     return this.credentials;
@@ -119,6 +122,8 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     this.sessionQueue = new PostgresSessionQueueStore(runner, tables);
     this.readCursors = new PostgresSessionReadCursorStore(runner, tables);
     this.pluginState = new PostgresPluginStateStore(runner, tables);
+    this.inputBindings = new PostgresInputBindingStore(runner, tables, directory);
+    registerJournalInputBindings(this, undefined, this.inputBindings);
     this.leaseOwner = new JournalLeaseOwner(leaseOptions);
   }
 
@@ -145,6 +150,8 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
     await this.initializePassword();
     await this.preloadRuntimeMaps();
+    await this.inputBindings.init();
+    registerJournalInputBindings(this, this.credentials, this.inputBindings);
   }
 
   private async preloadRuntimeMaps(): Promise<void> {
@@ -370,13 +377,18 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
 
   /** Atomically release an undelivered `submitted` claim matching its non-empty claimToken. */
   async releaseTransientClaim(requestId: string, claimToken: string): Promise<boolean> {
-    return pgReleaseTransientClaim(
+    const released = await pgReleaseTransientClaim(
       (fn) => this.runner.transaction(fn),
       this.tables,
       this.sessionCredentials,
       requestId,
       claimToken,
     );
+    if (released) {
+      await this.inputBindings.markTerminal({ operationId: requestId, state: 'cancelled' });
+      await this.inputBindings.cleanupUnreferencedStagedAssets(requestId);
+    }
+    return released;
   }
 
   onOperationReconciled(listener: (event: ReconciledOperationEvent) => void): () => void {
@@ -426,6 +438,16 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
       options?.waitTimeoutMs,
     );
     if (!settled.changed) return false;
+    if (outcome.state === 'completed') {
+      await commitOperationReceiptBinding({
+        store: this.inputBindings,
+        operationId: requestId,
+        receipt: outcome.receipt,
+      });
+    } else if (outcome.state === 'failed') {
+      await this.inputBindings.markTerminal({ operationId: requestId, state: 'failed' });
+      await this.inputBindings.cleanupUnreferencedStagedAssets(requestId);
+    }
     if (settled.credential) this.sessionCredentials.index(settled.credential);
     if (settled.queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
