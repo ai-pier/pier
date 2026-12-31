@@ -461,16 +461,18 @@ export function agentReadRoutes(
       const rawDetail = await events.read(req.params.id, () =>
         service.read(req.params.id, { recentTurns: turns, toolBodies: 'on-demand' }),
       );
-      if (!isShareRequest?.(req)) {
+      const isShare = Boolean(isShareRequest?.(req));
+      if (!isShare) {
         sessionSearch?.observeDetail(rawDetail);
       }
       const view = selectConversation(
         sanitizeDetail ? await sanitizeDetail(req, rawDetail) : rawDetail,
         turns,
+        { includeSourceIdentity: !isShare },
       );
       const serialized = JSON.stringify(view);
       const revision = createHash('sha256')
-        .update('conversation-v1/' + turns + '/')
+        .update('conversation-v1/' + (isShare ? 'share/' : 'auth/') + turns + '/')
         .update(serialized)
         .digest('hex');
       const tag = '"' + revision + '"';

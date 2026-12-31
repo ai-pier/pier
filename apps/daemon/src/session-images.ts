@@ -4,7 +4,10 @@ import { PierError } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 
 import { rasterType } from './raster.ts';
+import { BoundedImageThumbCache } from './input-delivery/image-thumb-cache.ts';
+
 export function sessionImageRoutes(api: FastifyInstance, service: PierService) {
+  const thumbCache = new BoundedImageThumbCache();
   api.get<{ Params: { id: string; key: string }; Querystring: { size?: 'thumb' | 'full' } }>(
     '/sessions/:id/images/:key',
     {
@@ -33,15 +36,17 @@ export function sessionImageRoutes(api: FastifyInstance, service: PierService) {
       const side = req.query.size === 'full' ? 4096 : 320;
       let result: Buffer;
       try {
-        result = await sharp(bytes, {
-          limitInputPixels: 40_000_000,
-          failOn: 'warning',
-          animated: false,
-        })
-          .rotate()
-          .resize({ width: side, height: side, fit: 'inside', withoutEnlargement: true })
-          .webp({ quality: side === 320 ? 78 : 90 })
-          .toBuffer();
+        result = await thumbCache.getOrRender(bytes, side, (source) =>
+          sharp(source, {
+            limitInputPixels: 40_000_000,
+            failOn: 'warning',
+            animated: false,
+          })
+            .rotate()
+            .resize({ width: side, height: side, fit: 'inside', withoutEnlargement: true })
+            .webp({ quality: side === 320 ? 78 : 90 })
+            .toBuffer(),
+        );
       } catch {
         throw new PierError('image_format', '原图损坏或超出可解码的像素范围。', 415);
       }

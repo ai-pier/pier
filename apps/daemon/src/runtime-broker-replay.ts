@@ -182,7 +182,12 @@ export function buildBoundedBrokerAttach(params: {
   const baseMeta = {
     epoch,
     brokerVersion,
-    capabilities: { cancelCall: true, paginatedReplay: true, chunkedReplay: true },
+    capabilities: {
+      cancelCall: true,
+      paginatedReplay: true,
+      chunkedReplay: true,
+      inputBinding: true,
+    },
     ...(runtimeFailures.length ? { runtimeFailures } : {}),
     pendingUpgrade,
     reloadRecommended,

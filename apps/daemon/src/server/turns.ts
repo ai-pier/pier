@@ -3,11 +3,13 @@ import {
   PierError,
   isPermissionModeWithinCeiling,
   isReadOnlyPermissionMode,
+  summarizeInputBinding,
   type Activity,
   type PierEvent,
   type SessionWaitResult,
   type SessionWaitUntil,
 } from '@ai-pier/core';
+import { resolveJournalInputBindings } from '../storage/input-binding/index.ts';
 import { parseRemote } from '../device-hub.ts';
 import { FederatedService } from '../federated-service.ts';
 import { params, sessionWaitSchema } from './schemas.ts';
@@ -540,6 +542,13 @@ export function registerTurnRoutes(
         throw new PierError('share_scope_denied', '当前分享权限仅限访问指定的单个会话。', 403);
       if (principal?.role === 'user') {
         await authorizePrincipalSession(principal, 'read', operation.sessionId, req);
+      }
+      if (!grant) {
+        const inputBindings = resolveJournalInputBindings(journal);
+        const binding = await inputBindings?.getByOperation(req.params.requestId);
+        if (binding) {
+          return { ...operation, binding: summarizeInputBinding(binding) };
+        }
       }
       return operation;
     },

@@ -80,7 +80,7 @@ export function TranscriptSubmissions({
   onOpenMention?: (mention: ParsedSessionMention) => void;
 }) {
   const { locale, isEn } = useLocale();
-  const { pending: submissions, copies } = submissionView;
+  const { pending: submissions, copies, unconfirmed = [] } = submissionView;
   const [, setWaitTick] = useState(0);
   const now = Date.now();
   let nextSteerHintDeadline: number | undefined;
@@ -121,6 +121,52 @@ export function TranscriptSubmissions({
   return (
     <>
       {!!copies.length && <SentCopies key={sessionId} copies={copies} isEn={isEn} />}
+      {unconfirmed.map(({ outgoing, cancelSend, restoreToComposer, removeCopy }) => (
+        <div
+          key={outgoing.requestId}
+          className="flow-submission-status"
+          role="status"
+          data-testid="submission-unconfirmed"
+          data-reconcile-phase="unconfirmed"
+          data-request-id={outgoing.requestId}
+        >
+          <span>{isEn ? 'Received, awaiting confirmation' : '已接收，待确认关联'}</span>
+          {(cancelSend || restoreToComposer || removeCopy) && (
+            <div className="flow-submission-actions">
+              {cancelSend && (
+                <button
+                  className="flow-sync-action"
+                  type="button"
+                  data-testid="submission-unconfirmed-cancel"
+                  onClick={cancelSend}
+                >
+                  {isEn ? 'Cancel' : '取消发送'}
+                </button>
+              )}
+              {restoreToComposer && (
+                <button
+                  className="flow-sync-action"
+                  type="button"
+                  data-testid="submission-unconfirmed-restore"
+                  onClick={restoreToComposer}
+                >
+                  {isEn ? 'Restore to input' : '放回输入框'}
+                </button>
+              )}
+              {removeCopy && (
+                <button
+                  className="flow-sync-action"
+                  type="button"
+                  data-testid="submission-unconfirmed-remove"
+                  onClick={removeCopy}
+                >
+                  {isEn ? 'Clear local copy' : '清除暂存'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ))}
       {submissions.map(
         (
           {
@@ -133,12 +179,16 @@ export function TranscriptSubmissions({
             restoreToComposer,
             removeCopy,
             attachmentsOnly,
+            missingImages,
           },
           index,
         ) => {
-          const attachments = outgoing.images?.length ? (
+          const stripImages = attachmentsOnly
+            ? (missingImages ?? outgoing.images)
+            : outgoing.images;
+          const attachments = stripImages?.length ? (
             <DraftPhotoStrip
-              images={outgoing.images}
+              images={stripImages}
               className="submission-photos"
               disabled
               removable={false}

@@ -34,6 +34,7 @@ import {
   TOKEN_43_REGEX,
 } from './journal-logic.ts';
 import type { IssuedShareSession, ShareGrant, StoredSessionShare } from './types.ts';
+import { initSqliteInputBindingSchema } from './input-binding/sqlite-store.ts';
 
 /** Add the optimistic-concurrency revision used to guard permission preference writeback. */
 export function migrateSessionPermissionRevision(db: DatabaseSync): void {
@@ -210,6 +211,7 @@ export abstract class SqliteJournalAccess {
     migrateSessionPermissionRevision(this.db);
     migrateSendsClaimToken(this.db);
     migrateSendsActiveOperationMeta(this.db);
+    initSqliteInputBindingSchema(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());

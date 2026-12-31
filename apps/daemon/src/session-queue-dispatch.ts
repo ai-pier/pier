@@ -20,6 +20,12 @@ import type { ProviderStore } from './provider-store.ts';
 import { BrokerDetachedError } from './runtime-broker-protocol.ts';
 import type { RoutingService } from './routing/service.ts';
 import { sessionStream } from './stream-callback.ts';
+import { resolveJournalInputBindings } from './storage/input-binding/index.ts';
+import {
+  attachReceiptAssetIds,
+  commitControlledSendAssets,
+  stageOperationInputBinding,
+} from './input-delivery/binding-lifecycle.ts';
 import type { EventStorage } from './storage/event-types.ts';
 import type { JournalStorage } from './storage/types.ts';
 import {
@@ -287,6 +293,7 @@ export async function dispatchQueuedRow(
         );
       }
     } else {
+      const inputBindings = resolveJournalInputBindings(deps.journal);
       const preparedImages = payload.images?.length
         ? await prepareReplyImages(payload.images)
         : undefined;
@@ -305,6 +312,19 @@ export async function dispatchQueuedRow(
         async () => {
           executedNewSend = true;
           beginHumanLifecycle();
+          const controlledAssets = await commitControlledSendAssets({
+            store: inputBindings,
+            sessionId,
+            operationId: requestId,
+            preparedImages,
+          });
+          await stageOperationInputBinding({
+            store: inputBindings,
+            sessionId,
+            operationId: requestId,
+            assets: controlledAssets,
+            state: 'submitted',
+          });
           if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
             await deps.journal.savePendingOperationSecurity(requestId, {
               humanSend: {
@@ -313,7 +333,11 @@ export async function dispatchQueuedRow(
               },
             });
           }
-          return deliver(sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId));
+          const rawReceipt = await deliver(
+            sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId),
+            controlledAssets,
+          );
+          return attachReceiptAssetIds(rawReceipt, controlledAssets);
         },
         {
           cwd,

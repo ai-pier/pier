@@ -86,6 +86,11 @@ import type { SessionReadCursorStore } from './storage/read-cursors.ts';
 import { SqliteSessionReadCursorStore } from './storage/sqlite-read-cursors.ts';
 import type { PluginStateStore } from './storage/plugin-state-store.ts';
 import { SqlitePluginStateStore } from './storage/sqlite-plugin-state.ts';
+import {
+  registerJournalInputBindings,
+  SqliteInputBindingStore,
+} from './storage/input-binding/index.ts';
+import { commitOperationReceiptBinding } from './input-delivery/binding-lifecycle.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
 import {
   encodePendingSecurity,
@@ -188,6 +193,7 @@ export class SendJournal extends SqliteJournalAccess {
   readonly sessionQueue: SessionQueueStore;
   readonly readCursors: SessionReadCursorStore;
   readonly pluginState: PluginStateStore;
+  readonly inputBindings: SqliteInputBindingStore;
   private isActive?: (requestId: string) => boolean;
   private readonly pendingCreatedListeners = new Set<() => void>();
   private readonly operationReconciledListeners = new Set<
@@ -213,6 +219,8 @@ export class SendJournal extends SqliteJournalAccess {
     this.sessionQueue = new SqliteSessionQueueStore(this.db);
     this.readCursors = new SqliteSessionReadCursorStore(this.db);
     this.pluginState = new SqlitePluginStateStore(this.db);
+    this.inputBindings = new SqliteInputBindingStore(this.db, this.directory);
+    registerJournalInputBindings(this, this.sessionCredentials, this.inputBindings);
     this.initializePassword();
   }
 
@@ -637,6 +645,19 @@ export class SendJournal extends SqliteJournalAccess {
       return true;
     });
     if (credential) this.sessionCredentials.index(credential);
+    if (changed) {
+      if (outcome.state === 'completed') {
+        void commitOperationReceiptBinding({
+          store: this.inputBindings,
+          operationId: requestId,
+          receipt: outcome.receipt,
+        });
+      } else if (outcome.state === 'failed') {
+        this.inputBindings.markTerminal({ operationId: requestId, state: 'failed' });
+        this.inputBindings.cleanupUnreferencedStagedAssets(requestId);
+      }
+      // Note: on `outcome.state === 'unknown'`, NEVER delete staged assets or binding!
+    }
     if (queuedCreated && options?.notifyPendingCreated) {
       for (const listener of [...this.pendingCreatedListeners]) listener();
     }
@@ -696,13 +717,18 @@ export class SendJournal extends SqliteJournalAccess {
 
   /** Atomically release an undelivered `submitted` claim matching its non-empty claimToken. */
   releaseTransientClaim(requestId: string, claimToken: string): boolean {
-    return sqliteReleaseTransientClaim(
+    const released = sqliteReleaseTransientClaim(
       this.db,
       (work) => this.transaction(work),
       this.sessionCredentials,
       requestId,
       claimToken,
     );
+    if (released) {
+      this.inputBindings.markTerminal({ operationId: requestId, state: 'cancelled' });
+      this.inputBindings.cleanupUnreferencedStagedAssets(requestId);
+    }
+    return released;
   }
 
   /** A released session lock does not end operations still owned by the broker. */

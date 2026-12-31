@@ -386,6 +386,7 @@ export interface BrokerBinding extends Omit<Binding, 'adapter'> {
     | 'agent'
     | 'quotaCapabilities'
     | 'supportsTurnDelivery'
+    | 'inputIdentityCapability'
     | 'supportsPierMcp'
     | 'supportsDisallowedTools'
     | 'supportedWireApis'
@@ -501,6 +502,7 @@ export interface BrokerAttachment {
     cancelCall?: boolean;
     paginatedReplay?: boolean;
     chunkedReplay?: boolean;
+    inputBinding?: boolean;
   };
   bindings: BrokerBinding[];
   /** Sanitized per-runtime load failures isolated by the broker. */

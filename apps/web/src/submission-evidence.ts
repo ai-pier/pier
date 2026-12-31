@@ -14,6 +14,7 @@ export type SubmissionReconcilePhase =
   | 'accepted'
   | 'awaiting-record'
   | 'linked'
+  | 'unconfirmed'
   | 'needs-review'
   | 'unlinked';
 

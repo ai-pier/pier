@@ -1,4 +1,5 @@
 import type { Detail, LiveConversation, LiveMessage, Message, TurnSummary } from './index.ts';
+import { deduplicateProjectedUserInputs } from './input-binding/projection.ts';
 
 function nativeAssistantId(message: Message) {
   return !message.provisional && message.role === 'assistant' ? message.sourceMessageId : undefined;
@@ -56,9 +57,15 @@ export function liveHistory({ messages, turns, session }: LiveHistoryInput) {
       firstNativeTimes.set(message.turnId, at);
     if (message.role === 'user') {
       lastUserIndex = index;
-      if (message.sourceMessageId) {
-        let ids = submissionTurnIds.get(message.sourceMessageId);
-        if (!ids) submissionTurnIds.set(message.sourceMessageId, (ids = new Set()));
+      const userKey = message.sourceMessageId ?? message.operationId;
+      if (userKey) {
+        let ids = submissionTurnIds.get(userKey);
+        if (!ids) submissionTurnIds.set(userKey, (ids = new Set()));
+        ids.add(message.turnId);
+      }
+      if (message.operationId && message.operationId !== userKey) {
+        let ids = submissionTurnIds.get(message.operationId);
+        if (!ids) submissionTurnIds.set(message.operationId, (ids = new Set()));
         ids.add(message.turnId);
       }
       continue;
@@ -177,7 +184,8 @@ function previewPosition(messages: readonly Message[], preview: LiveMessage, tur
     }
   } else {
     const sameInput = (message: Message) =>
-      message.role === 'user' && message.sourceMessageId === input;
+      message.role === 'user' &&
+      (message.sourceMessageId === input || message.operationId === input);
     const index = messages.findIndex(
       (message) => sameInput(message) && (submission || message.turnId === preview.turnId),
     );
@@ -214,17 +222,18 @@ export function projectLiveTranscript(
   { messages, turns, session }: LiveHistoryInput,
   previews: readonly LiveMessage[],
 ): Pick<Detail, 'messages' | 'pendingOutputs'> {
+  const dedupedMessages = deduplicateProjectedUserInputs(messages);
   const pendingOutputs: LiveMessage[] = [];
   const updates = new Map(
     previews.filter((preview) => preview.text).map((preview) => [preview.id, preview]),
   );
-  if (!updates.size) return { messages };
+  if (!updates.size) return { messages: dedupedMessages };
   const replaced = (message: Message) => message.provisional && updates.has(message.id);
   // A second ordered observer can supply an input boundary previously missing
   // from a partial observation. Recompute placement from the current facts.
-  let projected = messages.some(replaced)
-    ? messages.filter((message) => !replaced(message))
-    : messages;
+  let projected = dedupedMessages.some(replaced)
+    ? dedupedMessages.filter((message) => !replaced(message))
+    : dedupedMessages;
   // Multiple partially observed outputs may share an input. Only their
   // ordered native item list, never arrival order, establishes precedence.
   const byTurn = new Map<string, Map<string, LiveMessage>>();
@@ -246,7 +255,7 @@ export function projectLiveTranscript(
       if (preview && updates.delete(preview.id)) ordered.push(preview);
     }
   }
-  const history = liveHistory({ messages, turns, session });
+  const history = liveHistory({ messages: dedupedMessages, turns, session });
   for (const preview of [...ordered, ...updates.values()]) {
     if (history.supersedes(preview)) continue;
     const position = previewPosition(projected, preview, history.turnById.get(preview.turnId));
@@ -258,7 +267,7 @@ export function projectLiveTranscript(
       continue;
     }
     const { id, text, at, phase, provisionalFrom } = preview;
-    if (projected === messages) projected = [...messages];
+    if (projected === dedupedMessages) projected = [...dedupedMessages];
     const output: Message = {
       id,
       turnId: position.turnId,
@@ -281,16 +290,19 @@ export function projectLiveMessages(messages: Message[], previews: readonly Live
 
 /** Keep history and its live query independent. A delayed older live response cannot replace history. */
 export function applyLiveConversation(detail: Detail, live: LiveConversation | undefined): Detail {
-  if (!live || live.sessionId !== detail.session.id) return detail;
-  const version = detail.liveVersion;
+  const dedupedMessages = deduplicateProjectedUserInputs(detail.messages);
+  const baseDetail =
+    dedupedMessages === detail.messages ? detail : { ...detail, messages: dedupedMessages };
+  if (!live || live.sessionId !== baseDetail.session.id) return baseDetail;
+  const version = baseDetail.liveVersion;
   if (!version || version.epoch !== live.version.epoch || version.sequence >= live.version.sequence)
-    return detail;
+    return baseDetail;
   // While a session is actively working, a live read can observe reconciliation
   // before the corresponding history arrives; keep unlinked facts until that
   // history replaces this snapshot. Once the session is no longer working,
   // trust the newer live revision so retired rows do not stick in pendingOutputs.
-  const { pendingOutputs, ...history } = detail;
-  const keepPending = pendingOutputs && isWorkingActivity(detail.session.activity.state);
+  const { pendingOutputs, ...history } = baseDetail;
+  const keepPending = pendingOutputs && isWorkingActivity(baseDetail.session.activity.state);
   return {
     ...history,
     ...projectLiveTranscript(

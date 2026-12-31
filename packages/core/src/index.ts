@@ -46,6 +46,7 @@ export * from './session-activity.ts';
 export * from './session-metadata.ts';
 export * from './session-read-state.ts';
 export * from './session-search.ts';
+export * from './input-binding/index.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
 export const sourceIdPattern = /^[a-z][a-z0-9-]{0,23}\.[a-f0-9]{24}$/;
@@ -197,6 +198,8 @@ export type Presentation =
       name?: string;
       url?: string;
       imageKey?: string;
+      /** Durable 64-hex controlled asset key independent of mutable turn IDs. */
+      assetId?: string;
       imageSource?: 'input' | 'viewed' | 'generated';
     }
   | { kind: 'visualization'; htmlKey: string; mode: 'regular' | 'wide'; title: string }
@@ -303,6 +306,10 @@ export interface Message {
   contextCompacted?: boolean;
   completedAt?: string;
   sourceMessageId?: string;
+  /** Native-assigned input group identity kept distinct from Pier `operationId`. */
+  nativeGroupId?: string;
+  /** Causally proven Pier operation/request identity for a user input group. */
+  operationId?: string;
   /** Native completion phase, never a text-importance or disclosure hint. Missing phase stays unknown. */
   phase?: 'commentary' | 'final_answer';
   turnId?: string;
@@ -348,7 +355,11 @@ export function submissionObserved(messages: readonly Message[], requestId: stri
   return messages.some((message) => matchesSubmission(message, requestId));
 }
 function matchesSubmission(message: Message, requestId: string) {
-  return message.role === 'user' && message.sourceMessageId === requestId;
+  return (
+    message.role === 'user' &&
+    !message.provisional &&
+    (message.sourceMessageId === requestId || message.operationId === requestId)
+  );
 }
 
 /** Read the acknowledged input and progress after it from the same transcript snapshot. */
@@ -521,6 +532,7 @@ export interface Operation {
   recordedAt: string;
   state: 'submitted' | 'completed' | 'failed' | 'unknown';
   receipt?: Receipt;
+  binding?: import('./input-binding/contract.ts').InputBindingSummary;
   error?: {
     code: string;
     message: string;

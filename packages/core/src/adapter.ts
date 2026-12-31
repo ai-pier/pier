@@ -39,6 +39,11 @@ import type {
   PermissionMode,
 } from './replies.ts';
 import type { ScopedRuntimeCapability, ScopedSendContext } from './scoped-runtime.ts';
+import type {
+  ControlledAssetRef,
+  InputBindingProofKind,
+  InputIdentityCapability,
+} from './input-binding/contract.ts';
 export const historyLimits = { recentTurns: 4, maxTurns: 20, cursorLength: 512 } as const;
 export interface TranscriptReadOptions {
   toolBodies?: 'on-demand';
@@ -164,6 +169,12 @@ export interface Receipt {
   sessionId?: string;
   /** Client message identity supplied to the source for correlation with history. */
   clientMessageId?: string;
+  /** Native input group identity returned when the runtime/bridge can prove causal linkage. */
+  nativeGroupId?: string;
+  /** Causal proof kind established by the runtime for this receipt. */
+  inputProofKind?: InputBindingProofKind;
+  /** Durable 64-hex controlled asset IDs attached to this operation. */
+  assetIds?: readonly string[];
   /** The message was delivered, but the originating runtime reported a failed turn. */
   turnStatus?: 'failed';
   /** Present when the host transparently redirected a non-human message from a retired session. */
@@ -251,6 +262,8 @@ export interface Adapter {
   readQuota?(options: QuotaReadOptions): Promise<LocalQuotaReadResult>;
   readQuotaAttribution?(nativeId: string): Promise<LocalSessionQuotaAttribution>;
   readonly supportsTurnDelivery?: boolean;
+  /** Declared user-input causal identity capability (`native-echo` | `stable-binding` | `unsupported`). */
+  readonly inputIdentityCapability?: InputIdentityCapability;
   readonly supportsPierMcp?: boolean;
   readonly supportsDisallowedTools?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];
@@ -316,6 +329,8 @@ export interface Adapter {
       requestId: string;
       delivery?: TurnDelivery;
       onStream?: (update: NativeStreamUpdate) => void;
+      /** Pre-committed controlled durable image asset refs available before native side-effects. */
+      assets?: readonly ControlledAssetRef[];
     },
   ): Promise<Receipt>;
   /**

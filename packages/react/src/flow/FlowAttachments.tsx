@@ -1,6 +1,7 @@
 import type { Message } from '@ai-pier/core';
 import type { LocalImagePreview, PierImageLoader, TurnImage } from '../image-loader.ts';
 import { TurnImages } from '../TurnImages.tsx';
+import { resolveAttachmentPreview } from '../attachment-handoff/handoff-state.ts';
 import { parseFileLink, type FileLinkRef } from './file-link.ts';
 import { webLink } from './view-data.ts';
 
@@ -42,13 +43,6 @@ function Attachment({
   );
 }
 
-function image(m: Message) {
-  const p = m.presentation;
-  return p?.kind === 'attachment' && p.imageKey
-    ? { imageKey: p.imageKey, name: p.name }
-    : undefined;
-}
-
 export function FlowAttachments({
   items,
   client,
@@ -66,15 +60,12 @@ export function FlowAttachments({
   const files: Message[] = [];
   for (const m of items) {
     if (m.presentation?.kind !== 'attachment') continue;
-    const img = image(m);
-    if (img && client) {
-      const preview = imagePreviews?.get(img.imageKey);
-      media.set(img.imageKey, {
-        ...img,
-        preview:
-          preview?.sourceMessageId && preview.sourceMessageId !== m.sourceMessageId
-            ? undefined
-            : preview,
+    const resolved = resolveAttachmentPreview(m, imagePreviews);
+    if (resolved.imageKey && client) {
+      media.set(resolved.imageKey, {
+        imageKey: resolved.imageKey,
+        name: m.presentation.name,
+        ...(resolved.preview && { preview: resolved.preview }),
       });
     } else {
       files.push(m);
