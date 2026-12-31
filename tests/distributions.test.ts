@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { bundledPluginDisplay } from '../plugins/catalog.ts';
 import type {
   PierWorkspace,
   DeviceInvitation,
@@ -81,22 +82,7 @@ test(
       join(directory, 'package.json'),
       '{"name":"pier-sdk-consumer","private":true,"type":"module"}\n',
     );
-    const officialPluginIds = [
-      'matters',
-      'terminal',
-      'preview',
-      'usage',
-      'files',
-      'git',
-      'screen',
-      'cron',
-      'notify',
-      'sync',
-      'succession',
-      'world',
-      'eval',
-      'briefing',
-    ];
+    const officialPluginIds = Object.keys(bundledPluginDisplay);
     const allPackageNames = [
       'core',
       'sdk',
@@ -195,6 +181,10 @@ test(
       'node_modules/@ai-pier/plugin-briefing/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-briefing/web/entry.js',
       'node_modules/@ai-pier/plugin-briefing/SKILL.md',
+      'node_modules/@ai-pier/plugin-captain/dist/index.js',
+      'node_modules/@ai-pier/plugin-captain/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-captain/web/entry.js',
+      'node_modules/@ai-pier/plugin-captain/SKILL.md',
       ...officialPluginIds.flatMap((id) => [
         'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
         'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
@@ -345,6 +335,7 @@ test(
     import { createSuccessionPlugin, SuccessionClient } from '@ai-pier/plugin-succession';
     import { createWorldPlugin, WorldClient } from '@ai-pier/plugin-world';
     import { createEvalPlugin, EvalClient } from '@ai-pier/plugin-eval';
+    import { createCaptainPlugin } from '@ai-pier/plugin-captain';
     import { createBriefingPlugin, BriefingClient } from '@ai-pier/plugin-briefing';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
@@ -380,6 +371,7 @@ test(
       createWorldPlugin(),
       createEvalPlugin(),
       createBriefingPlugin(),
+      createCaptainPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
     void [pluginOptions, new MattersClient(client), new SuccessionClient(client), new WorldClient(client), new EvalClient(client), new BriefingClient(client)];
