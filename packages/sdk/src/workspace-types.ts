@@ -67,6 +67,19 @@ export interface WorkspaceAccessInfo {
   isAdmin: boolean;
 }
 
+export type WebSessionAuthMethod = 'invite' | 'password' | 'local_approval' | 'migrated';
+
+export interface WebSessionSummary {
+  id: string;
+  authMethod: WebSessionAuthMethod;
+  deviceLabel: string;
+  createdAt: string;
+  lastUsedAt: string;
+  accessExpiresAt: string;
+  refreshExpiresAt: string;
+  current: boolean;
+}
+
 export interface PierHealth {
   ok: boolean;
   status: string;

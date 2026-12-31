@@ -17,6 +17,7 @@ import type {
   DeviceRegistration,
   LanCaCertificateDownload,
   PierWorkspace,
+  WebSessionSummary,
   WorkspacePermissionDefault,
   WorkspacePermissionDefaultSnapshot,
 } from './workspace-types.ts';
@@ -291,6 +292,15 @@ export class WorkspaceDeviceClient extends PierTransport {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ force: options.force === true }),
       },
+    );
+  }
+  listWebSessions(options: { signal?: AbortSignal } = {}) {
+    return this.request<{ sessions: WebSessionSummary[] }>('/api/access/sessions', options);
+  }
+  revokeWebSession(sessionId: string, options: { signal?: AbortSignal } = {}) {
+    return this.request<{ ok: true; id: string }>(
+      '/api/access/sessions/' + encodeURIComponent(sessionId),
+      { signal: options.signal, method: 'DELETE' },
     );
   }
 }

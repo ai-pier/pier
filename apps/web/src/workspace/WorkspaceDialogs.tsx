@@ -32,6 +32,7 @@ const ShareDialog = lazyWithChunkRecovery(() =>
 export function WorkspaceDialogs({
   api,
   isAdmin = true,
+  onLoggedOut,
   shareTarget,
   onCloseShare,
   showProtocol,
@@ -47,6 +48,7 @@ export function WorkspaceDialogs({
 }: {
   api: PierClient;
   isAdmin?: boolean;
+  onLoggedOut?: () => void;
   shareTarget: Session | null;
   onCloseShare(): void;
   showProtocol: boolean;
@@ -88,6 +90,7 @@ export function WorkspaceDialogs({
             <Devices
               client={api}
               onOpenInstallGuide={onOpenInstallGuide}
+              onLoggedOut={onLoggedOut}
               close={() => {
                 onCloseDevices();
                 invalidateDeviceQueries(cache);

@@ -21,6 +21,7 @@ export function createAccessPolicy({
 }: SessionContext) {
   const shareGrants = new WeakMap<object, ShareGrant & { token: string }>();
   const principals = new WeakMap<object, HubPrincipal>();
+  const webSessionIds = new WeakMap<object, string>();
   const assetScopedRequests = new WeakSet<object>();
   function archiveScopeForPrincipal(principal?: HubPrincipal): string {
     if (!principal) return 'admin';
@@ -265,6 +266,7 @@ export function createAccessPolicy({
   return {
     shareGrants,
     principals,
+    webSessionIds,
     requireAdmin,
     isDelegatedReadOnlyOwner,
     archiveScopeForPrincipal,

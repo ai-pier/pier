@@ -2,34 +2,33 @@ import { useEffect, useRef, useState } from 'react';
 import { PierClientError } from '@ai-pier/sdk';
 import { BrandMark } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
-import {
-  forgetLocalBrowserGrant,
-  localBrowserGrant,
-  rememberLocalBrowserGrant,
-  rememberPasswordSession,
-  securePasswordPage,
-} from './environment.ts';
-
-const localAccess = '/api/access/local';
+import { authApiUrl, broadcastAuthToken } from './auth-session.ts';
+import { clearLegacyAuthKeys, securePasswordPage, storeToken } from './environment.ts';
 
 async function requestLocalAccess(path: string, body: object, signal: AbortSignal) {
-  const response = await fetch(localAccess + path, {
+  const response = await fetch(authApiUrl('api/access/local' + path), {
     method: 'POST',
+    credentials: 'same-origin',
     mode: 'same-origin',
+    referrerPolicy: 'same-origin',
     redirect: 'error',
+    cache: 'no-store',
     signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const result = await response.json();
+  const result = (await response.json().catch(() => ({}))) as {
+    token?: unknown;
+    error?: { code?: string; message?: string };
+  };
   if (!response.ok)
     throw new PierClientError(
-      result.error?.code,
+      result.error?.code ?? 'http_error',
       result.error?.message ?? '本机授权未完成。',
       response.status,
     );
   if (typeof result.token !== 'string') throw new Error('工作区未返回有效的访问凭证。');
-  return result as { token: string; grant?: string };
+  return result as { token: string };
 }
 
 export function AccessGate({
@@ -57,37 +56,44 @@ export function AccessGate({
     const controller = new AbortController();
     async function prepare() {
       const { signal } = controller;
-      const grant = localBrowserGrant();
-      if (grant) {
-        try {
-          const { token } = await requestLocalAccess('/restore', { grant }, signal);
-          if (!signal.aborted) onGranted(token);
-          return;
-        } catch (error) {
-          if (signal.aborted) return;
-          if (error instanceof PierClientError && error.status === 401)
-            forgetLocalBrowserGrant(grant);
-        }
-      }
-      const response = await fetch(localAccess, { signal, mode: 'same-origin' });
-      const available = response.ok && (await response.json()).available === true;
-      if (!signal.aborted) setAvailability(available ? 'available' : 'unavailable');
+      const response = await fetch(authApiUrl('api/access/local'), {
+        signal,
+        credentials: 'same-origin',
+        mode: 'same-origin',
+        cache: 'no-store',
+      });
+      const data = response.ok
+        ? ((await response.json().catch(() => ({}))) as { available?: unknown })
+        : undefined;
+      if (!signal.aborted) setAvailability(data?.available === true ? 'available' : 'unavailable');
     }
-    void prepare().catch(() => {
-      if (!controller.signal.aborted) setAvailability('unavailable');
+    void prepare().catch((error: unknown) => {
+      if (!controller.signal.aborted) {
+        console.debug('[ai-pier] local approval probe skipped:', error);
+        setAvailability('unavailable');
+      }
     });
     return () => controller.abort();
-  }, [availability, onGranted, opening]);
+  }, [availability, opening]);
 
   useEffect(() => () => pending.current?.abort(), []);
   useEffect(() => {
     const controller = new AbortController();
-    void fetch('/api/access/password/status', { signal: controller.signal, cache: 'no-store' })
+    void fetch(authApiUrl('api/access/password/status'), {
+      signal: controller.signal,
+      credentials: 'same-origin',
+      mode: 'same-origin',
+      cache: 'no-store',
+    })
       .then((response) => (response.ok ? response.json() : undefined))
       .then((result) => {
         if (!controller.signal.aborted) setPasswordEnabled(result?.enabled === true);
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) {
+          console.debug('[ai-pier] password status probe skipped:', error);
+        }
+      });
     return () => controller.abort();
   }, []);
 
@@ -96,8 +102,9 @@ export function AccessGate({
     setLoggingIn(true);
     setLoginError('');
     try {
-      const response = await fetch('/api/access/password/login', {
+      const response = await fetch(authApiUrl('api/access/password/login'), {
         method: 'POST',
+        credentials: 'same-origin',
         mode: 'same-origin',
         referrerPolicy: 'same-origin',
         redirect: 'error',
@@ -120,7 +127,9 @@ export function AccessGate({
       }
       if (typeof result.token !== 'string') throw new Error('工作区未返回有效的访问凭证。');
       setPassword('');
-      rememberPasswordSession(result.token);
+      storeToken(result.token);
+      clearLegacyAuthKeys();
+      broadcastAuthToken(result.token);
       onGranted(result.token);
     } catch (error) {
       setLoginError(error instanceof Error ? error.message : '登录失败，请重试。');
@@ -140,13 +149,11 @@ export function AccessGate({
     setLocalError(undefined);
     setCode(requestCode);
     try {
-      const { token, grant } = await requestLocalAccess(
-        '',
-        { code: requestCode },
-        controller.signal,
-      );
+      const { token } = await requestLocalAccess('', { code: requestCode }, controller.signal);
       if (controller.signal.aborted) return;
-      rememberLocalBrowserGrant(grant);
+      storeToken(token);
+      clearLegacyAuthKeys();
+      broadcastAuthToken(token);
       onGranted(token);
     } catch (error) {
       if (!controller.signal.aborted)

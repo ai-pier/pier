@@ -108,10 +108,18 @@ test(
       await visitor.getByLabel('工作区密码').fill(initialPassword);
       await visitor.getByRole('button', { name: '登录', exact: true }).click();
       await visitor.getByRole('searchbox', { name: '搜索会话' }).waitFor();
-      const session = await visitor.evaluate(() =>
-        localStorage.getItem('ai-pier.password-session'),
-      );
-      assert.ok(session && session !== master);
+      const storageAfterLogin = await visitor.evaluate(() => ({
+        passwordSession: localStorage.getItem('ai-pier.password-session'),
+        sessionToken: sessionStorage.getItem('ai-pier.token'),
+      }));
+      assert.equal(storageAfterLogin.passwordSession, null);
+      assert.equal(storageAfterLogin.sessionToken, null);
+      const refreshCookie = (
+        await visitorContext.cookies(`${address}/api/access/session/refresh`)
+      ).find((cookie) => cookie.name === 'pier_refresh');
+      assert.ok(refreshCookie && refreshCookie.value !== master);
+      assert.equal(refreshCookie.httpOnly, true);
+      assert.equal(refreshCookie.path, '/api/access/session');
       await visitor.reload();
       await visitor.getByRole('searchbox', { name: '搜索会话' }).waitFor();
       await app.close();

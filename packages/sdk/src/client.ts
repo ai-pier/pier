@@ -139,7 +139,12 @@ export class PierClient extends WorkspaceClient {
     ) {
       throw new Error('Expected a base URL on the client origin');
     }
-    return new PierClient({ baseUrl, token: this.token, fetch: this.transport });
+    return new PierClient({
+      baseUrl,
+      token: this.token,
+      fetch: this.transport,
+      ...(this.onTokenExpired && { onTokenExpired: this.onTokenExpired }),
+    });
   }
 
   listSessionShares(sessionId: string, options: { signal?: AbortSignal } = {}) {

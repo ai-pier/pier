@@ -8,6 +8,7 @@ import {
   type DeviceMaintenance,
   type PierEvent,
 } from '@ai-pier/core';
+import { PierClientError } from './transport.ts';
 import type { PierReadyMeta, PierSubscriptionOptions } from './workspace-client.ts';
 
 const RAW_NON_200_PATTERN = /^Non-200 status code \((\d+)\)/i;
@@ -38,24 +39,29 @@ export function normalizeStreamErrorMessage(
 export function openPierEventStream(params: {
   base: string;
   token: string;
+  getToken?: () => string;
   transport: typeof fetch;
   onEvent: (event: PierEvent) => void;
   options: PierSubscriptionOptions;
 }): () => void {
-  const { base, transport, onEvent, options } = params;
+  const { base, transport, onEvent, options, getToken } = params;
   const url = new URL(base + '/api/events', globalThis.location?.href);
   if (options.after !== undefined) url.searchParams.set('after', String(options.after));
   if (options.session) url.searchParams.set('session', options.session);
 
-  let activeToken = params.token;
+  let activeToken = getToken ? getToken() : params.token;
   let refreshInFlight: Promise<string | undefined> | undefined;
 
   async function refreshTokenOnce(): Promise<string | undefined> {
     if (!options.onTokenExpired) return undefined;
     if (!refreshInFlight) {
-      refreshInFlight = Promise.resolve(options.onTokenExpired())
+      refreshInFlight = Promise.resolve()
+        .then(() => options.onTokenExpired!())
         .then((next) => (typeof next === 'string' && next.trim() ? next.trim() : undefined))
-        .catch(() => undefined)
+        .catch((error: unknown) => {
+          if (error instanceof PierClientError && error.status === 401) return undefined;
+          throw error;
+        })
         .finally(() => {
           refreshInFlight = undefined;
         });
@@ -74,16 +80,39 @@ export function openPierEventStream(params: {
       const source = new EventSource(url, {
         fetch: async (input, init) => {
           gatewayStatus = undefined;
+          if (getToken) {
+            const latest = getToken();
+            if (latest) activeToken = latest;
+          }
           const send = (token: string) => {
             const headers = new Headers(init?.headers);
             if (token) headers.set('Authorization', 'Bearer ' + token);
             return transport(input, { ...init, headers, redirect: 'error' });
           };
-          let response = await send(activeToken);
+          const attemptedToken = activeToken;
+          let response = await send(attemptedToken);
           if (response.status === 401 && options.onTokenExpired) {
             await response.body?.cancel();
-            const refreshed = await refreshTokenOnce();
-            if (refreshed && refreshed !== activeToken) {
+            const synced = getToken ? getToken() : undefined;
+            let refreshed: string | undefined;
+            if (synced && synced !== attemptedToken) {
+              refreshed = synced;
+            } else {
+              try {
+                refreshed = await refreshTokenOnce();
+              } catch (refreshError) {
+                if (
+                  refreshError instanceof PierClientError &&
+                  (refreshError.status === 502 ||
+                    refreshError.status === 503 ||
+                    refreshError.status === 504)
+                ) {
+                  gatewayStatus = refreshError.status;
+                }
+                throw refreshError;
+              }
+            }
+            if (refreshed && refreshed !== attemptedToken) {
               activeToken = refreshed;
               response = await send(activeToken);
             } else {

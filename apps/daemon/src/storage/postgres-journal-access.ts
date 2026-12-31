@@ -26,6 +26,8 @@ import {
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
 import type { PgRunner } from './postgres.ts';
 import type { IssuedShareSession, ShareGrant, StoredSessionShare } from './types.ts';
+import { PostgresWebSessionStore } from './postgres-web-sessions.ts';
+import type { WebSessionStore } from './web-session-logic.ts';
 
 /**
  * PostgreSQL persistence for Hub access auth, one-time access links, browser grants,
@@ -34,10 +36,12 @@ import type { IssuedShareSession, ShareGrant, StoredSessionShare } from './types
 export abstract class PostgresJournalAccess {
   protected readonly runner: PgRunner;
   protected readonly tables: PostgresTableNames;
+  readonly webSessions: WebSessionStore;
 
   constructor(runner: PgRunner, tables: PostgresTableNames) {
     this.runner = runner;
     this.tables = tables;
+    this.webSessions = new PostgresWebSessionStore(runner, tables);
   }
 
   abstract get token(): string;
@@ -147,6 +151,15 @@ export abstract class PostgresJournalAccess {
     return res.rows.length > 0;
   }
 
+  async consumeBrowserGrant(grant: string): Promise<boolean> {
+    if (!TOKEN_43_REGEX.test(grant)) return false;
+    const res = await this.runner.query<{ digest: string }>(
+      `DELETE FROM ${this.tables.browserGrants} WHERE digest = $1 AND expires > $2 RETURNING digest`,
+      [hashSecret(grant), Date.now()],
+    );
+    return res.rows.length > 0;
+  }
+
   async passwordVerifier(): Promise<string | undefined> {
     const res = await this.runner.query<{ verifier: string }>(
       `SELECT verifier FROM ${this.tables.passwordAuth} WHERE id = 1`,
@@ -193,6 +206,15 @@ export abstract class PostgresJournalAccess {
     if (!TOKEN_43_REGEX.test(token)) return false;
     const res = await this.runner.query<{ ok: number }>(
       `SELECT 1 AS ok FROM ${this.tables.passwordSessions} WHERE digest = $1 AND expires > $2`,
+      [hashSecret(token), Date.now()],
+    );
+    return res.rows.length > 0;
+  }
+
+  async consumePasswordSession(token: string): Promise<boolean> {
+    if (!TOKEN_43_REGEX.test(token)) return false;
+    const res = await this.runner.query<{ digest: string }>(
+      `DELETE FROM ${this.tables.passwordSessions} WHERE digest = $1 AND expires > $2 RETURNING digest`,
       [hashSecret(token), Date.now()],
     );
     return res.rows.length > 0;

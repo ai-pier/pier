@@ -1100,7 +1100,8 @@ test('storeToken rotation preserves drafts and clears only ephemeral card/questi
 
     env.storeToken('token-new');
 
-    assert.equal(session.getItem('ai-pier.token'), 'token-new');
+    assert.equal(env.readToken(), 'token-new');
+    assert.equal(session.getItem('ai-pier.token'), null);
     assert.equal(session.getItem('ai-pier.card.c1'), null);
     assert.equal(session.getItem('ai-pier.question.q1'), null);
     const after = env.loadDraft('sess-rotate');
@@ -1338,8 +1339,8 @@ test(
       await banner.waitFor();
       assert.equal(
         await page.evaluate(() => sessionStorage.getItem('ai-pier.token')),
-        daemon.journal.token,
-        'token rotated via storeToken',
+        null,
+        'access token must stay strictly in memory instead of plaintext sessionStorage',
       );
       assert.equal(
         await editorValue(input),
@@ -1702,15 +1703,15 @@ test(
     await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
 
     // 2. Alice rotates token (same account) -> draft and attachment are 100% preserved
+    await page.goto('about:blank');
     await page.goto(`${address}/#token=alice-tok-2`);
-    await page.reload();
     await prompt.waitFor();
     assert.equal(await editorValue(prompt), 'Alice 专属首页草稿内容');
     await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
 
     // 3. Switch to Bob on the exact same origin -> Bob sees zero drafts or attachments from Alice
+    await page.goto('about:blank');
     await page.goto(`${address}/#token=bob-tok-1`);
-    await page.reload();
     await prompt.waitFor();
     assert.equal(await editorValue(prompt), '', 'Bob must never receive Alice home draft');
     assert.equal(
@@ -1720,8 +1721,8 @@ test(
     );
 
     // 4. Switch back to Alice -> Alice's draft and attachment are still intact
+    await page.goto('about:blank');
     await page.goto(`${address}/#token=alice-tok-2`);
-    await page.reload();
     await prompt.waitFor();
     assert.equal(await editorValue(prompt), 'Alice 专属首页草稿内容');
     await home.locator('.new-session-photos').getByText('alice-secret.png').waitFor();
@@ -1748,8 +1749,8 @@ test(
       accessRecovered = true;
       return route.continue();
     });
+    await page.goto('about:blank');
     await page.goto(`${address}/#token=bob-tok-1`);
-    await page.reload();
     await prompt.waitFor();
     assert.equal(
       await editorValue(prompt),
@@ -1787,8 +1788,8 @@ test(
     await page.unroute('**/api/access');
 
     // 6. Cross-tab reload: newer HomeDraft (Tab B) is not overwritten by stale PendingCreation (Tab A)
+    await page.goto('about:blank');
     await page.goto(`${address}/#token=bob-tok-1`);
-    await page.reload();
     await prompt.waitFor();
     await page.evaluate(() => {
       const prefix = 'ai-pier.draft.acct:' + encodeURIComponent('admin:bob') + ':';
@@ -1814,7 +1815,8 @@ test(
         }),
       );
     });
-    await page.reload();
+    await page.goto('about:blank');
+    await page.goto(`${address}/#token=bob-tok-1`);
     await prompt.waitFor();
     assert.equal(await editorValue(prompt), 'Tab B 最新编辑内容');
     assert.equal(await home.getByTestId('failed-send-banner').count(), 0);

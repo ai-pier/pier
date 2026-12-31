@@ -162,6 +162,7 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     sessionQueue: journal.sessionQueue,
     readCursors: journal.readCursors,
     pluginState: journal.pluginState,
+    webSessions: journal.webSessions,
     get token() {
       return journal.token;
     },
@@ -276,6 +277,9 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     async hasBrowserGrant(grant) {
       return journal.hasBrowserGrant(grant);
     },
+    async consumeBrowserGrant(grant) {
+      return journal.consumeBrowserGrant(grant);
+    },
     async passwordVerifier() {
       return journal.passwordVerifier();
     },
@@ -287,6 +291,9 @@ export function asJournalStorage(input: JournalStoreInput): JournalStorage {
     },
     async hasPasswordSession(token) {
       return journal.hasPasswordSession(token);
+    },
+    async consumePasswordSession(token) {
+      return journal.consumePasswordSession(token);
     },
     async createSessionShare(sessionId, mode, verifier, expiresAtMs) {
       return journal.createSessionShare(sessionId, mode, verifier, expiresAtMs);

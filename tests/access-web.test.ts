@@ -131,8 +131,17 @@ test(
       allowed.resolve(true);
       await page.getByRole('searchbox', { name: '搜索会话' }).waitFor();
       assert.equal(page.url(), address + '/');
-      const grant = await page.evaluate(() => localStorage.getItem('ai-pier.local-browser-grant'));
-      assert.ok(grant);
+      const localStorageGrant = await page.evaluate(() =>
+        localStorage.getItem('ai-pier.local-browser-grant'),
+      );
+      assert.equal(localStorageGrant, null);
+      const refreshCookie = (await context.cookies(`${address}/api/access/session/refresh`)).find(
+        (cookie) => cookie.name === 'pier_refresh',
+      );
+      assert.ok(refreshCookie && refreshCookie.httpOnly);
+      const legacyGrantIssuer = new SendJournal(state);
+      const legacyGrant = legacyGrantIssuer.issueBrowserGrant();
+      legacyGrantIssuer.close();
       assert.equal(
         (
           await request(
@@ -142,7 +151,7 @@ test(
               'sec-fetch-site': 'same-origin',
             },
             '/restore',
-            { grant },
+            { grant: legacyGrant },
           )
         ).status,
         403,

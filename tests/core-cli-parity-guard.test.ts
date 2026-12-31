@@ -387,6 +387,12 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
   'GET /api/access/password/status': 'Browser login screen local password and approval state',
   'POST /api/access/password/login': 'Browser login screen password authentication cookie flow',
   'POST /api/access/redeem': 'Browser one-time pier open invite link redemption flow',
+  'POST /api/access/session/refresh':
+    'Browser HttpOnly refresh-cookie exchange for short-lived revocable access token',
+  'POST /api/access/session/logout':
+    'Browser session logout revoking current web_session and clearing refresh cookie',
+  'GET /api/access/sessions': 'Web admin panel listing active revocable browser/PWA sessions',
+  'DELETE /api/access/sessions/:id': 'Web admin panel revoking a single active browser/PWA session',
   'GET /api/access/local':
     'Browser loopback capability probe for macOS desktop OS-dialog local approval',
   'POST /api/access/local':

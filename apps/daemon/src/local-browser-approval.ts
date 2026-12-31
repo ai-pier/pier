@@ -4,6 +4,8 @@ import { promisify } from 'node:util';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { accessLinkPattern } from './journal.ts';
+import { issueWebSessionForReply } from './server/web-sessions.ts';
+import type { WebSessionCookieOptions } from './server/web-session-cookie.ts';
 import { asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStoreInput } from './storage/types.ts';
 
@@ -67,6 +69,7 @@ export function localBrowserApprovalRoutes(
   app: FastifyInstance,
   journalInput: JournalStoreInput,
   approval: LocalBrowserApproval,
+  cookieOptions: WebSessionCookieOptions = { publicBasePath: '', trustForwardedPrefix: false },
 ) {
   const journal = asJournalStorage(journalInput);
   // A logged-in desktop can only present one workspace authorization prompt at a time.
@@ -87,11 +90,21 @@ export function localBrowserApprovalRoutes(
         },
       },
     },
-    async (req) => {
+    async (req, reply) => {
       requireLocalBrowser(req);
-      if (!(await journal.hasBrowserGrant(req.body.grant)))
+      const valid = journal.consumeBrowserGrant
+        ? await journal.consumeBrowserGrant(req.body.grant)
+        : await journal.hasBrowserGrant(req.body.grant);
+      if (!valid)
         throw new PierError('local_grant_expired', '浏览器的本机授权已过期，请重新确认。', 401);
-      return { token: journal.token };
+      return issueWebSessionForReply({
+        journal,
+        req,
+        reply,
+        authMethod: 'migrated',
+        cookieOptions,
+        migrated: true,
+      });
     },
   );
   app.post<{ Body: { code: string } }>(
@@ -134,7 +147,13 @@ export function localBrowserApprovalRoutes(
       }
       if (controller.signal.aborted) return;
       if (!approved) throw new PierError('local_approval_declined', '本次确认已取消或超时。', 403);
-      return { token: journal.token, grant: await journal.issueBrowserGrant() };
+      return issueWebSessionForReply({
+        journal,
+        req,
+        reply,
+        authMethod: 'local_approval',
+        cookieOptions,
+      });
     },
   );
 }

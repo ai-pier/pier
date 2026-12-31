@@ -65,24 +65,7 @@ import type {
   WorkspaceAccessInfo,
   WorkspaceSearchOptions,
 } from './workspace-types.ts';
-export type {
-  ConversationRead,
-  DeviceInvitation,
-  DeviceRegistration,
-  DeviceStatusChangedEvent,
-  LanCaCertificateDownload,
-  LivePatchEvent,
-  PierDevice,
-  PierHealth,
-  PierReadyMeta,
-  PierSubscriptionOptions,
-  PierWorkspace,
-  WorkspaceAccessInfo,
-  WorkspacePermissionDefault,
-  WorkspacePermissionDefaultChangedEvent,
-  WorkspacePermissionDefaultSnapshot,
-  WorkspaceSearchOptions,
-} from './workspace-types.ts';
+export type * from './workspace-types.ts';
 
 type AgentTool =
   | 'workspace_devices'
@@ -295,12 +278,15 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
     });
   }
   subscribe(onEvent: (event: PierEvent) => void, options: PierSubscriptionOptions = {}) {
+    const onTokenExpired =
+      options.onTokenExpired ?? (this.onTokenExpired ? () => this.refreshAccessToken() : undefined);
     return openPierEventStream({
       base: this.base,
       token: this.token,
+      getToken: () => this.token,
       transport: this.transport,
       onEvent,
-      options,
+      options: onTokenExpired ? { ...options, onTokenExpired } : options,
     });
   }
   async list({

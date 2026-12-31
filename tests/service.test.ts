@@ -670,7 +670,22 @@ test('authorization links survive a fresh journal and redeem at most once throug
   assert.equal((await redeem(expired, origin)).statusCode, 410);
   const claim = await Promise.all([redeem(invite, origin), redeem(invite, origin)]);
   assert.deepEqual(claim.map((response) => response.statusCode).sort(), [200, 410]);
-  assert.equal(claim.find((response) => response.statusCode === 200)?.json().token, journal.token);
+  const winner = claim.find((response) => response.statusCode === 200)!;
+  const winnerBody = winner.json();
+  assert.equal(typeof winnerBody.token, 'string');
+  assert.notEqual(
+    winnerBody.token,
+    journal.token,
+    '/api/access/redeem must issue a revocable web_session token instead of Master Token',
+  );
+  assert.match(String(winner.headers['set-cookie'] ?? ''), /pier_refresh=[A-Za-z0-9_-]{43}/);
+  const accessCheck = await app.inject({
+    method: 'GET',
+    url: '/api/access',
+    headers: { authorization: 'Bearer ' + winnerBody.token },
+  });
+  assert.equal(accessCheck.statusCode, 200);
+  assert.equal(accessCheck.json().isAdmin, true);
 });
 
 test('conditional conversation reads re-authorize and revalidate the selected native view even at identical catalog time', async (t) => {

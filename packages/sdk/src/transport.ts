@@ -109,19 +109,91 @@ function etagCacheKey(path: string, headers: Headers, credentials?: RequestCrede
   return `${path}\0${extras.join('\0')}`;
 }
 
+export type TokenRefreshCallback = () =>
+  | Promise<string | null | undefined | void>
+  | string
+  | null
+  | undefined
+  | void;
+
+export interface PierTransportOptions {
+  baseUrl?: string;
+  token?: string;
+  fetch?: typeof fetch;
+  /**
+   * Optional async hook invoked on HTTP 401 responses to obtain a fresh Bearer token
+   * and retry the request once transparently. Concurrent 401s share a single refresh.
+   */
+  onTokenExpired?: TokenRefreshCallback;
+}
+
+function isNonReplayableBody(body: BodyInit | null | undefined): boolean {
+  return typeof ReadableStream !== 'undefined' && body instanceof ReadableStream;
+}
+
+async function discardResponseBody(res: Response): Promise<void> {
+  if (!res.body) return;
+  try {
+    await res.body.cancel();
+  } catch (error) {
+    void error;
+  }
+}
+
 export class PierTransport {
   protected readonly base: string;
-  protected readonly token: string;
+  protected token: string;
   protected readonly transport: typeof fetch;
+  protected readonly onTokenExpired?: TokenRefreshCallback;
+  private refreshInFlight?: Promise<string | undefined>;
   private readonly etagCache = new Map<string, { etag: string; data: unknown }>();
-  constructor(options: { baseUrl?: string; token?: string; fetch?: typeof fetch } = {}) {
+  constructor(options: PierTransportOptions = {}) {
     this.base = (options.baseUrl ?? '').replace(/\/+$/, '');
     this.token = options.token ?? '';
     this.transport = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
+    this.onTokenExpired = options.onTokenExpired;
   }
 
   get baseUrl(): string {
     return this.base;
+  }
+
+  setToken(nextToken: string): void {
+    this.token = nextToken;
+  }
+
+  protected async refreshAccessToken(): Promise<string | undefined> {
+    if (!this.onTokenExpired) return undefined;
+    if (!this.refreshInFlight) {
+      const invoke = this.onTokenExpired;
+      this.refreshInFlight = Promise.resolve()
+        .then(() => invoke())
+        .then((next) => {
+          const trimmed = typeof next === 'string' && next.trim() ? next.trim() : undefined;
+          if (trimmed) this.token = trimmed;
+          return trimmed;
+        })
+        .finally(() => {
+          this.refreshInFlight = undefined;
+        });
+    }
+    return this.refreshInFlight;
+  }
+
+  private async sendWithToken(
+    path: string,
+    init: RequestInit,
+    omitAuth: boolean,
+    token: string,
+  ): Promise<Response> {
+    const headers = new Headers(init.headers);
+    if (token && !omitAuth) headers.set('Authorization', 'Bearer ' + token);
+    return this.transport(this.base + path, {
+      ...init,
+      headers,
+      redirect: 'error',
+      cache: 'no-store',
+    });
   }
 
   protected async response(
@@ -130,14 +202,26 @@ export class PierTransport {
     acceptNotModified = false,
     omitAuth = false,
   ): Promise<Response> {
-    const headers = new Headers(init?.headers);
-    if (this.token && !omitAuth) headers.set('Authorization', 'Bearer ' + this.token);
-    const res = await this.transport(this.base + path, {
-      ...init,
-      headers,
-      redirect: 'error',
-      cache: 'no-store',
-    });
+    const attemptedToken = this.token;
+    let res = await this.sendWithToken(path, init, omitAuth, attemptedToken);
+    if (
+      res.status === 401 &&
+      !omitAuth &&
+      this.onTokenExpired &&
+      !init.signal?.aborted &&
+      !isNonReplayableBody(init.body)
+    ) {
+      let nextToken: string | undefined;
+      if (this.token && this.token !== attemptedToken) {
+        nextToken = this.token;
+      } else {
+        nextToken = await this.refreshAccessToken();
+      }
+      if (nextToken && nextToken !== attemptedToken && !init.signal?.aborted) {
+        await discardResponseBody(res);
+        res = await this.sendWithToken(path, init, omitAuth, nextToken);
+      }
+    }
     if (!res.ok && !(acceptNotModified && res.status === 304)) {
       const data = await res.json().catch(() => ({}));
       throw new PierClientError(

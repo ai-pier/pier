@@ -19,6 +19,7 @@ import type { WorkspacePermissionSettings } from '../permission-defaults.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
 import type { SessionReadCursorStore } from './read-cursors.ts';
 import type { PluginStateStore } from './plugin-state-store.ts';
+import type { WebSessionStore } from './web-session-logic.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import type { HubEventBus } from './event-bus.ts';
 import type { EventStorage } from './event-types.ts';
@@ -228,6 +229,8 @@ export interface JournalStorage {
   readonly readCursors?: SessionReadCursorStore;
   /** Durable per-principal, per-plugin JSON KV state backed by the same database. */
   readonly pluginState?: PluginStateStore;
+  /** Durable revocable browser/PWA sessions backed by the same database. */
+  readonly webSessions?: WebSessionStore;
   readonly sessionCredentials: Pick<
     import('../journal.ts').SessionMcpCredentials,
     'resolve' | 'readCreatedSessionId' | 'isRestrictedSession' | 'restrictedNativeIds'
@@ -304,10 +307,12 @@ export interface JournalStorage {
   redeemAccessLink(invite: string): Promise<string>;
   issueBrowserGrant(): Promise<string>;
   hasBrowserGrant(grant: string): Promise<boolean>;
+  consumeBrowserGrant?(grant: string): Promise<boolean>;
   passwordVerifier(): Promise<string | undefined>;
   takePasswordAttempt(): Promise<void>;
   issuePasswordSession(verifier: string): Promise<string | undefined>;
   hasPasswordSession(token: string): Promise<boolean>;
+  consumePasswordSession?(token: string): Promise<boolean>;
   createSessionShare(
     sessionId: string,
     mode: ShareMode,
@@ -413,6 +418,7 @@ export type JournalStoreInput =
       readonly sessionQueue?: SessionQueueStore;
       readonly readCursors?: SessionReadCursorStore;
       readonly pluginState?: PluginStateStore;
+      readonly webSessions?: WebSessionStore;
       generatedPassword(): MaybePromise<string | undefined>;
       sessionMcp(source: string, servers: SessionMcpProvider['servers']): SessionMcpProvider;
       runtimeBindings(): MaybePromise<RuntimeBindings>;
@@ -470,10 +476,12 @@ export type JournalStoreInput =
       redeemAccessLink(invite: string): MaybePromise<string>;
       issueBrowserGrant(): MaybePromise<string>;
       hasBrowserGrant(grant: string): MaybePromise<boolean>;
+      consumeBrowserGrant?(grant: string): MaybePromise<boolean>;
       passwordVerifier(): MaybePromise<string | undefined>;
       takePasswordAttempt(): MaybePromise<void>;
       issuePasswordSession(verifier: string): MaybePromise<string | undefined>;
       hasPasswordSession(token: string): MaybePromise<boolean>;
+      consumePasswordSession?(token: string): MaybePromise<boolean>;
       createSessionShare(
         sessionId: string,
         mode: ShareMode,

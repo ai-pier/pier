@@ -65,12 +65,14 @@ import { CoordinatorAssistToast, useCoordinatorAssist } from './workspace/coordi
 export function Workspace({
   api,
   onGranted,
+  onLoggedOut,
   theme,
   onToggleTheme,
   demo,
 }: {
   api: PierClient;
   onGranted(token: string): void;
+  onLoggedOut?: () => void;
   theme: ThemeMode;
   onToggleTheme(): void;
   demo?: DemoSource;
@@ -564,6 +566,7 @@ export function Workspace({
             <WorkspaceDialogs
               api={api}
               isAdmin={isAdmin}
+              onLoggedOut={demo ? undefined : onLoggedOut}
               shareTarget={modals.shareTarget}
               onCloseShare={() => modals.setShareTarget(null)}
               showProtocol={modals.showProtocol}

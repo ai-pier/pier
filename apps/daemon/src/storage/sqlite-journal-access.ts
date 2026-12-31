@@ -35,6 +35,8 @@ import {
 } from './journal-logic.ts';
 import type { IssuedShareSession, ShareGrant, StoredSessionShare } from './types.ts';
 import { initSqliteInputBindingSchema } from './input-binding/sqlite-store.ts';
+import { SqliteWebSessionStore } from './sqlite-web-sessions.ts';
+import type { WebSessionStore } from './web-session-logic.ts';
 
 /** Add the optimistic-concurrency revision used to guard permission preference writeback. */
 export function migrateSessionPermissionRevision(db: DatabaseSync): void {
@@ -87,6 +89,7 @@ export abstract class SqliteJournalAccess {
   protected readonly lockToucher = new SessionLockToucher();
   readonly token: string;
   readonly directory: string;
+  readonly webSessions: WebSessionStore;
 
   protected transaction<T>(work: () => T) {
     this.db.exec('BEGIN IMMEDIATE');
@@ -212,6 +215,7 @@ export abstract class SqliteJournalAccess {
     migrateSendsClaimToken(this.db);
     migrateSendsActiveOperationMeta(this.db);
     initSqliteInputBindingSchema(this.db);
+    this.webSessions = new SqliteWebSessionStore(this.db, (work) => this.transaction(work));
     this.db
       .prepare('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)')
       .run(accessTokenKey, generateOpaqueToken());
@@ -286,6 +290,14 @@ export abstract class SqliteJournalAccess {
       .get(hashSecret(grant), Date.now());
   }
 
+  consumeBrowserGrant(grant: string): boolean {
+    if (!TOKEN_43_REGEX.test(grant)) return false;
+    const removed = this.db
+      .prepare('DELETE FROM browser_grants WHERE digest=? AND expires>?')
+      .run(hashSecret(grant), Date.now());
+    return Number(removed.changes) > 0;
+  }
+
   passwordVerifier(): string | undefined {
     return this.db.prepare('SELECT verifier FROM password_auth WHERE id=1').get()?.verifier as
       | string
@@ -340,6 +352,14 @@ export abstract class SqliteJournalAccess {
         .prepare('SELECT 1 FROM password_sessions WHERE digest=? AND expires>?')
         .get(hashSecret(token), Date.now())
     );
+  }
+
+  consumePasswordSession(token: string): boolean {
+    if (!TOKEN_43_REGEX.test(token)) return false;
+    const removed = this.db
+      .prepare('DELETE FROM password_sessions WHERE digest=? AND expires>?')
+      .run(hashSecret(token), Date.now());
+    return Number(removed.changes) > 0;
   }
 
   createSessionShare(

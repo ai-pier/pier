@@ -212,7 +212,12 @@ export type {
   WorkspaceDiscovery,
   WorkspaceSessionMatches,
 } from '@ai-pier/core/agent-view';
-export { PierClientError, wrapWriteTransportError } from './transport.ts';
+export {
+  PierClientError,
+  wrapWriteTransportError,
+  type PierTransportOptions,
+  type TokenRefreshCallback,
+} from './transport.ts';
 export * from './client.ts';
 export type {
   AttachmentUploadSource,
@@ -236,7 +241,9 @@ export type {
   PierSubscriptionOptions,
   ConversationRead,
   WorkspaceAccessInfo,
-} from './workspace-client.ts';
+  WebSessionAuthMethod,
+  WebSessionSummary,
+} from './workspace-types.ts';
 export type { CreateWorkspaceSessionInput } from './workspace-session-types.ts';
 
 export * from './quota-attribution.ts';

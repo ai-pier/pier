@@ -4,7 +4,8 @@ import { PierError } from '@ai-pier/core';
 import { accessLinkPattern } from '../journal.ts';
 import { sanitizeDiagnosticErrorName } from '../diagnostic-allowlist.ts';
 import { type PendingDeviceStream } from '../device-hub.ts';
-import { isLocalBrowser, localBrowserApprovalRoutes } from '../local-browser-approval.ts';
+import { localBrowserApprovalRoutes } from '../local-browser-approval.ts';
+import { issueWebSessionForReply, registerPublicWebSessionRoutes } from './web-sessions.ts';
 import {
   checkRequestOrigin,
   evaluateBrowserAuthRequest,
@@ -358,7 +359,13 @@ export function registerPublicRoutes({
       );
     });
   }
-  if (localBrowserApproval) localBrowserApprovalRoutes(app, journal, localBrowserApproval);
+  const cookieOptions = {
+    publicBasePath,
+    trustForwardedPrefix: trustForwardedPrefix === true,
+  };
+  if (localBrowserApproval) {
+    localBrowserApprovalRoutes(app, journal, localBrowserApproval, cookieOptions);
+  }
   function assertBrowserAuthOrigin(
     req: FastifyRequest,
     message: string,
@@ -391,7 +398,7 @@ export function registerPublicRoutes({
       },
       schema: { body: passwordSchema },
     },
-    async (req) => {
+    async (req, reply) => {
       await journal.takePasswordAttempt();
       const verifier = await journal.passwordVerifier();
       if (!verifier) throw new PierError('password_unavailable', '尚未设置访问密码。', 401);
@@ -400,9 +407,15 @@ export function registerPublicRoutes({
       const expectedHash = Buffer.from(encoded, 'base64url');
       if (actual.length !== expectedHash.length || !timingSafeEqual(actual, expectedHash))
         throw new PierError('invalid_password', '密码不正确，请重新输入。', 401);
-      const token = await journal.issuePasswordSession(verifier);
-      if (!token) throw new PierError('password_changed', '密码已更改，请重新登录。', 401);
-      return { token };
+      if ((await journal.passwordVerifier()) !== verifier)
+        throw new PierError('password_changed', '密码已更改，请重新登录。', 401);
+      return issueWebSessionForReply({
+        journal,
+        req,
+        reply,
+        authMethod: 'password',
+        cookieOptions,
+      });
     },
   );
   app.post<{ Body: { invite: string } }>(
@@ -421,15 +434,24 @@ export function registerPublicRoutes({
         },
       },
     },
-    async (req) => {
-      const token = await journal.redeemAccessLink(req.body.invite);
-      return {
-        token,
-        ...(localBrowserApproval &&
-          isLocalBrowser(req) && { grant: await journal.issueBrowserGrant() }),
-      };
+    async (req, reply) => {
+      await journal.redeemAccessLink(req.body.invite);
+      return issueWebSessionForReply({
+        journal,
+        req,
+        reply,
+        authMethod: 'invite',
+        cookieOptions,
+      });
     },
   );
+  registerPublicWebSessionRoutes({
+    app,
+    journal,
+    expected,
+    cookieOptions,
+    assertBrowserAuthOrigin: (req, message) => assertBrowserAuthOrigin(req, message),
+  });
   app.get<{ Params: { shareId: string } }>(
     '/share/:shareId',
     { schema: { params: shareIdParams } },

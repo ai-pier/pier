@@ -34,8 +34,10 @@ const TOKEN_KEY = 'ai-pier.token';
 const LOCAL_BROWSER_GRANT_KEY = 'ai-pier.local-browser-grant';
 const PASSWORD_SESSION_KEY = 'ai-pier.password-session';
 const SHARE_TOKEN_PREFIX = 'ai-pier.share-token.';
+const OPAQUE_TOKEN_43 = /^[A-Za-z0-9_-]{43}$/;
 
 function takeFragmentParameter(name: string, navigationMarker?: string) {
+  if (typeof location === 'undefined') return;
   const url = new URL(location.href);
   if (isPairConfirmHash(url.hash)) return;
   const params = new URLSearchParams(url.hash.slice(1));
@@ -49,6 +51,7 @@ function takeFragmentParameter(name: string, navigationMarker?: string) {
 }
 
 let memoryAccessToken: string | undefined;
+let lastTokenFromFragment = false;
 
 function safeBrowserStorage(kind: 'session' | 'local'): Storage | null {
   try {
@@ -91,12 +94,23 @@ function safeStorageRemove(kind: 'session' | 'local', key: string): void {
   }
 }
 
+/**
+ * Keep Access Tokens strictly in process memory (never persisting plaintext
+ * credentials to `sessionStorage` or `localStorage`), while preserving draft
+ * storage and clearing ephemeral per-tab card/question markers on token change.
+ */
 export function storeToken(token: string) {
+  const previous = memoryAccessToken;
+  const legacySessionToken = safeStorageGet('session', TOKEN_KEY);
+  const changed = previous !== token && legacySessionToken !== token;
   memoryAccessToken = token;
   const store = safeBrowserStorage('session');
   if (!store) return;
   try {
-    if (store.getItem(TOKEN_KEY) === token) return;
+    if (legacySessionToken !== null) {
+      store.removeItem(TOKEN_KEY);
+    }
+    if (!changed) return;
     const ephemeralKeys: string[] = [];
     for (let index = 0; index < store.length; index++) {
       const key = store.key(index);
@@ -105,37 +119,103 @@ export function storeToken(token: string) {
       }
     }
     for (const key of ephemeralKeys) store.removeItem(key);
-    store.setItem(TOKEN_KEY, token);
   } catch (error) {
-    console.debug('[ai-pier] sessionStorage token persist skipped:', error);
+    console.debug('[ai-pier] sessionStorage token cleanup skipped:', error);
   }
 }
 
-export function readToken(): string | undefined {
+export function clearAccessToken(expectedToken?: string) {
+  if (expectedToken !== undefined && memoryAccessToken !== expectedToken) return;
+  memoryAccessToken = undefined;
+  lastTokenFromFragment = false;
+  safeStorageRemove('session', TOKEN_KEY);
+  setDraftAccountScope('');
+}
+
+export function consumeTokenFromFragmentFlag(): boolean {
+  const value = lastTokenFromFragment;
+  lastTokenFromFragment = false;
+  return value;
+}
+
+export function takeTokenFromHash(): string | undefined {
   const supplied = takeFragmentParameter('token');
-  if (supplied !== undefined) storeToken(supplied);
-  return (
-    safeStorageGet('session', TOKEN_KEY) ||
-    safeStorageGet('local', PASSWORD_SESSION_KEY) ||
-    memoryAccessToken ||
-    undefined
-  );
+  if (supplied === undefined) return undefined;
+  lastTokenFromFragment = true;
+  storeToken(supplied);
+  return memoryAccessToken;
+}
+
+export function readToken(): string | undefined {
+  const supplied = takeTokenFromHash();
+  if (supplied !== undefined) return supplied;
+  if (memoryAccessToken) return memoryAccessToken;
+  const seeded = safeStorageGet('session', TOKEN_KEY);
+  if (seeded) {
+    // Lift any pre-seeded test-fixture token into memory and clear plaintext storage.
+    memoryAccessToken = seeded;
+    safeStorageRemove('session', TOKEN_KEY);
+    return memoryAccessToken;
+  }
+  return undefined;
+}
+
+export interface LegacyMigrationCredentials {
+  readonly passwordSession?: string;
+  readonly browserGrant?: string;
+}
+
+export function readLegacyMigrationCredentials(): LegacyMigrationCredentials {
+  const rawPasswordSession = safeStorageGet('local', PASSWORD_SESSION_KEY);
+  const passwordSession =
+    rawPasswordSession && OPAQUE_TOKEN_43.test(rawPasswordSession) ? rawPasswordSession : undefined;
+  const isLocalHttp =
+    typeof location !== 'undefined' &&
+    location.hostname === '127.0.0.1' &&
+    location.protocol === 'http:';
+  const rawBrowserGrant = isLocalHttp ? safeStorageGet('local', LOCAL_BROWSER_GRANT_KEY) : null;
+  const browserGrant =
+    rawBrowserGrant && OPAQUE_TOKEN_43.test(rawBrowserGrant) ? rawBrowserGrant : undefined;
+  return {
+    ...(passwordSession && { passwordSession }),
+    ...(browserGrant && { browserGrant }),
+  };
+}
+
+export function clearLegacyAuthKeys(match?: LegacyMigrationCredentials) {
+  if (!match) {
+    safeStorageRemove('local', PASSWORD_SESSION_KEY);
+    safeStorageRemove('local', LOCAL_BROWSER_GRANT_KEY);
+    safeStorageRemove('session', TOKEN_KEY);
+    return;
+  }
+  if (
+    match.passwordSession &&
+    safeStorageGet('local', PASSWORD_SESSION_KEY) === match.passwordSession
+  ) {
+    safeStorageRemove('local', PASSWORD_SESSION_KEY);
+  }
+  if (
+    match.browserGrant &&
+    safeStorageGet('local', LOCAL_BROWSER_GRANT_KEY) === match.browserGrant
+  ) {
+    safeStorageRemove('local', LOCAL_BROWSER_GRANT_KEY);
+  }
 }
 
 export function rememberPasswordSession(token: string) {
-  memoryAccessToken = token;
-  safeStorageSet('local', PASSWORD_SESSION_KEY, token);
+  storeToken(token);
+  safeStorageRemove('local', PASSWORD_SESSION_KEY);
 }
 export function forgetPasswordSession(token: string) {
-  if (memoryAccessToken === token) memoryAccessToken = undefined;
+  if (memoryAccessToken === token) {
+    memoryAccessToken = undefined;
+    lastTokenFromFragment = false;
+  }
   if (safeStorageGet('local', PASSWORD_SESSION_KEY) === token)
     safeStorageRemove('local', PASSWORD_SESSION_KEY);
   if (safeStorageGet('session', TOKEN_KEY) === token) safeStorageRemove('session', TOKEN_KEY);
-  if (
-    !memoryAccessToken &&
-    !safeStorageGet('session', TOKEN_KEY) &&
-    !safeStorageGet('local', PASSWORD_SESSION_KEY)
-  ) {
+  if (!memoryAccessToken) {
     setDraftAccountScope('');
   }
 }
@@ -154,8 +234,9 @@ export function localBrowserGrant() {
   return safeStorageGet('local', LOCAL_BROWSER_GRANT_KEY);
 }
 
-export function rememberLocalBrowserGrant(grant: unknown) {
-  if (typeof grant === 'string') safeStorageSet('local', LOCAL_BROWSER_GRANT_KEY, grant);
+export function rememberLocalBrowserGrant(_grant: unknown) {
+  // Persistence is now owned by the HttpOnly pier_refresh cookie; remove any legacy plaintext key.
+  safeStorageRemove('local', LOCAL_BROWSER_GRANT_KEY);
 }
 
 export function forgetLocalBrowserGrant(grant: string) {
@@ -163,8 +244,9 @@ export function forgetLocalBrowserGrant(grant: string) {
 }
 
 export async function redeemAccessLink(invite: string, signal: AbortSignal) {
-  const response = await fetch('/api/access/redeem', {
+  const response = await fetch(appBase() + 'api/access/redeem', {
     method: 'POST',
+    credentials: 'same-origin',
     mode: 'same-origin',
     referrerPolicy: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
@@ -175,9 +257,9 @@ export async function redeemAccessLink(invite: string, signal: AbortSignal) {
   });
   if (response.status === 410) throw new Error('这个授权链接已使用或已过期，请打开新的授权链接。');
   if (!response.ok) throw new Error('无法使用此授权链接，请打开新的授权链接。');
-  const result = (await response.json()) as { token?: string; grant?: string };
+  const result = (await response.json()) as { token?: string };
   if (!result.token) throw new Error('工作区未返回有效的访问凭证。');
-  if (!signal.aborted) rememberLocalBrowserGrant(result.grant);
+  if (!signal.aborted) clearLegacyAuthKeys();
   return result.token;
 }
 

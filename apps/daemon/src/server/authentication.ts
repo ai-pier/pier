@@ -8,6 +8,7 @@ import type { ConsumedPluginStreamTicket } from '@ai-pier/core/plugin';
 import { authorizedAsset } from '../plugin-server.ts';
 import { checkRequestOrigin, matchesServiceToken } from '../hub-policy.ts';
 import { assertShareScope, sessionActionForRoute } from './access-helpers.ts';
+import { registerAuthenticatedWebSessionRoutes } from './web-sessions.ts';
 import type { ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -31,7 +32,10 @@ export function registerAuthentication(
     collectRuntimeFailures,
     shareGrants,
     principals,
+    webSessionIds,
     requireAdmin,
+    publicBasePath,
+    trustForwardedPrefix,
     authorizePrincipalSession,
     authorizePluginResource,
     pluginRouteAuthenticators,
@@ -92,7 +96,18 @@ export function registerAuthentication(
       const validMaster =
         authorization.length === expected.length && timingSafeEqual(authorization, expected);
       const validService = !validMaster && matchesServiceToken(header, serviceTokens);
-      if (validMaster || validService || (bearer && (await journal.hasPasswordSession(bearer)))) {
+      const webSession =
+        !validMaster && !validService && bearer
+          ? await journal.webSessions?.resolveAccess(bearer)
+          : undefined;
+      if (webSession) {
+        webSessionIds.set(req, webSession.id);
+        principals.set(req, { id: 'admin', role: 'admin' });
+      } else if (
+        validMaster ||
+        validService ||
+        (bearer && (await journal.hasPasswordSession(bearer)))
+      ) {
         principals.set(req, { id: 'admin', role: 'admin' });
       } else {
         const resolved = policy?.resolvePrincipal ? await policy.resolvePrincipal(req) : undefined;
@@ -149,6 +164,34 @@ export function registerAuthentication(
       }
     }
   }
+  async function resolveFallbackAuth(req: FastifyRequest): Promise<boolean> {
+    const resolved = policy?.resolvePrincipal ? await policy.resolvePrincipal(req) : undefined;
+    if (resolved) {
+      principals.set(req, resolved);
+      return true;
+    }
+    const routeKey = req.routeOptions.url
+      ? `${req.method.toUpperCase()}:${req.routeOptions.url}`
+      : '';
+    const pluginAuth = routeKey ? pluginRouteAuthenticators.get(routeKey) : undefined;
+    if (pluginAuth) {
+      let ok = false;
+      try {
+        ok = (await pluginAuth.authenticate(req)) === true;
+      } catch {
+        ok = false;
+      }
+      if (ok) {
+        pluginAuthenticated.set(req, pluginAuth.pluginId);
+        return false;
+      }
+    }
+    throw new PierError(
+      'unauthorized',
+      '请在运行服务的机器上用 Pier 的 open 命令获取授权链接',
+      401,
+    );
+  }
   api.addHook('onRequest', async (req) => {
     if (!checkRequestOrigin(req, allowedOrigins).allowed) {
       throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
@@ -189,52 +232,34 @@ export function registerAuthentication(
       } else {
         principals.set(req, { id: 'admin', role: 'admin' });
       }
-    } else if (
-      assetScope === 'admin' ||
-      validService ||
-      (bearer && (await journal.hasPasswordSession(bearer)))
-    ) {
+    } else if (assetScope === 'admin' || validService) {
       principals.set(req, { id: 'admin', role: 'admin' });
+    } else if (bearer) {
+      const webSession = await journal.webSessions?.resolveAccess(bearer);
+      if (webSession) {
+        webSessionIds.set(req, webSession.id);
+        principals.set(req, { id: 'admin', role: 'admin' });
+      } else if (await journal.hasPasswordSession(bearer)) {
+        principals.set(req, { id: 'admin', role: 'admin' });
+      } else {
+        const grant = await journal.resolveShareSession(bearer);
+        if (grant) {
+          shareGrants.set(req, { ...grant, token: bearer });
+          assertShareScope(
+            grant,
+            req.method,
+            req.routeOptions.url,
+            req.params as Record<string, unknown> | undefined,
+            req.query as Record<string, unknown> | undefined,
+          );
+          return;
+        }
+        if (!(await resolveFallbackAuth(req))) return;
+      }
     } else if (assetScope === 'user') {
       principals.set(req, { id: 'plugin-assets', role: 'user' });
     } else {
-      const grant = bearer ? await journal.resolveShareSession(bearer) : undefined;
-      if (grant) {
-        shareGrants.set(req, { ...grant, token: bearer });
-        assertShareScope(
-          grant,
-          req.method,
-          req.routeOptions.url,
-          req.params as Record<string, unknown> | undefined,
-          req.query as Record<string, unknown> | undefined,
-        );
-        return;
-      }
-      const resolved = policy?.resolvePrincipal ? await policy.resolvePrincipal(req) : undefined;
-      if (!resolved) {
-        const routeKey = req.routeOptions.url
-          ? `${req.method.toUpperCase()}:${req.routeOptions.url}`
-          : '';
-        const pluginAuth = routeKey ? pluginRouteAuthenticators.get(routeKey) : undefined;
-        if (pluginAuth) {
-          let ok = false;
-          try {
-            ok = (await pluginAuth.authenticate(req)) === true;
-          } catch {
-            ok = false;
-          }
-          if (ok) {
-            pluginAuthenticated.set(req, pluginAuth.pluginId);
-            return;
-          }
-        }
-        throw new PierError(
-          'unauthorized',
-          '请在运行服务的机器上用 Pier 的 open 命令获取授权链接',
-          401,
-        );
-      }
-      principals.set(req, resolved);
+      if (!(await resolveFallbackAuth(req))) return;
     }
     const principal = principals.get(req);
     if (principal?.role === 'user') {
@@ -257,6 +282,16 @@ export function registerAuthentication(
     // Scoped share credentials are never administrators for local probing.
     if (shareGrants.has(req)) return { role: 'user' as const, isAdmin: false };
     throw new PierError('unauthorized', '请先完成身份认证。', 401);
+  });
+  registerAuthenticatedWebSessionRoutes({
+    api,
+    journal,
+    requireAdmin,
+    webSessionIds,
+    cookieOptions: {
+      publicBasePath,
+      trustForwardedPrefix: trustForwardedPrefix === true,
+    },
   });
   if (pluginManagement)
     pluginManagementRoutes(

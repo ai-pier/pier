@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SqlExecutor } from './types.ts';
+import { buildWebSessionsMigration } from './postgres-web-sessions.ts';
 
 export const VALID_POSTGRES_SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
 
@@ -23,6 +24,7 @@ export interface PostgresTableNames {
   readonly passwordAuth: string;
   readonly passwordSessions: string;
   readonly passwordAttempts: string;
+  readonly webSessions: string;
   readonly sessionShares: string;
   readonly shareSessions: string;
   readonly sessionGrants: string;
@@ -85,6 +87,7 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     passwordAuth: qualifiedTable(schema, 'pier_password_auth'),
     passwordSessions: qualifiedTable(schema, 'pier_password_sessions'),
     passwordAttempts: qualifiedTable(schema, 'pier_password_attempts'),
+    webSessions: qualifiedTable(schema, 'pier_web_sessions'),
     sessionShares: qualifiedTable(schema, 'pier_session_shares'),
     shareSessions: qualifiedTable(schema, 'pier_share_sessions'),
     sessionGrants: qualifiedTable(schema, 'pier_session_grants'),
@@ -523,6 +526,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
       ];
     },
   },
+  buildWebSessionsMigration((rawSchema) => postgresTables(rawSchema).webSessions),
 ];
 
 /**

@@ -8,6 +8,7 @@ import { useLocale } from './i18n.tsx';
 import { usePwaInstall, type PwaInstallTarget } from './pwa-install.ts';
 import { PairedDeviceRow } from './PairedDeviceRow.tsx';
 import { UplinkManagerSection } from './UplinkManagerSection.tsx';
+import { WebSessionsSection } from './WebSessionsSection.tsx';
 
 function isLoopbackOrigin(value: string): boolean {
   try {
@@ -73,10 +74,12 @@ export function Devices({
   client,
   close,
   onOpenInstallGuide,
+  onLoggedOut,
 }: {
   client: PierClient;
   close(): void;
   onOpenInstallGuide(target: PwaInstallTarget): void;
+  onLoggedOut?: () => void;
 }) {
   const { pick } = useLocale();
   const pwa = usePwaInstall();
@@ -240,6 +243,7 @@ export function Devices({
           )}
           {generatedPassword.error && <p role="alert">{problem(generatedPassword.error)}</p>}
         </section>
+        <WebSessionsSection client={client} onLoggedOut={onLoggedOut} />
         {devices.data && (
           <>
             <p>

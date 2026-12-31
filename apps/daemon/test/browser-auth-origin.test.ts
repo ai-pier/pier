@@ -337,7 +337,13 @@ test('browser auth HTTP routes handle iOS WKWebView same-origin signals, reject 
       payload: { invite },
     });
     assert.equal(allowedWkWebView.statusCode, 200);
-    assert.equal(allowedWkWebView.json().token, journal.token);
+    const redeemed = allowedWkWebView.json();
+    assert.equal(typeof redeemed.token, 'string');
+    assert.notEqual(redeemed.token, journal.token);
+    assert.match(
+      String(allowedWkWebView.headers['set-cookie'] ?? ''),
+      /pier_refresh=[A-Za-z0-9_-]{43};.*HttpOnly;.*SameSite=Lax; Secure/,
+    );
   }
 
   // --- /api/shares/:shareId/login: WKWebView + headerless SDK allowed, null-without-proof & CSRF denied ---
