@@ -1,5 +1,11 @@
 import type { DatabaseSync } from 'node:sqlite';
-import type { Agent, PierEvent, Session } from '@ai-pier/core';
+import {
+  sanitizeTurnFailure,
+  type Agent,
+  type PierEvent,
+  type Session,
+  type SessionTurnFailure,
+} from '@ai-pier/core';
 import type { PendingCatalogChange } from '../catalog-change-log.ts';
 import { classifyDeviceCatalogSessionEvent, type EventEmission } from '../event-logic.ts';
 import type { DeviceCatalogSync, StoredEventRow } from '../event-types.ts';
@@ -28,6 +34,30 @@ export function saveSqliteDeviceCursor(
   ).run(device, epoch, cursor);
 }
 
+function sanitizeEventPayloadFailure(rest: Record<string, unknown>): Record<string, unknown> {
+  let out = rest;
+  if (out.lastFailure && typeof out.lastFailure === 'object' && !Array.isArray(out.lastFailure)) {
+    out = { ...out, lastFailure: sanitizeTurnFailure(out.lastFailure as SessionTurnFailure) };
+  }
+  if (out.payload && typeof out.payload === 'object' && !Array.isArray(out.payload)) {
+    const inner = out.payload as Record<string, unknown>;
+    if (
+      inner.lastFailure &&
+      typeof inner.lastFailure === 'object' &&
+      !Array.isArray(inner.lastFailure)
+    ) {
+      out = {
+        ...out,
+        payload: {
+          ...inner,
+          lastFailure: sanitizeTurnFailure(inner.lastFailure as SessionTurnFailure),
+        },
+      };
+    }
+  }
+  return out;
+}
+
 export function appendSqliteDeviceEventsInTx(
   db: DatabaseSync,
   enqueueNotification: (row: StoredEventRow) => void,
@@ -42,8 +72,9 @@ export function appendSqliteDeviceEventsInTx(
   );
   for (const { cwd, event } of rows) {
     if (event.cursor <= cursor) continue;
-    const { cursor: sourceCursor, sessionId, agent, observedAt, ...rest } = event;
-    const resolvedOwnerId = ownerId ?? rest.ownerId;
+    const { cursor: sourceCursor, sessionId, agent, observedAt, ...rawRest } = event;
+    const rest = sanitizeEventPayloadFailure(rawRest as Record<string, unknown>);
+    const resolvedOwnerId = ownerId ?? (rest.ownerId as string | undefined);
     const payload = resolvedOwnerId ? { ...rest, ownerId: resolvedOwnerId } : rest;
     const fullSessionId = 'device.' + device + '.' + sessionId;
     const result = insert.run(fullSessionId, agent, cwd, observedAt, JSON.stringify(payload));
@@ -95,7 +126,14 @@ export function reconcileSqliteDeviceCatalogInTx(
     if (eventType) {
       changed = true;
       const { device: _strippedDevice, ...localFields } = session;
-      const remoteSession = { ...localFields, id: `device.${deviceId}.${session.id}` };
+      const sanitizedFailure = localFields.lastFailure
+        ? sanitizeTurnFailure(localFields.lastFailure)
+        : undefined;
+      const remoteSession: Session = {
+        ...localFields,
+        ...(sanitizedFailure && { lastFailure: sanitizedFailure }),
+        id: `device.${deviceId}.${session.id}`,
+      };
       const updatedPayload =
         eventType === 'session.updated' ? buildSessionUpdatedPayload(remoteSession) : undefined;
       emit(remoteSession, {

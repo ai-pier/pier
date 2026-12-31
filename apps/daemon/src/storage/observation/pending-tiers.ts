@@ -37,9 +37,9 @@ export function normalizePendingReason(raw: unknown): PendingObservationReason {
 /** SQL expression prioritizing active > explicit_mutation > history_backfill > unknown. */
 export function mergePendingReasonSql(existingExpr: string, incomingExpr: string): string {
   return `CASE
-    WHEN ${existingExpr} = 'active' OR ${incomingExpr} = 'active' THEN 'active'
-    WHEN ${existingExpr} = 'explicit_mutation' OR ${incomingExpr} = 'explicit_mutation' THEN 'explicit_mutation'
-    WHEN ${existingExpr} = 'history_backfill' OR ${incomingExpr} = 'history_backfill' THEN 'history_backfill'
+    WHEN COALESCE(${existingExpr}, '') = 'active' OR COALESCE(${incomingExpr}, '') = 'active' THEN 'active'
+    WHEN COALESCE(${existingExpr}, '') = 'explicit_mutation' OR COALESCE(${incomingExpr}, '') = 'explicit_mutation' THEN 'explicit_mutation'
+    WHEN COALESCE(${existingExpr}, '') = 'history_backfill' OR COALESCE(${incomingExpr}, '') = 'history_backfill' THEN 'history_backfill'
     ELSE COALESCE(${incomingExpr}, ${existingExpr})
   END`;
 }
@@ -59,9 +59,9 @@ export function querySqlitePendingPage(
           WHERE pending = 1
             AND id NOT LIKE 'device.%'
             AND (
-              pending_reason = 'active'
-              OR state IN ('running', 'waiting-input', 'waiting-approval')
-              OR fresh = 1
+              COALESCE(pending_reason, '') = 'active'
+              OR COALESCE(state, '') IN ('running', 'waiting-input', 'waiting-approval')
+              OR COALESCE(fresh, 0) = 1
             )
             AND id > ?
           ORDER BY id ASC
@@ -96,15 +96,15 @@ export function querySqlitePendingPage(
            FROM observed o
           WHERE o.id NOT LIKE 'device.%'
             AND NOT (
-              o.pending = 1
+              COALESCE(o.pending, 0) = 1
               AND (
-                o.pending_reason = 'active'
-                OR o.state IN ('running', 'waiting-input', 'waiting-approval')
-                OR o.fresh = 1
+                COALESCE(o.pending_reason, '') = 'active'
+                OR COALESCE(o.state, '') IN ('running', 'waiting-input', 'waiting-approval')
+                OR COALESCE(o.fresh, 0) = 1
               )
             )
             AND (
-              (o.pending = 1 AND o.pending_reason = 'explicit_mutation')
+              (COALESCE(o.pending, 0) = 1 AND COALESCE(o.pending_reason, '') = 'explicit_mutation')
               OR EXISTS (SELECT 1 FROM history_work w WHERE w.session = o.id)
             )
             AND o.id > ?
@@ -143,9 +143,9 @@ export function querySqlitePendingPage(
               WHERE o.pending = 1
                 AND o.id NOT LIKE 'device.%'
                 AND o.agent = ?
-                AND o.fresh = 0
-                AND o.state NOT IN ('running', 'waiting-input', 'waiting-approval')
-                AND (o.pending_reason IS NULL OR o.pending_reason IN ('history_backfill', 'unknown'))
+                AND COALESCE(o.fresh, 0) <> 1
+                AND COALESCE(o.state, '') NOT IN ('running', 'waiting-input', 'waiting-approval')
+                AND COALESCE(o.pending_reason, '') NOT IN ('active', 'explicit_mutation')
                 AND NOT EXISTS (SELECT 1 FROM history_work w WHERE w.session = o.id)
                 AND o.id > ?
               ORDER BY o.id ASC
@@ -159,9 +159,9 @@ export function querySqlitePendingPage(
                FROM observed o
               WHERE o.pending = 1
                 AND o.id NOT LIKE 'device.%'
-                AND o.fresh = 0
-                AND o.state NOT IN ('running', 'waiting-input', 'waiting-approval')
-                AND (o.pending_reason IS NULL OR o.pending_reason IN ('history_backfill', 'unknown'))
+                AND COALESCE(o.fresh, 0) <> 1
+                AND COALESCE(o.state, '') NOT IN ('running', 'waiting-input', 'waiting-approval')
+                AND COALESCE(o.pending_reason, '') NOT IN ('active', 'explicit_mutation')
                 AND NOT EXISTS (SELECT 1 FROM history_work w WHERE w.session = o.id)
                 AND o.id > ?
               ORDER BY o.id ASC
@@ -196,9 +196,9 @@ export function listSqlitePendingBackgroundSources(db: DatabaseSync): string[] {
          FROM observed o
         WHERE o.pending = 1
           AND o.id NOT LIKE 'device.%'
-          AND o.fresh = 0
-          AND o.state NOT IN ('running', 'waiting-input', 'waiting-approval')
-          AND (o.pending_reason IS NULL OR o.pending_reason IN ('history_backfill', 'unknown'))
+          AND COALESCE(o.fresh, 0) <> 1
+          AND COALESCE(o.state, '') NOT IN ('running', 'waiting-input', 'waiting-approval')
+          AND COALESCE(o.pending_reason, '') NOT IN ('active', 'explicit_mutation')
           AND NOT EXISTS (SELECT 1 FROM history_work w WHERE w.session = o.id)
         ORDER BY o.agent ASC`,
     )
@@ -211,12 +211,12 @@ export function querySqlitePendingSummary(db: DatabaseSync): PendingTierSummary 
     .prepare(
       `SELECT o.agent AS agent,
               CASE
-                WHEN o.pending = 1 AND (
-                  o.pending_reason = 'active'
-                  OR o.state IN ('running', 'waiting-input', 'waiting-approval')
-                  OR o.fresh = 1
+                WHEN COALESCE(o.pending, 0) = 1 AND (
+                  COALESCE(o.pending_reason, '') = 'active'
+                  OR COALESCE(o.state, '') IN ('running', 'waiting-input', 'waiting-approval')
+                  OR COALESCE(o.fresh, 0) = 1
                 ) THEN 'active'
-                WHEN (o.pending = 1 AND o.pending_reason = 'explicit_mutation')
+                WHEN (COALESCE(o.pending, 0) = 1 AND COALESCE(o.pending_reason, '') = 'explicit_mutation')
                   OR EXISTS (SELECT 1 FROM history_work w WHERE w.session = o.id) THEN 'explicit_mutation'
                 ELSE 'background_history'
               END AS tier,
@@ -277,9 +277,9 @@ export async function queryPostgresPendingPage(
         WHERE pending = TRUE
           AND LEFT(id, 7) <> 'device.'
           AND (
-            pending_reason = 'active'
-            OR state IN ('running', 'waiting-input', 'waiting-approval')
-            OR fresh = TRUE
+            COALESCE(pending_reason, '') = 'active'
+            OR COALESCE(state, '') IN ('running', 'waiting-input', 'waiting-approval')
+            OR COALESCE(fresh, FALSE) = TRUE
           )
           AND id > $1
         ORDER BY id ASC
@@ -304,15 +304,15 @@ export async function queryPostgresPendingPage(
          FROM ${tables.observed} o
         WHERE LEFT(o.id, 7) <> 'device.'
           AND NOT (
-            o.pending = TRUE
+            COALESCE(o.pending, FALSE) = TRUE
             AND (
-              o.pending_reason = 'active'
-              OR o.state IN ('running', 'waiting-input', 'waiting-approval')
-              OR o.fresh = TRUE
+              COALESCE(o.pending_reason, '') = 'active'
+              OR COALESCE(o.state, '') IN ('running', 'waiting-input', 'waiting-approval')
+              OR COALESCE(o.fresh, FALSE) = TRUE
             )
           )
           AND (
-            (o.pending = TRUE AND o.pending_reason = 'explicit_mutation')
+            (COALESCE(o.pending, FALSE) = TRUE AND COALESCE(o.pending_reason, '') = 'explicit_mutation')
             OR EXISTS (SELECT 1 FROM ${tables.historyWork} w WHERE w.session = o.id)
           )
           AND o.id > $1
@@ -340,9 +340,9 @@ export async function queryPostgresPendingPage(
           WHERE o.pending = TRUE
             AND LEFT(o.id, 7) <> 'device.'
             AND o.agent = $1
-            AND o.fresh = FALSE
-            AND o.state NOT IN ('running', 'waiting-input', 'waiting-approval')
-            AND (o.pending_reason IS NULL OR o.pending_reason IN ('history_backfill', 'unknown'))
+            AND COALESCE(o.fresh, FALSE) = FALSE
+            AND COALESCE(o.state, '') NOT IN ('running', 'waiting-input', 'waiting-approval')
+            AND COALESCE(o.pending_reason, '') NOT IN ('active', 'explicit_mutation')
             AND NOT EXISTS (SELECT 1 FROM ${tables.historyWork} w WHERE w.session = o.id)
             AND o.id > $2
           ORDER BY o.id ASC
@@ -355,9 +355,9 @@ export async function queryPostgresPendingPage(
            FROM ${tables.observed} o
           WHERE o.pending = TRUE
             AND LEFT(o.id, 7) <> 'device.'
-            AND o.fresh = FALSE
-            AND o.state NOT IN ('running', 'waiting-input', 'waiting-approval')
-            AND (o.pending_reason IS NULL OR o.pending_reason IN ('history_backfill', 'unknown'))
+            AND COALESCE(o.fresh, FALSE) = FALSE
+            AND COALESCE(o.state, '') NOT IN ('running', 'waiting-input', 'waiting-approval')
+            AND COALESCE(o.pending_reason, '') NOT IN ('active', 'explicit_mutation')
             AND NOT EXISTS (SELECT 1 FROM ${tables.historyWork} w WHERE w.session = o.id)
             AND o.id > $1
           ORDER BY o.id ASC
@@ -384,9 +384,9 @@ export async function listPostgresPendingBackgroundSources(
        FROM ${tables.observed} o
       WHERE o.pending = TRUE
         AND LEFT(o.id, 7) <> 'device.'
-        AND o.fresh = FALSE
-        AND o.state NOT IN ('running', 'waiting-input', 'waiting-approval')
-        AND (o.pending_reason IS NULL OR o.pending_reason IN ('history_backfill', 'unknown'))
+        AND COALESCE(o.fresh, FALSE) = FALSE
+        AND COALESCE(o.state, '') NOT IN ('running', 'waiting-input', 'waiting-approval')
+        AND COALESCE(o.pending_reason, '') NOT IN ('active', 'explicit_mutation')
         AND NOT EXISTS (SELECT 1 FROM ${tables.historyWork} w WHERE w.session = o.id)
       ORDER BY o.agent ASC`,
   );
@@ -400,12 +400,12 @@ export async function queryPostgresPendingSummary(
   const res = await exec.query<{ agent: string; tier: string; cnt: number | string }>(
     `SELECT o.agent AS agent,
             CASE
-              WHEN o.pending = TRUE AND (
-                o.pending_reason = 'active'
-                OR o.state IN ('running', 'waiting-input', 'waiting-approval')
-                OR o.fresh = TRUE
+              WHEN COALESCE(o.pending, FALSE) = TRUE AND (
+                COALESCE(o.pending_reason, '') = 'active'
+                OR COALESCE(o.state, '') IN ('running', 'waiting-input', 'waiting-approval')
+                OR COALESCE(o.fresh, FALSE) = TRUE
               ) THEN 'active'
-              WHEN (o.pending = TRUE AND o.pending_reason = 'explicit_mutation')
+              WHEN (COALESCE(o.pending, FALSE) = TRUE AND COALESCE(o.pending_reason, '') = 'explicit_mutation')
                 OR EXISTS (SELECT 1 FROM ${tables.historyWork} w WHERE w.session = o.id) THEN 'explicit_mutation'
               ELSE 'background_history'
             END AS tier,

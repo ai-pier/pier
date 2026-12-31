@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,11 +24,16 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   controlledAssetsRoot,
   PostgresInputBindingStore,
+  startInputBindingMaintenanceScheduler,
   type DaemonInputBindingStore,
 } from '../apps/daemon/src/storage/input-binding/index.ts';
 import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
 import type { SqlExecutor } from '../apps/daemon/src/storage/types.ts';
-import { postgresTables } from '../apps/daemon/src/storage/postgres-schema.ts';
+import {
+  POSTGRES_MIGRATIONS,
+  postgresTables,
+  runPostgresMigrations,
+} from '../apps/daemon/src/storage/postgres-schema.ts';
 import {
   captureSubmissionBaseline,
   LocalPreviewUrlPool,
@@ -1052,4 +1058,313 @@ test('W8-O4: Web single SubmissionProjection reducer out-of-order matrix & 100-s
   assert.equal(pool.size, 0);
   pool.dispose();
   assert.equal(pool.size, 0);
+});
+
+test('P1-12: PG advisory-locked migration & concurrent ON CONFLICT writes, SQLite reconcileOperation rejection safety, and dual-DB bounded retention + alias scheduler', async (t) => {
+  // 1. PG migration v24 creates input_bindings tables under advisory lock & handles concurrent init + concurrent same-key writes cleanly.
+  const pgDir = await mkdtemp(join(tmpdir(), 'pier-r1-p12-pg-'));
+  t.after(() => rm(pgDir, { recursive: true, force: true }));
+  const pg = await createPgliteRunner();
+  t.after(() => pg.close());
+  const schema = 'r1_p12_input_bindings';
+  const applied = await runPostgresMigrations(
+    (fn) => pg.runner.transaction(fn),
+    schema,
+    POSTGRES_MIGRATIONS,
+  );
+  assert.ok(
+    applied.includes(24),
+    'migration v24 (input_bindings) must run inside POSTGRES_MIGRATIONS',
+  );
+
+  const tables = postgresTables(schema);
+  const pgStoreA = new PostgresInputBindingStore(pg.runner, tables, pgDir);
+  const pgStoreB = new PostgresInputBindingStore(pg.runner, tables, pgDir);
+  await Promise.all([pgStoreA.init(), pgStoreB.init()]);
+
+  // Concurrent stage() & confirmNativeBinding() on the same (operationId, ordinal) must not throw 23505.
+  const [stagedA, stagedB] = await Promise.all([
+    pgStoreA.stage({
+      sessionId: 'codex.s-race',
+      source: 'codex',
+      nativeSessionId: 's-race',
+      operationId: 'op-race-stage',
+      clientMessageId: 'op-race-stage',
+    }),
+    pgStoreB.stage({
+      sessionId: 'codex.s-race',
+      source: 'codex',
+      nativeSessionId: 's-race',
+      operationId: 'op-race-stage',
+      clientMessageId: 'op-race-stage',
+    }),
+  ]);
+  assert.equal(stagedA.operationId, 'op-race-stage');
+  assert.equal(stagedB.operationId, 'op-race-stage');
+
+  const [confA, confB] = await Promise.all([
+    pgStoreA.confirmNativeBinding({
+      sessionId: 'codex.s-race',
+      source: 'codex',
+      nativeSessionId: 's-race',
+      operationId: 'op-race-confirm',
+      nativeGroupId: 'ng-race-1',
+      proofKind: 'native-echo',
+    }),
+    pgStoreB.confirmNativeBinding({
+      sessionId: 'codex.s-race',
+      source: 'codex',
+      nativeSessionId: 's-race',
+      operationId: 'op-race-confirm',
+      nativeGroupId: 'ng-race-1',
+      proofKind: 'native-echo',
+    }),
+  ]);
+  assert.equal(confA.nativeGroupId, 'ng-race-1');
+  assert.equal(confB.nativeGroupId, 'ng-race-1');
+
+  // 2. SQLite SendJournal.reconcileOperation must catch commitOperationReceiptBinding rejections (no unhandledRejection).
+  const sqliteDir = await mkdtemp(join(tmpdir(), 'pier-r1-p12-sqlite-'));
+  t.after(() => rm(sqliteDir, { recursive: true, force: true }));
+  const journal = new SendJournal(sqliteDir);
+  t.after(() => journal.close());
+
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+
+  const sessionId = 'codex.s-reconcile';
+  // Pre-bind ng-taken to op-owner so op-victim's receipt hits 409 input_binding_conflict inside commitOperationReceiptBinding.
+  journal.inputBindings.confirmNativeBinding({
+    sessionId,
+    source: 'codex',
+    nativeSessionId: 's-reconcile',
+    operationId: 'op-owner',
+    nativeGroupId: 'ng-taken',
+    proofKind: 'native-echo',
+  });
+  journal.inputBindings.stage({
+    sessionId,
+    source: 'codex',
+    nativeSessionId: 's-reconcile',
+    operationId: 'op-victim',
+  });
+  const victimReceipt = await journal.dispatch(
+    sessionId,
+    'hello',
+    'op-victim',
+    async () => ({
+      nativeId: 's-reconcile',
+      turnId: 't-1',
+      nativeGroupId: 'ng-taken',
+      inputProofKind: 'native-echo',
+    }),
+    { cwd: sqliteDir, kind: 'message' },
+  );
+  assert.equal(victimReceipt.nativeGroupId, 'ng-taken');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(
+    unhandled.length,
+    0,
+    'reconcileOperation must catch commitOperationReceiptBinding failures instead of crashing Node 24',
+  );
+
+  // 3. Dual-DB bounded retention parity (SQLite + PGlite): prunes expired aliases, capped settled bindings & assets + files,
+  // while strictly protecting active in-flight submitted operations.
+  async function verifyRetentionParity(
+    label: string,
+    store: DaemonInputBindingStore,
+    stateDir: string,
+  ) {
+    const sid = 'codex.s-ret';
+    const png1 = createSolidPng('a.png', 20, 20, [10, 20, 30]);
+    const png2 = createSolidPng('b.png', 20, 20, [40, 50, 60]);
+    const png3 = createSolidPng('c.png', 20, 20, [70, 80, 90]);
+    const pngActive = createSolidPng('active.png', 20, 20, [200, 100, 50]);
+
+    const a1 = await store.registerAsset({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-1',
+      ordinal: 0,
+      mediaType: 'image/png',
+      sha256: sha256Hex(png1.buffer),
+      bytes: png1.buffer,
+    });
+    await store.stage({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-1',
+      assets: [a1],
+    });
+    await store.confirmNativeBinding({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-1',
+      nativeGroupId: 'ng-ret-1',
+      proofKind: 'native-echo',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const a2 = await store.registerAsset({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-2',
+      ordinal: 0,
+      mediaType: 'image/png',
+      sha256: sha256Hex(png2.buffer),
+      bytes: png2.buffer,
+    });
+    await store.stage({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-2',
+      assets: [a2],
+    });
+    await store.confirmNativeBinding({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-2',
+      nativeGroupId: 'ng-ret-2',
+      proofKind: 'native-echo',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    const a3 = await store.registerAsset({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-3',
+      ordinal: 0,
+      mediaType: 'image/png',
+      sha256: sha256Hex(png3.buffer),
+      bytes: png3.buffer,
+    });
+    await store.stage({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-3',
+      assets: [a3],
+    });
+    await store.confirmNativeBinding({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-3',
+      nativeGroupId: 'ng-ret-3',
+      proofKind: 'native-echo',
+    });
+
+    // Active in-flight operation must NEVER be pruned by row/byte caps!
+    const aActive = await store.registerAsset({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-active',
+      ordinal: 0,
+      mediaType: 'image/png',
+      sha256: sha256Hex(pngActive.buffer),
+      bytes: pngActive.buffer,
+    });
+    await store.stage({
+      sessionId: sid,
+      source: 'codex',
+      nativeSessionId: 's-ret',
+      operationId: 'ret-op-active',
+      assets: [aActive],
+      state: 'submitted',
+    });
+
+    // Register an expired legacy alias.
+    const expiredAlias = 'e'.repeat(64);
+    await store.registerLegacyAssetAlias({
+      sessionId: sid,
+      legacyKey: expiredAlias,
+      assetId: a3.assetId,
+      ttlMs: 1_000,
+    });
+
+    const pruned = await store.pruneRetention({
+      nowMs: Date.now() + 5_000,
+      maxAssetRows: 2,
+      maxBindingRows: 2,
+    });
+    assert.equal(pruned.prunedAliases, 1, `${label}: expired alias must be pruned`);
+    assert.equal(pruned.prunedAssets, 2, `${label}: oldest 2 settled assets pruned down to cap=2`);
+    assert.equal(pruned.deletedAssetFiles, 2, `${label}: unreferenced asset files unlinked`);
+    assert.equal(
+      pruned.prunedBindings,
+      2,
+      `${label}: oldest 2 settled bindings pruned down to cap=2`,
+    );
+    assert.equal(
+      existsSync(join(controlledAssetsRoot(stateDir), a1.relativeLocation!)),
+      false,
+      `${label}: pruned asset file must be deleted from disk`,
+    );
+    assert.ok(
+      await store.resolveReadableAsset(sid, aActive.assetId),
+      `${label}: active in-flight operation asset must be protected`,
+    );
+    assert.equal(
+      (await store.getByOperation('ret-op-active'))?.state,
+      'submitted',
+      `${label}: active in-flight binding must be protected`,
+    );
+    assert.ok(
+      await store.resolveReadableAsset(sid, a3.assetId),
+      `${label}: newest settled asset within cap must survive`,
+    );
+  }
+
+  const retSqliteDir = await mkdtemp(join(tmpdir(), 'pier-r1-p12-ret-sqlite-'));
+  t.after(() => rm(retSqliteDir, { recursive: true, force: true }));
+  const retJournal = new SendJournal(retSqliteDir);
+  t.after(() => retJournal.close());
+  await verifyRetentionParity('SQLite', retJournal.inputBindings, retSqliteDir);
+
+  const retPgDir = await mkdtemp(join(tmpdir(), 'pier-r1-p12-ret-pg-'));
+  t.after(() => rm(retPgDir, { recursive: true, force: true }));
+  const retPg = await createPgliteRunner();
+  t.after(() => retPg.close());
+  await runPostgresMigrations(
+    (fn) => retPg.runner.transaction(fn),
+    'r1_p12_ret',
+    POSTGRES_MIGRATIONS,
+  );
+  const retPgStore = new PostgresInputBindingStore(
+    retPg.runner,
+    postgresTables('r1_p12_ret'),
+    retPgDir,
+  );
+  await retPgStore.init();
+  await verifyRetentionParity('PGlite', retPgStore, retPgDir);
+
+  // 4. Maintenance scheduler triggers pruneRetention (including pruneExpiredAliases) and stops cleanly.
+  let sweepCount = 0;
+  const handle = startInputBindingMaintenanceScheduler(
+    {
+      pruneRetention: async () => {
+        sweepCount += 1;
+        return { prunedAliases: 0, prunedBindings: 0, prunedAssets: 0, deletedAssetFiles: 0 };
+      },
+    },
+    { initialDelayMs: 15, intervalMs: 500 },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  handle.stop();
+  const countAtStop = sweepCount;
+  assert.ok(countAtStop >= 1, 'maintenance scheduler must invoke pruneRetention');
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(sweepCount, countAtStop, 'stopped maintenance scheduler must not fire again');
 });

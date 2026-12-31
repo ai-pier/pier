@@ -25,6 +25,7 @@ import type { TxNotificationBatch } from '../postgres-events-live.ts';
 import type { PostgresEventTableNames } from '../postgres-events-schema.ts';
 import type { SqlExecutor } from '../types.ts';
 import {
+  isMarkBaselineVisibleInWindow,
   isMarkRemovableInWindow,
   loadPostgresScopedMarks,
   resolveMarkDiffWindow,
@@ -212,7 +213,7 @@ export async function observePostgresDetail(
       const candidate = old.get(m.id);
       old.delete(m.id);
       const before =
-        candidate && isMarkRemovableInWindow(candidate, diffScope) ? candidate : undefined;
+        candidate && isMarkBaselineVisibleInWindow(candidate, diffScope) ? candidate : undefined;
       const digest = digestMessage(m);
       const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
       const turnId = m.turnId ?? null;

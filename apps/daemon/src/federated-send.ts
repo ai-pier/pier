@@ -1,6 +1,8 @@
 import { channel } from 'node:diagnostics_channel';
 import {
+  inputBindingProofKinds,
   isPermissionModeWithinCeiling,
+  isValidImageAssetKey,
   nativeIdPattern,
   PierError,
   type Operation,
@@ -163,7 +165,12 @@ const receipt = z.strictObject({
   turnId: z.string().optional(),
   sessionId: z.string().optional(),
   clientMessageId: z.string().optional(),
+  nativeGroupId: z.string().min(1).max(256).optional(),
+  inputProofKind: z.enum(inputBindingProofKinds).optional(),
+  assetIds: z.array(z.string().refine(isValidImageAssetKey)).max(64).optional(),
   turnStatus: z.literal('failed').optional(),
+  redirectedFromSessionId: z.string().min(1).max(256).optional(),
+  redirectedToSessionId: z.string().min(1).max(256).optional(),
 });
 const policyResult = z.discriminatedUnion('dispatched', [
   z.strictObject({

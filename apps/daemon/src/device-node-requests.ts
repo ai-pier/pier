@@ -4,7 +4,7 @@ import {
   isReadOnlyPermissionMode,
   pierMcpAccessModes,
   PierError,
-  resolvePermissionModeForCeiling,
+  summarizeInputBinding,
 } from '@ai-pier/core';
 import {
   prepareNodeCreateSettings,
@@ -42,6 +42,12 @@ import {
   toolBodies,
   toolBodyRef,
 } from './device-wire.ts';
+import {
+  attachReceiptAssetIds,
+  commitControlledSendAssets,
+  stageOperationInputBinding,
+} from './input-delivery/binding-lifecycle.ts';
+import { resolveJournalInputBindings } from './storage/input-binding/index.ts';
 import { annotateSession } from './session-annotations.ts';
 import type { UplinkPolicyGuard } from './uplink-policy.ts';
 
@@ -83,24 +89,14 @@ export function registerDeviceSessionHandlers(
     const scope = await node.service.resolveObservedScope(id);
     guard.assertCwdAllowed(scope.cwd);
   }
-  async function assertReadSession(id: string): Promise<void> {
-    const guard = node.guard;
-    guard?.assertSessionAccess('read');
-    guard?.assertSessionIdAllowed(id);
+  async function assertSessionAccess(access: 'read' | 'send' | 'write', id: string): Promise<void> {
+    node.guard?.assertSessionAccess(access);
+    node.guard?.assertSessionIdAllowed(id);
     await assertSessionCwd(id);
   }
-  async function assertSendSession(id: string): Promise<void> {
-    const guard = node.guard;
-    guard?.assertSessionAccess('send');
-    guard?.assertSessionIdAllowed(id);
-    await assertSessionCwd(id);
-  }
-  async function assertWriteSession(id: string): Promise<void> {
-    const guard = node.guard;
-    guard?.assertSessionAccess('write');
-    guard?.assertSessionIdAllowed(id);
-    await assertSessionCwd(id);
-  }
+  const assertReadSession = (id: string) => assertSessionAccess('read', id);
+  const assertSendSession = (id: string) => assertSessionAccess('send', id);
+  const assertWriteSession = (id: string) => assertSessionAccess('write', id);
   serve(
     'create',
     collaborativeCreationSchema.extend({
@@ -378,7 +374,12 @@ export function registerDeviceSessionHandlers(
   });
   serve('image', session.extend({ key: z.string().regex(/^[a-f0-9]{64}$/) }), async (p) => {
     await assertReadSession(p.id);
-    return { data: Buffer.from(await node.service.readImage(p.id, p.key)).toString('base64') };
+    const controlled = await resolveJournalInputBindings(node.journal)?.resolveReadableAsset(
+      p.id,
+      p.key,
+    );
+    const data = controlled ?? (await node.service.readImage(p.id, p.key));
+    return { data: Buffer.from(data).toString('base64') };
   });
   serve('readArtifact', session.extend({ path: z.string().min(1).max(4096) }), async (p) => {
     await assertReadSession(p.id);
@@ -465,22 +466,36 @@ export function registerDeviceSessionHandlers(
       const images = preparedImages?.fingerprints;
       if (!node.events) throw new Error('The node event store is required');
       const events = node.events;
-      // The dispatch callback runs only for the durable claim owner. A
-      // replay still goes through authorization and the original journal.
+      const inputBindings = resolveJournalInputBindings(node.journal);
       let dispatched = false;
       const receipt = await node.journal.dispatch(
         p.id,
         p.text,
         p.requestId,
-        () => {
+        async () => {
           dispatched = true;
-          return prepared.deliver(
+          const controlledAssets = await commitControlledSendAssets({
+            store: inputBindings,
+            sessionId: p.id,
+            operationId: p.requestId,
+            preparedImages,
+          });
+          await stageOperationInputBinding({
+            store: inputBindings,
+            sessionId: p.id,
+            operationId: p.requestId,
+            assets: controlledAssets,
+            state: 'submitted',
+          });
+          const rawReceipt = await prepared.deliver(
             sessionStream(
               events,
               { id: p.id, cwd: prepared.cwd, agent: prepared.agent },
               p.requestId,
             ),
+            controlledAssets,
           );
+          return attachReceiptAssetIds(rawReceipt, controlledAssets);
         },
         {
           cwd: prepared.cwd,
@@ -514,14 +529,12 @@ export function registerDeviceSessionHandlers(
       });
     },
   );
-  serve('resolve', z.record(z.string(), z.unknown()), async () => {
-    node.guard?.assertSessionAccess('resolve');
-    throw new PierError('method_not_supported', '节点不支持远端会话解析操作。', 501);
-  });
-  serve('session.resolve', z.record(z.string(), z.unknown()), async () => {
-    node.guard?.assertSessionAccess('resolve');
-    throw new PierError('method_not_supported', '节点不支持远端会话解析操作。', 501);
-  });
+  for (const resolveMethod of ['resolve', 'session.resolve'] as const) {
+    serve(resolveMethod, z.record(z.string(), z.unknown()), async () => {
+      node.guard?.assertSessionAccess('resolve');
+      throw new PierError('method_not_supported', '节点不支持远端会话解析操作。', 501);
+    });
+  }
   serve('question', z.looseObject({ id: localSessionId }), async ({ id, ...body }) => {
     await assertWriteSession(id);
     const { requestId, ...response } = parseQuestionSubmission(body);
@@ -574,12 +587,13 @@ export function registerDeviceSessionHandlers(
   });
   serve('operation', z.object({ requestId }).strict(), async (p) => {
     node.guard?.assertSessionAccess('read');
-    return node.journal.operation(p.requestId, (id, cwd) => {
-      const currentGuard = node.guard;
-      currentGuard?.assertSessionAccess('read');
-      currentGuard?.assertSessionIdAllowed(id);
-      currentGuard?.assertCwdAllowed(cwd);
+    const operation = await node.journal.operation(p.requestId, (id, cwd) => {
+      node.guard?.assertSessionAccess('read');
+      node.guard?.assertSessionIdAllowed(id);
+      node.guard?.assertCwdAllowed(cwd);
       return node.service.authorizeRecord(id, cwd);
     });
+    const binding = await resolveJournalInputBindings(node.journal)?.getByOperation(p.requestId);
+    return binding ? { ...operation, binding: summarizeInputBinding(binding) } : operation;
   });
 }

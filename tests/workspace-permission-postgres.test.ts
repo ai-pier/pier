@@ -6,7 +6,14 @@ import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { createPierHub } from '../packages/hub/src/index.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
+import { WorkspacePermissionSettingsStore } from '../apps/daemon/src/permission-defaults.ts';
 import { resolveWorkspacePermissionSettings } from '../apps/daemon/src/server/permission-chain.ts';
+import {
+  POSTGRES_MIGRATIONS,
+  postgresTables,
+  runPostgresMigrations,
+} from '../apps/daemon/src/storage/postgres-schema.ts';
+import { PostgresWorkspacePermissionSettings } from '../apps/daemon/src/storage/postgres-workspace-permissions.ts';
 import { checkWorkspaceDefaults } from './helpers/workspace-permissions.ts';
 
 test('PostgreSQL workspace permissions apply to live dispatch across replicas', async (t) => {
@@ -106,5 +113,107 @@ test('local Hub reopens the existing JSON and keeps clears local across restarts
     }
   } finally {
     await rm(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('P1-16: PG cold upgrade permission-default revision strictly matches local store (1 -> 2 on first write)', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'workspace-p116-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const db = new PGlite();
+  await db.waitReady;
+  t.after(() => db.close());
+
+  const runTx = <T>(
+    fn: (tx: {
+      query: <R extends Record<string, unknown> = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ) => Promise<{ rows: R[]; rowCount: number }>;
+    }) => Promise<T>,
+  ) =>
+    db.transaction(async (tx) =>
+      fn({
+        query: async <R extends Record<string, unknown> = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ) => {
+          const res = await tx.query<R>(sql, params ? [...params] : undefined);
+          return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+        },
+      }),
+    );
+
+  // 1. Seed pre-v24 PG schema with an existing permission-default row and NO :revision row.
+  const pre24 = POSTGRES_MIGRATIONS.filter((m) => m.version < 24);
+  await runPostgresMigrations(runTx, 'p116_migrated', pre24);
+  const migratedTables = postgresTables('p116_migrated');
+  await db.query(
+    `INSERT INTO ${migratedTables.journalSettings} (key, value)
+     VALUES ('workspace:default-dispatch-permission-mode', 'auto')`,
+  );
+  // Apply v24 migration -> backfills revision baseline '1'.
+  const newlyApplied = await runPostgresMigrations(runTx, 'p116_migrated', POSTGRES_MIGRATIONS);
+  assert.deepEqual(newlyApplied, [24]);
+  const migratedPg = new PostgresWorkspacePermissionSettings(
+    {
+      query: async <R extends Record<string, unknown> = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ) => {
+        const res = await db.query<R>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+      },
+    },
+    migratedTables,
+  );
+
+  // 2. Also verify unmigrated legacy PG table without :revision row directly matches local JSON cold upgrade.
+  await db.exec('CREATE SCHEMA IF NOT EXISTS p116_direct');
+  await db.exec(
+    'CREATE TABLE IF NOT EXISTS p116_direct.pier_journal_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  );
+  await db.query(
+    `INSERT INTO p116_direct.pier_journal_settings (key, value)
+     VALUES ('workspace:default-dispatch-permission-mode', 'auto')`,
+  );
+  const directPg = new PostgresWorkspacePermissionSettings(
+    {
+      query: async <R extends Record<string, unknown> = Record<string, unknown>>(
+        sql: string,
+        params?: readonly unknown[],
+      ) => {
+        const res = await db.query<R>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+      },
+    },
+    postgresTables('p116_direct'),
+  );
+
+  await writeFile(
+    join(root, 'workspace-settings.json'),
+    JSON.stringify({ version: 1, defaultDispatchPermissionMode: 'auto' }) + '\n',
+  );
+  const localStore = new WorkspacePermissionSettingsStore(root);
+
+  for (const [label, store] of [
+    ['local', localStore],
+    ['pg-migrated', migratedPg],
+    ['pg-direct', directPg],
+  ] as const) {
+    assert.deepEqual(
+      await store.getDefaultDispatchPermissionState(),
+      { mode: 'auto', revision: 1 },
+      `${label}: initial cold-upgrade read returns revision 1`,
+    );
+    assert.deepEqual(
+      await store.setDefaultDispatchPermissionModeWithRevision('auto'),
+      { mode: 'auto', revision: 1, changed: false },
+      `${label}: unchanged write preserves revision 1`,
+    );
+    assert.deepEqual(
+      await store.setDefaultDispatchPermissionModeWithRevision('read-only'),
+      { mode: 'read-only', revision: 2, changed: true },
+      `${label}: first real write advances revision 1 -> 2`,
+    );
   }
 });

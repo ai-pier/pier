@@ -97,6 +97,19 @@ export function isMarkRemovableInWindow(
 }
 
 /**
+ * Returns true when a stored mark row may serve as the prior baseline `before` for
+ * an incoming message in `detail.messages`. Truncated tail windows still compare
+ * against loaded window marks so unchanged messages do not re-emit events or rewrite
+ * `marks`, while `isMarkRemovableInWindow` stays strict for unconsumed deletions.
+ */
+export function isMarkBaselineVisibleInWindow(
+  row: Pick<StoredMarkRow, 'turn_id'>,
+  scope: ResolvedMarkDiffWindow,
+): boolean {
+  return scope.truncatedWindow || isMarkRemovableInWindow(row, scope);
+}
+
+/**
  * Loads only the marks belonging to `readTurnIds` (plus PK point lookups for incoming
  * message IDs) via the `(session, turn_id, id)` index for truncated-window observations.
  */

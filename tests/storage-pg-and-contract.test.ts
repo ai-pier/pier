@@ -902,6 +902,7 @@ test(
         { version: 21, name: '021_sends_active_operation_meta' },
         { version: 22, name: '022_catalog_change_log' },
         { version: 23, name: '023_web_sessions' },
+        { version: 24, name: '024_input_bindings_and_controlled_assets' },
       ],
     );
 

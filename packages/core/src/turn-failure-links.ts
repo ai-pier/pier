@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import { sanitizeFailureDetail } from './turn-failure-parse.ts';
+import {
+  SENSITIVE_QUERY_PARAM_RE,
+  SENSITIVE_VALUE_RE,
+  decodeUriLayers,
+  hasSensitiveFragment,
+  sanitizeFailureDetail,
+} from './turn-failure-parse.ts';
 
 export const MAX_TURN_FAILURE_LINKS = 4;
 export const MAX_TURN_FAILURE_URL_CHARS = 2048;
@@ -15,15 +21,6 @@ export interface TurnFailureLink {
 export type TextUrlSegment =
   | { kind: 'text'; text: string }
   | { kind: 'link'; text: string; href: string };
-
-const SENSITIVE_QUERY_PARAM_RE =
-  /^(?:api[_-]?key|apikey|x-api-key|key|token|access[_-]?token|id[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|oauth[_-]?token|bearer|jwt|secret|client[_-]?secret|api[_-]?secret|private[_-]?key|password|passwd|pwd|auth|authorization|credential|credentials|cookie|session|session[_-]?id|sessionid|sid|csrf|xsrf)$/i;
-
-const SENSITIVE_VALUE_RE =
-  /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?:sk|pk)-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b/i;
-
-const SENSITIVE_FRAGMENT_RE =
-  /(?:^|[&#?])(?:api[_-]?key|access[_-]?token|id[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|authorization|cookie)=|\bBearer\s+/i;
 
 const NESTED_REDIRECT_PARAM_RE = /^(?:continue|redirect|redirect_uri|next|return_to|returnUrl)$/i;
 
@@ -145,7 +142,21 @@ function sanitizeUrlInternal(raw: string, depth: number): string | undefined {
     const kept: Array<[string, string]> = [];
     let changed = false;
     for (const [key, value] of entries) {
-      if (SENSITIVE_QUERY_PARAM_RE.test(key) || SENSITIVE_VALUE_RE.test(value)) {
+      const sensitiveKey = decodeUriLayers(key).some((decodedKey) => {
+        const trimmedKey = decodedKey.trim();
+        if (SENSITIVE_QUERY_PARAM_RE.test(trimmedKey)) return true;
+        const eqIdx = trimmedKey.indexOf('=');
+        if (eqIdx > 0) {
+          const left = trimmedKey.slice(0, eqIdx).trim();
+          const right = trimmedKey.slice(eqIdx + 1);
+          if (SENSITIVE_QUERY_PARAM_RE.test(left) || SENSITIVE_VALUE_RE.test(right)) return true;
+        }
+        return false;
+      });
+      const sensitiveValue = decodeUriLayers(value).some((decodedVal) =>
+        SENSITIVE_VALUE_RE.test(decodedVal),
+      );
+      if (sensitiveKey || sensitiveValue) {
         changed = true;
         continue;
       }
@@ -169,7 +180,7 @@ function sanitizeUrlInternal(raw: string, depth: number): string | undefined {
     }
   }
 
-  if (parsed.hash && SENSITIVE_FRAGMENT_RE.test(parsed.hash)) {
+  if (parsed.hash && (parsed.hash === '#[REDACTED]' || hasSensitiveFragment(parsed.hash))) {
     parsed.hash = '';
   }
 

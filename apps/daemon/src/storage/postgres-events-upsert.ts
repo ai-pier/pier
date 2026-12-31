@@ -153,7 +153,13 @@ export async function upsertPostgresCatalogSessionInTx(
        pending_reason = CASE WHEN EXCLUDED.pending THEN ${mergedReasonSql} ELSE ${tables.observed}.pending_reason END,
        pending_generation = CASE WHEN EXCLUDED.pending THEN ${tables.observed}.pending_generation + 1 ELSE ${tables.observed}.pending_generation END,
        pending_content_revision = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_content_revision ELSE ${tables.observed}.pending_content_revision END,
-       pending_updated_at = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_updated_at ELSE ${tables.observed}.pending_updated_at END`,
+       pending_updated_at = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_updated_at ELSE ${tables.observed}.pending_updated_at END
+     WHERE ${tables.observed}.cwd IS DISTINCT FROM EXCLUDED.cwd
+        OR ${tables.observed}.summary IS DISTINCT FROM EXCLUDED.summary
+        OR ${tables.observed}.state IS DISTINCT FROM EXCLUDED.state
+        OR ${tables.observed}.wait_signature IS DISTINCT FROM EXCLUDED.wait_signature
+        OR (EXCLUDED.pending AND NOT ${tables.observed}.pending)
+        OR (EXCLUDED.pending AND (${mergedReasonSql}) IS DISTINCT FROM ${tables.observed}.pending_reason)`,
     [
       summarySession.id,
       summarySession.cwd,

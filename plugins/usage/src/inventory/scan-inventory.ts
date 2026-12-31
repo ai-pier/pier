@@ -64,6 +64,7 @@ export class UsageScanInventory {
   private lastDiscoveryAtMs = 0;
   private readonly filesByRoot = new Map<string, DiscoveredUsageFile[]>();
   private readonly cursorByRoot = new Map<string, number>();
+  private rootBatchOffset = 0;
   private readonly filesBySessionKey = new Map<string, Set<string>>();
   private readonly fileMetaByPath = new Map<string, { rootKey: string; convId?: string }>();
   private readonly dirtySessionIds = new Set<string>();
@@ -340,26 +341,65 @@ export class UsageScanInventory {
       };
     }
 
-    // Periodic poll / non-local event on warm inventory: bounded cursor batch across known files.
+    // Periodic poll / non-local event on warm inventory: fair multi-root bounded cursor batch
+    // using round-robin water-filling so a large first root never starves peer roots.
     const targetFilesByRoot = new Map<string, DiscoveredUsageFile[]>();
-    let budget = this.batchSize;
+    const nonEmpty: Array<{ rk: string; files: DiscoveredUsageFile[] }> = [];
     for (const root of roots) {
-      if (budget <= 0) break;
       const rk = rootInventoryKey(root);
       const allFiles = this.filesByRoot.get(rk) ?? [];
       if (allFiles.length === 0) {
         targetFilesByRoot.set(rk, []);
-        continue;
+      } else {
+        nonEmpty.push({ rk, files: allFiles });
       }
-      const start = (this.cursorByRoot.get(rk) ?? 0) % allFiles.length;
-      const take = Math.min(budget, allFiles.length);
-      const slice: DiscoveredUsageFile[] = [];
-      for (let i = 0; i < take; i += 1) {
-        slice.push(allFiles[(start + i) % allFiles.length]!);
+    }
+
+    if (nonEmpty.length > 0) {
+      const offset = this.rootBatchOffset % nonEmpty.length;
+      const ordered = [...nonEmpty.slice(offset), ...nonEmpty.slice(0, offset)];
+      const allocation = new Array<number>(ordered.length).fill(0);
+      let remaining = this.batchSize;
+
+      while (remaining > 0) {
+        const candidates: number[] = [];
+        for (let i = 0; i < ordered.length; i += 1) {
+          if (allocation[i]! < ordered[i]!.files.length) candidates.push(i);
+        }
+        if (candidates.length === 0) break;
+        const baseShare = Math.floor(remaining / candidates.length);
+        let extra = remaining % candidates.length;
+        let allocatedThisRound = 0;
+        for (const idx of candidates) {
+          const share = baseShare + (extra > 0 ? 1 : 0);
+          if (extra > 0) extra -= 1;
+          if (share <= 0) continue;
+          const cap = ordered[idx]!.files.length - allocation[idx]!;
+          const grant = Math.min(cap, share);
+          allocation[idx]! += grant;
+          remaining -= grant;
+          allocatedThisRound += grant;
+        }
+        if (allocatedThisRound === 0) break;
       }
-      this.cursorByRoot.set(rk, (start + take) % allFiles.length);
-      targetFilesByRoot.set(rk, slice);
-      budget -= take;
+
+      let servedCount = 0;
+      for (let i = 0; i < ordered.length; i += 1) {
+        const take = allocation[i]!;
+        if (take <= 0) continue;
+        servedCount += 1;
+        const { rk, files } = ordered[i]!;
+        const start = (this.cursorByRoot.get(rk) ?? 0) % files.length;
+        const slice: DiscoveredUsageFile[] = [];
+        for (let j = 0; j < take; j += 1) {
+          slice.push(files[(start + j) % files.length]!);
+        }
+        this.cursorByRoot.set(rk, (start + take) % files.length);
+        targetFilesByRoot.set(rk, slice);
+      }
+
+      const advance = servedCount > 0 && servedCount < nonEmpty.length ? servedCount : 1;
+      this.rootBatchOffset = (offset + advance) % nonEmpty.length;
     }
 
     const batchedRoots = roots.filter((r) => targetFilesByRoot.has(rootInventoryKey(r)));
@@ -371,6 +411,7 @@ export class UsageScanInventory {
     this.lastDiscoveryAtMs = 0;
     this.filesByRoot.clear();
     this.cursorByRoot.clear();
+    this.rootBatchOffset = 0;
     this.filesBySessionKey.clear();
     this.fileMetaByPath.clear();
     this.dirtySessionIds.clear();

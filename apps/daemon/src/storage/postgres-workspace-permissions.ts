@@ -117,8 +117,18 @@ export class PostgresWorkspacePermissionSettings implements WorkspacePermissionS
          FROM ${table}
          WHERE key IN ($1, $3)
        ),
-       diff AS (
-         SELECT (COALESCE((SELECT prev_mode FROM prev), 'unset') IS DISTINCT FROM $2) AS changed
+       state AS (
+         SELECT
+           (COALESCE((SELECT prev_mode FROM prev), 'unset') IS DISTINCT FROM $2) AS changed,
+           CASE
+             WHEN (SELECT prev_rev FROM prev) ~ '^[0-9]+$'
+              AND ((SELECT prev_rev FROM prev))::BIGINT > 0
+               THEN ((SELECT prev_rev FROM prev))::BIGINT
+             WHEN (SELECT prev_mode FROM prev) IS NOT NULL
+              AND (SELECT prev_mode FROM prev) <> 'unset'
+               THEN 1::BIGINT
+             ELSE 0::BIGINT
+           END AS base_rev
        ),
        upsert_mode AS (
          INSERT INTO ${table} (key, value)
@@ -130,21 +140,35 @@ export class PostgresWorkspacePermissionSettings implements WorkspacePermissionS
          INSERT INTO ${table} (key, value)
          SELECT $3,
            CASE
-             WHEN (SELECT changed FROM diff)
-               THEN (COALESCE(NULLIF((SELECT prev_rev FROM prev), ''), '0')::BIGINT + 1)::TEXT
-             ELSE COALESCE(NULLIF((SELECT prev_rev FROM prev), ''), '0')
+             WHEN (SELECT changed FROM state)
+               THEN ((SELECT base_rev FROM state) + 1)::TEXT
+             ELSE (SELECT base_rev FROM state)::TEXT
            END
          ON CONFLICT (key) DO UPDATE
            SET value = CASE
-             WHEN (SELECT changed FROM diff)
-               THEN (COALESCE(NULLIF(${table}.value, ''), '0')::BIGINT + 1)::TEXT
-             ELSE ${table}.value
+             WHEN (SELECT changed FROM state)
+               THEN (
+                 GREATEST(
+                   CASE
+                     WHEN ${table}.value ~ '^[0-9]+$' THEN ${table}.value::BIGINT
+                     ELSE 0::BIGINT
+                   END,
+                   (SELECT base_rev FROM state)
+                 ) + 1
+               )::TEXT
+             ELSE GREATEST(
+               CASE
+                 WHEN ${table}.value ~ '^[0-9]+$' THEN ${table}.value::BIGINT
+                 ELSE 0::BIGINT
+               END,
+               (SELECT base_rev FROM state)
+             )::TEXT
            END
          RETURNING value
        )
        SELECT
          (SELECT value FROM upsert_mode) AS value,
-         (SELECT changed FROM diff) AS changed,
+         (SELECT changed FROM state) AS changed,
          (SELECT value FROM upsert_rev) AS revision`,
       [key, value, revisionKey],
     );

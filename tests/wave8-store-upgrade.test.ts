@@ -25,6 +25,7 @@ import { createSessionSearchCoordinator } from '../apps/daemon/src/storage/sessi
 import { SqliteSessionSearchIndex } from '../apps/daemon/src/storage/session-search-index.ts';
 import { asEventStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import { UsageCollector } from '../plugins/usage/src/collector.ts';
+import { UsageScanInventory } from '../plugins/usage/src/inventory/scan-inventory.ts';
 import { UsageStore } from '../plugins/usage/src/store.ts';
 import {
   createMockDirectoryService,
@@ -912,4 +913,663 @@ test('O5-A3: detail() writes unified upsert changelog (no floor jump), source_he
     20,
     'targeted partial scan must preserve full filesTracked count and never infer deletions',
   );
+});
+
+test('P0-4: truncated tail window detail() reuses stored marks as before (0 duplicate events, 0 historical removals) on SQLite + PGlite', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r1-p04-sqlite-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pgFixture = await createPgliteEventFixture('pier_r1_p04');
+  t.after(() => pgFixture.close());
+
+  const session: Session = {
+    id: 'codex.source-a.long-sess',
+    nativeId: 'long-sess',
+    agent: 'codex',
+    title: 'Long Session',
+    cwd: '/workspace/source-a',
+    updatedAt: '2026-12-25T10:00:00.000Z',
+    activity: { state: 'idle' },
+  };
+  const historicalMessages = [
+    {
+      id: 'm1',
+      turnId: 't1',
+      role: 'user' as const,
+      text: 'old-1',
+      at: '2026-12-25T09:00:00.000Z',
+    },
+    {
+      id: 'm2',
+      turnId: 't1',
+      role: 'assistant' as const,
+      text: 'ans-1',
+      at: '2026-12-25T09:01:00.000Z',
+    },
+  ];
+  const tailMessages = [
+    {
+      id: 'm3',
+      turnId: 't2',
+      role: 'user' as const,
+      text: 'tail-u',
+      at: '2026-12-25T09:50:00.000Z',
+    },
+    {
+      id: 'm4',
+      turnId: 't2',
+      role: 'assistant' as const,
+      text: 'tail-tool',
+      at: '2026-12-25T09:51:00.000Z',
+      presentation: {
+        kind: 'tool' as const,
+        name: 'bash',
+        callId: 'c1',
+        status: 'completed' as const,
+      },
+    },
+  ];
+
+  async function verifyTruncatedWindow(
+    label: string,
+    store: Pick<EventStorage, 'catalog' | 'detail' | 'subscribe'>,
+    countMarks: () => Promise<number>,
+  ) {
+    await store.catalog({ sessions: [session], issues: [] }, () => true, ['codex'], {
+      mode: 'reconcile',
+      request: 1,
+    });
+    // Initial full observation populates marks for both historical (t1) and tail (t2) turns.
+    await store.detail({
+      session,
+      access: { mode: 'reply' },
+      acceptsImages: false,
+      turns: [
+        { id: 't1', status: 'completed' },
+        { id: 't2', status: 'completed' },
+      ],
+      messages: [...historicalMessages, ...tailMessages],
+    });
+    assert.equal(await countMarks(), 4, `${label}: initial full detail seeds 4 marks`);
+
+    // Repeated truncated tail observation with identical tail messages must emit ZERO message/tool/removal events.
+    const emitted: PierEvent[] = [];
+    const off = store.subscribe(({ event }) => emitted.push(event));
+    await store.detail({
+      session,
+      access: { mode: 'reply' },
+      acceptsImages: false,
+      history: { before: 'cursor-t1' },
+      turns: [{ id: 't2', status: 'completed' }],
+      messages: tailMessages,
+    });
+    assert.equal(
+      emitted.filter(
+        (e) =>
+          e.type === 'message.added' ||
+          e.type === 'message.updated' ||
+          e.type === 'message.removed' ||
+          e.type.startsWith('tool.') ||
+          e.type === 'context.compacted',
+      ).length,
+      0,
+      `${label}: unchanged truncated window must emit 0 message/tool/compaction events`,
+    );
+    assert.equal(await countMarks(), 4, `${label}: historical marks outside window must survive`);
+
+    // Updating 1 tail message in truncated window emits message.updated (NOT message.added).
+    emitted.length = 0;
+    await store.detail({
+      session,
+      access: { mode: 'reply' },
+      acceptsImages: false,
+      history: { before: 'cursor-t1' },
+      turns: [{ id: 't2', status: 'completed' }],
+      messages: [{ ...tailMessages[0]!, text: 'tail-u-edited' }, tailMessages[1]!],
+    });
+    off();
+    assert.deepEqual(
+      emitted.map((e) => e.type),
+      ['message.updated'],
+      `${label}: edited tail message must emit message.updated using stored before baseline`,
+    );
+    assert.equal(await countMarks(), 4);
+  }
+
+  const sqliteStore = new EventStore(dir);
+  try {
+    const rawSqlite = new DatabaseSync(join(dir, 'events.sqlite'));
+    t.after(() => rawSqlite.close());
+    await verifyTruncatedWindow('SQLite', asEventStorage(sqliteStore), async () =>
+      Number((rawSqlite.prepare('SELECT COUNT(*) AS cnt FROM marks').get() as { cnt: number }).cnt),
+    );
+  } finally {
+    sqliteStore.close();
+  }
+
+  const pgStorage = await pgFixture.openStorage();
+  try {
+    await verifyTruncatedWindow('PGlite', pgStorage, async () => {
+      const res = await pgFixture.runner.query<{ cnt: string | number }>(
+        `SELECT COUNT(*) AS cnt FROM ${pgFixture.tables.marks}`,
+      );
+      return Number(res.rows[0]?.cnt ?? 0);
+    });
+  } finally {
+    await pgStorage.close();
+  }
+});
+
+test('P0-5: cold-upgrade NULL pending_reason + history_work is never dropped by SQL three-valued logic (SQLite + PGlite)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r1-p05-sqlite-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pgFixture = await createPgliteEventFixture('pier_r1_p05');
+  t.after(() => pgFixture.close());
+
+  const legacySession: Session = {
+    id: 'codex.source-a.legacy-hw',
+    nativeId: 'legacy-hw',
+    agent: 'codex',
+    title: 'Legacy History Work Session',
+    cwd: '/workspace/source-a',
+    updatedAt: '2026-12-25T10:00:00.000Z',
+    activity: { state: 'idle' },
+  };
+
+  async function verifyColdUpgradeHistoryWork(
+    label: string,
+    store: Required<
+      Pick<
+        EventStorage,
+        | 'epoch'
+        | 'pendingPage'
+        | 'pendingSummary'
+        | 'pendingBackgroundSources'
+        | 'sourceHealth'
+        | 'catalogChangesSince'
+        | 'historyWork'
+        | 'detail'
+      >
+    >,
+  ) {
+    const summary = await store.pendingSummary();
+    assert.equal(summary.explicitMutation, 1, `${label}: summary counts legacy history_work row`);
+    assert.equal(summary.total, 1);
+
+    const tier2 = await store.pendingPage({ tier: 'explicit_mutation', limit: 16 });
+    assert.deepEqual(
+      tier2.map((entry) => entry.id),
+      [legacySession.id],
+      `${label}: Tier 2 must return pending=1, pending_reason=NULL row with history_work`,
+    );
+
+    const bridge = resolveWave8EventBridge(store);
+    assert.ok(bridge);
+    const tiered = new TieredPendingBackfill();
+    const res = await tiered.runPass({
+      bridge,
+      excluded: new Set(),
+      maxPerPass: 4,
+      maxBudgetMs: 1_000,
+      isClosed: () => false,
+      hasUrgentWork: () => false,
+      isRemote: () => false,
+      collectOne: async (id) => {
+        const work = await store.historyWork(id);
+        await store.detail(
+          {
+            session: legacySession,
+            access: { mode: 'reply' },
+            acceptsImages: false,
+            messages: [],
+          },
+          undefined,
+          work,
+        );
+        return true;
+      },
+      flushNativeIfPending: async () => {},
+    });
+    assert.equal(res.processedByTier.explicit_mutation, 1);
+    assert.equal(res.hasRemaining, false, `${label}: must drain cleanly without 250ms spin`);
+    assert.equal((await store.pendingSummary()).total, 0);
+  }
+
+  // SQLite cold upgrade: pending=1, pending_reason=NULL, fresh=0, state='idle', history_work row exists.
+  seedV01651SqliteDir(dir, [legacySession], { pendingIds: new Set([legacySession.id]) });
+  const rawSqlite = new DatabaseSync(join(dir, 'events.sqlite'));
+  rawSqlite
+    .prepare('INSERT INTO history_work(session, turn_id, revision) VALUES(?, ?, 1)')
+    .run(legacySession.id, 'turn-legacy');
+  rawSqlite.close();
+  const sqliteStore = new EventStore(dir);
+  try {
+    const wrapped = asEventStorage(sqliteStore);
+    await verifyColdUpgradeHistoryWork('SQLite', wrapped as Required<typeof wrapped>);
+  } finally {
+    sqliteStore.close();
+  }
+
+  // PGlite cold upgrade: pending=TRUE, pending_reason=NULL, fresh=FALSE, state='idle', history_work row exists.
+  await pgFixture.seedV01651([legacySession], { pendingIds: new Set([legacySession.id]) });
+  await pgFixture.runner.query(
+    `INSERT INTO ${pgFixture.tables.historyWork} (session, turn_id, revision) VALUES ($1, $2, 1)`,
+    [legacySession.id, 'turn-legacy'],
+  );
+  const pgStorage = await pgFixture.openStorage();
+  try {
+    await verifyColdUpgradeHistoryWork('PGlite', pgStorage);
+  } finally {
+    await pgStorage.close();
+  }
+});
+
+test('P1-9: BoundedEventDispatcher preserves cursor order on coalescing, asEventStorage forwards incremental event methods/options, and PG observed upsert skips unchanged writes', async (t) => {
+  // 1. BoundedEventDispatcher coalescing must preserve monotonic cursor & causal ordering.
+  const delivered: PierEvent[] = [];
+  const dispatcher = new BoundedEventDispatcher({
+    maxItemsPerSlice: 64,
+    maxSliceMs: 10,
+    coalesceWatermark: 64,
+    deliver: (row) => {
+      delivered.push(row.event);
+    },
+  });
+  dispatcher.enqueue({
+    cwd: '/w',
+    event: {
+      cursor: 1,
+      sessionId: 'codex.s1',
+      agent: 'codex',
+      observedAt: '2026-12-25T10:00:00.000Z',
+      source: 'snapshot',
+      type: 'session.updated',
+    },
+  });
+  for (let c = 2; c <= 65; c += 1) {
+    dispatcher.enqueue({
+      cwd: '/w',
+      event:
+        c === 30
+          ? {
+              cursor: c,
+              sessionId: 'codex.s1',
+              agent: 'codex',
+              observedAt: '2026-12-25T10:00:01.000Z',
+              source: 'native',
+              type: 'turn.completed',
+              turnId: 't-30',
+            }
+          : {
+              cursor: c,
+              sessionId: `codex.other-${c}`,
+              agent: 'codex',
+              observedAt: '2026-12-25T10:00:01.000Z',
+              source: 'snapshot',
+              type: 'session.updated',
+            },
+    });
+  }
+  // Enqueue newer session.updated for codex.s1 above watermark -> supersedes cursor 1 and appends at tail (cursor 66).
+  dispatcher.enqueue({
+    cwd: '/w',
+    event: {
+      cursor: 66,
+      sessionId: 'codex.s1',
+      agent: 'codex',
+      observedAt: '2026-12-25T10:00:02.000Z',
+      source: 'snapshot',
+      type: 'session.updated',
+    },
+  });
+  await dispatcher.drain();
+  assert.equal(dispatcher.stats().coalesced, 1);
+  assert.equal(delivered.length, 65);
+  for (let i = 1; i < delivered.length; i += 1) {
+    assert.ok(
+      delivered[i]!.cursor > delivered[i - 1]!.cursor,
+      `cursors must remain strictly monotonic (${delivered[i - 1]!.cursor} -> ${delivered[i]!.cursor})`,
+    );
+  }
+  const s1Events = delivered.filter((e) => e.sessionId === 'codex.s1');
+  assert.deepEqual(
+    s1Events.map((e) => [e.cursor, e.type]),
+    [
+      [30, 'turn.completed'],
+      [66, 'session.updated'],
+    ],
+  );
+  dispatcher.close();
+
+  // 2. asEventStorage delegates incremental event methods and forwards catalogChangesSince options directly.
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r1-p19-sqlite-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sqliteStore = new EventStore(dir);
+  t.after(() => sqliteStore.close());
+  const wrapped = asEventStorage(sqliteStore);
+  const s1: Session = {
+    id: 'codex.source-a.s1',
+    nativeId: 's1',
+    agent: 'codex',
+    title: 'Direct Delegation',
+    cwd: '/w',
+    updatedAt: '2026-12-25T10:00:00.000Z',
+    activity: { state: 'idle' },
+  };
+  await wrapped.catalog({ sessions: [s1], issues: [] }, () => true, ['codex', 'claude'], {
+    mode: 'reconcile',
+    request: 1,
+  });
+  const revBeforeFail = await wrapped.directoryRevision();
+  await wrapped.catalog(
+    {
+      sessions: [s1],
+      issues: [{ agent: 'claude', code: 'source_timeout', severity: 'error', message: 'timeout' }],
+    },
+    () => true,
+    ['codex', 'claude'],
+    { mode: 'reconcile', request: 2 },
+  );
+  assert.equal(typeof wrapped.sourceHealth, 'function');
+  assert.equal(typeof wrapped.pendingPage, 'function');
+  assert.equal(typeof wrapped.pendingSummary, 'function');
+  assert.equal(typeof wrapped.pendingBackgroundSources, 'function');
+  assert.equal(
+    (await wrapped.sourceHealth!()).find((h) => h.sourceKey === 'claude')?.status,
+    'degraded',
+  );
+  const deltaWithStatus = await wrapped.catalogChangesSince!(revBeforeFail, undefined, {
+    includeSourceStatus: true,
+  });
+  assert.equal(deltaWithStatus.fullSyncRequired, false);
+  assert.equal(deltaWithStatus.sourceStatuses?.[0]?.status.status, 'degraded');
+
+  // 3. PG observed upsert WHERE ... IS DISTINCT FROM guard must not bump pending_generation on unchanged scans.
+  const pgFixture = await createPgliteEventFixture('pier_r1_p19');
+  t.after(() => pgFixture.close());
+  const pgStorage = await pgFixture.openStorage();
+  t.after(() => pgStorage.close());
+  const runningSession: Session = { ...s1, activity: { state: 'running' } };
+  await pgStorage.catalog({ sessions: [runningSession], issues: [] }, () => true, ['codex'], {
+    mode: 'reconcile',
+    request: 1,
+  });
+  const gen1 = (await pgStorage.historyWork(runningSession.id)).observedGeneration;
+  // Unchanged re-scan via catalog() and upsertCatalogSession() must leave pending_generation untouched!
+  await pgStorage.catalog({ sessions: [runningSession], issues: [] }, () => true, ['codex'], {
+    mode: 'reconcile',
+    request: 2,
+  });
+  assert.equal(
+    (await pgStorage.historyWork(runningSession.id)).observedGeneration,
+    gen1,
+    'PG catalog() unchanged re-scan must not bump pending_generation',
+  );
+  await pgStorage.upsertCatalogSession(runningSession);
+  assert.equal(
+    (await pgStorage.historyWork(runningSession.id)).observedGeneration,
+    gen1,
+    'PG upsertCatalogSession() unchanged re-scan must not bump pending_generation',
+  );
+});
+
+test('P1-10: Tier 3 skips backed-off sessions before perSourceQuota (no starvation/spin) and UsageScanInventory shares batch fairly across roots', async () => {
+  // 1. Tier 3 backoff fairness & zero hot spin.
+  const entries = [
+    { id: 'codex.s.01-fail', agent: 'codex' as const },
+    { id: 'codex.s.02-fail', agent: 'codex' as const },
+    { id: 'codex.s.03-ok', agent: 'codex' as const },
+    { id: 'codex.s.04-ok', agent: 'codex' as const },
+  ];
+  const pendingSet = new Set(entries.map((e) => e.id));
+  const bridge = {
+    isOpen: () => true,
+    pendingPage: async (req: { tier: string; afterId?: string; agent?: string; limit: number }) => {
+      if (req.tier !== 'background_history') return [];
+      return entries
+        .filter(
+          (e) =>
+            pendingSet.has(e.id) &&
+            (!req.agent || e.agent === req.agent) &&
+            e.id > (req.afterId ?? ''),
+        )
+        .slice(0, req.limit)
+        .map((e) => ({
+          id: e.id,
+          agent: e.agent,
+          tier: 'background_history' as const,
+          reason: 'history_backfill' as const,
+          generation: 1,
+          updatedAtMs: 0,
+        }));
+    },
+    pendingSummary: async () => {
+      const bySource: Record<string, number> =
+        pendingSet.size > 0 ? { codex: pendingSet.size } : {};
+      return {
+        total: pendingSet.size,
+        active: 0,
+        explicitMutation: 0,
+        backgroundHistory: pendingSet.size,
+        bySource,
+      };
+    },
+    pendingBackgroundSources: async () => (pendingSet.size > 0 ? ['codex'] : []),
+    sourceHealth: async () => [],
+    catalogChangesSince: async () => ({
+      baseRevision: 0,
+      revision: 0,
+      fullSyncRequired: false,
+      changes: [],
+    }),
+  };
+
+  const tiered = new TieredPendingBackfill();
+  const attemptedPass1: string[] = [];
+  const pass1 = await tiered.runPass({
+    bridge,
+    excluded: new Set(),
+    maxPerPass: 2,
+    maxBudgetMs: 1_000,
+    isClosed: () => false,
+    hasUrgentWork: () => false,
+    isRemote: () => false,
+    collectOne: async (id) => {
+      attemptedPass1.push(id);
+      if (id.includes('fail')) return false;
+      pendingSet.delete(id);
+      return true;
+    },
+    flushNativeIfPending: async () => {},
+  });
+  assert.deepEqual(attemptedPass1, ['codex.s.01-fail', 'codex.s.02-fail']);
+  assert.equal(pass1.hasRemaining, true, 'healthy peers codex.s.03-ok/04-ok remain eligible');
+
+  // Pass 2 must skip backed-off 01-fail & 02-fail BEFORE quota and process both healthy sessions!
+  const attemptedPass2: string[] = [];
+  const pass2 = await tiered.runPass({
+    bridge,
+    excluded: new Set(),
+    maxPerPass: 2,
+    maxBudgetMs: 1_000,
+    isClosed: () => false,
+    hasUrgentWork: () => false,
+    isRemote: () => false,
+    collectOne: async (id) => {
+      attemptedPass2.push(id);
+      if (id.includes('fail')) return false;
+      pendingSet.delete(id);
+      return true;
+    },
+    flushNativeIfPending: async () => {},
+  });
+  assert.deepEqual(attemptedPass2, ['codex.s.03-ok', 'codex.s.04-ok']);
+  assert.equal(pass2.hasRemaining, false, 'only backed-off sessions remain -> no hot spin');
+  assert.ok(
+    pass2.nextRetryAt && pass2.nextRetryAt > Date.now(),
+    'nextRetryAt scheduled for backoff',
+  );
+
+  // Pass 3 while only backed-off sessions remain must process 0 and keep hasRemaining=false!
+  const attemptedPass3: string[] = [];
+  const pass3 = await tiered.runPass({
+    bridge,
+    excluded: new Set(),
+    maxPerPass: 2,
+    maxBudgetMs: 1_000,
+    isClosed: () => false,
+    hasUrgentWork: () => false,
+    isRemote: () => false,
+    collectOne: async (id) => {
+      attemptedPass3.push(id);
+      return false;
+    },
+    flushNativeIfPending: async () => {},
+  });
+  assert.deepEqual(attemptedPass3, []);
+  assert.equal(pass3.hasRemaining, false);
+  assert.ok(pass3.nextRetryAt && pass3.nextRetryAt > Date.now());
+
+  // 2. UsageScanInventory multi-root batching never starves later roots behind a large roots[0].
+  const inventory = new UsageScanInventory({ batchSize: 128 });
+  const roots: PluginRuntimeRoot[] = [
+    {
+      agent: 'claude',
+      label: 'Claude',
+      sourcePrefix: 'claude.s',
+      rootDir: '/r/claude',
+      identityNamespace: 'claude',
+    },
+    {
+      agent: 'codex',
+      label: 'Codex',
+      sourcePrefix: 'codex.s',
+      rootDir: '/r/codex',
+      identityNamespace: 'codex',
+    },
+    {
+      agent: 'agy',
+      label: 'Agy',
+      sourcePrefix: 'agy.s',
+      rootDir: '/r/agy',
+      identityNamespace: 'agy',
+    },
+  ];
+  const mockStore = {};
+  const now = 1_700_000_000_000;
+  await inventory.planScan(roots, mockStore, { nowMs: now });
+  inventory.recordDiscoveredFiles(
+    'claude:/r/claude',
+    Array.from({ length: 200 }, (_, i) => ({ filePath: `/r/claude/f-${i}.jsonl` })),
+  );
+  inventory.recordDiscoveredFiles(
+    'codex:/r/codex',
+    Array.from({ length: 15 }, (_, i) => ({ filePath: `/r/codex/f-${i}.jsonl` })),
+  );
+  inventory.recordDiscoveredFiles(
+    'agy:/r/agy',
+    Array.from({ length: 15 }, (_, i) => ({ filePath: `/r/agy/f-${i}.jsonl` })),
+  );
+
+  const batched = await inventory.planScan(roots, mockStore, { nowMs: now + 1_000 });
+  assert.equal(batched.mode, 'batched');
+  const claudeBatch = batched.targetFilesByRoot?.get('claude:/r/claude') ?? [];
+  const codexBatch = batched.targetFilesByRoot?.get('codex:/r/codex') ?? [];
+  const agyBatch = batched.targetFilesByRoot?.get('agy:/r/agy') ?? [];
+  assert.equal(claudeBatch.length + codexBatch.length + agyBatch.length, 128);
+  assert.equal(codexBatch.length, 15, 'second root must not be starved behind 200-file first root');
+  assert.equal(agyBatch.length, 15, 'third root must not be starved behind 200-file first root');
+  assert.equal(claudeBatch.length, 98);
+
+  // Even when batchSize < roots.length, rotation visits all 3 roots across passes.
+  const tinyInv = new UsageScanInventory({ batchSize: 2 });
+  await tinyInv.planScan(roots, mockStore, { nowMs: now });
+  tinyInv.recordDiscoveredFiles('claude:/r/claude', [{ filePath: '/r/claude/a.jsonl' }]);
+  tinyInv.recordDiscoveredFiles('codex:/r/codex', [{ filePath: '/r/codex/a.jsonl' }]);
+  tinyInv.recordDiscoveredFiles('agy:/r/agy', [{ filePath: '/r/agy/a.jsonl' }]);
+  const seenAgents = new Set<string>();
+  for (let i = 0; i < 2; i += 1) {
+    const plan = await tinyInv.planScan(roots, mockStore, { nowMs: now + 1_000 + i * 1_000 });
+    for (const r of plan.roots) seenAgents.add(r.agent);
+  }
+  assert.deepEqual(seenAgents, new Set(['claude', 'codex', 'agy']));
+});
+
+test('P0-3: appendDeviceEvents sanitizes unsafe lastFailure links and credentials on both SQLite and PGlite', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r1-p03-events-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pgFixture = await createPgliteEventFixture('pier_r1_p03_events');
+  t.after(() => pgFixture.close());
+
+  const maliciousRow = {
+    cwd: '/w',
+    event: {
+      cursor: 1,
+      sessionId: 'codex.source-a.s1',
+      agent: 'codex' as const,
+      observedAt: '2026-12-30T00:00:00.000Z',
+      type: 'session.activity' as const,
+      source: 'snapshot' as const,
+      lastFailure: {
+        kind: 'auth_required' as const,
+        detail:
+          'Check https://bob:pass123@auth.example.com/v?code=oauth777#sk-proj-1234567890abcdef',
+        links: [
+          { url: 'javascript:alert(1)', label: 'XSS' },
+          {
+            url: 'https://bob:pass123@auth.example.com/v?ok=1&X-Amz-Signature=deadbeef#access_token%3Dleak',
+            label: 'Safe',
+          },
+        ],
+        retryable: false,
+      },
+      payload: {
+        lastFailure: {
+          kind: 'auth_required' as const,
+          detail: 'Check https://bob:pass123@auth.example.com/v?sig=bad',
+          links: [{ url: 'javascript:alert(2)' }],
+          retryable: false,
+        },
+      },
+    },
+  };
+
+  const sqliteStore = new EventStore(dir);
+  t.after(() => sqliteStore.close());
+  const pgStorage = await pgFixture.openStorage();
+  t.after(() => pgStorage.close());
+
+  for (const [label, store] of [
+    ['SQLite', asEventStorage(sqliteStore)],
+    ['PGlite', pgStorage],
+  ] as const) {
+    const received: PierEvent[] = [];
+    const off = store.subscribe(({ event }) => received.push(event));
+    await store.appendDeviceEvents('dev-1', 'epoch-1', [maliciousRow]);
+    off();
+    assert.equal(received.length, 1, `${label}: event appended`);
+    const ev = received[0]!;
+    assert.ok(ev.lastFailure);
+    assert.ok(!ev.lastFailure.detail.includes('pass123'), `${label}: userinfo redacted`);
+    assert.ok(!ev.lastFailure.detail.includes('oauth777'), `${label}: code query redacted`);
+    assert.ok(
+      !ev.lastFailure.detail.includes('sk-proj-1234567890abcdef'),
+      `${label}: frag redacted`,
+    );
+    assert.equal(
+      ev.lastFailure.links?.some((l) => l.url.startsWith('javascript:')),
+      false,
+      `${label}: javascript: links stripped`,
+    );
+    assert.ok(
+      ev.lastFailure.links?.some((l) => l.url === 'https://auth.example.com/v?ok=1'),
+      `${label}: sanitized https link preserved`,
+    );
+    const payloadFailure = (ev.payload as { lastFailure?: { links?: Array<{ url: string }> } })
+      ?.lastFailure;
+    assert.equal(
+      payloadFailure?.links?.some((l) => l.url.startsWith('javascript:')),
+      false,
+      `${label}: payload.lastFailure javascript: links stripped`,
+    );
+  }
 });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -115,6 +115,79 @@ test('C3 local JSON & PG atomic permission-default revision, admin-only SSE, and
     changed: false,
   });
   assert.deepEqual(await pgStore.setDefaultDispatchPermissionModeWithRevision(null), {
+    mode: undefined,
+    revision: 2,
+    changed: true,
+  });
+
+  // 2b. P1-16: Cold-upgrade symmetry (pre-existing non-unset mode with NO revision row yet)
+  // Both local JSON and PG must read revision=1, keep revision=1 on no-op write, and advance 1->2 on first change.
+  const coldLocalDir = join(root, 'cold-local');
+  mkdirSync(coldLocalDir, { recursive: true, mode: 0o700 });
+  await writeFile(
+    join(coldLocalDir, 'workspace-settings.json'),
+    JSON.stringify({ version: 1, defaultDispatchPermissionMode: 'auto' }) + '\n',
+  );
+  const coldLocal = new WorkspacePermissionSettingsStore(coldLocalDir);
+
+  await db.exec('CREATE SCHEMA IF NOT EXISTS w8perm_cold');
+  await db.exec(
+    'CREATE TABLE IF NOT EXISTS w8perm_cold.pier_journal_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  );
+  await db.query(
+    `INSERT INTO w8perm_cold.pier_journal_settings (key, value)
+     VALUES ('workspace:default-dispatch-permission-mode', 'auto')`,
+  );
+  const coldPg = new PostgresWorkspacePermissionSettings(
+    {
+      query: async <T = Record<string, unknown>>(sql: string, params?: readonly unknown[]) => {
+        const res = await db.query<T>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+      },
+    },
+    postgresTables('w8perm_cold'),
+  );
+
+  for (const [label, store] of [
+    ['local', coldLocal],
+    ['postgres', coldPg],
+  ] as const) {
+    assert.deepEqual(
+      await store.getDefaultDispatchPermissionState(),
+      { mode: 'auto', revision: 1 },
+      `${label}: cold upgrade reads existing mode at revision 1`,
+    );
+    assert.deepEqual(
+      await store.setDefaultDispatchPermissionModeWithRevision('auto'),
+      { mode: 'auto', revision: 1, changed: false },
+      `${label}: cold upgrade no-op write preserves revision 1`,
+    );
+    assert.deepEqual(
+      await store.setDefaultDispatchPermissionModeWithRevision('ask'),
+      { mode: 'ask', revision: 2, changed: true },
+      `${label}: cold upgrade first change must advance revision 1 -> 2`,
+    );
+  }
+
+  // Cold upgrade where first write clears 'auto' -> unset must also advance revision 1 -> 2 on PG.
+  await db.exec('CREATE SCHEMA IF NOT EXISTS w8perm_cold_clear');
+  await db.exec(
+    'CREATE TABLE IF NOT EXISTS w8perm_cold_clear.pier_journal_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
+  );
+  await db.query(
+    `INSERT INTO w8perm_cold_clear.pier_journal_settings (key, value)
+     VALUES ('workspace:default-dispatch-permission-mode', 'auto')`,
+  );
+  const coldPgClear = new PostgresWorkspacePermissionSettings(
+    {
+      query: async <T = Record<string, unknown>>(sql: string, params?: readonly unknown[]) => {
+        const res = await db.query<T>(sql, params ? [...params] : undefined);
+        return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+      },
+    },
+    postgresTables('w8perm_cold_clear'),
+  );
+  assert.deepEqual(await coldPgClear.setDefaultDispatchPermissionModeWithRevision(null), {
     mode: undefined,
     revision: 2,
     changed: true,

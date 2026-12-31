@@ -89,6 +89,8 @@ import { SqlitePluginStateStore } from './storage/sqlite-plugin-state.ts';
 import {
   registerJournalInputBindings,
   SqliteInputBindingStore,
+  startInputBindingMaintenanceScheduler,
+  type InputBindingMaintenanceHandle,
 } from './storage/input-binding/index.ts';
 import { commitOperationReceiptBinding } from './input-delivery/binding-lifecycle.ts';
 import { reportSendFailureDiagnostic } from './storage/send-failure-diagnostics.ts';
@@ -194,6 +196,7 @@ export class SendJournal extends SqliteJournalAccess {
   readonly readCursors: SessionReadCursorStore;
   readonly pluginState: PluginStateStore;
   readonly inputBindings: SqliteInputBindingStore;
+  private readonly inputBindingMaintenance: InputBindingMaintenanceHandle;
   private isActive?: (requestId: string) => boolean;
   private readonly pendingCreatedListeners = new Set<() => void>();
   private readonly operationReconciledListeners = new Set<
@@ -221,6 +224,7 @@ export class SendJournal extends SqliteJournalAccess {
     this.pluginState = new SqlitePluginStateStore(this.db);
     this.inputBindings = new SqliteInputBindingStore(this.db, this.directory);
     registerJournalInputBindings(this, this.sessionCredentials, this.inputBindings);
+    this.inputBindingMaintenance = startInputBindingMaintenanceScheduler(this.inputBindings);
     this.initializePassword();
   }
 
@@ -651,10 +655,32 @@ export class SendJournal extends SqliteJournalAccess {
           store: this.inputBindings,
           operationId: requestId,
           receipt: outcome.receipt,
+        }).catch((error: unknown) => {
+          console.warn(
+            'pier.input_binding.receipt_commit_failed',
+            JSON.stringify({
+              operationId: requestId,
+              sessionId: reconciled?.sessionId,
+              code: error instanceof PierError ? error.code : undefined,
+              error: error instanceof Error ? error.name : 'unknown',
+            }),
+          );
         });
       } else if (outcome.state === 'failed') {
-        this.inputBindings.markTerminal({ operationId: requestId, state: 'failed' });
-        this.inputBindings.cleanupUnreferencedStagedAssets(requestId);
+        try {
+          this.inputBindings.markTerminal({ operationId: requestId, state: 'failed' });
+          this.inputBindings.cleanupUnreferencedStagedAssets(requestId);
+        } catch (error: unknown) {
+          console.warn(
+            'pier.input_binding.failed_cleanup_error',
+            JSON.stringify({
+              operationId: requestId,
+              sessionId: reconciled?.sessionId,
+              code: error instanceof PierError ? error.code : undefined,
+              error: error instanceof Error ? error.name : 'unknown',
+            }),
+          );
+        }
       }
       // Note: on `outcome.state === 'unknown'`, NEVER delete staged assets or binding!
     }
@@ -979,6 +1005,7 @@ export class SendJournal extends SqliteJournalAccess {
   close() {
     if (this.closed) return;
     this.closed = true;
+    this.inputBindingMaintenance.stop();
     this.lockPruner.stop();
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');

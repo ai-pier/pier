@@ -15,10 +15,12 @@ import { runtimeSourcePrefix } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { DeviceHub, remoteSession } from '../apps/daemon/src/device-hub.ts';
 import { DeviceNode } from '../apps/daemon/src/device-node.ts';
+import { eventBatchSchema, sessionSchema } from '../apps/daemon/src/device-wire.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { createSolidPng } from './fixtures/wave8-send/images.ts';
 
 const source = 'remote-profile';
 const nativeId = '00000000-0000-4000-8000-000000000001';
@@ -43,6 +45,10 @@ async function pair(t: TestContext) {
     visible: true,
     modelReads: 0,
     modelRefresh: false,
+    extraReceiptFields: undefined as
+      | Partial<import('../packages/core/src/index.ts').Receipt>
+      | undefined,
+    receivedAssetCount: 0,
   };
   const session = (): NativeSession => ({
     nativeId,
@@ -56,6 +62,7 @@ async function pair(t: TestContext) {
   const adapter: Adapter = {
     agent: 'codexlike',
     supportsTurnDelivery: true,
+    supportsImageInput: true,
     async list() {
       return [session()];
     },
@@ -98,8 +105,13 @@ async function pair(t: TestContext) {
         delivery: context.delivery,
         applied: state.running ? 'default' : (settings?.permissionMode ?? 'default'),
       });
+      state.receivedAssetCount = context.assets?.length ?? 0;
       state.duringSend?.();
-      return { nativeId, turnId: state.running ? activeTurn : 'new-turn-' + calls.length };
+      return {
+        nativeId,
+        turnId: state.running ? activeTurn : 'new-turn-' + calls.length,
+        ...(state.extraReceiptFields ?? {}),
+      };
     },
   };
 
@@ -579,4 +591,168 @@ test('remote sendNowIfBusy synthesized steer replays idempotently after turn end
     conflict,
   );
   assert.equal(p.calls.length, 1);
+});
+
+test('P1-11: federated send accepts extended Receipt fields and commits controlled assets & InputBinding on remote Node (zero-404 cross-device image)', async (t) => {
+  const p = await pair(t);
+  p.remember('default');
+  p.state.extraReceiptFields = {
+    clientMessageId: 'client-msg-remote-1',
+    nativeGroupId: 'ng-remote-1',
+    inputProofKind: 'native-echo',
+    redirectedFromSessionId: 'codexlike.old.session',
+    redirectedToSessionId: localId,
+  };
+  const png = createSolidPng('remote-shot.png', 24, 24, [40, 120, 220]);
+  const reqId = randomUUID();
+
+  // Policy-bearing send with image must NOT fail with 502 delivery_unknown!
+  const receipt = await p.send(
+    reqId,
+    { images: [{ mediaType: png.mimeType, data: png.buffer.toString('base64') }] },
+    'Inspect remote screenshot',
+  );
+  assert.equal(receipt.nativeId, nativeId);
+  assert.equal(receipt.nativeGroupId, 'ng-remote-1');
+  assert.equal(receipt.inputProofKind, 'native-echo');
+  assert.equal(receipt.clientMessageId, 'client-msg-remote-1');
+  assert.equal(receipt.redirectedFromSessionId, 'codexlike.old.session');
+  assert.equal(receipt.redirectedToSessionId, localId);
+  assert.equal(receipt.assetIds?.length, 1, 'remote node must commit & return durable assetIds');
+  assert.equal(p.state.receivedAssetCount, 1, 'remote adapter must receive controlledAssets');
+  const assetId = receipt.assetIds![0]!;
+  assert.match(assetId, /^[a-f0-9]{64}$/);
+
+  // Remote node InputBinding was staged & bound on receipt reconciliation.
+  const nodeBinding = p.remote.journal.inputBindings.getByOperation(reqId);
+  assert.ok(nodeBinding);
+  assert.equal(nodeBinding.state, 'bound');
+  assert.equal(nodeBinding.nativeGroupId, 'ng-remote-1');
+  assert.equal(nodeBinding.assets?.length, 1);
+  assert.equal(nodeBinding.assets?.[0]?.assetId, assetId);
+
+  // Hub GET /api/sessions/<remoteId>/images/<assetId> succeeds 200 directly from remote controlled asset store!
+  const imgRes = await fetch(
+    `${p.center.url}/api/sessions/${encodeURIComponent(p.id)}/images/${assetId}`,
+    { headers: { Authorization: `Bearer ${p.center.journal.token}` } },
+  );
+  assert.equal(imgRes.status, 200, 'cross-device controlled asset read must succeed without 404');
+  assert.equal(imgRes.headers.get('content-type'), 'image/webp');
+  const imgBytes = new Uint8Array(await imgRes.arrayBuffer());
+  assert.ok(imgBytes.byteLength > 0);
+  // RIFF....WEBP magic header confirms normalized controlled raster image bytes were served intact.
+  assert.equal(Buffer.from(imgBytes.slice(0, 4)).toString('ascii'), 'RIFF');
+  assert.equal(Buffer.from(imgBytes.slice(8, 12)).toString('ascii'), 'WEBP');
+
+  // Remote operation lookup also returns binding summary.
+  const op = await p.center.client.operation(reqId);
+  assert.equal(op.state, 'completed');
+  assert.equal(op.binding?.state, 'bound');
+  assert.deepEqual(op.binding?.assetIds, [assetId]);
+});
+
+test('P0-3: device-wire eventBatchSchema and sessionSchema reject unsafe lastFailure links and sanitize valid URLs/detail', () => {
+  const epoch = randomUUID();
+  const baseEvent = {
+    cursor: 1,
+    sessionId: localId,
+    agent: 'codexlike',
+    observedAt: '2026-12-30T00:00:00.000Z',
+    type: 'session.activity' as const,
+    source: 'snapshot' as const,
+  };
+
+  // Reject javascript: link in event.lastFailure
+  const badDirect = eventBatchSchema.safeParse({
+    epoch,
+    rows: [
+      {
+        cwd: '/tmp/work',
+        event: {
+          ...baseEvent,
+          lastFailure: {
+            kind: 'auth_required',
+            detail: 'Verify account',
+            links: [{ url: 'javascript:alert(1)', label: 'XSS' }],
+            retryable: false,
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(badDirect.success, false, 'eventBatchSchema must reject javascript: links');
+
+  // Reject javascript: link smuggled in event.payload.lastFailure
+  const badPayload = eventBatchSchema.safeParse({
+    epoch,
+    rows: [
+      {
+        cwd: '/tmp/work',
+        event: {
+          ...baseEvent,
+          payload: {
+            lastFailure: {
+              kind: 'auth_required',
+              detail: 'Verify account',
+              links: [{ url: 'javascript:alert(1)' }],
+              retryable: false,
+            },
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(badPayload.success, false, 'eventBatchSchema must reject payload.lastFailure XSS');
+
+  // Reject data: link in sessionSchema.lastFailure
+  const badSession = sessionSchema.safeParse({
+    id: localId,
+    nativeId,
+    agent: 'codexlike',
+    title: 'Bad Session',
+    cwd: '/tmp/work',
+    updatedAt: '2026-12-30T00:00:00.000Z',
+    activity: { state: 'failed' },
+    lastFailure: {
+      kind: 'auth_required',
+      detail: 'Login needed',
+      links: [{ url: 'data:text/html,<script>alert(1)</script>' }],
+      retryable: false,
+    },
+  });
+  assert.equal(badSession.success, false, 'sessionSchema must reject data: links');
+
+  // Accept valid https link while stripping credentials from URL & detail
+  const goodBatch = eventBatchSchema.safeParse({
+    epoch,
+    rows: [
+      {
+        cwd: '/tmp/work',
+        event: {
+          ...baseEvent,
+          lastFailure: {
+            kind: 'auth_required',
+            detail:
+              'Visit https://user:secret@auth.example.com/go?code=oauth999#sk-proj-1234567890abcdef',
+            links: [
+              {
+                url: 'https://user:secret@auth.example.com/go?ok=1&X-Amz-Signature=sig123#access_token%3Dtok999',
+                label: 'Verify',
+              },
+            ],
+            retryable: false,
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(goodBatch.success, true);
+  const sanitizedFailure = goodBatch.data.rows[0]!.event.lastFailure!;
+  assert.ok(!sanitizedFailure.detail.includes('secret'));
+  assert.ok(!sanitizedFailure.detail.includes('oauth999'));
+  assert.ok(!sanitizedFailure.detail.includes('sk-proj-1234567890abcdef'));
+  assert.deepEqual(sanitizedFailure.links, [
+    { url: 'https://auth.example.com/go?ok=1', label: 'Verify' },
+    { url: 'https://auth.example.com/go' },
+  ]);
 });

@@ -111,8 +111,9 @@ export class BoundedEventDispatcher {
   private readonly deliver: (row: StoredEventRow) => void | Promise<void>;
   private readonly onError?: (error: unknown, row: StoredEventRow) => void;
   private readonly errorTracker = new ListenerErrorTracker('bounded-event-dispatcher');
-  private queue: StoredEventRow[] = [];
+  private queue: Array<StoredEventRow | undefined> = [];
   private head = 0;
+  private liveCount = 0;
   private latestCoalescibleIdx = new Map<string, number>();
   private scheduled = false;
   private draining = false;
@@ -142,28 +143,36 @@ export class BoundedEventDispatcher {
   enqueue(row: StoredEventRow): void {
     if (this.closed) return;
     this.enqueued += 1;
-    const pending = this.queue.length - this.head;
-    if (pending >= this.coalesceWatermark && isCoalescibleEvent(row.event)) {
+    if (this.liveCount >= this.coalesceWatermark && isCoalescibleEvent(row.event)) {
       const key = `${row.event.type}\0${row.event.sessionId}`;
       const existingIdx = this.latestCoalescibleIdx.get(key);
-      if (existingIdx !== undefined && existingIdx >= this.head) {
-        this.queue[existingIdx] = row;
+      if (
+        existingIdx !== undefined &&
+        existingIdx >= this.head &&
+        this.queue[existingIdx] !== undefined
+      ) {
+        // Tombstone the superseded slot and append at the tail so cursor monotonicity
+        // and causal ordering against interleaved events are strictly preserved.
+        this.queue[existingIdx] = undefined;
+        this.liveCount -= 1;
         this.coalesced += 1;
-        this.schedulePump();
-        return;
       }
       const nextIdx = this.queue.length;
       this.queue.push(row);
+      this.liveCount += 1;
       this.latestCoalescibleIdx.set(key, nextIdx);
+      if (this.queue.length >= 1024 && this.liveCount * 2 <= this.queue.length) {
+        this.compactQueue();
+      }
     } else {
       const nextIdx = this.queue.length;
       this.queue.push(row);
+      this.liveCount += 1;
       if (isCoalescibleEvent(row.event)) {
         this.latestCoalescibleIdx.set(`${row.event.type}\0${row.event.sessionId}`, nextIdx);
       }
     }
-    const size = this.queue.length - this.head;
-    if (size > this.peakQueueSize) this.peakQueueSize = size;
+    if (this.liveCount > this.peakQueueSize) this.peakQueueSize = this.liveCount;
     this.schedulePump();
   }
 
@@ -176,22 +185,44 @@ export class BoundedEventDispatcher {
     });
   }
 
-  private compactIfNeeded(): void {
-    if (this.head >= this.queue.length) {
+  private compactQueue(): void {
+    if (this.liveCount === 0 || this.head >= this.queue.length) {
       this.queue = [];
       this.head = 0;
+      this.liveCount = 0;
       this.latestCoalescibleIdx.clear();
       return;
     }
-    if (this.head >= 256 && this.head * 2 >= this.queue.length) {
-      const offset = this.head;
-      this.queue = this.queue.slice(offset);
-      this.head = 0;
-      const nextIdx = new Map<string, number>();
-      for (const [k, idx] of this.latestCoalescibleIdx) {
-        if (idx >= offset) nextIdx.set(k, idx - offset);
+    const nextQueue: Array<StoredEventRow | undefined> = [];
+    const nextIdx = new Map<string, number>();
+    for (let i = this.head; i < this.queue.length; i += 1) {
+      const item = this.queue[i];
+      if (item === undefined) continue;
+      const mappedIdx = nextQueue.length;
+      nextQueue.push(item);
+      if (isCoalescibleEvent(item.event)) {
+        const key = `${item.event.type}\0${item.event.sessionId}`;
+        if (this.latestCoalescibleIdx.get(key) === i) {
+          nextIdx.set(key, mappedIdx);
+        }
       }
-      this.latestCoalescibleIdx = nextIdx;
+    }
+    this.queue = nextQueue;
+    this.head = 0;
+    this.liveCount = nextQueue.length;
+    this.latestCoalescibleIdx = nextIdx;
+  }
+
+  private compactIfNeeded(): void {
+    if (this.liveCount === 0 || this.head >= this.queue.length) {
+      this.compactQueue();
+      return;
+    }
+    if (
+      (this.head >= 256 && this.head * 2 >= this.queue.length) ||
+      (this.queue.length >= 1024 && this.liveCount * 2 <= this.queue.length)
+    ) {
+      this.compactQueue();
     }
   }
 
@@ -199,20 +230,25 @@ export class BoundedEventDispatcher {
     if (this.closed || this.draining) return;
     this.draining = true;
     try {
-      while (!this.closed && this.head < this.queue.length) {
-        const end = Math.min(this.queue.length, this.head + this.maxItemsPerSlice);
-        const rawSlice = this.queue.slice(this.head, end);
-        for (let i = this.head; i < end; i += 1) {
-          const item = this.queue[i]!;
+      while (!this.closed && this.liveCount > 0 && this.head < this.queue.length) {
+        const rawSlice: StoredEventRow[] = [];
+        while (this.head < this.queue.length && rawSlice.length < this.maxItemsPerSlice) {
+          const idx = this.head;
+          const item = this.queue[idx];
+          this.queue[idx] = undefined;
+          this.head += 1;
+          if (item === undefined) continue;
+          this.liveCount -= 1;
           if (isCoalescibleEvent(item.event)) {
             const key = `${item.event.type}\0${item.event.sessionId}`;
-            if (this.latestCoalescibleIdx.get(key) === i) {
+            if (this.latestCoalescibleIdx.get(key) === idx) {
               this.latestCoalescibleIdx.delete(key);
             }
           }
+          rawSlice.push(item);
         }
-        this.head = end;
         this.compactIfNeeded();
+        if (rawSlice.length === 0) continue;
 
         const prepared = this.prepareSlice ? await this.prepareSlice(rawSlice) : rawSlice;
         if (this.closed) break;
@@ -241,13 +277,13 @@ export class BoundedEventDispatcher {
           }
         }
 
-        if (!this.closed && this.head < this.queue.length) {
+        if (!this.closed && this.liveCount > 0) {
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
       }
     } finally {
       this.draining = false;
-      if (this.head >= this.queue.length || this.closed) {
+      if (this.liveCount === 0 || this.closed) {
         const waiters = this.drainWaiters.splice(0);
         for (const wake of waiters) wake();
       } else if (!this.closed) {
@@ -257,11 +293,11 @@ export class BoundedEventDispatcher {
   }
 
   isBusy(): boolean {
-    return this.draining || this.scheduled || this.head < this.queue.length;
+    return this.draining || this.scheduled || this.liveCount > 0;
   }
 
   async drain(): Promise<void> {
-    if (this.head >= this.queue.length && !this.draining && !this.scheduled) return;
+    if (this.liveCount === 0 && !this.draining && !this.scheduled) return;
     await new Promise<void>((resolve) => {
       this.drainWaiters.push(resolve);
       this.schedulePump();
@@ -275,7 +311,7 @@ export class BoundedEventDispatcher {
       coalesced: this.coalesced,
       slices: this.slices,
       peakQueueSize: this.peakQueueSize,
-      pendingCount: Math.max(0, this.queue.length - this.head),
+      pendingCount: this.liveCount,
       failures: this.errorTracker.snapshot(),
     };
   }
@@ -284,6 +320,7 @@ export class BoundedEventDispatcher {
     this.closed = true;
     this.queue = [];
     this.head = 0;
+    this.liveCount = 0;
     this.latestCoalescibleIdx.clear();
     const waiters = this.drainWaiters.splice(0);
     for (const wake of waiters) wake();

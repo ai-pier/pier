@@ -17,6 +17,10 @@ import {
   writeControlledAssetFile,
 } from './assets.ts';
 import {
+  DEFAULT_INPUT_BINDING_MAINTENANCE_INTERVAL_MS,
+  pruneSqliteInputBindingRetention,
+} from './retention.ts';
+import {
   computeConfirmTransition,
   computeReceiptTransition,
   computeStageUpdate,
@@ -27,6 +31,8 @@ import type {
   ConfirmNativeBindingInput,
   ControlledAssetRow,
   DaemonInputBindingStore,
+  InputBindingRetentionOptions,
+  InputBindingRetentionResult,
   InputBindingRow,
   RecordReceiptBindingInput,
   RegisterControlledAssetInput,
@@ -61,6 +67,8 @@ export function initSqliteInputBindingSchema(db: DatabaseSync): void {
       WHERE native_group_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS input_bindings_session_idx
       ON input_bindings(session_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS input_bindings_updated_idx
+      ON input_bindings(updated_at ASC);
     CREATE TABLE IF NOT EXISTS controlled_assets (
       asset_id TEXT NOT NULL,
       session_id TEXT NOT NULL,
@@ -79,6 +87,8 @@ export function initSqliteInputBindingSchema(db: DatabaseSync): void {
     );
     CREATE INDEX IF NOT EXISTS controlled_assets_operation_idx
       ON controlled_assets(operation_id);
+    CREATE INDEX IF NOT EXISTS controlled_assets_updated_idx
+      ON controlled_assets(updated_at ASC);
     CREATE TABLE IF NOT EXISTS controlled_asset_aliases (
       session_id TEXT NOT NULL,
       legacy_key TEXT NOT NULL,
@@ -103,10 +113,34 @@ function isSqliteUniqueConstraintError(error: unknown): boolean {
 export class SqliteInputBindingStore implements DaemonInputBindingStore {
   private readonly db: DatabaseSync;
   private readonly stateDir: string;
+  private readonly maintenanceIntervalMs: number;
+  private lastMaintenanceAtMs: number;
 
-  constructor(db: DatabaseSync, stateDir: string) {
+  constructor(
+    db: DatabaseSync,
+    stateDir: string,
+    options: { maintenanceIntervalMs?: number } = {},
+  ) {
     this.db = db;
     this.stateDir = stateDir;
+    this.maintenanceIntervalMs = Math.max(
+      1,
+      Math.trunc(options.maintenanceIntervalMs ?? DEFAULT_INPUT_BINDING_MAINTENANCE_INTERVAL_MS),
+    );
+    this.lastMaintenanceAtMs = Date.now();
+  }
+
+  private maybeMaintain(nowMs = Date.now()): void {
+    if (nowMs - this.lastMaintenanceAtMs < this.maintenanceIntervalMs) return;
+    this.lastMaintenanceAtMs = nowMs;
+    try {
+      this.pruneRetention({ nowMs });
+    } catch (error) {
+      console.warn(
+        'pier.input_binding.sqlite_maintenance_failed',
+        error instanceof Error ? error.name : 'unknown',
+      );
+    }
   }
 
   private transaction<T>(work: () => T): T {
@@ -164,7 +198,7 @@ export class SqliteInputBindingStore implements DaemonInputBindingStore {
     const initialState: InputBindingState = input.state ?? 'submitted';
     const initialProof: InputBindingProofKind = input.proofKind ?? 'provisional';
 
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       const existingRow = this.selectRow(input.operationId, ordinal);
       if (existingRow) {
         const next = computeStageUpdate(mapInputBindingRow(existingRow), input, initialState);
@@ -212,6 +246,8 @@ export class SqliteInputBindingStore implements DaemonInputBindingStore {
         );
       return mapInputBindingRow(this.selectRow(input.operationId, ordinal)!);
     });
+    this.maybeMaintain();
+    return result;
   }
 
   recordReceipt(input: RecordReceiptBindingInput): InputBinding | undefined {
@@ -439,6 +475,7 @@ export class SqliteInputBindingStore implements DaemonInputBindingStore {
           now,
         );
     });
+    this.maybeMaintain();
     return {
       assetId,
       ordinal: input.ordinal,
@@ -534,5 +571,14 @@ export class SqliteInputBindingStore implements DaemonInputBindingStore {
       .prepare('DELETE FROM controlled_asset_aliases WHERE expires_at <= ?')
       .run(nowMs);
     return Number(result.changes ?? 0);
+  }
+
+  pruneRetention(options?: InputBindingRetentionOptions): InputBindingRetentionResult {
+    return pruneSqliteInputBindingRetention(
+      this.db,
+      this.stateDir,
+      (work) => this.transaction(work),
+      options,
+    );
   }
 }

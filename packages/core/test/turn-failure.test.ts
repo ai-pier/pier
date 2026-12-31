@@ -508,3 +508,74 @@ test('failure link sanitization strictly rejects non-http(s) XSS protocols, stri
     },
   ]);
 });
+
+test('P0-3: sanitizeActionUrl and sanitizeFailureDetail strip extended sensitive query params, userinfo, and raw/encoded fragment secrets idempotently', () => {
+  const dirtyUrl =
+    'https://alice:hunter2@api.example.com/oauth/cb?ok=1&code=oauth_code_123&sig=sig_abc&signature=full_sig_xyz' +
+    '&X-Amz-Signature=amzsig&X-Amz-Credential=amzcred&X-Amz-Security-Token=amzsec' +
+    '&X-Goog-Signature=googsig&X-Goog-Credential=googcred&access_key=ak_secret&secret_key=sk_secret' +
+    '&private_token=priv_tok&x-auth-token=xauth_tok#access_token%3Dencoded_frag_secret';
+
+  const cleanUrl = sanitizeActionUrl(dirtyUrl);
+  assert.equal(cleanUrl, 'https://api.example.com/oauth/cb?ok=1');
+
+  // Raw token-shaped fragments (sk-, ghp_, AIza, Bearer) and double-encoded fragments must be stripped,
+  // while benign docs anchors are preserved.
+  assert.equal(
+    sanitizeActionUrl('https://docs.example.com/billing#sk-proj-abc1234567890xyz'),
+    'https://docs.example.com/billing',
+  );
+  assert.equal(
+    sanitizeActionUrl('https://docs.example.com/billing#ghp_1234567890abcdef123456'),
+    'https://docs.example.com/billing',
+  );
+  assert.equal(
+    sanitizeActionUrl('https://docs.example.com/billing#AIzaSyD1234567890abcdefghij'),
+    'https://docs.example.com/billing',
+  );
+  assert.equal(
+    sanitizeActionUrl('https://docs.example.com/billing#code%253Doauth_double_encoded'),
+    'https://docs.example.com/billing',
+  );
+  assert.equal(
+    sanitizeActionUrl('https://docs.example.com/billing#quota-limits'),
+    'https://docs.example.com/billing#quota-limits',
+  );
+
+  // sanitizeFailureDetail must redact URL userinfo, extended query params, and fragment secrets,
+  // while preserving non-userinfo `@` paths, benign anchors, and strict idempotency.
+  const detailSample =
+    'Auth failed at https://alice:hunter2@api.example.com/cb?ok=1&code=oauth_code_123&sig=sig_abc' +
+    '&X-Amz-Signature=amzsig&X-Goog-Credential=googcred&access_key=ak_1&secret_key=sk_1' +
+    '&private_token=pt_1&x-auth-token=xt_1#access_token%3Dfrag_secret and https://example.com/@org/repo#help';
+  const once = sanitizeFailureDetail(detailSample, 512);
+  const twice = sanitizeFailureDetail(once, 512);
+  assert.equal(twice, once, 'sanitizeFailureDetail must remain strictly idempotent');
+  for (const leaked of [
+    'alice',
+    'hunter2',
+    'oauth_code_123',
+    'sig_abc',
+    'amzsig',
+    'googcred',
+    'ak_1',
+    'sk_1',
+    'pt_1',
+    'xt_1',
+    'frag_secret',
+  ]) {
+    assert.ok(!once.includes(leaked), `detail must not leak "${leaked}": ${once}`);
+  }
+  assert.ok(once.includes('ok=1'), `safe query param must be preserved: ${once}`);
+  assert.ok(
+    once.includes('https://example.com/@org/repo#help'),
+    `benign @path and fragment must be preserved: ${once}`,
+  );
+
+  const fragTokenDetail = sanitizeFailureDetail(
+    'Failed redirecting to https://docs.example.com/go#AIzaSyD1234567890abcdefghij',
+    280,
+  );
+  assert.ok(!fragTokenDetail.includes('AIzaSyD1234567890abcdefghij'));
+  assert.equal(sanitizeFailureDetail(fragTokenDetail, 280), fragTokenDetail);
+});

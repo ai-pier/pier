@@ -1,6 +1,7 @@
 import {
   agentIdPattern,
   localSessionIdPattern,
+  MAX_TURN_FAILURE_LINKS,
   sourceIdPattern,
   pierMcpAccessModes,
   PierError,
@@ -12,13 +13,17 @@ import {
   NATIVE_GROUP_ID_MAX_LENGTH,
   NATIVE_GROUP_NAME_MAX_LENGTH,
   normalizeNativeGroups,
+  sanitizeTurnFailure,
   sessionNativeGroupKinds,
   sessionVisibilities,
+  turnFailureKinds,
+  turnFailureLinkSchema,
   WAIT_ITEMS_MAX,
   WAIT_LABEL_MAX_LENGTH,
   normalizeWaiting,
   type ActivityWaitItem,
   type SessionNativeGroup,
+  type SessionTurnFailure,
 } from '@ai-pier/core';
 import {
   pluginIdPattern,
@@ -194,6 +199,20 @@ const nativeGroupSchema = z.object({
     ),
   kind: z.enum(sessionNativeGroupKinds),
 });
+export const wireTurnFailureSchema = z
+  .object({
+    kind: z.enum(turnFailureKinds),
+    code: z.string().max(128).optional(),
+    detail: z.string().max(512),
+    links: z.array(turnFailureLinkSchema).max(MAX_TURN_FAILURE_LINKS).optional(),
+    resetsAt: z.string().max(100).optional(),
+    retryable: z.boolean(),
+    observedAt: z.string().max(100).optional(),
+    agent: z.string().regex(agentIdPattern).optional(),
+    providerId: z.string().max(128).optional(),
+  })
+  .transform((value): SessionTurnFailure => sanitizeTurnFailure(value));
+
 export const sessionSchema = z
   .object({
     id: localSessionId,
@@ -207,6 +226,7 @@ export const sessionSchema = z
     nativeGroups: z.array(nativeGroupSchema).max(NATIVE_GROUPS_MAX).optional(),
     visibility: z.enum(sessionVisibilities).optional(),
     ephemeral: z.boolean().optional(),
+    lastFailure: wireTurnFailureSchema.optional(),
     activity: activitySchema.passthrough(),
   })
   .passthrough();
@@ -326,34 +346,26 @@ export const eventBatchSchema = z
             nativeType: z.string().max(128).optional(),
             activity: activitySchema.optional(),
             previousState: activityState.optional(),
-            lastFailure: z
-              .object({
-                kind: z.enum([
-                  'quota_exhausted',
-                  'rate_limited',
-                  'auth_required',
-                  'context_overflow',
-                  'unknown',
-                ]),
-                code: z.string().max(128).optional(),
-                detail: z.string().max(512),
-                links: z
-                  .array(
-                    z.object({
-                      url: z.string().max(2048),
-                      label: z.string().max(128).optional(),
-                    }),
-                  )
-                  .max(4)
-                  .optional(),
-                resetsAt: z.string().max(100).optional(),
-                retryable: z.boolean(),
-                observedAt: z.string().max(100).optional(),
-                agent: z.string().regex(agentIdPattern).optional(),
-                providerId: z.string().max(128).optional(),
+            lastFailure: wireTurnFailureSchema.optional(),
+            payload: z
+              .record(z.string(), z.unknown())
+              .superRefine((payload, ctx) => {
+                if (!('lastFailure' in payload) || payload.lastFailure === undefined) return;
+                const checked = wireTurnFailureSchema.safeParse(payload.lastFailure);
+                if (!checked.success) {
+                  for (const issue of checked.error.issues) {
+                    ctx.addIssue({ ...issue, path: ['lastFailure', ...issue.path] });
+                  }
+                }
+              })
+              .transform((payload) => {
+                if (!('lastFailure' in payload) || payload.lastFailure === undefined) {
+                  return payload;
+                }
+                const checked = wireTurnFailureSchema.safeParse(payload.lastFailure);
+                return checked.success ? { ...payload, lastFailure: checked.data } : payload;
               })
               .optional(),
-            payload: z.record(z.string(), z.unknown()).optional(),
             tool: z
               .object({
                 name: z.string().max(512),

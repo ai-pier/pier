@@ -33,6 +33,7 @@ import {
   removeUnconsumedOversizedMarks,
 } from '../sqlite-oversized-marks.ts';
 import {
+  isMarkBaselineVisibleInWindow,
   isMarkRemovableInWindow,
   loadSqliteTruncatedWindowMarks,
   resolveMarkDiffWindow,
@@ -221,7 +222,8 @@ export function observeSqliteDetail(
       const duplicate = consumedMessageIds.has(id);
       consumedMessageIds.add(id);
       const cached = duplicate ? undefined : baseline.get(id);
-      const before = cached && isMarkRemovableInWindow(cached, diffScope) ? cached : undefined;
+      const before =
+        cached && isMarkBaselineVisibleInWindow(cached, diffScope) ? cached : undefined;
       const digest = digestMessage(m);
       const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
       const turnId = m.turnId ?? null;

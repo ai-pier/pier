@@ -170,12 +170,13 @@ export class TieredPendingBackfill {
       getCursor: () => string,
       setCursor: (next: string) => void,
     ): Promise<boolean> => {
+      const startCursor = getCursor();
       let wrapped = false;
       while (!ctx.isClosed()) {
         const afterId = getCursor();
         const page = await ctx.bridge.pendingPage({ tier, afterId, limit: pageLimit });
         if (page.length === 0) {
-          if (afterId && !wrapped) {
+          if (startCursor && !wrapped) {
             setCursor('');
             wrapped = true;
             continue;
@@ -183,10 +184,16 @@ export class TieredPendingBackfill {
           setCursor('');
           return false;
         }
-        const exhausted = await processEntries(page, tier, setCursor);
+        const boundedPage = wrapped ? page.filter((entry) => entry.id <= startCursor) : page;
+        const hitWrapEnd = wrapped && boundedPage.length < page.length;
+        const exhausted = await processEntries(boundedPage, tier, setCursor);
         if (exhausted) return true;
+        if (hitWrapEnd) {
+          setCursor('');
+          return false;
+        }
         if (page.length < pageLimit) {
-          if (afterId && !wrapped) {
+          if (startCursor && !wrapped) {
             setCursor('');
             wrapped = true;
             continue;
@@ -237,6 +244,8 @@ export class TieredPendingBackfill {
     }
 
     // Tier 3: Background historical backfill round-robins across sources.
+    // Skip backed-off / remote / excluded entries BEFORE consuming perSourceQuota so
+    // failing sessions never starve healthy peers or break backoff with hot spinning.
     const sources = await ctx.bridge.pendingBackgroundSources();
     if (sources.length === 0) {
       this.backgroundCursorBySource.clear();
@@ -253,49 +262,107 @@ export class TieredPendingBackfill {
 
     const perSourceQuota = Math.max(1, Math.ceil(maxPerPass / sources.length));
     let sourcesVisited = 0;
-    while (!ctx.isClosed() && sourcesVisited < sources.length) {
+    let passBudgetHit = false;
+    while (!ctx.isClosed() && sourcesVisited < sources.length && !passBudgetHit) {
       const idx = this.backgroundSourceIndex % sources.length;
       const source = sources[idx]!;
       this.backgroundSourceIndex = (idx + 1) % sources.length;
       sourcesVisited += 1;
 
-      if (budgetExhausted()) {
-        hasRemaining = true;
-        break;
-      }
-
-      const afterId = this.backgroundCursorBySource.get(source) ?? '';
+      const startCursor = this.backgroundCursorBySource.get(source) ?? '';
       const fetchLimit = Math.min(pageLimit, Math.max(perSourceQuota * 2, 8));
-      let page = await ctx.bridge.pendingPage({
-        tier: 'background_history',
-        agent: source,
-        afterId,
-        limit: fetchLimit,
-      });
-      if (page.length === 0 && afterId) {
-        this.backgroundCursorBySource.set(source, '');
-        page = await ctx.bridge.pendingPage({
+      let cursor = startCursor;
+      let wrapped = false;
+      let sourceProcessed = 0;
+
+      while (!ctx.isClosed()) {
+        const page = await ctx.bridge.pendingPage({
           tier: 'background_history',
           agent: source,
-          afterId: '',
+          afterId: cursor,
           limit: fetchLimit,
         });
+        if (page.length === 0) {
+          if (startCursor && !wrapped) {
+            cursor = '';
+            this.backgroundCursorBySource.set(source, '');
+            wrapped = true;
+            continue;
+          }
+          this.backgroundCursorBySource.set(source, '');
+          break;
+        }
+
+        const now = Date.now();
+        let hitWrapEnd = false;
+        let stopSource = false;
+        for (const entry of page) {
+          if (ctx.isClosed()) {
+            stopSource = true;
+            break;
+          }
+          if (wrapped && entry.id > startCursor) {
+            hitWrapEnd = true;
+            stopSource = true;
+            break;
+          }
+          if (ctx.isRemote(entry.id) || ctx.excluded.has(entry.id)) {
+            cursor = entry.id;
+            this.backgroundCursorBySource.set(source, cursor);
+            continue;
+          }
+          const backoff = this.retryAfter.get(entry.id);
+          if (backoff && backoff.until > now) {
+            noteRetry(backoff.until);
+            cursor = entry.id;
+            this.backgroundCursorBySource.set(source, cursor);
+            continue;
+          }
+          // Found an eligible non-backed-off entry.
+          if (budgetExhausted()) {
+            hasRemaining = true;
+            passBudgetHit = true;
+            stopSource = true;
+            break;
+          }
+          if (sourceProcessed >= perSourceQuota) {
+            hasRemaining = true;
+            stopSource = true;
+            break;
+          }
+          cursor = entry.id;
+          this.backgroundCursorBySource.set(source, cursor);
+          const ok = await ctx.collectOne(entry.id);
+          if (ok) {
+            this.recordSuccess(entry.id);
+          } else {
+            const failure = this.recordFailure(entry.id, Date.now());
+            noteRetry(failure.until);
+            if (failure.attempts >= LONG_FAILING_ATTEMPT_THRESHOLD) {
+              ctx.onLongFailing?.(entry.id, failure.attempts);
+            }
+          }
+          processed += 1;
+          sourceProcessed += 1;
+          processedByTier.background_history += 1;
+          await ctx.flushNativeIfPending();
+        }
+
+        if (stopSource) {
+          if (hitWrapEnd) this.backgroundCursorBySource.set(source, '');
+          break;
+        }
+        if (page.length < fetchLimit) {
+          if (startCursor && !wrapped) {
+            cursor = '';
+            this.backgroundCursorBySource.set(source, '');
+            wrapped = true;
+            continue;
+          }
+          this.backgroundCursorBySource.set(source, '');
+          break;
+        }
       }
-      if (page.length === 0) continue;
-
-      const slice = page.slice(0, perSourceQuota);
-      const moreInSource = page.length > slice.length || page.length === fetchLimit;
-      const exhausted = await processEntries(slice, 'background_history', (next) => {
-        this.backgroundCursorBySource.set(source, next);
-      });
-      if (moreInSource) hasRemaining = true;
-      if (exhausted) break;
-    }
-
-    if (!hasRemaining && !ctx.isClosed()) {
-      const summary = await ctx.bridge.pendingSummary();
-      const eligibleEstimate = summary.total - this.retryAfter.size;
-      if (eligibleEstimate > 0) hasRemaining = true;
     }
 
     return {

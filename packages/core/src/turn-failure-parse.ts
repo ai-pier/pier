@@ -4,19 +4,139 @@ const MAX_RELATIVE_RESET_MS = 30 * 24 * 60 * 60 * 1000;
 const MIN_VALID_YEAR = 2000;
 const MAX_VALID_YEAR = 2100;
 
+export const SENSITIVE_URL_PARAM_PATTERN =
+  'api[_-]?key|apikey|x[_-]?api[_-]?key|key|token|access[_-]?token|id[_-]?token|refresh[_-]?token|auth[_-]?token|x[_-]?auth[_-]?token|session[_-]?token|oauth[_-]?token|private[_-]?token|bearer|jwt|secret|client[_-]?secret|api[_-]?secret|secret[_-]?key|access[_-]?key|private[_-]?key|password|passwd|pwd|auth|authorization|credential|credentials|cookie|session|session[_-]?id|sessionid|sid|csrf|xsrf|code|sig|signature|x[_-]?amz[_-]?(?:signature|credential|security[_-]?token)|x[_-]?goog[_-]?(?:signature|credential|security[_-]?token)';
+
+export const SENSITIVE_QUERY_PARAM_RE = new RegExp(`^(?:${SENSITIVE_URL_PARAM_PATTERN})$`, 'i');
+
+export const SENSITIVE_VALUE_RE =
+  /\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?:sk|pk)-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_-]{20,})\b/i;
+
+export const SENSITIVE_FRAGMENT_RE = new RegExp(
+  `(?:^|[&#?])(?:${SENSITIVE_URL_PARAM_PATTERN})=|\\bBearer\\s+`,
+  'i',
+);
+
 const SECRET_KEYS =
-  'api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|authorization|cookie';
+  'api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|x[_-]?auth[_-]?token|private[_-]?token|access[_-]?key|secret[_-]?key|secret|password|authorization|cookie';
 const JSON_SECRET_RE = new RegExp(`("(?:${SECRET_KEYS})"\\s*:\\s*")((?:\\\\.|[^"\\\\])+)(")`, 'gi');
 const QUOTED_SECRET_RE = new RegExp(
   `(['"]?\\b(?:${SECRET_KEYS})\\b['"]?\\s*[:=]\\s*)(['"])((?:\\\\.|[^'"\\\\])+)\\2`,
   'gi',
 );
 const BARE_SECRET_RE = new RegExp(
-  `\\b(${SECRET_KEYS})\\s*([:=])\\s*(?:\\[REDACTED\\]|[^\\s,;'"}\\]\\)]+)`,
+  `\\b(${SECRET_KEYS})\\s*([:=])\\s*(?:\\[REDACTED\\]|[^\\s,;'"}\\]\\)&#]+)`,
   'gi',
 );
+const BARE_URL_QUERY_PARAM_RE = new RegExp(
+  `([?&](?:${SENSITIVE_URL_PARAM_PATTERN})=)(?:\\[REDACTED\\]|[^&#\\s"'<>\\)]+)`,
+  'gi',
+);
+const DETAIL_URL_RE = /\b[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi;
+const URL_USERINFO_RE = /^([a-z][a-z0-9+.-]*:\/\/)[^\s/?#@"'<>]+@/;
 const RESET_CONTEXT_RE =
   /(?:try again|retry|resets?|available|resume|unlocks?|after|until)\b.{0,32}$/i;
+
+export function decodeUriLayers(value: string, maxLayers = 2): string[] {
+  const layers = [value];
+  let current = value;
+  for (let i = 0; i < maxLayers; i += 1) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(current);
+    } catch {
+      break;
+    }
+    if (decoded === current) break;
+    layers.push(decoded);
+    current = decoded;
+  }
+  return layers;
+}
+
+export function hasSensitiveFragment(hash: string): boolean {
+  if (!hash) return false;
+  for (const candidate of decodeUriLayers(hash)) {
+    const body = candidate.startsWith('#') ? candidate.slice(1) : candidate;
+    if (!body) continue;
+    if (SENSITIVE_FRAGMENT_RE.test(body) || SENSITIVE_VALUE_RE.test(body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSensitiveQueryPair(key: string, value: string): boolean {
+  for (const decodedKey of decodeUriLayers(key)) {
+    const trimmedKey = decodedKey.trim();
+    if (SENSITIVE_QUERY_PARAM_RE.test(trimmedKey)) return true;
+    const nestedEq = trimmedKey.indexOf('=');
+    if (nestedEq > 0) {
+      const left = trimmedKey.slice(0, nestedEq).trim();
+      const right = trimmedKey.slice(nestedEq + 1);
+      if (SENSITIVE_QUERY_PARAM_RE.test(left) || SENSITIVE_VALUE_RE.test(right)) return true;
+    }
+  }
+  for (const decodedValue of decodeUriLayers(value)) {
+    if (SENSITIVE_VALUE_RE.test(decodedValue)) return true;
+  }
+  return false;
+}
+
+function sanitizeUrlInDetail(rawUrl: string): string {
+  let url = rawUrl;
+  let trailing = '';
+  while (url.length > 0) {
+    const last = url[url.length - 1]!;
+    if ('.,;:!?'.includes(last)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ')' && (url.match(/\)/g)?.length ?? 0) > (url.match(/\(/g)?.length ?? 0)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    if (last === ']' && (url.match(/\]/g)?.length ?? 0) > (url.match(/\[/g)?.length ?? 0)) {
+      trailing = last + trailing;
+      url = url.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+
+  url = url.replace(URL_USERINFO_RE, '$1[REDACTED]@');
+
+  const hashIdx = url.indexOf('#');
+  let beforeHash = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
+  let hashPart = hashIdx >= 0 ? url.slice(hashIdx) : '';
+  if (hashPart && hasSensitiveFragment(hashPart)) {
+    hashPart = '#[REDACTED]';
+  }
+
+  const queryIdx = beforeHash.indexOf('?');
+  if (queryIdx >= 0) {
+    const base = beforeHash.slice(0, queryIdx);
+    const query = beforeHash.slice(queryIdx + 1);
+    const segments = query.split('&').map((segment) => {
+      if (!segment) return segment;
+      const eqIdx = segment.indexOf('=');
+      if (eqIdx >= 0) {
+        const rawKey = segment.slice(0, eqIdx);
+        const rawVal = segment.slice(eqIdx + 1);
+        if (isSensitiveQueryPair(rawKey, rawVal)) {
+          return `${rawKey}=[REDACTED]`;
+        }
+        return segment;
+      }
+      return isSensitiveQueryPair(segment, '') ? '[REDACTED]' : segment;
+    });
+    beforeHash = `${base}?${segments.join('&')}`;
+  }
+
+  return `${beforeHash}${hashPart}${trailing}`;
+}
 
 const MONTHS: Readonly<Record<string, number>> = {
   jan: 0,
@@ -74,6 +194,7 @@ export function sanitizeFailureDetail(raw: string, maxChars = DEFAULT_MAX_DETAIL
     .trim();
   if (!cleaned) return '';
   cleaned = cleaned
+    .replace(DETAIL_URL_RE, (match) => sanitizeUrlInDetail(match))
     .replace(JSON_SECRET_RE, '$1[REDACTED]$3')
     .replace(QUOTED_SECRET_RE, '$1$2[REDACTED]$2')
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]')
@@ -82,7 +203,7 @@ export function sanitizeFailureDetail(raw: string, maxChars = DEFAULT_MAX_DETAIL
     .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, '[REDACTED]')
     .replace(/\bAIza[A-Za-z0-9_-]{20,}\b/g, '[REDACTED]')
     .replace(BARE_SECRET_RE, '$1$2[REDACTED]')
-    .replace(/([?&](?:api_?key|token|key|secret|password|auth)=)[^&\s]+/gi, '$1[REDACTED]');
+    .replace(BARE_URL_QUERY_PARAM_RE, '$1[REDACTED]');
   if (cleaned.length <= limit) return cleaned;
   return cleaned.slice(0, limit - 1).trimEnd() + '…';
 }

@@ -1,4 +1,9 @@
-import type { PierEvent, Session } from '@ai-pier/core';
+import {
+  sanitizeTurnFailure,
+  type PierEvent,
+  type Session,
+  type SessionTurnFailure,
+} from '@ai-pier/core';
 import type { PendingCatalogChange } from '../catalog-change-log.ts';
 import { classifyDeviceCatalogSessionEvent, type EventEmission } from '../event-logic.ts';
 import type { DeviceCatalogSync, EventSessionScope } from '../event-types.ts';
@@ -38,6 +43,30 @@ export async function savePostgresDeviceCursorInTx(
   );
 }
 
+function sanitizeEventPayloadFailure(rest: Record<string, unknown>): Record<string, unknown> {
+  let out = rest;
+  if (out.lastFailure && typeof out.lastFailure === 'object' && !Array.isArray(out.lastFailure)) {
+    out = { ...out, lastFailure: sanitizeTurnFailure(out.lastFailure as SessionTurnFailure) };
+  }
+  if (out.payload && typeof out.payload === 'object' && !Array.isArray(out.payload)) {
+    const inner = out.payload as Record<string, unknown>;
+    if (
+      inner.lastFailure &&
+      typeof inner.lastFailure === 'object' &&
+      !Array.isArray(inner.lastFailure)
+    ) {
+      out = {
+        ...out,
+        payload: {
+          ...inner,
+          lastFailure: sanitizeTurnFailure(inner.lastFailure as SessionTurnFailure),
+        },
+      };
+    }
+  }
+  return out;
+}
+
 export async function appendPostgresDeviceEventsInTx(
   tx: SqlExecutor,
   tables: PostgresEventTableNames,
@@ -54,8 +83,9 @@ export async function appendPostgresDeviceEventsInTx(
   let maxInsertedId = 0;
   for (const { cwd, event } of rows) {
     if (event.cursor <= cursor) continue;
-    const { cursor: sourceCursor, sessionId, agent, observedAt, ...rest } = event;
-    const resolvedOwnerId = ownerId ?? rest.ownerId;
+    const { cursor: sourceCursor, sessionId, agent, observedAt, ...rawRest } = event;
+    const rest = sanitizeEventPayloadFailure(rawRest as Record<string, unknown>);
+    const resolvedOwnerId = ownerId ?? (rest.ownerId as string | undefined);
     const payload = resolvedOwnerId ? { ...rest, ownerId: resolvedOwnerId } : rest;
     const fullSessionId = 'device.' + device + '.' + sessionId;
     const inserted = await tx.query<{ id: number | string }>(
@@ -126,7 +156,14 @@ export async function reconcilePostgresDeviceCatalogInTx(
     if (eventType) {
       changed = true;
       const { device: _strippedDevice, ...localFields } = session;
-      const remoteSession = { ...localFields, id: `device.${deviceId}.${session.id}` };
+      const sanitizedFailure = localFields.lastFailure
+        ? sanitizeTurnFailure(localFields.lastFailure)
+        : undefined;
+      const remoteSession: Session = {
+        ...localFields,
+        ...(sanitizedFailure && { lastFailure: sanitizedFailure }),
+        id: `device.${deviceId}.${session.id}`,
+      };
       const updatedPayload =
         eventType === 'session.updated' ? buildSessionUpdatedPayload(remoteSession) : undefined;
       await emitInTx(tx, batch, remoteSession, {

@@ -69,6 +69,24 @@ export interface RegisterLegacyAssetAliasInput {
   ttlMs?: number;
 }
 
+export interface InputBindingRetentionOptions {
+  nowMs?: number;
+  bindingRetentionMs?: number;
+  orphanBindingRetentionMs?: number;
+  maxBindingRows?: number;
+  assetRetentionMs?: number;
+  maxAssetRows?: number;
+  maxTotalAssetBytes?: number;
+  maxDeletesPerRun?: number;
+}
+
+export interface InputBindingRetentionResult {
+  prunedAliases: number;
+  prunedBindings: number;
+  prunedAssets: number;
+  deletedAssetFiles: number;
+}
+
 export interface DaemonInputBindingStore extends InputBindingLookup {
   init?(): MaybePromise<void>;
   stage(input: StageInputBindingInput): MaybePromise<InputBinding>;
@@ -88,6 +106,7 @@ export interface DaemonInputBindingStore extends InputBindingLookup {
   resolveReadableAsset(sessionId: string, key: string): MaybePromise<Uint8Array | undefined>;
   cleanupUnreferencedStagedAssets(operationId: string): MaybePromise<number>;
   pruneExpiredAliases(nowMs?: number): MaybePromise<number>;
+  pruneRetention(options?: InputBindingRetentionOptions): MaybePromise<InputBindingRetentionResult>;
 }
 
 export interface InputBindingRow {

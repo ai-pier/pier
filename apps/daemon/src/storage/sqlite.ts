@@ -411,88 +411,62 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     directoryRevision: async () => store.directoryRevision(),
     catalogMeta: async () => store.catalogMeta(),
     catalogAfter: async (revision) => store.catalogAfter(revision),
-    catalogChangesSince: async (sinceRevision, limit) =>
-      store.catalogChangesSince(sinceRevision, limit),
+    catalogChangesSince: async (sinceRevision, limit, options) =>
+      store.catalogChangesSince(sinceRevision, limit, options),
+    sourceHealth: async () => store.sourceHealth(),
+    pendingPage: async (request) => store.pendingPage(request),
+    pendingSummary: async () => store.pendingSummary(),
+    pendingBackgroundSources: async () => store.pendingBackgroundSources(),
     notifyDirectoryChange: async () => store.notifyDirectoryChange(),
-    async nativeText(session, sample) {
+    nativeText: async (session, sample) => {
       store.nativeText(session, sample);
     },
-    async readLive(id) {
-      return store.readLive(id);
-    },
-    read(id, load) {
-      return store.read(id, load);
-    },
-    async overlay(detail) {
-      return store.overlay(detail);
-    },
-    async alignSourceAgents(sources) {
-      return store.alignSourceAgents(sources);
-    },
-    async publishPluginEvent(pluginId, body) {
-      return store.publishPluginEvent(pluginId, body);
-    },
-    async queueNative(id, fact) {
+    readLive: async (id) => store.readLive(id),
+    read: (id, load) => store.read(id, load),
+    overlay: async (detail) => store.overlay(detail),
+    alignSourceAgents: async (sources) => store.alignSourceAgents(sources),
+    publishPluginEvent: async (pluginId, body) => store.publishPluginEvent(pluginId, body),
+    queueNative: async (id, fact) => {
       store.queueNative(id, fact);
     },
-    async queueHistory(id, turnId) {
+    queueHistory: async (id, turnId) => {
       store.queueHistory(id, turnId);
     },
-    async historyWork(id) {
-      return store.historyWork(id);
-    },
-    async publishHints(hints) {
+    historyWork: async (id) => store.historyWork(id),
+    publishHints: async (hints) => {
       store.publishHints(hints);
     },
-    async deviceCatalog(deviceId, previous, current, sync) {
+    deviceCatalog: async (deviceId, previous, current, sync) => {
       store.deviceCatalog(deviceId, previous, current, sync);
     },
-    async removeDevice(deviceId, sessions, ownerId) {
+    removeDevice: async (deviceId, sessions, ownerId) => {
       store.removeDevice(deviceId, sessions, ownerId);
     },
     configureSessionPublicationPolicy(visible, expectedGeneration) {
       store.configureSessionPublicationPolicy?.(visible, expectedGeneration);
     },
-    async publishNative() {
+    publishNative: async () => {
       store.publishNative();
     },
-    async catalog(list, visible, agents, scan) {
+    catalog: async (list, visible, agents, scan) => {
       store.catalog(list, visible, agents, scan);
     },
-    async upsertCatalogSession(session) {
+    upsertCatalogSession: async (session) => {
       store.upsertCatalogSession(session);
     },
-    async known(id) {
-      return store.known(id);
-    },
-    async pending() {
-      return store.pending();
-    },
-    async detail(detail, history, work) {
+    known: async (id) => store.known(id),
+    pending: async () => store.pending(),
+    detail: async (detail, history, work) => {
       store.detail(detail, history, work);
     },
-    async bounds() {
-      return store.bounds();
-    },
-    async replay(after, sessionId) {
-      return store.replay(after, sessionId);
-    },
-    async page(after, sessionId) {
-      return store.page(after, sessionId);
-    },
-    async lastCompletedTimestamps() {
-      return store.lastCompletedTimestamps();
-    },
-    async completedTurnsSince(sinceIso) {
-      return store.completedTurnsSince(sinceIso);
-    },
-    withCollectorLock(fn) {
-      return store.withCollectorLock(fn);
-    },
-    async ping() {
-      return store.ping();
-    },
-    async close() {
+    bounds: async () => store.bounds(),
+    replay: async (after, sessionId) => store.replay(after, sessionId),
+    page: async (after, sessionId) => store.page(after, sessionId),
+    lastCompletedTimestamps: async () => store.lastCompletedTimestamps(),
+    completedTurnsSince: async (sinceIso) => store.completedTurnsSince(sinceIso),
+    withCollectorLock: (fn) => store.withCollectorLock(fn),
+    ping: async () => store.ping(),
+    close: async () => {
       store.close();
     },
   };

@@ -8,7 +8,7 @@ import {
   type InputBindingState,
 } from '@ai-pier/core';
 import type { PgRunner } from '../postgres.ts';
-import { qualifiedTable, type PostgresTableNames } from '../postgres-schema.ts';
+import { advisoryLockKey, type PostgresTableNames } from '../postgres-schema.ts';
 import type { SqlExecutor } from '../types.ts';
 import {
   DEFAULT_LEGACY_ALIAS_TTL_MS,
@@ -18,6 +18,15 @@ import {
   readControlledAssetFile,
   writeControlledAssetFile,
 } from './assets.ts';
+import {
+  ensurePostgresInputBindingTables,
+  postgresInputBindingTables,
+  type PostgresInputBindingTableNames,
+} from './postgres-migration.ts';
+import {
+  DEFAULT_INPUT_BINDING_MAINTENANCE_INTERVAL_MS,
+  prunePostgresInputBindingRetention,
+} from './retention.ts';
 import {
   computeConfirmTransition,
   computeReceiptTransition,
@@ -29,6 +38,8 @@ import type {
   ConfirmNativeBindingInput,
   ControlledAssetRow,
   DaemonInputBindingStore,
+  InputBindingRetentionOptions,
+  InputBindingRetentionResult,
   InputBindingRow,
   RecordReceiptBindingInput,
   RegisterControlledAssetInput,
@@ -48,93 +59,72 @@ function isPgUniqueViolation(error: unknown): boolean {
 export class PostgresInputBindingStore implements DaemonInputBindingStore {
   private readonly runner: PgRunner;
   private readonly stateDir: string;
+  private readonly tableNames: PostgresInputBindingTableNames;
   private readonly bindingsTable: string;
   private readonly assetsTable: string;
   private readonly aliasesTable: string;
+  private readonly maintenanceIntervalMs: number;
+  private lastMaintenanceAtMs: number;
+  private maintenanceInFlight = false;
   private initialized = false;
 
-  constructor(runner: PgRunner, tables: Pick<PostgresTableNames, 'schema'>, stateDir: string) {
+  constructor(
+    runner: PgRunner,
+    tables: Pick<PostgresTableNames, 'schema'>,
+    stateDir: string,
+    options: { maintenanceIntervalMs?: number } = {},
+  ) {
     this.runner = runner;
     this.stateDir = stateDir;
-    this.bindingsTable = qualifiedTable(tables.schema, 'pier_input_bindings');
-    this.assetsTable = qualifiedTable(tables.schema, 'pier_controlled_assets');
-    this.aliasesTable = qualifiedTable(tables.schema, 'pier_controlled_asset_aliases');
+    this.tableNames = postgresInputBindingTables(tables.schema);
+    this.bindingsTable = this.tableNames.bindings;
+    this.assetsTable = this.tableNames.assets;
+    this.aliasesTable = this.tableNames.aliases;
+    this.maintenanceIntervalMs = Math.max(
+      1,
+      Math.trunc(options.maintenanceIntervalMs ?? DEFAULT_INPUT_BINDING_MAINTENANCE_INTERVAL_MS),
+    );
+    this.lastMaintenanceAtMs = Date.now();
   }
 
   async init(): Promise<void> {
     if (this.initialized) return;
-    await this.runner.query(`
-      CREATE TABLE IF NOT EXISTS ${this.bindingsTable} (
-        workspace_id TEXT NOT NULL DEFAULT 'local',
-        source TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        native_session_id TEXT NOT NULL,
-        operation_id TEXT NOT NULL,
-        ordinal INTEGER NOT NULL DEFAULT 0,
-        client_message_id TEXT,
-        native_group_id TEXT,
-        native_turn_id TEXT,
-        native_input_ids_json TEXT,
-        assets_json TEXT,
-        baseline_json TEXT,
-        proof_kind TEXT NOT NULL,
-        state TEXT NOT NULL,
-        revision INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (operation_id, ordinal)
-      )
-    `);
-    await this.runner.query(`
-      CREATE UNIQUE INDEX IF NOT EXISTS pier_input_bindings_unique_native_group_idx
-        ON ${this.bindingsTable}(workspace_id, source, native_session_id, native_group_id)
-        WHERE native_group_id IS NOT NULL
-    `);
-    await this.runner.query(`
-      CREATE INDEX IF NOT EXISTS pier_input_bindings_session_idx
-        ON ${this.bindingsTable}(session_id, updated_at DESC)
-    `);
-    await this.runner.query(`
-      CREATE TABLE IF NOT EXISTS ${this.assetsTable} (
-        asset_id TEXT NOT NULL,
-        session_id TEXT NOT NULL,
-        source TEXT NOT NULL,
-        native_session_id TEXT NOT NULL,
-        operation_id TEXT NOT NULL,
-        ordinal INTEGER NOT NULL DEFAULT 0,
-        media_type TEXT NOT NULL,
-        sha256 TEXT NOT NULL,
-        byte_length INTEGER NOT NULL,
-        relative_location TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('staged', 'readable', 'failed')),
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        PRIMARY KEY (session_id, asset_id)
-      )
-    `);
-    await this.runner.query(`
-      CREATE INDEX IF NOT EXISTS pier_controlled_assets_operation_idx
-        ON ${this.assetsTable}(operation_id)
-    `);
-    await this.runner.query(`
-      CREATE TABLE IF NOT EXISTS ${this.aliasesTable} (
-        session_id TEXT NOT NULL,
-        legacy_key TEXT NOT NULL,
-        asset_id TEXT NOT NULL,
-        expires_at BIGINT NOT NULL,
-        created_at TEXT NOT NULL,
-        PRIMARY KEY (session_id, legacy_key)
-      )
-    `);
-    await this.runner.query(`
-      CREATE INDEX IF NOT EXISTS pier_controlled_asset_aliases_expires_idx
-        ON ${this.aliasesTable}(expires_at)
-    `);
+    await ensurePostgresInputBindingTables(this.runner, this.tableNames.schema);
     this.initialized = true;
   }
 
   private async ensureInit(): Promise<void> {
     if (!this.initialized) await this.init();
+  }
+
+  private async lockOperationInTx(
+    tx: SqlExecutor,
+    operationId: string,
+    ordinal: number,
+  ): Promise<void> {
+    const lockKey = advisoryLockKey(
+      `ai-pier:input-binding-op:${this.tableNames.schema}`,
+      `${operationId}:${ordinal}`,
+    );
+    await tx.query('SELECT pg_advisory_xact_lock($1::bigint)', [lockKey]);
+  }
+
+  private async maybeMaintain(nowMs = Date.now()): Promise<void> {
+    if (this.maintenanceInFlight || nowMs - this.lastMaintenanceAtMs < this.maintenanceIntervalMs) {
+      return;
+    }
+    this.maintenanceInFlight = true;
+    this.lastMaintenanceAtMs = nowMs;
+    try {
+      await this.pruneRetention({ nowMs });
+    } catch (error) {
+      console.warn(
+        'pier.input_binding.pg_maintenance_failed',
+        error instanceof Error ? error.name : 'unknown',
+      );
+    } finally {
+      this.maintenanceInFlight = false;
+    }
   }
 
   private async selectRowForUpdate(
@@ -189,36 +179,15 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
     const initialState: InputBindingState = input.state ?? 'submitted';
     const initialProof: InputBindingProofKind = input.proofKind ?? 'provisional';
 
-    return this.runner.transaction(async (tx) => {
-      const existingRow = await this.selectRowForUpdate(tx, input.operationId, ordinal);
-      if (existingRow) {
-        const next = computeStageUpdate(mapInputBindingRow(existingRow), input, initialState);
-        const updated = await tx.query<InputBindingRow & Record<string, unknown>>(
-          `UPDATE ${this.bindingsTable}
-              SET client_message_id = $1, assets_json = $2, baseline_json = $3,
-                  state = $4, revision = $5, updated_at = $6
-            WHERE operation_id = $7 AND ordinal = $8
-          RETURNING *`,
-          [
-            next.nextClientId,
-            next.nextAssetsJson,
-            next.nextBaselineJson,
-            next.nextState,
-            next.nextRevision,
-            now,
-            input.operationId,
-            ordinal,
-          ],
-        );
-        return mapInputBindingRow(updated.rows[0]!);
-      }
-
+    const result = await this.runner.transaction(async (tx) => {
+      await this.lockOperationInTx(tx, input.operationId, ordinal);
       const inserted = await tx.query<InputBindingRow & Record<string, unknown>>(
         `INSERT INTO ${this.bindingsTable} (
           workspace_id, source, session_id, native_session_id, operation_id, ordinal,
           client_message_id, native_group_id, native_turn_id, native_input_ids_json,
           assets_json, baseline_json, proof_kind, state, revision, created_at, updated_at
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, NULL, NULL, $8, $9, $10, $11, 1, $12, $13)
+        ON CONFLICT (operation_id, ordinal) DO NOTHING
         RETURNING *`,
         [
           workspaceId,
@@ -236,8 +205,36 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
           now,
         ],
       );
-      return mapInputBindingRow(inserted.rows[0]!);
+      if (inserted.rows[0]) {
+        return mapInputBindingRow(inserted.rows[0]);
+      }
+
+      const existingRow = await this.selectRowForUpdate(tx, input.operationId, ordinal);
+      if (!existingRow) {
+        throw new Error(`InputBinding row missing for operation ${input.operationId}`);
+      }
+      const next = computeStageUpdate(mapInputBindingRow(existingRow), input, initialState);
+      const updated = await tx.query<InputBindingRow & Record<string, unknown>>(
+        `UPDATE ${this.bindingsTable}
+            SET client_message_id = $1, assets_json = $2, baseline_json = $3,
+                state = $4, revision = $5, updated_at = $6
+          WHERE operation_id = $7 AND ordinal = $8
+        RETURNING *`,
+        [
+          next.nextClientId,
+          next.nextAssetsJson,
+          next.nextBaselineJson,
+          next.nextState,
+          next.nextRevision,
+          now,
+          input.operationId,
+          ordinal,
+        ],
+      );
+      return mapInputBindingRow(updated.rows[0]!);
     });
+    await this.maybeMaintain();
+    return result;
   }
 
   async recordReceipt(input: RecordReceiptBindingInput): Promise<InputBinding | undefined> {
@@ -296,6 +293,7 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
     const targetState: InputBindingState = input.state ?? 'bound';
 
     return this.runner.transaction(async (tx) => {
+      await this.lockOperationInTx(tx, input.operationId, ordinal);
       await this.assertNativeGroupFree(
         tx,
         workspaceId,
@@ -305,7 +303,7 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
         input.operationId,
         ordinal,
       );
-      const row = await this.selectRowForUpdate(tx, input.operationId, ordinal);
+      let row = await this.selectRowForUpdate(tx, input.operationId, ordinal);
       if (!row) {
         const inserted = await this.runConflictGuarded(() =>
           tx.query<InputBindingRow & Record<string, unknown>>(
@@ -314,6 +312,7 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
               client_message_id, native_group_id, native_turn_id, native_input_ids_json,
               assets_json, baseline_json, proof_kind, state, revision, created_at, updated_at
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, NULL, $11, $12, 1, $13, $14)
+            ON CONFLICT (operation_id, ordinal) DO NOTHING
             RETURNING *`,
             [
               workspaceId,
@@ -335,7 +334,11 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
             ],
           ),
         );
-        return mapInputBindingRow(inserted.rows[0]!);
+        if (inserted.rows[0]) return mapInputBindingRow(inserted.rows[0]);
+        row = await this.selectRowForUpdate(tx, input.operationId, ordinal);
+        if (!row) {
+          throw new Error(`InputBinding row missing for operation ${input.operationId}`);
+        }
       }
 
       const existing = mapInputBindingRow(row);
@@ -481,6 +484,7 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
         now,
       ],
     );
+    await this.maybeMaintain();
     return {
       assetId,
       ordinal: input.ordinal,
@@ -579,5 +583,12 @@ export class PostgresInputBindingStore implements DaemonInputBindingStore {
       nowMs,
     ]);
     return res.rowCount ?? 0;
+  }
+
+  async pruneRetention(
+    options?: InputBindingRetentionOptions,
+  ): Promise<InputBindingRetentionResult> {
+    await this.ensureInit();
+    return prunePostgresInputBindingRetention(this.runner, this.tableNames, this.stateDir, options);
   }
 }

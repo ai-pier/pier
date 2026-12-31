@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { SqlExecutor } from './types.ts';
+import { buildInputBindingsMigration } from './input-binding/postgres-migration.ts';
 import { buildWebSessionsMigration } from './postgres-web-sessions.ts';
 
 export const VALID_POSTGRES_SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
@@ -527,6 +528,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
     },
   },
   buildWebSessionsMigration((rawSchema) => postgresTables(rawSchema).webSessions),
+  buildInputBindingsMigration(),
 ];
 
 /**
