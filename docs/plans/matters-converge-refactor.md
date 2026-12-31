@@ -91,7 +91,7 @@
    - **改文件兜底检测兼容多 Runtime 工具名**：当 AI 忘记调归组工具却实际改动了代码时，回合结束后补弹归组建议卡。识别逻辑同时看 Pier 统一时间线中的文件变更步骤类型，以及各 Runtime 写工具名（补充覆盖 `pi` / `zcode` / `claude` / `acp` 的 `write`/`edit`/`patch` 工具名）。
    - **只读模式与无权限档位 Runtime 边界**：
      - 用户在新建页选了只读模式（`read-only` / `plan`）时，所有 Runtime 统一跳过自动归组注入；
-     - `dispatch` 的 `plan` / `review` 模式依赖只读权限上限，对于不支持单次 `permissionMode` 的 Runtime（`agy-app` / `pi` / `zcode`），严禁静默降级为可写执行，直接报错提示改派给支持只读权限的 Runtime（`work` 模式不受影响，不传 `permissionMode`）。
+     - `dispatch` 的六种分析模式遵循[统一的权限继承规则](../api.md#事项主控协作)。运行时不支持任何只读档位时，直接报错提示改派给支持只读权限的运行时。
    - **人工插话不暂停天然全 Runtime 通用**：统一监听宿主 `onHumanSendLifecycle`（兼容 `start` / `steer` / `queue` 三种投递模式），所有 Runtime 零差异生效。
 
 ---

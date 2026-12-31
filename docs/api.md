@@ -176,7 +176,9 @@ pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代�
 
 `POST /api/matters/dispatch` 接收 `matterId`、`goal`、`text` 及可选覆盖参数。无主控时 CLI 必须传 `--agent`，目录默认当前目录。首条指令默认用目标，MCP 默认 read-write。更换运行时或设备时隔离配置，切换通道时重选模型和深度，切换模型时重选深度。管理员可向 `POST /api/sessions/:id/messages` 传 `actor: "agent"`。
 
-`mode` 选择分工。开发（`work`，默认）、通用（`general`）、快速处理（`fast`）按授权执行。故障排查（`debug`）、分诊（`triage`）、视觉检查（`visual`，自动要求图片能力）、架构设计（`architecture`）、独立方案（`plan`）、审查（`review`）按只读任务派发，Pier MCP 仅可读。新增四类分析任务要求原生只读或计划模式。审查可通过 `targetDelegationId` 关联同事项同主控的非审查任务，附上改动或分析报告。
+`mode` 选择分工。开发（`work`，默认）、通用（`general`）、快速处理（`fast`）按授权执行。故障排查（`debug`）、分诊（`triage`）、视觉检查（`visual`，自动要求图片能力）、架构设计（`architecture`）、独立方案（`plan`）、审查（`review`）均按只读任务派发。审查可通过 `targetDelegationId` 关联同事项同主控的非审查任务，附上改动或分析报告。
+
+六种分析模式均保留禁写提示，Pier MCP 最多可读，且不自动创建工作副本。仅当运行时支持 `plan` 且没有原生 `read-only` 沙箱时，分析任务才可继承主控已获的全权档位。主控未设置权限时，按事项默认权限判断。只读凭据或显式收紧的 `settings.permissionMode` 会阻止全权继承。
 
 启用实验功能后，每种分工可单独设置 `dispatchProfiles` 和 `rolePrompts`。主控托管派发时优先使用明确指定的选项，其次使用该分工的预设，留空的选项由智能路由选择。`role`（CLI 的 `--route-role`）仅覆盖路由和上下文选择，默认跟随 `mode`。
 

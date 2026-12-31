@@ -109,13 +109,10 @@ export function dispatchTarget(
 /**
  * Resolve the concrete permission mode for analysis tasks or execution with read-only permissions.
  *
- * Runtimes with a native `read-only` sandbox (e.g. Codex) always stay inside that
- * non-interactive sandbox. Runtimes that only expose `plan` (e.g. Agy/Claude) stall or
- * fail on read-only shell commands (`git status`/`diff`/`grep`). Only existing plan and
- * review dispatches retain the following exception. When the supervisor or
- * matter already authorizes full-access (and the caller did not explicitly request a
- * narrower mode or use a read-only credential), inherit the target's full-access mode
- * while callers still enforce read-only prompts and `pierMcp='read'`.
+ * On runtimes with `plan` but no native `read-only` sandbox, even read-only shell
+ * commands can stall in `plan`. All analysis modes may inherit existing full access
+ * there unless the caller narrows permissions or uses a read-only credential.
+ * The task remains read-only for prompts, automatic worktrees and Pier MCP.
  */
 export function resolveReadOnlyDispatchPermissionMode(input: {
   mode: DispatchMode;
@@ -128,11 +125,10 @@ export function resolveReadOnlyDispatchPermissionMode(input: {
 }): string {
   const { mode, preferred, modes, ceiling, requested, matterDefaultMode, callerAccess } = input;
   const hasReadOnlySandbox = modes.some((entry) => entry.id === 'read-only');
-  const hasPlanOnlyReadOnly =
-    !hasReadOnlySandbox && modes.some((entry) => isReadOnlyPermissionMode(entry.id));
+  const hasPlanOnlyReadOnly = !hasReadOnlySandbox && modes.some((entry) => entry.id === 'plan');
   const inheritedAuthority = ceiling ?? matterDefaultMode;
   if (
-    (mode === 'plan' || mode === 'review') &&
+    !isExecutionMode(mode) &&
     hasPlanOnlyReadOnly &&
     callerAccess !== 'read' &&
     (!requested || permissionSemanticTier(requested) === 'full') &&

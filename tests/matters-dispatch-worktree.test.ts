@@ -115,8 +115,10 @@ async function fixture(t: TestContext, failure?: string, pg?: PGlite) {
     [
       adapter('source', ['full-access', 'plan', 'read-only']),
       adapter('other', ['read-only', 'full-access'], false),
+      adapter('codex-like', ['read-only', 'ask', 'auto', 'full-access']),
       planOnly,
       adapter('claude-like', ['dontAsk', 'acceptEdits', 'plan', 'bypassPermissions']),
+      adapter('dont-ask-only', ['dontAsk', 'full-access']),
       adapter('plan-no-full', ['default', 'plan']),
       adapter('no-readonly', ['default', 'full-access']),
       adapter('plain', [], false),
@@ -304,7 +306,7 @@ test('analysis modes use independent presets, stay read-only and supply their re
   assert.equal(debug.launch.agent, 'plan-only-full');
   assert.equal(debug.launch.settings?.model, 'gemini-4-neon');
   assert.equal(debug.launch.settings?.effort, 'high');
-  assert.equal(debug.launch.settings?.permissionMode, 'plan');
+  assert.equal(debug.launch.settings?.permissionMode, 'full-access');
   assert.equal(debug.launch.pierMcp, 'read');
   assert.match(debug.launch.text, /Trace the cause/);
   assert.match(debug.launch.text, /当前为只读权限/);
@@ -1055,108 +1057,72 @@ test('semantic pier/ branches normalize names, resolve collisions, support fallb
   assert.equal(await git(repo, 'branch', '--list', legacyBranch), '');
 });
 
-test('read-only dispatch inherits full-access on plan-only runtimes under full-access authority while preserving read-only sandbox and safety ceilings', async (t) => {
-  const { repo, dispatch, lead } = await fixture(t);
+test('all analysis modes inherit full access only on plan-only runtimes and keep read-only task limits', async (t) => {
+  const { repo, dispatch } = await fixture(t);
+  const modes = ['plan', 'review', 'architecture', 'debug', 'triage', 'visual'] as const;
+  for (const [agent, expected] of [
+    ['codex-like', 'read-only'],
+    ['plan-only-full', 'full-access'],
+    ['claude-like', 'bypassPermissions'],
+  ] as const) {
+    for (const mode of modes) {
+      const { launch, delegation } = await dispatch({
+        agent,
+        mode,
+        worktree: 'auto',
+        pierMcp: 'read-write',
+      });
+      const context = `${agent} / ${mode}`;
+      assert.equal(launch.settings?.permissionMode, expected, context);
+      assert.equal(launch.pierMcp, 'read', context);
+      assert.equal(launch.cwd, repo, context);
+      assert.equal(delegation.worktreeManaged, false, context);
+      assert.match(launch.text, /当前为只读权限，严禁修改文件或调用写工具/, context);
+      assert.match(launch.text, /initial baseline/, context);
+    }
+  }
+});
 
-  // 1. Plan-only runtimes (Agy/Claude style, no native `read-only` sandbox) inherit full-access
-  // under a full-access supervisor while keeping read-only prompt, git baseline, no worktree, and pierMcp='read'.
-  const agyReview = await dispatch({
-    agent: 'plan-only-full',
-    mode: 'review',
-    pierMcp: 'read-write',
-  });
-  assert.equal(agyReview.launch.settings?.permissionMode, 'full-access');
-  assert.equal(agyReview.launch.pierMcp, 'read');
-  assert.equal(agyReview.launch.cwd, repo);
-  assert.equal(agyReview.delegation.worktreeManaged, false);
-  assert.match(agyReview.launch.text, /当前为只读权限，严禁修改文件或调用写工具/);
-  assert.match(agyReview.launch.text, /initial baseline/);
-
-  const agyPlan = await dispatch({
-    agent: 'plan-only-full',
-    mode: 'plan',
-  });
-  assert.equal(agyPlan.launch.settings?.permissionMode, 'full-access');
-  assert.equal(agyPlan.launch.pierMcp, 'read');
-  assert.match(agyPlan.launch.text, /当前为只读权限，严禁修改文件或调用写工具/);
-
-  const claudeReview = await dispatch({
-    agent: 'claude-like',
-    mode: 'review',
-  });
-  assert.equal(claudeReview.launch.settings?.permissionMode, 'bypassPermissions');
-  assert.equal(claudeReview.launch.pierMcp, 'read');
-
-  // 2. Explicit narrower mode request (e.g. `plan`) is respected even under a full-access supervisor.
-  const explicitPlan = await dispatch({
-    agent: 'plan-only-full',
-    mode: 'review',
-    settings: { permissionMode: 'plan' },
-  });
-  assert.equal(explicitPlan.launch.settings?.permissionMode, 'plan');
-
-  // 3. Runtimes with a native `read-only` sandbox (Codex style) always remain in `read-only`.
-  const codexReview = await dispatch({ agent: 'other', mode: 'review' });
-  assert.equal(codexReview.launch.settings?.permissionMode, 'read-only');
-  const codexPlan = await dispatch({ agent: 'other', mode: 'plan' });
-  assert.equal(codexPlan.launch.settings?.permissionMode, 'read-only');
-
-  // 4. Runtimes with `plan` but no full-access mode gracefully stay in `plan`;
-  // runtimes without any read-only mode at all still fail closed with 409.
-  const planNoFull = await dispatch({ agent: 'plan-no-full', mode: 'review' });
+test('analysis dispatch respects runtime capabilities, explicit restrictions and supervisor ceilings', async (t) => {
+  const { dispatch, lead, planOnly } = await fixture(t);
+  const denied = await dispatch({ agent: 'dont-ask-only', mode: 'review' });
+  assert.equal(denied.launch.settings?.permissionMode, 'dontAsk');
+  const planNoFull = await dispatch({ agent: 'plan-no-full', mode: 'debug' });
   assert.equal(planNoFull.launch.settings?.permissionMode, 'plan');
   await assert.rejects(dispatch({ agent: 'no-readonly', mode: 'review' }), {
     code: 'permission_mode_unavailable',
     status: 409,
   });
 
-  // 5. Explicit read-only `work` dispatch still enforces `plan` (never escalated).
-  const readOnlyWork = await dispatch({
-    agent: 'plan-only-full',
-    mode: 'work',
-    settings: { permissionMode: 'read-only' },
-  });
-  assert.equal(readOnlyWork.launch.settings?.permissionMode, 'plan');
-
-  // 6. Non-full supervisors (`auto`, `default`, `read-only`) never escalate plan-only runtimes.
-  for (const mode of ['auto', 'default', 'read-only']) {
-    lead.replySelection = { permissionMode: mode };
-    const child = await dispatch({ agent: 'plan-only-full', mode: 'review' });
-    assert.equal(child.launch.settings?.permissionMode, 'plan');
+  const agent = 'plan-only-full';
+  for (const permissionMode of ['plan', 'read-only', 'auto']) {
+    const child = await dispatch({ agent, mode: 'debug', settings: { permissionMode } });
+    assert.equal(child.launch.settings?.permissionMode, 'plan', permissionMode);
+  }
+  for (const mode of ['work', 'general', 'fast'] as const) {
+    const child = await dispatch({ agent, mode, settings: { permissionMode: 'read-only' } });
+    assert.equal(child.launch.settings?.permissionMode, 'plan', mode);
+    assert.equal(child.launch.pierMcp, 'read', mode);
+  }
+  for (const permissionMode of ['auto', 'default', 'read-only']) {
+    lead.replySelection = { permissionMode };
+    const child = await dispatch({ agent, mode: 'architecture' });
+    assert.equal(child.launch.settings?.permissionMode, 'plan', permissionMode);
   }
 
-  // 7. Read-only MCP caller credentials must never bypass `plan` even when supervisor is full-access.
-  const agyModes = ['default', 'accept-edits', 'auto', 'plan', 'full-access'].map((id) => ({
-    id,
-    label: id,
-    description: id,
-  }));
+  const analysis = {
+    mode: 'triage',
+    preferred: 'read-only',
+    modes: await planOnly.permissionModes!(),
+    matterDefaultMode: 'full-access',
+  } as const;
+  assert.equal(resolveReadOnlyDispatchPermissionMode(analysis), 'full-access');
+  assert.equal(resolveReadOnlyDispatchPermissionMode({ ...analysis, ceiling: 'auto' }), 'plan');
   assert.equal(
     resolveReadOnlyDispatchPermissionMode({
-      mode: 'review',
-      preferred: 'read-only',
-      modes: agyModes,
+      ...analysis,
       ceiling: 'full-access',
       callerAccess: 'read',
-    }),
-    'plan',
-  );
-  assert.equal(
-    resolveReadOnlyDispatchPermissionMode({
-      mode: 'review',
-      preferred: 'read-only',
-      modes: agyModes,
-      matterDefaultMode: 'full-access',
-    }),
-    'full-access',
-  );
-  assert.equal(
-    resolveReadOnlyDispatchPermissionMode({
-      mode: 'review',
-      preferred: 'read-only',
-      modes: agyModes,
-      ceiling: 'auto',
-      matterDefaultMode: 'full-access',
     }),
     'plan',
   );
