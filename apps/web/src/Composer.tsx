@@ -25,6 +25,7 @@ import {
   isSendInProgressBannerRecord,
 } from './send-in-progress-details.ts';
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
+import { ExternalElementSlot } from './workspace/ExternalElementSlot.tsx';
 
 const write = writeComposerDraft;
 
@@ -353,6 +354,11 @@ export function Composer(props: ComposerProps) {
               <span>{accessNoticeBanner}</span>
             </p>
           )}
+          <ExternalElementSlot
+            element={props.aboveComposerContainer}
+            className="composer-above-slot"
+            testId="host-session-above-composer"
+          />
           {readOnly ? (
             !questions.expanded && (
               <ReadOnlyComposer

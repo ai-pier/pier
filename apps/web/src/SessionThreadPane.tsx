@@ -86,6 +86,7 @@ export function SessionThreadPane({
   initialHandoff,
   onClearHandoff,
   onOpenSidebar,
+  hostBridge,
 }: SessionThreadPaneProps) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
@@ -275,6 +276,7 @@ export function SessionThreadPane({
           ))
         }
         onOpenSidebar={onOpenSidebar}
+        headerExtraContainer={hostBridge?.headerExtraContainer}
         connectionDegraded={disconnected}
       />
       {transportError && !offline && !suppressNetworkError && (
@@ -342,6 +344,8 @@ export function SessionThreadPane({
                   }
                   onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
                   messageActions={messageActions.flowProps}
+                  onTranscriptScroll={hostBridge?.onTranscriptScroll}
+                  registerScrollToBottom={hostBridge?.registerScrollToBottom}
                 />
               </SessionCards>
               {(current.canReview || !!current.approvals?.length) && !stale && (
@@ -375,6 +379,10 @@ export function SessionThreadPane({
                 onSwitchRuntime={onSwitchRuntime}
                 onPreviewSession={onPreviewSession}
                 onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
+                aboveComposerContainer={hostBridge?.aboveComposerContainer}
+                composerPlaceholder={hostBridge?.composerPlaceholder}
+                onBeforeSend={hostBridge?.onBeforeSend}
+                registerFocusComposer={hostBridge?.registerFocusComposer}
                 example={
                   demo && selected === demo.primarySessionId
                     ? { text: demo.scenario.task, label: demo.scenario.action }
@@ -395,6 +403,7 @@ export function SessionThreadPane({
           locale={locale}
           isEn={isEn}
           onPreviewSession={onPreviewSession}
+          aboveComposerContainer={hostBridge?.aboveComposerContainer}
         />
       )}
       {renameDialog.dialog}

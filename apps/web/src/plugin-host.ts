@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { createElement, useEffect, useMemo, useState } from 'react';
+import { createElement, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import type {
   BuiltinWebPlugin,
   PierClient,
@@ -29,7 +29,7 @@ type Actions = Pick<
   'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab' | 'openWorkspaceView'
 > &
   Required<Pick<PierWebPluginHost, 'previewSession'>> &
-  Pick<PierWebPluginActions, 'configureWithCoordinator'>;
+  Pick<PierWebPluginActions, 'configureWithCoordinator' | 'mountHostSession'>;
 
 function isMacPlatform(): boolean {
   return typeof navigator !== 'undefined' && /mac|iphone|ipad|ipod/i.test(navigator.platform || '');
@@ -102,8 +102,8 @@ function WorkspacePluginBindings({
     };
   }, [host]);
   useEffect(() => enableQueries(pluginIds.length > 0), [enableQueries, pluginIds.length]);
-  useEffect(() => {
-    host.prioritizeView(activeView);
+  useLayoutEffect(() => {
+    host.setActiveView(activeView);
   }, [host, activeView]);
   const hasShortcutCommands = useMemo(
     () => [...host.commands].some((cmd) => Boolean(cmd.shortcut?.trim())),

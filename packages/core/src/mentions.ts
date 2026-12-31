@@ -51,6 +51,17 @@ export interface ParsedSessionMention {
 const ENVELOPE_OPEN = '<pier-mentions>';
 const ENVELOPE_CLOSE = '</pier-mentions>';
 const ENVELOPE_REGEX = /^<pier-mentions>\n([\s\S]*?)\n<\/pier-mentions>\s*$/;
+const CAPTAIN_ENVELOPE_OPEN_REGEX = /<pier-captain\b[^>]*>/i;
+const CAPTAIN_ENVELOPE_REGEX = /<pier-captain\b[^>]*>[\s\S]*?<\/pier-captain>/gi;
+
+/** Strip static `<pier-captain>` role-pointer envelopes cleanly from display text. */
+export function stripCaptainEnvelope(raw: string): { text: string; stripped: boolean } {
+  if (!CAPTAIN_ENVELOPE_OPEN_REGEX.test(raw)) return { text: raw, stripped: false };
+  const replaced = raw.replace(CAPTAIN_ENVELOPE_REGEX, '');
+  if (replaced === raw) return { text: raw, stripped: false };
+  const text = replaced.replace(/\n{3,}/g, '\n\n').trim();
+  return { text, stripped: true };
+}
 
 function sanitizeInlineField(value: string, maxChars: number): string {
   const cleaned = value
@@ -267,6 +278,11 @@ export function parseMentionEnvelope(rawText: string): {
 }
 
 export function parsePromptEnvelopes(raw: string) {
-  const { text, meta } = parsePeerMessageEnvelope(raw);
-  return { ...parseMentionEnvelope(text), peer: meta };
+  const { text: afterPeer, meta } = parsePeerMessageEnvelope(raw);
+  const { text: afterCaptain, stripped: hasCaptain } = stripCaptainEnvelope(afterPeer);
+  return {
+    ...parseMentionEnvelope(afterCaptain),
+    peer: meta,
+    ...(hasCaptain ? { captainEnvelopeStripped: true as const } : {}),
+  };
 }

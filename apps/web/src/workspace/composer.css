@@ -98,6 +98,15 @@
   background: var(--bg-canvas);
 }
 
+.composer-above-slot {
+  width: 100%;
+  min-width: 0;
+}
+
+.composer-above-slot:empty {
+  display: none;
+}
+
 .composer > .reading > form {
   display: flex;
   flex-direction: column;

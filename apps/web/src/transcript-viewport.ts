@@ -428,7 +428,7 @@ export function createTranscriptAutoLoadGuard() {
     armAwaitingStart();
   }
 
-  function jumpToLatest(viewport: HTMLElement | null) {
+  function jumpToLatest(viewport: HTMLElement | null, behavior: 'auto' | 'smooth' = 'auto') {
     cancelFrameSync();
     follow = true;
     anchor = undefined;
@@ -436,7 +436,11 @@ export function createTranscriptAutoLoadGuard() {
       const metrics = readViewportMetrics(viewport);
       const nextTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
       if (Math.abs(nextTop - metrics.scrollTop) >= 0.5) {
-        viewport.scrollTop = nextTop;
+        if (behavior === 'smooth' && typeof viewport.scrollTo === 'function') {
+          viewport.scrollTo({ top: nextTop, behavior: 'smooth' });
+        } else {
+          viewport.scrollTop = nextTop;
+        }
       }
       lastScrollTop = nextTop;
       lastReportedShowLatest = false;

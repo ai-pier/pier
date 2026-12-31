@@ -59,16 +59,24 @@ export function useThreadWindowController({
   const prevEarlierLoading = useRef(earlierLoading);
   const prevEarlierError = useRef(Boolean(earlierError));
   const handledJump = useRef<TranscriptJump>(undefined);
+  const resetSessionIdRef = useRef<string | undefined>(undefined);
+  const needsRestoreSyncRef = useRef(false);
   const { clearHighlight: clearJumpHighlight, flashHighlight } = useMessageJumpHighlight();
 
   useLayoutEffect(() => {
     const controller = guard.current!;
-    controller.reset();
-    prevStart.current = start;
-    prevFirstMessageId.current = messages[0]?.id;
-    prevMessageCount.current = messages.length;
-    handledJump.current = undefined;
-    clearJumpHighlight();
+    if (resetSessionIdRef.current !== session.id) {
+      resetSessionIdRef.current = session.id;
+      needsRestoreSyncRef.current = false;
+      controller.reset();
+      prevStart.current = start;
+      prevFirstMessageId.current = messages[0]?.id;
+      prevMessageCount.current = messages.length;
+      handledJump.current = undefined;
+      clearJumpHighlight();
+    } else {
+      needsRestoreSyncRef.current = true;
+    }
     return () => {
       clearJumpHighlight();
       controller.dispose();
@@ -135,8 +143,12 @@ export function useThreadWindowController({
       contentPrepended,
     };
 
+    const needsRestoreSync = needsRestoreSyncRef.current;
+    if (needsRestoreSync) needsRestoreSyncRef.current = false;
+
     if (
       !controller.isInitialized() ||
+      needsRestoreSync ||
       contentPrepended ||
       earlierLoading ||
       earlierError ||
@@ -272,10 +284,10 @@ export function useThreadWindowController({
     guard.current!.markProgrammaticJump(el);
   }, []);
 
-  const jumpToLatest = useCallback(() => {
+  const jumpToLatest = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
     setPinnedJumpMessageId(undefined);
     setFollowing(true);
-    guard.current!.jumpToLatest(viewport.current);
+    guard.current!.jumpToLatest(viewport.current, behavior);
     setShowLatest(false);
   }, []);
 

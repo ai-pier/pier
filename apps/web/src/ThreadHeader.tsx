@@ -20,6 +20,7 @@ import type { SessionInfoProps } from './thread-header/SessionInfoList.tsx';
 import { SessionMenu } from './thread-header/SessionMenu.tsx';
 import { useInlinePlugins } from './thread-header/useInlinePlugins.ts';
 import { useHeaderDensity } from './thread-header/useHeaderDensity.ts';
+import { ExternalElementSlot } from './workspace/ExternalElementSlot.tsx';
 
 type HeaderProps = OutlineProps &
   Omit<SessionInfoProps, 'session'> & {
@@ -35,6 +36,7 @@ type HeaderProps = OutlineProps &
     onCommands?(): void;
     onNewChat?(): void;
     sidePaneTriggers?: ReactNode;
+    headerExtraContainer?: HTMLElement | null;
     onOpenSidebar?(): void;
     connectionDegraded: boolean;
   };
@@ -59,6 +61,7 @@ export function ThreadHeader({
   onNewChat,
   onManageProviders,
   sidePaneTriggers,
+  headerExtraContainer,
   onOpenSidebar,
   connectionDegraded,
 }: HeaderProps) {
@@ -134,6 +137,11 @@ export function ThreadHeader({
           onBack={onOpenSidebar}
           onMenu={(anchor) => toggle(anchor, 'session')}
           onJumpToPending={onJumpToPending}
+        />
+        <ExternalElementSlot
+          element={headerExtraContainer}
+          className="thread-head-extra"
+          testId="host-session-header-extra"
         />
         {session && (
           <>

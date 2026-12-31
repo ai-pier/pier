@@ -216,19 +216,23 @@ export function ComposerForm({ props, composer, connectionStatusText }: Composer
         rows={2}
         ariaLabel={isEn ? 'Reply to session' : '回复当前会话'}
         testId="reply-input"
-        placeholder={deriveComposerPlaceholder({
-          voiceActive: voice.active,
-          awaitingDelivery,
-          busy,
-          occupied: occupiedBlocked,
-          forkContinueOnError,
-          effectiveDeliveryMode,
-          queue,
-          canSteer,
-          running: detail.session.activity.state === 'running',
-          mentionSupported: picker.supported,
-          isEn,
-        })}
+        placeholder={
+          !voice.active && !awaitingDelivery && props.composerPlaceholder
+            ? props.composerPlaceholder
+            : deriveComposerPlaceholder({
+                voiceActive: voice.active,
+                awaitingDelivery,
+                busy,
+                occupied: occupiedBlocked,
+                forkContinueOnError,
+                effectiveDeliveryMode,
+                queue,
+                canSteer,
+                running: detail.session.activity.state === 'running',
+                mentionSupported: picker.supported,
+                isEn,
+              })
+        }
         value={voice.text}
         readOnly={voice.active}
         disabled={false}

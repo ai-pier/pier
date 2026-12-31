@@ -1,5 +1,7 @@
+import { useCallback, useLayoutEffect } from 'react';
 import { OutlineFab } from './OutlineFab.tsx';
 import type { Detail, ParsedSessionMention, SessionMention } from '@ai-pier/core';
+import type { HostSessionTranscriptScrollMetrics } from '@ai-pier/core/plugin';
 import { appBase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import {
@@ -54,6 +56,8 @@ export function Transcript({
   onOpenMention,
   onOpenFile,
   messageActions,
+  onTranscriptScroll,
+  registerScrollToBottom,
 }: {
   prompts: Prompts;
   detail: Detail;
@@ -69,6 +73,8 @@ export function Transcript({
   onOpenMention?(mention: ParsedSessionMention): void;
   onOpenFile?(ref: FileLinkRef): void;
   messageActions?: ThreadMessageFlowActions;
+  onTranscriptScroll?(metrics: HostSessionTranscriptScrollMetrics): void;
+  registerScrollToBottom?(fn: ((behavior?: 'auto' | 'smooth') => void) | null): void;
 }) {
   const { locale, isEn } = useLocale();
   const { messages, session } = detail;
@@ -99,6 +105,27 @@ export function Transcript({
     visible,
   });
 
+  useLayoutEffect(() => {
+    if (!registerScrollToBottom) return;
+    registerScrollToBottom((behavior = 'auto') => jumpToLatest(behavior));
+    return () => registerScrollToBottom(null);
+  }, [registerScrollToBottom, jumpToLatest]);
+
+  const handleViewportScroll = useCallback(() => {
+    handleScroll();
+    const el = viewport.current;
+    if (!el || !onTranscriptScroll) return;
+    const scrollTop = el.scrollTop;
+    const scrollHeight = el.scrollHeight;
+    const clientHeight = el.clientHeight;
+    onTranscriptScroll({
+      scrollTop,
+      scrollHeight,
+      clientHeight,
+      distanceFromBottom: Math.max(0, scrollHeight - scrollTop - clientHeight),
+    });
+  }, [handleScroll, viewport, onTranscriptScroll]);
+
   return (
     <div className="transcript-shell pier-content-fade-in">
       <div
@@ -106,7 +133,7 @@ export function Transcript({
         className="transcript"
         data-testid="transcript"
         aria-label={isEn ? 'Conversation transcript' : '对话记录'}
-        onScroll={handleScroll}
+        onScroll={handleViewportScroll}
         onWheel={handleWheel}
       >
         <div ref={reading} className="reading">
@@ -179,7 +206,7 @@ export function Transcript({
       </div>
       {showLatest && <OutlineFab prompts={prompts} onJump={onJump} />}
       {showLatest && (
-        <button className="jump-latest" type="button" onClick={jumpToLatest}>
+        <button className="jump-latest" type="button" onClick={() => jumpToLatest('auto')}>
           ↓ {isEn ? 'Jump to latest' : '回到最新'}
         </button>
       )}

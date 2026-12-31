@@ -3,12 +3,26 @@ import type { PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 import type { FileLinkRef, PierToolBodyLoader } from '@ai-pier/react';
 import type { Agent, Detail, Session, SessionList, TurnDelivery } from '@ai-pier/core';
+import type {
+  HostSessionBeforeSendHandler,
+  HostSessionTranscriptScrollMetrics,
+} from '@ai-pier/core/plugin';
 import type { CreatedSessionHandoff } from './NewSession.tsx';
 import type { SidePanePluginMenuProps } from './PluginSidePaneTriggers.tsx';
 import type { ThemeMode } from './orchestration.ts';
 
 export type DemoSource = ReturnType<typeof import('./examples-source.ts').createExampleSource>;
 export type WorkspaceLifecycle = ReturnType<typeof createPierLifecycle<Detail, SessionList>>;
+
+export interface HostSessionThreadBridge {
+  aboveComposerContainer?: HTMLElement | null;
+  headerExtraContainer?: HTMLElement | null;
+  composerPlaceholder?: string;
+  onBeforeSend?: HostSessionBeforeSendHandler;
+  onTranscriptScroll?(metrics: HostSessionTranscriptScrollMetrics): void;
+  registerScrollToBottom?(fn: ((behavior?: 'auto' | 'smooth') => void) | null): void;
+  registerFocusComposer?(fn: (() => void) | null): void;
+}
 
 export interface SessionThreadPaneProps {
   api: PierClient;
@@ -54,4 +68,5 @@ export interface SessionThreadPaneProps {
   initialHandoff?: CreatedSessionHandoff;
   onClearHandoff?(): void;
   onOpenSidebar?(): void;
+  hostBridge?: HostSessionThreadBridge;
 }

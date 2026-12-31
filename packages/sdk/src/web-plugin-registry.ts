@@ -1,14 +1,13 @@
 import type { PierEvent, Session } from '@ai-pier/core';
 import type {
-  BubblePresentation,
-  MentionRank,
+  HostSessionMountHandle,
+  HostSessionMountOptions,
   MessageActionContext,
   MessageActionItem,
   MessageActionProvider,
   PierCoordinatorAssistRequest,
   PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
-  PierCoordinatorResolverContext,
   PierRegisteredCommand,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
@@ -18,13 +17,31 @@ import type {
   PierWebSlot,
   PierWebState,
   PierWorkspaceViewRegistration,
-  SidebarSessionMenuItem,
-  SidebarSessionPill,
 } from '@ai-pier/core/plugin';
 import { createPluginScope, type PluginScope } from './web-plugin-scope.ts';
 import { createWebPluginEventHub } from './web-plugin-events.ts';
+import {
+  createPluginViewVisibilityTracker,
+  createScopedHostSessionMount,
+} from './web-plugin-visibility.ts';
+import {
+  collectCoordinatorCandidates,
+  collectMessageActions,
+  collectSessionMenuItems,
+  mergeMentionRanks,
+  mergeSidebarPartitions,
+  transformBubblePresentation,
+} from './web-plugin-registry-helpers.ts';
 
-type Callback<K extends keyof PierWebPluginHost> = Parameters<NonNullable<PierWebPluginHost[K]>>[0];
+type HostMethodKey = {
+  [K in keyof PierWebPluginHost]-?: NonNullable<PierWebPluginHost[K]> extends (
+    ...args: never[]
+  ) => unknown
+    ? K
+    : never;
+}[keyof PierWebPluginHost];
+
+type Callback<K extends HostMethodKey> = Parameters<NonNullable<PierWebPluginHost[K]>>[0];
 export interface RegisteredWebSlot {
   id: string;
   name: PierWebSlot;
@@ -64,6 +81,12 @@ type Bridge = Pick<
 > &
   Required<Pick<PierWebPluginHost, 'configureWithCoordinator'>> & {
     canPreviewSession?: () => boolean;
+    canMountHostSession?: () => boolean;
+    mountHostSession?: (
+      options: HostSessionMountOptions,
+      context?: { pluginId: string },
+    ) => HostSessionMountHandle;
+    initialActiveView?: string;
   };
 
 export function createPluginRegistry(
@@ -90,18 +113,15 @@ export function createPluginRegistry(
   const coordinatorResolvers = new Set<PierCoordinatorResolver>();
   const coordinatorCandidateFilters = new Set<PierCoordinatorCandidateFilter>();
   const eventHub = createWebPluginEventHub();
+  const visibility = createPluginViewVisibilityTracker(
+    (viewKey) =>
+      [...workspaceViews].find((entry) => entry.key === viewKey || entry.view.id === viewKey)
+        ?.pluginId,
+    bridge.initialActiveView,
+  );
   let sequence = 0;
 
-  function transform(raw: string): BubblePresentation {
-    let text = raw;
-    const pills: NonNullable<BubblePresentation['pills']> = [];
-    for (const fn of transformers) {
-      const result = fn(text);
-      text = result.text;
-      if (result.pills) pills.push(...result.pills);
-    }
-    return { text, pills };
-  }
+  const transform = (raw: string) => transformBubblePresentation(transformers, raw);
 
   function registerPluginCommand(pluginId: string, command: PierWebCommand) {
     const scope = scopes.get(pluginId);
@@ -167,7 +187,10 @@ export function createPluginRegistry(
     if (scopes.has(id)) throw new Error('Duplicate web plugin');
     const scope = createPluginScope((phase) => report(id, phase));
     scopes.set(id, scope);
-    scope.own(() => scopes.delete(id));
+    scope.own(() => {
+      scopes.delete(id);
+      visibility.clearPlugin(id);
+    });
     function add<T>(set: Set<T>, item: T, onRemove?: () => void) {
       scope.assertActive();
       set.add(item);
@@ -181,6 +204,23 @@ export function createPluginRegistry(
     }
 
     const host: PierWebPluginHost = {
+      get viewVisible() {
+        return visibility.isPluginVisible(id);
+      },
+      onViewVisibilityChange(listener) {
+        scope.assertActive();
+        const off = visibility.subscribe(id, (visible) => {
+          scope.guard('onViewVisibilityChange', () => listener(visible));
+        });
+        return scope.own(off);
+      },
+      get mountHostSession() {
+        const available = bridge.canMountHostSession
+          ? bridge.canMountHostSession()
+          : typeof bridge.mountHostSession === 'function';
+        if (!available || !bridge.mountHostSession) return undefined;
+        return createScopedHostSessionMount(scope, id, bridge.mountHostSession);
+      },
       getState: bridge.getState,
       async request<T>(path: string, init?: RequestInit) {
         scope.assertActive();
@@ -320,12 +360,18 @@ export function createPluginRegistry(
         const key = `${id}:${viewId}`;
         if ([...workspaceViews].some((entry) => entry.key === key))
           throw new Error('Duplicate plugin workspace view');
-        return add(workspaceViews, {
-          key,
-          pluginId: id,
-          sequence: ++sequence,
-          view: { ...view, id: viewId, mount: scope.mount(view.mount) },
-        });
+        const off = add(
+          workspaceViews,
+          {
+            key,
+            pluginId: id,
+            sequence: ++sequence,
+            view: { ...view, id: viewId, mount: scope.mount(view.mount) },
+          },
+          () => visibility.reconcile(),
+        );
+        visibility.reconcile();
+        return off;
       },
       openWorkspaceView(viewId) {
         scope.assertActive();
@@ -418,6 +464,7 @@ export function createPluginRegistry(
       coordinatorResolvers.clear();
       coordinatorCandidateFilters.clear();
       eventHub.clear();
+      visibility.clear();
     },
     pluginIds: () => [...scopes.keys()],
     slots,
@@ -427,6 +474,9 @@ export function createPluginRegistry(
     methods: {
       onEvent: eventHub.onEvent,
       onPluginEvent: eventHub.onPluginEvent,
+      setActiveView: visibility.setActiveView,
+      getActiveView: visibility.getActiveView,
+      isPluginViewVisible: visibility.isPluginVisible,
       watchVisibility,
       registerPluginCommand,
       getRegisteredCommands,
@@ -450,81 +500,16 @@ export function createPluginRegistry(
         return [...sidePaneTabs].find((entry) => entry.key === key || entry.tab.id === key);
       },
       transform,
-      ranks(context: Parameters<Callback<'registerMentionRanker'>>[0]) {
-        const ranks = new Map<string, MentionRank>();
-        for (const fn of rankers)
-          for (const [id, item] of fn(context)) {
-            const previous = ranks.get(id);
-            ranks.set(id, { ...previous, ...item, score: item.score + (previous?.score ?? 0) });
-          }
-        return ranks;
-      },
-      partition(
+      ranks: (context: Parameters<Callback<'registerMentionRanker'>>[0]) =>
+        mergeMentionRanks(rankers, context),
+      partition: (
         sessions: PierWebState['sessions'],
         context?: { hasActiveFilter: boolean; isEn?: boolean },
-      ) {
-        const hidden = new Set<string>(),
-          attention = new Set<string>(),
-          suppressedFailureAttention = new Set<string>(),
-          labels = new Map<string, string>(),
-          pills = new Map<string, readonly SidebarSessionPill[]>();
-        let groups = false;
-        let suppressStandalone = false;
-        let standaloneFocused = false;
-        let suppressEmptyState = false;
-        for (const fn of partitioners) {
-          const result = fn(sessions, context);
-          for (const id of result.hiddenSessionIds) hidden.add(id);
-          for (const id of result.attentionSessionIds ?? []) attention.add(id);
-          for (const id of result.suppressedFailureAttentionIds ?? []) {
-            suppressedFailureAttention.add(id);
-          }
-          for (const [id, label] of result.searchLabels ?? []) labels.set(id, label);
-          for (const [id, items] of result.sessionPills ?? []) {
-            const previous = pills.get(id);
-            pills.set(id, previous ? [...previous, ...items] : items);
-          }
-          groups ||= !!result.hasGroups;
-          suppressStandalone ||= !!result.suppressStandalone;
-          standaloneFocused ||= !!result.standaloneFocused;
-          suppressEmptyState ||= !!result.suppressEmptyState;
-        }
-        return {
-          hidden,
-          attention,
-          suppressedFailureAttention,
-          labels,
-          ...(pills.size && { pills }),
-          groups: groups || !!hidden.size,
-          suppressStandalone,
-          standaloneFocused,
-          suppressEmptyState,
-        };
-      },
-      sessionMenuItems(
-        session: PierWebState['sessions'][number],
-        context: { isEn: boolean },
-      ): SidebarSessionMenuItem[] {
-        const items: SidebarSessionMenuItem[] = [];
-        for (const fn of sessionMenuProviders) {
-          const contributed = fn(session, context);
-          if (contributed?.length) items.push(...contributed);
-        }
-        return items;
-      },
-      messageActions(context: MessageActionContext): MessageActionItem[] {
-        const items: MessageActionItem[] = [];
-        for (const fn of messageActionProviders) {
-          let contributed: readonly MessageActionItem[] | undefined;
-          try {
-            contributed = fn(context);
-          } catch {
-            continue;
-          }
-          if (contributed?.length) items.push(...contributed);
-        }
-        return items;
-      },
+      ) => mergeSidebarPartitions(partitioners, sessions, context),
+      sessionMenuItems: (session: PierWebState['sessions'][number], context: { isEn: boolean }) =>
+        collectSessionMenuItems(sessionMenuProviders, session, context),
+      messageActions: (context: MessageActionContext) =>
+        collectMessageActions(messageActionProviders, context),
       registerCoordinatorResolver(resolver: PierCoordinatorResolver) {
         if (typeof resolver !== 'function') throw new Error('Invalid coordinator resolver');
         coordinatorResolvers.add(resolver);
@@ -541,31 +526,8 @@ export function createPluginRegistry(
           if (coordinatorCandidateFilters.delete(filter)) invalidate();
         };
       },
-      resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): string[] {
-        // Explicit targetSessionId bypasses global plugin resolvers.
-        if (request.targetSessionId?.trim()) return [];
-        const resolverContext: PierCoordinatorResolverContext = Object.freeze({
-          ...(request.capability ? { capability: request.capability } : {}),
-          ...(request.pluginId ? { pluginId: request.pluginId } : {}),
-          ...(request.targetScope ? { targetScope: request.targetScope } : {}),
-        });
-        const seen = new Set<string>();
-        const candidates: string[] = [];
-        for (const fn of coordinatorResolvers) {
-          let resolved: string | undefined;
-          try {
-            resolved = fn(resolverContext);
-          } catch {
-            continue;
-          }
-          const trimmed = typeof resolved === 'string' ? resolved.trim() : '';
-          if (trimmed && !seen.has(trimmed)) {
-            seen.add(trimmed);
-            candidates.push(trimmed);
-          }
-        }
-        return candidates;
-      },
+      resolveCoordinatorCandidates: (request: PierCoordinatorAssistRequest) =>
+        collectCoordinatorCandidates(coordinatorResolvers, request),
       filterCoordinatorCandidate(session: Session): boolean {
         for (const fn of coordinatorCandidateFilters) {
           try {

@@ -1,4 +1,5 @@
 import type { Agent, Detail, Session, SessionMention, TurnDelivery } from '@ai-pier/core';
+import type { HostSessionBeforeSendHandler } from '@ai-pier/core/plugin';
 import type { FileLinkRef } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
@@ -35,4 +36,12 @@ export interface ComposerProps {
   shortcutsActive?: boolean;
   /** Incrementing trigger from sibling thread controls (e.g. Approvals bar) to open the Fork escape dialog. */
   externalForkRequestSeq?: number;
+  /** Optional plugin-owned DOM element mounted directly above the composer input card. */
+  aboveComposerContainer?: HTMLElement | null;
+  /** Optional placeholder override for hosted session portals (e.g., direct-to-matter reply mode). */
+  composerPlaceholder?: string;
+  /** Optional send intercept hook for hosted session portals. */
+  onBeforeSend?: HostSessionBeforeSendHandler;
+  /** Registers an imperative focus callback for hosted session portal handles. */
+  registerFocusComposer?(fn: (() => void) | null): void;
 }

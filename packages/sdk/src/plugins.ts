@@ -31,6 +31,12 @@ export {
 } from './coordinator-assist.ts';
 export type {
   ExtensionProviderDefinition,
+  HostSessionBeforeSendHandler,
+  HostSessionBeforeSendImage,
+  HostSessionBeforeSendPayload,
+  HostSessionMountHandle,
+  HostSessionMountOptions,
+  HostSessionTranscriptScrollMetrics,
   PierComposerContextPayload,
   PierCoordinatorAssistCancelReason,
   PierCoordinatorAssistRequest,

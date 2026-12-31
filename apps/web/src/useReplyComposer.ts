@@ -15,6 +15,7 @@ import { PierClientError } from '@ai-pier/sdk';
 import type { ComposerProps } from './composer-types.ts';
 export type { ComposerProps } from './composer-types.ts';
 import { getDraftStorageNamespace, loadDraft, loadDraftSnapshot } from './environment.ts';
+import { useComposerBeforeSend, useRegisterComposerFocus } from './composer-before-send.ts';
 import {
   subscribeComposerDraft,
   subscribeComposerFocus,
@@ -70,6 +71,8 @@ export function useReplyComposer({
   photosInThread,
   onMentionSent,
   shortcutsActive = true,
+  onBeforeSend,
+  registerFocusComposer,
 }: ComposerProps) {
   const { access, steerableTurnId, queueableTurnId } = detail;
   const questions = useQuestionCard(detail.pendingQuestions, {
@@ -121,6 +124,13 @@ export function useReplyComposer({
     setInterruptSendArmed(false);
   }, [id]);
   useEffect(() => subscribeComposerFocus(id, () => editorRef.current), [id]);
+  useRegisterComposerFocus(registerFocusComposer, editorRef);
+  const beforeSend = useComposerBeforeSend({
+    id,
+    onBeforeSend,
+    isEn,
+    onError: draftActions.setFileError,
+  });
 
   const runtimes = useReplyRuntimes(client, detail, offline);
   const presets = useExecutionPresets(client, detail.access.mode === 'reply');
@@ -153,7 +163,7 @@ export function useReplyComposer({
   });
   const latest = states.at(-1);
   const sendBusy = latest?.status === 'pending';
-  const busy = sendBusy || forkSendMutation.isPending;
+  const busy = sendBusy || forkSendMutation.isPending || beforeSend.intercepting;
   const progress = sendBusy ? submissionProgress(detail, latest.outgoing.requestId) : undefined;
   const acceptedAt = progress?.at ? Date.parse(progress.at) : NaN;
   const awaitingReply = useMemo(
@@ -361,37 +371,44 @@ export function useReplyComposer({
   const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;
 
   const isMutatingReply = () => cache.isMutating({ mutationKey: keys, exact: true }) > 0;
-  function submit() {
-    if (readOnly || sendDisabled || draftActions.attaching.current || isMutatingReply()) return;
-    picker.close();
-    if (draft.mentions?.length) onMentionSent?.(id, draft.mentions);
+  function dispatchSubmit(currentDraft: ReturnType<typeof loadDraft>) {
+    if (currentDraft.mentions?.length) onMentionSent?.(id, currentDraft.mentions);
     const activeFork = resolveActiveForkPlan({
       pendingFork,
       forkContinueOnError,
       currentProvider: runtimes.currentProvider,
-      draftSettings: draft.settings,
+      draftSettings: currentDraft.settings,
       replySelection: detail.replySelection,
     });
     if (activeFork) {
       setForkError('');
-      const current = loadDraft(id);
-      const forkRequestId = current.forkRequestId || newForkRequestId();
-      if (current.forkRequestId !== forkRequestId) write(id, { ...current, forkRequestId });
+      const forkRequestId = currentDraft.forkRequestId || newForkRequestId();
+      if (currentDraft.forkRequestId !== forkRequestId)
+        write(id, { ...currentDraft, forkRequestId });
       forkSendMutation.submitFork({
         ...activeFork,
         text: appendAttachmentsToText(
-          current.text,
+          currentDraft.text,
           draftActions.readyAttachments,
           isEn ? 'en' : 'zh',
         ),
-        images: current.images,
-        mentions: current.mentions,
-        permissionMode: activeFork.permissionMode ?? current.settings?.permissionMode,
+        images: currentDraft.images,
+        mentions: currentDraft.mentions,
+        permissionMode: activeFork.permissionMode ?? currentDraft.settings?.permissionMode,
         requestId: forkRequestId,
       });
       return;
     }
-    commitSubmission(draft, errorCode);
+    commitSubmission(currentDraft, errorCode);
+  }
+  function submit() {
+    if (readOnly || sendDisabled || draftActions.attaching.current || isMutatingReply()) return;
+    if (beforeSend.isIntercepting()) return;
+    picker.close();
+    const current = loadDraft(id);
+    if (!beforeSend.tryIntercept(current, draftActions.readyPersistedAttachments, dispatchSubmit)) {
+      dispatchSubmit(current);
+    }
   }
 
   const hasDraftPayload = (current: ReturnType<typeof loadDraft>) =>

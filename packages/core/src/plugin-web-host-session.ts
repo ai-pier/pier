@@ -1,0 +1,44 @@
+// Resolve the DOM constructor even when a bundled adapter inlines React's empty HTMLElement interface.
+type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
+
+export interface HostSessionBeforeSendImage {
+  id?: string;
+  name?: string;
+  mimeType: string;
+  dataUrl?: string;
+  assetId?: string;
+}
+
+export interface HostSessionBeforeSendPayload {
+  text: string;
+  images?: ReadonlyArray<HostSessionBeforeSendImage>;
+}
+
+export type HostSessionBeforeSendHandler = (
+  payload: HostSessionBeforeSendPayload,
+) => Promise<{ handled: boolean }> | { handled: boolean };
+
+export interface HostSessionTranscriptScrollMetrics {
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  distanceFromBottom: number;
+}
+
+export interface HostSessionMountOptions {
+  sessionId: string;
+  container: PierWebContainer;
+  aboveComposerContainer?: PierWebContainer | null;
+  headerExtraContainer?: PierWebContainer | null;
+  composerPlaceholder?: string;
+  /** Optional intercept hook for direct-to-matter replies. Return `{ handled: true }` to intercept normal session send. */
+  onBeforeSend?: HostSessionBeforeSendHandler;
+}
+
+export interface HostSessionMountHandle {
+  update(next: Partial<Omit<HostSessionMountOptions, 'container'>>): void;
+  scrollToBottom(behavior?: 'auto' | 'smooth'): void;
+  onTranscriptScroll(listener: (metrics: HostSessionTranscriptScrollMetrics) => void): () => void;
+  focusComposer(): void;
+  dispose(): void;
+}

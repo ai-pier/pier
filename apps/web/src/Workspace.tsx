@@ -45,6 +45,7 @@ import {
   useProviderLabels,
 } from './workspace/device-queries.ts';
 import { PluginWorkspaceViewOutlet } from './workspace/PluginWorkspaceViewOutlet.tsx';
+import { useHostSessionPortalRegistry } from './workspace/HostSessionPortalHost.tsx';
 import { WorkspaceBuiltinPages } from './workspace/WorkspaceBuiltinPages.tsx';
 import { WorkspaceConsolePane } from './workspace/WorkspaceConsolePane.tsx';
 import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
@@ -244,12 +245,15 @@ export function Workspace({
       buildOpenNewSessionSeed(opts, sessionCreationContext(opts?.sourceSessionId), selected),
     );
   };
+  const hostSessionRegistry = useHostSessionPortalRegistry();
+  const isPluginView = view !== 'console' && view !== 'plugins' && view !== 'settings';
   const catalogLoaded = catalog.data !== undefined;
   useIdleThreadPrewarm(catalogLoaded);
   const inSessionThread =
     view === 'console' && Boolean(selected) && (!isMobileViewport || mobileLayer === 'detail');
   const previewOrOpenSession = (targetSessionId: string) => {
     if (!targetSessionId) return;
+    if (isPluginView) return openSessionSideTab(targetSessionId);
     if (!inSessionThread) return openInConsole(targetSessionId);
     if (targetSessionId === selected) return setActivePane('main');
     openSessionSideTab(targetSessionId);
@@ -294,16 +298,6 @@ export function Workspace({
     selectView('console');
   };
 
-  const demoControls = demo && (
-    <DemoControls
-      demo={demo}
-      retry={retryConnection}
-      disconnected={disconnected}
-      selected={selected}
-      lifecycle={lifecycle}
-    />
-  );
-
   const sharedPaneProps = {
     api,
     sendMode: sendMode.mode,
@@ -326,7 +320,17 @@ export function Workspace({
     onOpenFile: openArtifactTab,
     onSwitchRuntime: openSwitchRuntimeSeed,
   };
-
+  const sharedThreadProps = {
+    ...sharedPaneProps,
+    catalogSessions: sessions,
+    onNewChat: newChat,
+    onActivatePane: () => setActivePane('main'),
+    sidePanePluginMenu: {
+      openEntries: sidePaneEntries,
+      activeTabId: activeSideTabId,
+      onOpenPluginTab: openPluginSideTab,
+    },
+  };
   const sidePaneElement = (
     <WorkspaceSidePane
       {...sharedPaneProps}
@@ -338,7 +342,7 @@ export function Workspace({
       locale={locale}
       isEn={isEn}
       onOpenInConsole={openInConsole}
-      workspaceVisible={workspaceVisible}
+      workspaceVisible={workspaceVisible || isPluginView}
       activePane={activePane}
       onSelectTab={selectSideTab}
       onCloseTab={closeSideTab}
@@ -376,6 +380,7 @@ export function Workspace({
             openSidePaneTab: openPluginSideTab,
             openWorkspaceView: navigateView,
             openNewSession,
+            mountHostSession: hostSessionRegistry.mount,
             configureWithCoordinator: coordinatorAssist.configureWithCoordinator,
           }}
         >
@@ -471,7 +476,17 @@ export function Workspace({
                     allowRename={!demo}
                     allowArchive={!demo}
                     heading={demo ? (isEn ? 'Sessions' : '样板间会话') : undefined}
-                    footerExtra={demoControls}
+                    footerExtra={
+                      demo && (
+                        <DemoControls
+                          demo={demo}
+                          retry={retryConnection}
+                          disconnected={disconnected}
+                          selected={selected}
+                          lifecycle={lifecycle}
+                        />
+                      )
+                    }
                     forcedTriage={attentionTriage.forcedTriage}
                     onClearForcedTriage={attentionTriage.clearForcedTriage}
                     onOpenSourceGuidance={() => navigateView('plugins', 'runtimes')}
@@ -492,23 +507,15 @@ export function Workspace({
                         creationSeed?.text,
                       )}
                       threadProps={{
-                        ...sharedPaneProps,
+                        ...sharedThreadProps,
                         deferRichEditor: !workspaceVisible,
                         selected: selected ?? '',
-                        catalogSessions: sessions,
-                        onNewChat: newChat,
                         visible: workspaceVisible,
                         paneActive: workspaceVisible && mainShortcutsActive,
                         shortcutsActive: workspaceVisible && mainShortcutsActive,
-                        onActivatePane: () => setActivePane('main'),
                         initialHandoff: createdHandoff,
                         onClearHandoff: clearCreatedHandoff,
                         onOpenSidebar: backToList,
-                        sidePanePluginMenu: {
-                          openEntries: sidePaneEntries,
-                          activeTabId: activeSideTabId,
-                          onOpenPluginTab: openPluginSideTab,
-                        },
                       }}
                       newSessionProps={buildNewSessionHomeProps({
                         seedNonce: creationSeedKey,
@@ -524,23 +531,25 @@ export function Workspace({
                         onCreated: onSessionCreated,
                       })}
                     />
-                    {sidePaneElement}
+                    {view === 'console' ? sidePaneElement : null}
                   </div>
                 </div>
               </Activity>
 
-              {view !== 'console' && view !== 'plugins' && view !== 'settings' && (
-                <PluginWorkspaceViewOutlet
-                  viewKey={view}
-                  locale={locale}
-                  theme={theme}
-                  onSelectSession={openInConsole}
-                  onPreviewSession={openSessionSideTab}
-                  onOpenSidePaneTab={openPluginSideTab}
-                  onNavigateView={navigateView}
-                  sidePaneElement={sidePaneElement}
-                />
-              )}
+              <PluginWorkspaceViewOutlet
+                viewKey={isPluginView ? view : undefined}
+                activeView={view}
+                locale={locale}
+                theme={theme}
+                onSelectSession={openInConsole}
+                onPreviewSession={openSessionSideTab}
+                onOpenSidePaneTab={openPluginSideTab}
+                onNavigateView={navigateView}
+                sidePaneElement={sidePaneElement}
+                hostSessionRegistry={hostSessionRegistry}
+                sharedThreadProps={sharedThreadProps}
+                paneActive={mainShortcutsActive}
+              />
             </div>
 
             <MobileChrome

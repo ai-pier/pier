@@ -8,7 +8,9 @@ import type {
   SessionTurnFailure,
 } from './index.ts';
 import type { PierWebSdkClient } from './plugin-web-sdk.ts';
+import type { HostSessionMountHandle, HostSessionMountOptions } from './plugin-web-host-session.ts';
 export type * from './plugin-web-sdk.ts';
+export type * from './plugin-web-host-session.ts';
 export type { ScopedShareWorkbenchPresentation } from './scoped-share.ts';
 export interface PierWebState {
   sessions: readonly Session[];
@@ -451,6 +453,12 @@ export interface MentionRank {
 }
 export type MentionRanks = ReadonlyMap<string, MentionRank>;
 export interface PierWebPluginHost {
+  /** Whether a workspace view owned by this plugin is currently visible in the host. */
+  readonly viewVisible?: boolean;
+  /** Subscribe to visibility transitions of this plugin's workspace view (`true` when active, `false` when hidden in LRU). */
+  onViewVisibilityChange?(listener: (visible: boolean) => void): () => void;
+  /** Mount the host's native session thread and composer into a plugin-owned container via portal. */
+  mountHostSession?(options: HostSessionMountOptions): HostSessionMountHandle;
   request<T>(path: string, init?: RequestInit): Promise<T>;
   getState(): PierWebState;
   subscribe(fn: () => void): () => void;

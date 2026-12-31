@@ -131,6 +131,16 @@
   gap: 4px;
   margin-inline-start: auto;
 }
+.thread-head-extra {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  min-width: 0;
+}
+.thread-head-extra:empty {
+  display: none;
+}
 .thread-head-actions > .icon-button,
 .thread-head .back,
 .thread-head-actions .pier-sp-tools-trigger:not(.has-open, .is-open),

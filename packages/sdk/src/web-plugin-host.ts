@@ -1,5 +1,7 @@
 import type { Session } from '@ai-pier/core';
 import type {
+  HostSessionMountHandle,
+  HostSessionMountOptions,
   PierComposerContextPayload,
   PierCoordinatorAssistRequest,
   PierCoordinatorAssistResult,
@@ -58,6 +60,10 @@ export type PierWebPluginActions = Partial<
   >
 > & {
   appendComposerContext?(payload: PierComposerContextPayload): void | Promise<void>;
+  mountHostSession?(
+    options: HostSessionMountOptions,
+    context?: { pluginId: string },
+  ): HostSessionMountHandle;
   configureWithCoordinator?(
     request: PierCoordinatorAssistRequest,
     context: {
@@ -286,6 +292,9 @@ export function createPierWebPluginHost(
         (actions.selectSession ?? sidebar?.current.selectSession)?.(id, opts),
       canPreviewSession: () => typeof actions.previewSession === 'function',
       previewSession: (sessionId) => actions.previewSession?.(sessionId),
+      canMountHostSession: () => typeof actions.mountHostSession === 'function',
+      mountHostSession: (opts, ctx) => actions.mountHostSession!(opts, ctx),
+      initialActiveView: activePriorityView,
       openNewSession: (opts) => (actions.openNewSession ?? sidebar?.current.openNewSession)?.(opts),
       refreshCatalog: () => (actions.refreshCatalog ?? sidebar?.current.refreshCatalog)?.(),
       openWorkspaceView: (id) => actions.openWorkspaceView?.(id),
@@ -336,6 +345,12 @@ export function createPierWebPluginHost(
     if (normalized === activePriorityView) return;
     activePriorityView = normalized;
     promoteMatchingDeferred(normalized);
+  }
+
+  function setActiveView(viewKey: string | undefined) {
+    const normalized = viewKey?.trim() || undefined;
+    registry.methods.setActiveView(normalized);
+    prioritizeView(normalized);
   }
 
   function isViewLoading(viewKey: string): boolean {
@@ -539,6 +554,7 @@ export function createPierWebPluginHost(
       };
     },
     ...registry.methods,
+    setActiveView,
     invalidateSidePaneTabs: invalidate,
     getSidePaneClient: () => paneClient,
     createSdkClient: () => api.createSdkClient?.(),
