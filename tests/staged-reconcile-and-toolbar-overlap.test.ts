@@ -31,7 +31,9 @@ import {
   captureSubmissionBaseline,
   projectSubmissions,
   releaseSubmissionBaseline,
+  submissionScopeKey,
   type SubmissionInputEntry,
+  type SubmissionLifecycleStage,
 } from '../apps/web/src/submission/index.ts';
 
 const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
@@ -852,3 +854,264 @@ test(
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   },
 );
+
+test('R1 P1-13: Rule 2 missing local Blob settles without handoffPending hang, and Rule 4 bound entry sliding out of window converges', () => {
+  const sessionId = 'codex.p1-13-reconcile';
+  const makeBaseDetail = (messages: Message[], history?: { before?: string }): Detail => ({
+    session: {
+      id: sessionId,
+      nativeId: 'p1-13-reconcile',
+      agent: 'codex',
+      title: 'P1-13 Reconcile',
+      cwd: '/tmp',
+      updatedAt: iso(T + 30_000),
+      activity: { state: 'idle' },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: true,
+    messages,
+    ...(history ? { history } : {}),
+  });
+
+  // 1. Rule 2: Committed native attachment landed, but local IndexedDB Blob is missing/unavailable.
+  //    Must NOT leave handoffPending stuck true — must converge immediately to nativeReady.
+  const reqMissingBlob = 'req-missing-blob';
+  const missingBlobPhoto = {
+    key: 'photo-missing',
+    name: 'gone.png',
+    mediaType: 'image/png',
+    size: 128,
+  };
+  const linkedWithAttachmentMessages: Message[] = [
+    {
+      id: 'm-user-blob',
+      turnId: 't-blob',
+      operationId: reqMissingBlob,
+      role: 'user',
+      text: 'See attached image',
+      at: iso(T),
+    },
+    {
+      id: 'm-attach-blob',
+      turnId: 't-blob',
+      operationId: reqMissingBlob,
+      role: 'user',
+      text: 'gone.png',
+      at: iso(T),
+      presentation: {
+        kind: 'attachment',
+        imageSource: 'input',
+        assetId: 'asset-blob-1',
+        imageKey: 'asset-blob-1',
+        mediaType: 'image/png',
+      },
+    },
+  ];
+  const missingBlobResult = projectSubmissions({
+    sessionId,
+    scopeEpoch: 1,
+    detail: makeBaseDetail(linkedWithAttachmentMessages),
+    detailUpdatedAt: T + 1_000,
+    sends: new Map([
+      [
+        reqMissingBlob,
+        {
+          outgoing: {
+            requestId: reqMissingBlob,
+            text: 'See attached image',
+            images: [missingBlobPhoto],
+          },
+          status: 'success',
+          at: T,
+          acceptedAt: T + 50,
+          stored: true,
+        },
+      ],
+    ]),
+    localImages: new Map(),
+    decodedKeys: new Set(),
+    baselines: new Map(),
+    monotonicStages: new Map(),
+    canCompose: true,
+    now: T + 1_000,
+    resolvePreviewUrl: () => 'blob:unused',
+    onNativeImageReady: () => {},
+    onCancelPending: () => {},
+    onRestoreCopy: () => {},
+    onRemoveCopy: () => {},
+  });
+  assert.deepEqual(
+    missingBlobResult.settledRequestIds,
+    [reqMissingBlob],
+    'Rule 2 must settle immediately when local Blob is missing instead of hanging handoffPending',
+  );
+  assert.equal(
+    missingBlobResult.nextStages.get(submissionScopeKey(1, sessionId, reqMissingBlob)),
+    'nativeReady',
+  );
+  assert.equal(missingBlobResult.imagePreviews.size, 0);
+  assert.equal(missingBlobResult.pending.length, 0);
+
+  // Positive contrast: when local Blob IS present and not yet decoded, handoffPending keeps it in `bound` with preview.
+  const presentBlobResult = projectSubmissions({
+    sessionId,
+    scopeEpoch: 1,
+    detail: makeBaseDetail(linkedWithAttachmentMessages),
+    detailUpdatedAt: T + 1_000,
+    sends: new Map([
+      [
+        reqMissingBlob,
+        {
+          outgoing: {
+            requestId: reqMissingBlob,
+            text: 'See attached image',
+            images: [missingBlobPhoto],
+          },
+          status: 'success',
+          at: T,
+          acceptedAt: T + 50,
+          stored: true,
+        },
+      ],
+    ]),
+    localImages: new Map([
+      [missingBlobPhoto.key, { name: 'gone.png', mediaType: 'image/png', data: 'AQID' }],
+    ]),
+    decodedKeys: new Set(),
+    baselines: new Map(),
+    monotonicStages: new Map(),
+    canCompose: true,
+    now: T + 1_000,
+    resolvePreviewUrl: () => 'blob:local-preview',
+    onNativeImageReady: () => {},
+    onCancelPending: () => {},
+    onRestoreCopy: () => {},
+    onRemoveCopy: () => {},
+  });
+  assert.deepEqual(presentBlobResult.settledRequestIds, []);
+  assert.equal(
+    presentBlobResult.nextStages.get(submissionScopeKey(1, sessionId, reqMissingBlob)),
+    'bound',
+  );
+  assert.equal(presentBlobResult.imagePreviews.get('asset-blob-1')?.src, 'blob:local-preview');
+
+  // 2. Rule 4: Already-bound submission sliding out of the current history window must converge to nativeReady,
+  //    while genuinely stale out-of-order snapshots (empty or older messages) remain safely `bound`.
+  const reqBoundSlide = 'req-bound-slide';
+  const boundScopeKey = submissionScopeKey(1, sessionId, reqBoundSlide);
+  const stages = new Map<string, SubmissionLifecycleStage>([[boundScopeKey, 'bound']]);
+  const boundEntry: SubmissionInputEntry = {
+    outgoing: { requestId: reqBoundSlide, text: 'Long session earlier prompt' },
+    status: 'success',
+    at: T,
+    acceptedAt: T + 100,
+    stored: true,
+  };
+
+  // 2a. Stale snapshot with older messages (earliestMessageAt <= boundAnchorAt) stays `bound` without duplicate preview.
+  const staleOlderResult = projectSubmissions({
+    sessionId,
+    scopeEpoch: 1,
+    detail: makeBaseDetail([
+      { id: 'm-old', turnId: 't-old', role: 'user', text: 'earlier turn', at: iso(T - 10_000) },
+    ]),
+    detailUpdatedAt: T + 200,
+    sends: new Map([[reqBoundSlide, boundEntry]]),
+    localImages: new Map(),
+    decodedKeys: new Set(),
+    baselines: new Map(),
+    monotonicStages: stages,
+    canCompose: true,
+    now: T + 200,
+    resolvePreviewUrl: () => '',
+    onNativeImageReady: () => {},
+    onCancelPending: () => {},
+    onRestoreCopy: () => {},
+    onRemoveCopy: () => {},
+  });
+  assert.deepEqual(staleOlderResult.settledRequestIds, []);
+  assert.equal(staleOlderResult.nextStages.get(boundScopeKey), 'bound');
+  assert.equal(staleOlderResult.pending.length, 0);
+
+  // 2b. While HTTP ACK is still `pending`, even a newer truncated window waits for `success` before settling.
+  const pendingSlideResult = projectSubmissions({
+    sessionId,
+    scopeEpoch: 1,
+    detail: makeBaseDetail(
+      [{ id: 'm-newer', turnId: 't-20', role: 'user', text: 'much newer', at: iso(T + 2_000) }],
+      { before: 'cursor-19' },
+    ),
+    detailUpdatedAt: T + 2_100,
+    sends: new Map([[reqBoundSlide, { ...boundEntry, status: 'pending' }]]),
+    localImages: new Map(),
+    decodedKeys: new Set(),
+    baselines: new Map(),
+    monotonicStages: stages,
+    canCompose: true,
+    now: T + 2_100,
+    resolvePreviewUrl: () => '',
+    onNativeImageReady: () => {},
+    onCancelPending: () => {},
+    onRestoreCopy: () => {},
+    onRemoveCopy: () => {},
+  });
+  assert.deepEqual(pendingSlideResult.settledRequestIds, []);
+  assert.equal(pendingSlideResult.nextStages.get(boundScopeKey), 'bound');
+
+  // 2c. Truncated history window (`detail.history.before`) advanced past `boundAnchorAt` -> converges to `nativeReady`.
+  const truncatedSlideResult = projectSubmissions({
+    sessionId,
+    scopeEpoch: 1,
+    detail: makeBaseDetail(
+      [{ id: 'm-win-0', turnId: 't-25', role: 'user', text: 'window start', at: iso(T + 600) }],
+      { before: 'cursor-24' },
+    ),
+    detailUpdatedAt: T + 1_000,
+    sends: new Map([[reqBoundSlide, boundEntry]]),
+    localImages: new Map(),
+    decodedKeys: new Set(),
+    baselines: new Map(),
+    monotonicStages: stages,
+    canCompose: true,
+    now: T + 1_000,
+    resolvePreviewUrl: () => '',
+    onNativeImageReady: () => {},
+    onCancelPending: () => {},
+    onRestoreCopy: () => {},
+    onRemoveCopy: () => {},
+  });
+  assert.deepEqual(truncatedSlideResult.settledRequestIds, [reqBoundSlide]);
+  assert.equal(truncatedSlideResult.nextStages.get(boundScopeKey), 'nativeReady');
+  assert.equal(truncatedSlideResult.pending.length, 0);
+  assert.equal(truncatedSlideResult.copies.length, 0);
+
+  // 2d. Compacted window without `history.before` whose earliest message is strictly past grace -> also converges.
+  const compactedSlideResult = projectSubmissions({
+    sessionId,
+    scopeEpoch: 1,
+    detail: makeBaseDetail([
+      {
+        id: 'm-compacted',
+        turnId: 't-40',
+        role: 'user',
+        text: 'post compact',
+        at: iso(T + 10_000),
+      },
+    ]),
+    detailUpdatedAt: T + 10_500,
+    sends: new Map([[reqBoundSlide, boundEntry]]),
+    localImages: new Map(),
+    decodedKeys: new Set(),
+    baselines: new Map(),
+    monotonicStages: stages,
+    canCompose: true,
+    now: T + 10_500,
+    resolvePreviewUrl: () => '',
+    onNativeImageReady: () => {},
+    onCancelPending: () => {},
+    onRestoreCopy: () => {},
+    onRemoveCopy: () => {},
+  });
+  assert.deepEqual(compactedSlideResult.settledRequestIds, [reqBoundSlide]);
+  assert.equal(compactedSlideResult.nextStages.get(boundScopeKey), 'nativeReady');
+});

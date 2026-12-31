@@ -80,6 +80,14 @@ export function useExchangeVirtualWindow({
     scrollTop: 0,
     height: DEFAULT_FLOW_VIEWPORT_HEIGHT_PX,
   });
+  const windowAnchorRef = useRef(windowAnchor);
+  windowAnchorRef.current = windowAnchor;
+  const latestViewportRef = useRef<{ sessionId: string; scrollTop: number; height: number } | null>(
+    null,
+  );
+  if (latestViewportRef.current && latestViewportRef.current.sessionId !== sessionId) {
+    latestViewportRef.current = null;
+  }
 
   const measurementCountRef = useRef(0);
   const slotElementsRef = useRef(new Map<HTMLElement, { id: string; index: number }>());
@@ -106,6 +114,8 @@ export function useExchangeVirtualWindow({
   useEffect(() => {
     setExplicitPinnedIndex(undefined);
     pendingAnchorRef.current = null;
+    latestViewportRef.current = null;
+    setWindowAnchor((cur) => (cur.scrollTop === 0 ? cur : { scrollTop: 0, height: cur.height }));
   }, [sessionId]);
 
   const pinnedIndex = useMemo(() => {
@@ -146,6 +156,44 @@ export function useExchangeVirtualWindow({
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
 
+  const readLiveViewport = useCallback((): { scrollTop: number; height: number } | null => {
+    const scroller = scrollContainerRef?.current;
+    if (scroller && scroller.clientHeight > 0 && scroller.clientWidth > 0) {
+      const containerTop = containerRef.current?.offsetTop ?? 0;
+      const sample = {
+        scrollTop: Math.max(0, scroller.scrollTop - containerTop),
+        height: scroller.clientHeight,
+      };
+      latestViewportRef.current = { sessionId, ...sample };
+      return sample;
+    }
+    const cached = latestViewportRef.current;
+    if (cached && cached.sessionId === sessionId) {
+      return { scrollTop: cached.scrollTop, height: cached.height };
+    }
+    return null;
+  }, [scrollContainerRef, containerRef, sessionId]);
+
+  const prevModeRef = useRef({
+    sessionId,
+    follow: effectiveFollow,
+    pinned: pinnedIndex !== undefined,
+  });
+  const exitedFollow =
+    prevModeRef.current.sessionId === sessionId && prevModeRef.current.follow && !effectiveFollow;
+  const exitedPin =
+    prevModeRef.current.sessionId === sessionId &&
+    prevModeRef.current.pinned &&
+    pinnedIndex === undefined;
+  const needsAnchorSync =
+    (exitedFollow || exitedPin) &&
+    virtualizationActive &&
+    pinnedIndex === undefined &&
+    !effectiveFollow;
+  const activeAnchor = needsAnchorSync ? (readLiveViewport() ?? windowAnchor) : windowAnchor;
+  const anchorScrollTop = activeAnchor.scrollTop;
+  const anchorHeight = activeAnchor.height;
+
   const range = useMemo<ExchangeWindowRange>(() => {
     if (!virtualizationActive) {
       return {
@@ -160,14 +208,48 @@ export function useExchangeVirtualWindow({
     return computeExchangeWindowRange({
       count: exchanges.length,
       layout,
-      scrollTop: windowAnchor.scrollTop,
-      viewportHeight: windowAnchor.height,
+      scrollTop: anchorScrollTop,
+      viewportHeight: anchorHeight,
       pinnedIndex,
       followBottom: effectiveFollow && pinnedIndex === undefined,
     });
-  }, [virtualizationActive, exchanges.length, layout, windowAnchor, pinnedIndex, effectiveFollow]);
+  }, [
+    virtualizationActive,
+    exchanges.length,
+    layout,
+    anchorScrollTop,
+    anchorHeight,
+    pinnedIndex,
+    effectiveFollow,
+  ]);
   const rangeRef = useRef(range);
   rangeRef.current = range;
+
+  // Synchronously flush windowAnchor when detaching from followBottom or releasing a jump pin
+  // so stale scrollTop: 0 (or pre-jump scrollTop) never collapses the mounted window to top.
+  useLayoutEffect(() => {
+    const prev = prevModeRef.current;
+    const isPinned = pinnedIndex !== undefined;
+    prevModeRef.current = { sessionId, follow: effectiveFollow, pinned: isPinned };
+    const leftFollow = prev.sessionId === sessionId && prev.follow && !effectiveFollow;
+    const leftPin = prev.sessionId === sessionId && prev.pinned && !isPinned;
+    if (
+      (!leftFollow && !leftPin) ||
+      effectiveFollow ||
+      isPinned ||
+      !virtualizationActive ||
+      !visible
+    ) {
+      return;
+    }
+    const nextAnchor = readLiveViewport();
+    if (!nextAnchor) return;
+    setWindowAnchor((cur) =>
+      Math.abs(cur.scrollTop - nextAnchor.scrollTop) < 1 && cur.height === nextAnchor.height
+        ? cur
+        : nextAnchor,
+    );
+  }, [sessionId, effectiveFollow, pinnedIndex, virtualizationActive, visible, readLiveViewport]);
 
   useEffect(() => {
     if (!windowHandleRef) return;
@@ -257,6 +339,13 @@ export function useExchangeVirtualWindow({
       const nextScrollTop = Math.max(0, scroller.scrollTop - containerTop);
       const nextHeight = scroller.clientHeight;
       const nextWidth = scroller.clientWidth;
+      // Record real-time viewport before any early return so followBottom true->false transitions
+      // always know the live scroll position instead of falling back to stale scrollTop: 0.
+      latestViewportRef.current = {
+        sessionId,
+        scrollTop: nextScrollTop,
+        height: nextHeight,
+      };
       if (heightsRef.current.width > 0 && Math.abs(heightsRef.current.width - nextWidth) >= 16) {
         heightsRef.current.width = nextWidth;
         heightsRef.current.map.clear();
@@ -268,7 +357,36 @@ export function useExchangeVirtualWindow({
       const curRange = rangeRef.current;
       const curLayout = layoutRef.current;
       const count = totalExchangesRef.current;
-      if (curRange.virtualized && pinnedIndexRef.current === undefined) {
+      const currentlyFollowing = readFollowBottom();
+
+      // While an exchange is pinned (e.g. during outline jump scrollIntoView), keep windowAnchor
+      // synced with the jumped scrollTop so releasing the pin stays seamlessly on the target.
+      if (pinnedIndexRef.current !== undefined) {
+        setWindowAnchor((prev) =>
+          Math.abs(prev.scrollTop - nextScrollTop) < 16 && prev.height === nextHeight
+            ? prev
+            : { scrollTop: nextScrollTop, height: nextHeight },
+        );
+        return;
+      }
+
+      const curAnchor = windowAnchorRef.current;
+      let anchorMismatched = false;
+      if (!currentlyFollowing && curRange.virtualized) {
+        const anchorRange = computeExchangeWindowRange({
+          count,
+          layout: curLayout,
+          scrollTop: curAnchor.scrollTop,
+          viewportHeight: curAnchor.height,
+          pinnedIndex: undefined,
+          followBottom: false,
+        });
+        anchorMismatched =
+          anchorRange.startIndex !== curRange.startIndex ||
+          anchorRange.endIndex !== curRange.endIndex;
+      }
+
+      if (curRange.virtualized && !anchorMismatched) {
         const mountedTop = curLayout.offsets[curRange.startIndex] ?? 0;
         const mountedBottom =
           curRange.endIndex < count
@@ -284,17 +402,6 @@ export function useExchangeVirtualWindow({
         }
       }
 
-      const currentlyFollowing = readFollowBottom();
-      // While an exchange is pinned (e.g. during outline jump scrollIntoView), keep windowAnchor
-      // synced with the jumped scrollTop so releasing the pin stays seamlessly on the target.
-      if (pinnedIndexRef.current !== undefined) {
-        setWindowAnchor((prev) =>
-          Math.abs(prev.scrollTop - nextScrollTop) < 16 && prev.height === nextHeight
-            ? prev
-            : { scrollTop: nextScrollTop, height: nextHeight },
-        );
-        return;
-      }
       const nextRange = computeExchangeWindowRange({
         count,
         layout: curLayout,
@@ -303,13 +410,12 @@ export function useExchangeVirtualWindow({
         pinnedIndex: undefined,
         followBottom: currentlyFollowing,
       });
-      if (
-        nextRange.startIndex === curRange.startIndex &&
-        nextRange.endIndex === curRange.endIndex
-      ) {
+      const rangeChanged =
+        nextRange.startIndex !== curRange.startIndex || nextRange.endIndex !== curRange.endIndex;
+      if (!anchorMismatched && !rangeChanged) {
         return;
       }
-      if (!currentlyFollowing) {
+      if (!currentlyFollowing && rangeChanged) {
         pendingAnchorRef.current = captureAnchor(scroller);
       }
       setWindowAnchor({ scrollTop: nextScrollTop, height: nextHeight });

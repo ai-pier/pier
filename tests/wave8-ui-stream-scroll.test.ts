@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -7,8 +8,10 @@ import {
   QueryClient,
   QueryObserver,
 } from '../packages/sdk/node_modules/@tanstack/query-core/build/modern/index.js';
+import { build as esbuild } from 'esbuild';
 import { chromium } from 'playwright';
 import type {
+  Adapter,
   Detail,
   LiveConversation,
   LivePatchEvent,
@@ -681,5 +684,554 @@ test(
         await context.close();
       }
     }
+  },
+);
+
+test(
+  'R1 P0-7/P0-8: real Chromium long session (>24 exchanges) followBottom scroll-up 0 white screen & streaming jump 2-rAF pin release',
+  { timeout: 120_000 },
+  async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'pier-r1-p07-p08-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const now = new Date(Date.UTC(2026, 11, 31, 10, 0, 0)).toISOString();
+
+    // 48 exchanges (>24 threshold) returned immediately on initial read so the session opens
+    // virtualized + followBottom=true with windowAnchor starting at scrollTop=0!
+    const longData = buildLongRichSessionMessages(48, 4);
+    const nativeId = 'r1-p07-long-follow';
+    let streamCounter = 0;
+
+    const adapter: Adapter = {
+      agent: 'codex',
+      supportsPierMcp: true,
+      async list() {
+        return [
+          {
+            nativeId,
+            title: 'R1 P0-7 Long Follow Session',
+            cwd: root,
+            updatedAt: now,
+            activity: { state: 'running' },
+          },
+        ];
+      },
+      async lookup(id) {
+        if (id !== nativeId) throw new Error('not_found');
+        return {
+          nativeId,
+          title: 'R1 P0-7 Long Follow Session',
+          cwd: root,
+          updatedAt: now,
+          activity: { state: 'running' },
+        };
+      },
+      async read(id) {
+        if (id !== nativeId) throw new Error('not_found');
+        const messages = longData.messages.map((m, idx) =>
+          idx === longData.messages.length - 1
+            ? { ...m, text: `${m.text}\n\nStream tick ${streamCounter}` }
+            : m,
+        );
+        return {
+          session: {
+            nativeId,
+            title: 'R1 P0-7 Long Follow Session',
+            cwd: root,
+            updatedAt: now,
+            activity: { state: 'running' },
+          },
+          messages,
+          turns: longData.turns,
+          access: { mode: 'reply' },
+        };
+      },
+      async send(id) {
+        return { nativeId: id };
+      },
+    };
+
+    const journal = new SendJournal(root);
+    const events = asEventStorage(new EventStore(root));
+    const hub = new DeviceHub(new DevicesStore(root, 'R1 P07 Hub'));
+    const providers = new ProviderStore(root, {});
+    const server = buildServer({
+      service: new PierService([{ adapter, source: 'local' }], () => true),
+      journal,
+      events,
+      hub,
+      providers,
+      webRoot: webDist,
+    });
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    t.after(() => server.close());
+
+    const listRes = await fetch(`${baseUrl}/api/sessions`, {
+      headers: { Authorization: `Bearer ${journal.token}` },
+    });
+    const listJson = (await listRes.json()) as SessionList;
+    const fullId = listJson.sessions[0]!.id;
+
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+    });
+    t.after(() => browser.close());
+
+    // Part 1: Real full-stack Chromium check for P0-7 (0 white-screen frames on small upward scroll from followBottom)
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto(`${baseUrl}/#token=${encodeURIComponent(journal.token)}`);
+    const row = page.getByTestId('session-row').filter({ hasText: 'R1 P0-7 Long Follow Session' });
+    await row.waitFor({ timeout: 20_000 });
+    await row.click();
+
+    const transcript = page.getByTestId('transcript').first();
+    await transcript.getByText('W8_EXCHANGE_48').waitFor({ timeout: 20_000 });
+
+    // Load all 48 exchanges via history trigger if client page-sized them, then confirm virtualized at bottom.
+    for (let loads = 0; loads < 5; loads += 1) {
+      const totalEx = await page.evaluate(() => {
+        const flow = document.querySelector<HTMLElement>('[data-pier-transcript]');
+        return Number(flow?.dataset.totalExchanges ?? '0');
+      });
+      if (totalEx >= 48) break;
+      const clicked = await page.evaluate(() => {
+        const btn = document.querySelector<HTMLButtonElement>(
+          '[data-testid="transcript-history-trigger"]',
+        );
+        if (!btn || btn.disabled) return false;
+        btn.click();
+        return true;
+      });
+      if (!clicked) break;
+      await page.waitForTimeout(120);
+    }
+
+    // Jump to latest (followBottom = true at bottom) and verify virtualized (>24 exchanges).
+    const jumpLatest = page.locator('button.jump-latest');
+    if (await jumpLatest.isVisible().catch(() => false)) {
+      await jumpLatest.click();
+      await page.waitForTimeout(160);
+    }
+
+    const startState = await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="transcript"]')!;
+      const flow = document.querySelector<HTMLElement>('[data-pier-transcript]')!;
+      return {
+        virtualized: flow.dataset.virtualized === 'true',
+        totalExchanges: Number(flow.dataset.totalExchanges ?? '0'),
+        scrollTop: vp.scrollTop,
+        scrollHeight: vp.scrollHeight,
+        clientHeight: vp.clientHeight,
+      };
+    });
+    assert.equal(startState.virtualized, true, 'session must be virtualized (>24 exchanges)');
+    assert.ok(
+      startState.totalExchanges >= 40,
+      `expected >=40 exchanges, got ${startState.totalExchanges}`,
+    );
+    assert.ok(
+      startState.scrollTop > 1000 &&
+        startState.scrollHeight - startState.scrollTop - startState.clientHeight < 64,
+      `expected viewport anchored at bottom before micro-scroll (scrollTop=${startState.scrollTop})`,
+    );
+
+    const installWhiteScreenProbe = async () => {
+      await page.evaluate(() => {
+        let active = true;
+        let frames = 0;
+        let whiteScreenFrames = 0;
+        let minVisibleCount = Infinity;
+        const sample = () => {
+          if (!active) return;
+          const vp = document.querySelector<HTMLElement>('[data-testid="transcript"]');
+          if (vp) {
+            const vpRect = vp.getBoundingClientRect();
+            let visible = 0;
+            for (const ex of vp.querySelectorAll<HTMLElement>('.flow-exchange')) {
+              const r = ex.getBoundingClientRect();
+              if (r.height > 0 && r.bottom > vpRect.top && r.top < vpRect.bottom) {
+                visible += 1;
+              }
+            }
+            frames += 1;
+            minVisibleCount = Math.min(minVisibleCount, visible);
+            if (visible === 0) whiteScreenFrames += 1;
+          }
+          requestAnimationFrame(sample);
+        };
+        requestAnimationFrame(sample);
+        (window as unknown as Record<string, unknown>).__stopWhiteProbe = () => {
+          active = false;
+          return { frames, whiteScreenFrames, minVisibleCount };
+        };
+      });
+    };
+
+    const readWhiteScreenProbe = () =>
+      page.evaluate(() =>
+        (
+          window as unknown as {
+            __stopWhiteProbe: () => {
+              frames: number;
+              whiteScreenFrames: number;
+              minVisibleCount: number;
+            };
+          }
+        ).__stopWhiteProbe(),
+      );
+
+    // 1a. Micro upward wheel from bottom (detaches followBottom true -> false): MUST have 0 white-screen frames!
+    const box = await transcript.boundingBox();
+    assert.ok(box);
+    const cdp = await context.newCDPSession(page);
+    await installWhiteScreenProbe();
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: Math.round(box.x + box.width / 2),
+      y: Math.round(box.y + box.height / 2),
+      deltaX: 0,
+      deltaY: -120,
+    });
+    await page.waitForTimeout(220);
+    const probeAfterWheel = await readWhiteScreenProbe();
+    assert.ok(probeAfterWheel.frames >= 4, 'probe must sample multiple frames');
+    assert.equal(
+      probeAfterWheel.whiteScreenFrames,
+      0,
+      `P0-7: micro upward wheel from followBottom produced ${probeAfterWheel.whiteScreenFrames} white-screen frames`,
+    );
+    assert.ok(probeAfterWheel.minVisibleCount >= 1);
+
+    // 1b. Scroll to top -> Jump to Latest -> wait -> direct scrollTop decrement (scrollbar drag without wheel) -> 0 white screen!
+    await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="transcript"]')!;
+      vp.scrollTop = 0;
+    });
+    await page.waitForTimeout(180);
+    await jumpLatest.waitFor({ state: 'visible', timeout: 5_000 });
+    await jumpLatest.click();
+    await page.waitForTimeout(180);
+
+    await installWhiteScreenProbe();
+    await page.evaluate(() => {
+      const vp = document.querySelector<HTMLElement>('[data-testid="transcript"]')!;
+      vp.scrollTop = Math.max(0, vp.scrollTop - 120);
+    });
+    await page.waitForTimeout(220);
+    const probeAfterDrag = await readWhiteScreenProbe();
+    assert.equal(
+      probeAfterDrag.whiteScreenFrames,
+      0,
+      `P0-7: scrollbar drag up after Jump-to-Latest produced ${probeAfterDrag.whiteScreenFrames} white-screen frames`,
+    );
+    assert.ok(probeAfterDrag.minVisibleCount >= 1);
+    await cdp.detach();
+
+    // 1c. Full-stack P0-8: rapid streaming message updates during outline jump must NOT lock the virtual window!
+    const outlineToggle = page
+      .locator('button[aria-label*="目录"], button[aria-label*="Outline"], button.outline-fab')
+      .first();
+    await outlineToggle.waitFor({ state: 'visible', timeout: 5_000 });
+    await outlineToggle.click();
+    const nav = page.locator('nav.thread-outline');
+    await nav.waitFor({ state: 'visible', timeout: 5_000 });
+
+    const streamTimer = setInterval(() => {
+      streamCounter += 1;
+      void events.publishHints(new Map([[fullId, 'messages']]));
+    }, 20);
+    try {
+      await nav.locator('button').first().click();
+      await page.waitForFunction(
+        () => Boolean(document.querySelector('[data-message-id="w8-u-1"]')),
+        undefined,
+        { timeout: 5_000 },
+      );
+      await page.waitForTimeout(200);
+      // Scroll far down past the pinned top window; if pin stayed locked, w8-u-48 could never mount!
+      await page.evaluate(() => {
+        const vp = document.querySelector<HTMLElement>('[data-testid="transcript"]')!;
+        vp.scrollTop = vp.scrollHeight;
+      });
+      await page.waitForFunction(
+        () => Boolean(document.querySelector('[data-message-id="w8-u-48"]')),
+        undefined,
+        { timeout: 5_000 },
+      );
+    } finally {
+      clearInterval(streamTimer);
+    }
+    assert.deepEqual(pageErrors, [], '0 page errors in full-stack P0-7/P0-8 verification');
+
+    // Part 2: Deterministic Chromium harness verifying exact 2-rAF pin release under frame-1 `messages`
+    // mutation AND immediate pin release on user wheel / scroll away (P0-8).
+    const harnessSource = `
+      import React, { useCallback, useMemo, useRef, useState } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import { selectExchanges } from '@ai-pier/core/timeline';
+      import { useExchangeVirtualWindow } from '../../../packages/react/src/flow-window/useExchangeVirtualWindow.ts';
+      import { createTranscriptAutoLoadGuard } from './transcript-viewport.ts';
+      import { useTranscriptJump, type TranscriptJump } from './useTranscriptJump.ts';
+
+      const baseMessages = Array.from({ length: 40 }, (_, i) => ({
+        id: 'm-' + (i + 1),
+        turnId: 't-' + (i + 1),
+        role: 'user' as const,
+        text: 'Prompt message ' + (i + 1),
+        at: new Date(Date.UTC(2026, 11, 31, 10, 0, i)).toISOString(),
+      }));
+
+      function Harness() {
+        const [messages, setMessages] = useState(baseMessages);
+        const [jump, setJump] = useState<TranscriptJump | undefined>(undefined);
+        const [pinnedMessageId, setPinnedMessageId] = useState<string | undefined>(undefined);
+        const [, setFirstId] = useState<string | undefined>(undefined);
+        const [, setShowLatest] = useState(false);
+        const viewportRef = useRef<HTMLDivElement | null>(null);
+        const containerRef = useRef<HTMLDivElement | null>(null);
+        const handledJump = useRef<TranscriptJump | undefined>(undefined);
+        const guard = useRef(createTranscriptAutoLoadGuard());
+        const exchanges = useMemo(() => selectExchanges(messages), [messages]);
+        const { range, registerSlot } = useExchangeVirtualWindow({
+          sessionId: 'p08-harness',
+          exchanges,
+          scrollContainerRef: viewportRef,
+          containerRef,
+          followBottom: false,
+          pinnedMessageId,
+        });
+        const flashHighlight = useCallback(() => {}, []);
+
+        useTranscriptJump({
+          jump,
+          handledJump,
+          messages,
+          start: 0,
+          viewport: viewportRef,
+          guard,
+          setFirstId,
+          setShowLatest,
+          pinnedMessageId,
+          setPinnedMessageId,
+          flashHighlight,
+        });
+
+        const win = window as unknown as Record<string, unknown>;
+        win.__harness = {
+          triggerJump: (messageId: string, nonce: number) => setJump({ messageId, nonce }),
+          pushStreamingUpdate: () =>
+            setMessages((prev) =>
+              prev.map((m, idx) => (idx === prev.length - 1 ? { ...m, text: m.text + '.' } : m)),
+            ),
+          getState: () => ({
+            pinnedMessageId,
+            startIndex: range.startIndex,
+            endIndex: range.endIndex,
+            virtualized: range.virtualized,
+          }),
+        };
+
+        const mounted = range.virtualized
+          ? exchanges.slice(range.startIndex, range.endIndex)
+          : exchanges;
+
+        return (
+          <div
+            ref={viewportRef}
+            id="vp"
+            style={{ height: 400, width: 600, overflowY: 'auto', position: 'relative' }}
+          >
+            <div ref={containerRef}>
+              {range.virtualized && range.topSpacerPx > 0 && (
+                <div style={{ height: range.topSpacerPx }} />
+              )}
+              {mounted.map((ex, offset) => (
+                <div
+                  key={ex.id}
+                  ref={(node) => registerSlot(ex.id, range.startIndex + offset, node)}
+                  data-message-id={ex.prompt[0]?.id}
+                  style={{ height: 180, marginBottom: 20 }}
+                >
+                  {ex.prompt[0]?.text}
+                </div>
+              ))}
+              {range.virtualized && range.bottomSpacerPx > 0 && (
+                <div style={{ height: range.bottomSpacerPx }} />
+              )}
+            </div>
+          </div>
+        );
+      }
+
+      createRoot(document.getElementById('app')!).render(<Harness />);
+    `;
+
+    const bundle = await esbuild({
+      stdin: {
+        contents: harnessSource,
+        resolveDir: resolve('apps/web/src'),
+        loader: 'tsx',
+      },
+      bundle: true,
+      format: 'esm',
+      jsx: 'automatic',
+      define: { 'process.env.NODE_ENV': '"production"' },
+      write: false,
+    });
+    const jsBytes = bundle.outputFiles[0]!.contents;
+    const harnessServer = createServer((req, res) => {
+      if (req.url === '/harness.js') {
+        res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(jsBytes);
+        return;
+      }
+      res
+        .writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+        .end(
+          '<!doctype html><div id="app"></div><script type="module" src="/harness.js"></script>',
+        );
+    });
+    await new Promise<void>((resolveListen) => harnessServer.listen(0, '127.0.0.1', resolveListen));
+    t.after(() => new Promise<void>((resolveClose) => harnessServer.close(() => resolveClose())));
+    const harnessAddr = harnessServer.address();
+    assert.ok(harnessAddr && typeof harnessAddr === 'object');
+
+    const harnessPage = await context.newPage();
+    const harnessErrors: string[] = [];
+    harnessPage.on('pageerror', (err) => harnessErrors.push(err.message));
+
+    // Intercept rAF so we can deterministically fire a streaming `messages` update BETWEEN frame 1 and frame 2!
+    await harnessPage.addInitScript(() => {
+      let nextId = 1;
+      const queue = new Map<number, FrameRequestCallback>();
+      const win = window as unknown as Record<string, unknown>;
+      window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+        const id = nextId++;
+        queue.set(id, cb);
+        return id;
+      };
+      window.cancelAnimationFrame = (id: number) => {
+        queue.delete(id);
+      };
+      win.__flushOneRaf = () => {
+        const batch = [...queue.entries()];
+        queue.clear();
+        for (const [, cb] of batch) cb(performance.now());
+        return batch.length;
+      };
+    });
+
+    await harnessPage.goto(`http://127.0.0.1:${harnessAddr.port}/`);
+    await harnessPage.waitForFunction(() =>
+      Boolean((window as unknown as Record<string, unknown>).__harness),
+    );
+
+    // Move viewport to bottom so m-1 is NOT mounted initially (jump must pin m-1).
+    await harnessPage.evaluate(() => {
+      const vp = document.getElementById('vp')!;
+      vp.scrollTop = vp.scrollHeight;
+      (window as unknown as { __flushOneRaf: () => number }).__flushOneRaf();
+    });
+    await harnessPage.waitForTimeout(30);
+
+    // Trigger jump to m-1 -> mounts m-1 with pinnedMessageId === 'm-1' and queues outer rAF.
+    await harnessPage.evaluate(() => {
+      const h = (
+        window as unknown as {
+          __harness: { triggerJump(id: string, nonce: number): void };
+        }
+      ).__harness;
+      h.triggerJump('m-1', 1);
+    });
+    await harnessPage.waitForTimeout(30);
+    const pinnedBeforeStream = await harnessPage.evaluate(() =>
+      (
+        window as unknown as {
+          __harness: { getState(): { pinnedMessageId?: string } };
+        }
+      ).__harness.getState(),
+    );
+    assert.equal(pinnedBeforeStream.pinnedMessageId, 'm-1', 'jump must pin unmounted target m-1');
+
+    // Mutate `messages` BEFORE frame 1 and BETWEEN frame 1 and frame 2!
+    await harnessPage.evaluate(() => {
+      const w = window as unknown as {
+        __harness: { pushStreamingUpdate(): void };
+        __flushOneRaf(): number;
+      };
+      w.__harness.pushStreamingUpdate();
+    });
+    await harnessPage.waitForTimeout(20);
+    await harnessPage.evaluate(() => {
+      const w = window as unknown as {
+        __harness: { pushStreamingUpdate(): void };
+        __flushOneRaf(): number;
+      };
+      w.__flushOneRaf(); // Frame 1 (schedules inner rAF)
+      w.__harness.pushStreamingUpdate();
+    });
+    await harnessPage.waitForTimeout(20);
+    await harnessPage.evaluate(() => {
+      (window as unknown as { __flushOneRaf(): number }).__flushOneRaf(); // Frame 2 (releases pin!)
+    });
+    await harnessPage.waitForTimeout(20);
+
+    const afterTwoFrames = await harnessPage.evaluate(() =>
+      (
+        window as unknown as {
+          __harness: { getState(): { pinnedMessageId?: string } };
+        }
+      ).__harness.getState(),
+    );
+    assert.equal(
+      afterTwoFrames.pinnedMessageId,
+      undefined,
+      'P0-8: pinnedMessageId must release cleanly within 2 frames despite streaming messages updates',
+    );
+
+    // User wheel away while pinned clears pin immediately and streaming does not re-pin.
+    await harnessPage.evaluate(() => {
+      const vp = document.getElementById('vp')!;
+      vp.scrollTop = vp.scrollHeight;
+      (window as unknown as { __flushOneRaf(): number }).__flushOneRaf();
+    });
+    await harnessPage.waitForTimeout(30);
+    await harnessPage.evaluate(() => {
+      const h = (
+        window as unknown as {
+          __harness: { triggerJump(id: string, nonce: number): void };
+        }
+      ).__harness;
+      h.triggerJump('m-1', 2);
+    });
+    await harnessPage.waitForTimeout(30);
+    await harnessPage.evaluate(() => {
+      const vp = document.getElementById('vp')!;
+      vp.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true }));
+      const h = (
+        window as unknown as {
+          __harness: { pushStreamingUpdate(): void };
+        }
+      ).__harness;
+      h.pushStreamingUpdate();
+    });
+    await harnessPage.waitForTimeout(30);
+    const afterWheelClear = await harnessPage.evaluate(() =>
+      (
+        window as unknown as {
+          __harness: { getState(): { pinnedMessageId?: string } };
+        }
+      ).__harness.getState(),
+    );
+    assert.equal(
+      afterWheelClear.pinnedMessageId,
+      undefined,
+      'P0-8: user wheel away must immediately clear pinnedMessageId without re-pinning on stream update',
+    );
+    assert.deepEqual(harnessErrors, [], '0 page errors in deterministic P0-8 harness');
   },
 );

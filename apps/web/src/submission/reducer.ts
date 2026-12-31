@@ -9,6 +9,7 @@ import {
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
   findEarliestMessageTimestamp,
+  NEWER_USER_TURN_GRACE_MS,
 } from '../submission-reconcile.ts';
 import { advanceMonotonicStage, submissionScopeKey } from './baseline.ts';
 import {
@@ -229,9 +230,9 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
         const imageKey = nativeAttachmentKeys[index]!;
         const decodedKey = JSON.stringify([sessionId, requestId, imageKey]);
         if (decodedKeys.has(decodedKey)) continue;
-        handoffPending = true;
         const local = send.images?.[index] ?? localImages.get(photo.key);
         if (!local) continue;
+        handoffPending = true;
         activePreviewPhotoKeys.add(photo.key);
         imagePreviews.set(imageKey, {
           sourceMessageId: requestId,
@@ -340,9 +341,27 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
       continue;
     }
 
-    // Rule 4: Stale out-of-order detail snapshot after this submission already proved `bound`.
+    // Rule 4: Stale out-of-order detail snapshot after this submission already proved `bound`,
+    // or an already-bound submission that has slid out of the current history window.
     if (prevStage === 'bound') {
-      nextStages.set(scopeKey, 'bound');
+      const boundAnchorAt = isValidEvidenceTimestamp(send.acceptedAt)
+        ? send.acceptedAt
+        : isValidEvidenceTimestamp(send.at)
+          ? send.at
+          : undefined;
+      const slidOutOfWindow =
+        status === 'success' &&
+        earliestMessageAt !== undefined &&
+        boundAnchorAt !== undefined &&
+        (detail.history?.before
+          ? earliestMessageAt > boundAnchorAt
+          : earliestMessageAt > boundAnchorAt + NEWER_USER_TURN_GRACE_MS);
+      if (slidOutOfWindow) {
+        nextStages.set(scopeKey, 'nativeReady');
+        settledRequestIds.push(requestId);
+      } else {
+        nextStages.set(scopeKey, 'bound');
+      }
       continue;
     }
 

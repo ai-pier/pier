@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import test from 'node:test';
-import type { EventKind, PierEvent } from '@ai-pier/core';
+import type { CatalogPatchEvent, EventKind, PierEvent } from '@ai-pier/core';
 import {
   createSharedEventStream,
   SharedEventStream,
   type PierSubscriptionOptions,
 } from '../src/index.ts';
+import { openPierEventStream } from '../src/sse-stream.ts';
 
 interface MockConnection {
   readonly id: number;
@@ -15,6 +17,7 @@ interface MockConnection {
   plugin(event: PierEvent): void;
   ready(cursor: number, reset?: boolean): void;
   catalog(revision: number): void;
+  catalogPatch(patch: CatalogPatchEvent): void;
   fail(message: string, closed: boolean, status?: number): void;
 }
 
@@ -38,6 +41,9 @@ function createMockSource() {
         },
         catalog(revision) {
           options.onCatalog?.(revision);
+        },
+        catalogPatch(patch) {
+          options.onCatalogPatch?.(patch);
         },
         fail(message, closed, status) {
           options.onError?.(message, closed, status);
@@ -512,4 +518,129 @@ test('invalid foreground stale thresholds fail explicitly', () => {
       RangeError,
     );
   }
+});
+
+test('R1 P1-14: SharedEventStream falls back catalog.patch to onCatalog(revision) for onCatalog-only subscribers without double-firing patch-aware subscribers', () => {
+  const source = createMockSource();
+  const shared = createSharedEventStream(source);
+
+  const legacyRevisions: number[] = [];
+  const patchAwarePatches: number[] = [];
+  const patchAwareLegacyRevisions: number[] = [];
+
+  const unsubLegacy = shared.subscribe(() => {}, {
+    onCatalog: (revision) => legacyRevisions.push(revision),
+  });
+  const unsubModern = shared.subscribe(() => {}, {
+    onCatalogPatch: (patch) => patchAwarePatches.push(patch.revision),
+    onCatalog: (revision) => patchAwareLegacyRevisions.push(revision),
+  });
+
+  const conn = source.connections[0]!;
+  conn.ready(1, false);
+  const patch: CatalogPatchEvent = {
+    baseRevision: 10,
+    revision: 11,
+    changes: [],
+    fullSyncRequired: true,
+    reason: 'cursor_expired',
+  };
+  conn.catalogPatch(patch);
+
+  assert.deepEqual(legacyRevisions, [11], 'onCatalog-only subscriber must receive patch.revision');
+  assert.deepEqual(patchAwarePatches, [11], 'onCatalogPatch subscriber must receive full patch');
+  assert.deepEqual(
+    patchAwareLegacyRevisions,
+    [],
+    'subscriber registering both onCatalogPatch and onCatalog must not be double-notified',
+  );
+
+  unsubLegacy();
+  unsubModern();
+  shared.close();
+});
+
+test('R1 P1-14: openPierEventStream falls back SSE event: catalog.patch to onCatalog(revision) when onCatalogPatch is absent', async (t) => {
+  const patchFrame: CatalogPatchEvent = {
+    baseRevision: 4,
+    revision: 5,
+    changes: [
+      {
+        revision: 5,
+        op: 'remove',
+        sessionId: 'codex:s-old',
+        recordedAt: '2026-12-31T00:00:00.000Z',
+      },
+    ],
+  };
+
+  const server = createServer((req, res) => {
+    if (!req.url?.startsWith('/api/events')) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+    });
+    req.on('close', () => res.end());
+    res.write(`id: 1\nevent: ready\ndata: {"catalogRevision":4}\n\n`);
+    res.write(`event: catalog.patch\ndata: ${JSON.stringify(patchFrame)}\n\n`);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  // 1. Legacy onCatalog-only consumer receives patch.revision from catalog.patch frame.
+  const legacyRevs: number[] = [];
+  const legacyDone = new Promise<void>((resolve) => {
+    const stop = openPierEventStream({
+      base,
+      token: 'tok',
+      transport: fetch,
+      onEvent: () => {},
+      options: {
+        onCatalog: (revision) => {
+          legacyRevs.push(revision);
+          stop();
+          resolve();
+        },
+      },
+    });
+    t.after(stop);
+  });
+  await legacyDone;
+  assert.deepEqual(legacyRevs, [5]);
+
+  // 2. Patch-aware consumer registering both receives only onCatalogPatch (0 redundant onCatalog).
+  const modernPatches: number[] = [];
+  const modernLegacy: number[] = [];
+  const modernDone = new Promise<void>((resolve) => {
+    const stop = openPierEventStream({
+      base,
+      token: 'tok',
+      transport: fetch,
+      onEvent: () => {},
+      options: {
+        onCatalogPatch: (patch) => {
+          modernPatches.push(patch.revision);
+          stop();
+          resolve();
+        },
+        onCatalog: (revision) => {
+          modernLegacy.push(revision);
+        },
+      },
+    });
+    t.after(stop);
+  });
+  await modernDone;
+  assert.deepEqual(modernPatches, [5]);
+  assert.deepEqual(modernLegacy, []);
 });

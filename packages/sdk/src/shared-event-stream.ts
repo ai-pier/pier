@@ -481,7 +481,11 @@ export class SharedEventStream {
             }
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
-              this.invokeCallback(() => sub.onCatalogPatch?.(patch));
+              if (sub.onCatalogPatch) {
+                this.invokeCallback(() => sub.onCatalogPatch?.(patch));
+              } else if (sub.onCatalog && Number.isSafeInteger(patch.revision)) {
+                this.invokeCallback(() => sub.onCatalog?.(patch.revision));
+              }
             }
           },
           onCatalog: (revision) => {

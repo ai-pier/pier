@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import test from 'node:test';
-import type { PierEvent, QuotaOverviewItem, Session } from '@ai-pier/core';
+import type { CatalogPatchEvent, PierEvent, QuotaOverviewItem, Session } from '@ai-pier/core';
 import {
   classifyHudSession,
   classifyWorkPhase,
   createQuotaOverviewController,
   createSessionHudController,
+  createSharedEventStream,
   deriveHudEntries,
   deriveLeadRoster,
   formatHudCooldownText,
   formatHudCountdown,
   formatHudResetText,
   matchAffectedSessions,
+  PierClient,
   PLUGIN_STATE_MAX_BYTES,
   readPluginStateRequest,
   readSessionReadCursorsRequest,
@@ -22,6 +25,7 @@ import {
   type HudSessionClient,
   type HudTimerHandle,
   type HudVisibility,
+  type PierSubscriptionOptions,
 } from '../src/index.ts';
 
 class FakeClock implements HudScheduler {
@@ -1453,4 +1457,194 @@ test('R1 P1-1 & P2-1: quotaMergeKey isolates generation mismatch, scope-unverifi
   assert.equal(reasonUnsupported.unsupportedCount, 1);
   assert.equal(reasonUnsupported.accounts.length, 1);
   assert.equal(reasonUnsupported.accounts[0]?.label, 'Legacy Cached Gateway');
+});
+
+test('R1 P1-14: SessionHudController receives catalog updates from catalog.patch-only SSE via both SharedEventStream and PierClient', async (t) => {
+  // 1. Via SharedEventStream (emits only onCatalogPatch, zero onCatalog)
+  let underlyingOptions: PierSubscriptionOptions | undefined;
+  const sharedStream = createSharedEventStream({
+    subscribe(_onEvent, options) {
+      underlyingOptions = options;
+      options?.onReady?.(1, false, { catalogRevision: 1 });
+      return () => {};
+    },
+  });
+  t.after(() => sharedStream.close());
+
+  let listCount = 0;
+  const clock = new FakeClock('2026-12-31T10:00:00.000Z');
+  const visibility = new FakeVisibility(true);
+  const hudViaShared = createSessionHudController({
+    client: {
+      async list() {
+        listCount += 1;
+        return {
+          sessions: [
+            makeSession({
+              id: 'codex:hud-patch-1',
+              title: listCount === 1 ? 'Initial Title' : 'Updated After Catalog Patch',
+              activity: {
+                state: listCount === 1 ? 'idle' : 'running',
+                since: '2026-12-31T10:00:00.000Z',
+              },
+            }),
+          ],
+          issues: [],
+        };
+      },
+      async readSessionReadCursors() {
+        return {};
+      },
+      async markSessionsRead() {
+        return { cursors: {}, updated: {} };
+      },
+    },
+    eventStream: sharedStream,
+    scheduler: clock,
+    visibility,
+    pollIntervalMs: 0,
+    refreshDebounceMs: 50,
+  });
+  t.after(() => hudViaShared.stop());
+  hudViaShared.start();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(listCount, 1);
+  assert.equal(hudViaShared.getSnapshot().entries[0]?.session.title, 'Initial Title');
+
+  const patchEvent: CatalogPatchEvent = {
+    baseRevision: 1,
+    revision: 2,
+    changes: [
+      {
+        revision: 2,
+        op: 'upsert',
+        sessionId: 'codex:hud-patch-1',
+        session: makeSession({
+          id: 'codex:hud-patch-1',
+          title: 'Updated After Catalog Patch',
+          activity: { state: 'running', since: '2026-12-31T10:00:05.000Z' },
+        }),
+        recordedAt: '2026-12-31T10:00:05.000Z',
+      },
+    ],
+  };
+  underlyingOptions!.onCatalogPatch!(patchEvent);
+  clock.advance(60);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(
+    listCount,
+    2,
+    'SessionHudController must refresh on SharedEventStream catalog.patch',
+  );
+  assert.equal(hudViaShared.getSnapshot().entries[0]?.session.title, 'Updated After Catalog Patch');
+
+  // 2. Via real PierClient SSE HTTP stream emitting ONLY `event: catalog.patch` (no `event: catalog`)
+  let httpListCalls = 0;
+  let sendSsePatch!: () => void;
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url ?? '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/api/sessions/read-cursors') {
+      res
+        .writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ cursors: {} }));
+      return;
+    }
+    if (pathname === '/api/sessions/topology') {
+      res
+        .writeHead(200, { 'Content-Type': 'application/json' })
+        .end(JSON.stringify({ available: false, hasProvider: false, items: {} }));
+      return;
+    }
+    if (pathname === '/api/sessions') {
+      httpListCalls += 1;
+      const body = JSON.stringify({
+        catalog: { revision: httpListCalls },
+        sessions: [
+          makeSession({
+            id: 'codex:hud-sse-1',
+            title: httpListCalls === 1 ? 'SSE Initial' : 'SSE Refreshed Via Patch',
+          }),
+        ],
+        issues: [],
+      });
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(body);
+      return;
+    }
+    if (pathname === '/api/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      req.on('close', () => res.end());
+      res.write(`id: 1\nevent: ready\ndata: {"catalogRevision":1}\n\n`);
+      sendSsePatch = () => {
+        res.write(
+          `event: catalog.patch\ndata: ${JSON.stringify({
+            baseRevision: 1,
+            revision: 2,
+            changes: [
+              {
+                revision: 2,
+                op: 'upsert',
+                sessionId: 'codex:hud-sse-1',
+                session: makeSession({
+                  id: 'codex:hud-sse-1',
+                  title: 'SSE Refreshed Via Patch',
+                }),
+                recordedAt: '2026-12-31T10:01:00.000Z',
+              },
+            ],
+          } satisfies CatalogPatchEvent)}\n\n`,
+        );
+      };
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const client = new PierClient({ baseUrl: `http://127.0.0.1:${addr.port}`, token: 'hud-tok' });
+  const hudViaClient = createSessionHudController({
+    client,
+    visibility: new FakeVisibility(true),
+    pollIntervalMs: 0,
+    refreshDebounceMs: 15,
+  });
+  t.after(() => hudViaClient.stop());
+  hudViaClient.start();
+
+  const deadline = Date.now() + 5_000;
+  while (
+    (!sendSsePatch ||
+      httpListCalls < 1 ||
+      hudViaClient.getSnapshot().entries[0]?.session.title !== 'SSE Initial') &&
+    Date.now() < deadline
+  ) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(httpListCalls, 1);
+  assert.ok(sendSsePatch, 'SSE stream should connect');
+  sendSsePatch();
+
+  while (
+    (httpListCalls < 2 ||
+      hudViaClient.getSnapshot().entries[0]?.session.title !== 'SSE Refreshed Via Patch') &&
+    Date.now() < deadline
+  ) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(
+    httpListCalls,
+    2,
+    'SessionHudController subscribed via PierClient must refresh when server emits only catalog.patch',
+  );
+  assert.equal(hudViaClient.getSnapshot().entries[0]?.session.title, 'SSE Refreshed Via Patch');
 });

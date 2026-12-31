@@ -143,7 +143,11 @@ export function openPierEventStream(params: {
         try {
           const patch = parseCatalogPatchEvent(JSON.parse(e.data));
           if (patch) {
-            options.onCatalogPatch?.(patch);
+            if (options.onCatalogPatch) {
+              options.onCatalogPatch(patch);
+            } else {
+              options.onCatalog?.(patch.revision);
+            }
           }
         } catch {
           // Malformed SSE frame is ignored without advancing client cursor.

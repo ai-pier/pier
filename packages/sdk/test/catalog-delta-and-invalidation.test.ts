@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { QueryClient, QueryObserver } from '@tanstack/query-core';
 import type {
+  CatalogDeltaResponse,
   CatalogPatchEvent,
   Detail,
   HistoryPage,
@@ -1366,5 +1367,333 @@ test('[R4-7] reset ignores stale full snapshots, rebuilds CatalogActivityTracker
     stop();
     unsub();
     cache.clear();
+  }
+});
+
+test('R1 P1-15: runCatalogQueryRead rejects dirty listDelta commit across revision_reset and preserves in-flight activity/queue/patch mutations', async () => {
+  // Part A: listDelta in flight when SSE delivers `catalog.patch { fullSyncRequired: true, reason: 'revision_reset' }`
+  const sOld1 = makeSession(1, { id: 'codex:old-1', nativeId: 'old-1', title: 'Old 1' });
+  const sOld2 = makeSession(2, { id: 'codex:old-2', nativeId: 'old-2', title: 'Old 2' });
+  const sNewBase = makeSession(3, {
+    id: 'codex:new-base',
+    nativeId: 'new-base',
+    title: 'New Base',
+  });
+
+  const cacheA = new QueryClient();
+  let listCallsA = 0;
+  let deltaCallsA = 0;
+  let subOptionsA: PierSubscriptionOptions | undefined;
+  let releaseDeltaA!: () => void;
+  const deltaGateA = new Promise<void>((resolve) => {
+    releaseDeltaA = resolve;
+  });
+
+  const lifecycleA = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        listCallsA += 1;
+        if (listCallsA === 1) {
+          return { catalog: { revision: 10 }, sessions: [sOld1, sOld2], issues: [] };
+        }
+        return { catalog: { revision: 1 }, sessions: [sNewBase], issues: [] };
+      },
+      async listDelta(sinceRevision): Promise<CatalogDeltaResponse> {
+        deltaCallsA += 1;
+        await deltaGateA;
+        return {
+          mode: 'delta',
+          baseRevision: sinceRevision,
+          revision: sinceRevision + 1,
+          hasMore: false,
+          changes: [
+            {
+              revision: sinceRevision + 1,
+              op: 'upsert',
+              sessionId: sOld1.id,
+              session: { ...sOld1, title: 'Dirty Pre-Reset Delta Update' },
+              recordedAt: '2026-12-31T02:00:00.000Z',
+            },
+          ],
+        };
+      },
+      async read(id) {
+        return {
+          session: makeSession(1, { id, nativeId: id }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(_listener, opts) {
+        subOptionsA = opts;
+        return () => {};
+      },
+    },
+    cacheA,
+    { scope: 'r1-p1-15-delta-reset', batchMs: 5, catalogBatchMs: 5 },
+  );
+
+  const obsA = new QueryObserver(cacheA, lifecycleA.catalogOptions());
+  const unsubA = obsA.subscribe(() => {});
+  const stopA = lifecycleA.watch();
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(listCallsA, 1);
+    assert.equal(cacheA.getQueryData<SessionList>(lifecycleA.keys.catalog)?.catalog?.revision, 10);
+
+    // Trigger a delta sync via catalog gap/revision notification -> listDelta(10) starts and blocks on deltaGateA.
+    subOptionsA!.onCatalog!(11);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(deltaCallsA, 1);
+
+    // While listDelta(10) is in flight, SSE pushes revision_reset!
+    subOptionsA!.onCatalogPatch!({
+      baseRevision: 0,
+      revision: 1,
+      changes: [],
+      fullSyncRequired: true,
+      reason: 'revision_reset',
+    });
+
+    // Release the pre-reset listDelta(10) -> 11 response; it MUST be rejected so it never overwrites
+    // the reset state or blocks the authoritative rev 1 full sync.
+    releaseDeltaA();
+    await new Promise((r) => setTimeout(r, 50));
+
+    const converged = cacheA.getQueryData<SessionList>(lifecycleA.keys.catalog)!;
+    assert.equal(
+      converged.catalog?.revision,
+      1,
+      'stale pre-reset delta rev 11 must be rejected and replaced by authoritative rev 1 baseline',
+    );
+    assert.deepEqual(
+      converged.sessions.map((s) => s.id),
+      [sNewBase.id],
+      'all pre-reset sessions must be purged cleanly after revision_reset',
+    );
+    assert.ok(listCallsA >= 2, 'full list() must execute to establish post-reset baseline');
+  } finally {
+    releaseDeltaA();
+    stopA();
+    unsubA();
+    cacheA.clear();
+  }
+
+  // Part B: listDelta in flight while SSE pushes session.activity, session.queue.changed, and catalog.patch
+  const s1 = makeSession(1, {
+    id: 'codex:s1',
+    nativeId: 's1',
+    title: 'S1',
+    updatedAt: '2026-12-31T03:00:00.000Z',
+    activity: { state: 'idle', since: '2026-12-31T03:00:00.000Z' },
+  });
+  const s2 = makeSession(2, {
+    id: 'codex:s2',
+    nativeId: 's2',
+    title: 'S2',
+    updatedAt: '2026-12-31T03:00:01.000Z',
+    activity: { state: 'idle', since: '2026-12-31T03:00:01.000Z' },
+  });
+  const s3 = makeSession(3, {
+    id: 'codex:s3',
+    nativeId: 's3',
+    title: 'S3',
+    updatedAt: '2026-12-31T03:00:02.000Z',
+    activity: { state: 'idle', since: '2026-12-31T03:00:02.000Z' },
+  });
+
+  const cacheB = new QueryClient();
+  let emitEventB: ((ev: PierObservation) => void) | undefined;
+  let subOptionsB: PierSubscriptionOptions | undefined;
+  let deltaCallsB = 0;
+  let releaseDeltaB1!: () => void;
+  const deltaGateB1 = new Promise<void>((resolve) => {
+    releaseDeltaB1 = resolve;
+  });
+  let releaseDeltaB2!: () => void;
+  const deltaGateB2 = new Promise<void>((resolve) => {
+    releaseDeltaB2 = resolve;
+  });
+
+  const lifecycleB = createPierLifecycle<Detail, SessionList>(
+    {
+      async list() {
+        return { catalog: { revision: 10 }, sessions: [s1, s2, s3], issues: [] };
+      },
+      async listDelta(sinceRevision): Promise<CatalogDeltaResponse> {
+        deltaCallsB += 1;
+        if (deltaCallsB === 1) {
+          await deltaGateB1;
+          return {
+            mode: 'delta',
+            baseRevision: sinceRevision,
+            revision: 11,
+            hasMore: false,
+            changes: [
+              {
+                revision: 11,
+                op: 'upsert',
+                sessionId: s3.id,
+                // Server delta updates s3 title without carrying ephemeral live queuedCount
+                session: { ...s3, title: 'S3 Delta Title' },
+                recordedAt: '2026-12-31T03:00:10.000Z',
+              },
+            ],
+          };
+        }
+        await deltaGateB2;
+        // Coalesced delta 11 -> 13 while SSE already applied patch 11 -> 12
+        return {
+          mode: 'delta',
+          baseRevision: sinceRevision,
+          revision: 13,
+          hasMore: false,
+          changes: [
+            {
+              revision: 12,
+              op: 'upsert',
+              sessionId: s1.id,
+              session: { ...s1, title: 'S1 Patch 12' },
+              recordedAt: '2026-12-31T03:01:00.000Z',
+            },
+            {
+              revision: 13,
+              op: 'upsert',
+              sessionId: s2.id,
+              session: { ...s2, title: 'S2 Delta 13' },
+              recordedAt: '2026-12-31T03:01:05.000Z',
+            },
+          ],
+        };
+      },
+      async read(id) {
+        return {
+          session: makeSession(1, { id, nativeId: id }),
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+        };
+      },
+      subscribe(listener, opts) {
+        emitEventB = listener;
+        subOptionsB = opts;
+        return () => {};
+      },
+    },
+    cacheB,
+    { scope: 'r1-p1-15-delta-inflight-mutations', batchMs: 5, catalogBatchMs: 5 },
+  );
+
+  const obsB = new QueryObserver(cacheB, lifecycleB.catalogOptions());
+  const unsubB = obsB.subscribe(() => {});
+  const stopB = lifecycleB.watch();
+  try {
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(cacheB.getQueryData<SessionList>(lifecycleB.keys.catalog)?.catalog?.revision, 10);
+
+    // 1. Kick off delta 10 -> 11; while in flight, apply live session.activity + session.queue.changed at rev 10.
+    subOptionsB!.onCatalog!(11);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(deltaCallsB, 1);
+
+    emitEventB!({
+      type: 'session.activity',
+      source: 'native',
+      sessionId: s1.id,
+      cursor: 42,
+      observedAt: '2026-12-31T03:05:00.000Z',
+      activity: { state: 'running', since: '2026-12-31T03:05:00.000Z', activeTool: 'bash' },
+    });
+    emitEventB!({
+      type: 'session.queue.changed',
+      source: 'native',
+      sessionId: s2.id,
+      payload: { queuedCount: 2 },
+    });
+    emitEventB!({
+      type: 'session.queue.changed',
+      source: 'native',
+      sessionId: s3.id,
+      payload: { queuedCount: 3 },
+    });
+
+    releaseDeltaB1();
+    await new Promise((r) => setTimeout(r, 35));
+
+    const afterDelta1 = cacheB.getQueryData<SessionList>(lifecycleB.keys.catalog)!;
+    assert.equal(afterDelta1.catalog?.revision, 11);
+    assert.equal(
+      afterDelta1.sessions.find((s) => s.id === s1.id)?.activity.state,
+      'running',
+      'in-flight session.activity on untouched session must NOT be rolled back by delta commit',
+    );
+    assert.equal(
+      afterDelta1.sessions.find((s) => s.id === s2.id)?.activity.queuedCount,
+      2,
+      'in-flight session.queue.changed on untouched session must NOT be rolled back by delta commit',
+    );
+    const s3After1 = afterDelta1.sessions.find((s) => s.id === s3.id)!;
+    assert.equal(s3After1.title, 'S3 Delta Title');
+    assert.equal(
+      s3After1.activity.queuedCount,
+      3,
+      'in-flight session.queue.changed on delta-upserted session must be preserved',
+    );
+
+    // 2. Kick off delta 11 -> 13; while in flight, SSE catalog.patch advances cache 11 -> 12 (bumping mutationToken)
+    //    AND a live session.activity sets s1 to waiting-approval! Replaying only (12, 13] onto latestCached must
+    //    NOT replay s1@12 (idle) and must preserve s1 waiting-approval + s2 queuedCount + s2 title.
+    subOptionsB!.onCatalog!(13);
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(deltaCallsB, 2);
+
+    subOptionsB!.onCatalogPatch!({
+      baseRevision: 11,
+      revision: 12,
+      changes: [
+        {
+          revision: 12,
+          op: 'upsert',
+          sessionId: s1.id,
+          session: {
+            ...s1,
+            title: 'S1 Patch 12',
+            activity: { state: 'running', since: '2026-12-31T03:05:00.000Z', activeTool: 'bash' },
+          },
+          recordedAt: '2026-12-31T03:05:01.000Z',
+        },
+      ],
+    });
+    assert.equal(cacheB.getQueryData<SessionList>(lifecycleB.keys.catalog)?.catalog?.revision, 12);
+    emitEventB!({
+      type: 'session.activity',
+      source: 'native',
+      sessionId: s1.id,
+      cursor: 43,
+      observedAt: '2026-12-31T03:06:00.000Z',
+      activity: { state: 'waiting-approval', since: '2026-12-31T03:06:00.000Z' },
+    });
+
+    releaseDeltaB2();
+    await new Promise((r) => setTimeout(r, 35));
+
+    const afterDelta2 = cacheB.getQueryData<SessionList>(lifecycleB.keys.catalog)!;
+    assert.equal(afterDelta2.catalog?.revision, 13);
+    assert.equal(afterDelta2.sessions.find((s) => s.id === s1.id)?.title, 'S1 Patch 12');
+    assert.equal(
+      afterDelta2.sessions.find((s) => s.id === s1.id)?.activity.state,
+      'waiting-approval',
+      'in-flight activity state must remain preserved across coalesced delta + concurrent catalog.patch',
+    );
+    const s2After2 = afterDelta2.sessions.find((s) => s.id === s2.id)!;
+    assert.equal(s2After2.title, 'S2 Delta 13');
+    assert.equal(s2After2.activity.queuedCount, 2);
+  } finally {
+    releaseDeltaB1();
+    releaseDeltaB2();
+    stopB();
+    unsubB();
+    cacheB.clear();
   }
 });
