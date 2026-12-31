@@ -506,6 +506,9 @@ export function buildServer(dependencies: ServerDependencies) {
   const routingCtx: RoutingContext = { ...hooks, routingService, sessionQueue };
   const host = { ...routingCtx, ...createPluginHost(routingCtx) };
   const context = { ...host, ...createPluginBindings(host) };
+  // Register HTTP admission & ALS lease tracking BEFORE auto-update hooks so restart-freeze 503
+  // responses inherit CORS/security headers and allow in-flight ALS internal child calls to finish.
+  registerPublicRoutes(context);
   const resolvedAutoUpdateScheduler = attachAutoUpdateToServer(context);
   if (
     context.node &&
@@ -515,7 +518,6 @@ export function buildServer(dependencies: ServerDependencies) {
   }
   context.uplinkManager?.bindAutoUpdate(resolvedAutoUpdateScheduler, context.workspaceRestart);
   const isRestartFreezeActive = () => resolvedAutoUpdateScheduler.isRestartFreezeActive();
-  registerPublicRoutes(context);
   registerResponseCompression(context.app);
 
   const { webRoot, app, onPluginsReady } = context;
@@ -525,10 +527,6 @@ export function buildServer(dependencies: ServerDependencies) {
     await sessionQueue.start();
     await context.uplinkManager?.start();
     context.sessionSearch.start();
-  });
-  app.addHook('onClose', async () => {
-    context.sessionSummaryProjector.close();
-    await routingService.close();
   });
   app.register(
     async (api) => {

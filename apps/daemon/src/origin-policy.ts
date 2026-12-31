@@ -51,24 +51,29 @@ export interface EffectiveProtocolInput {
   remoteAddress?: string | null;
   /** Raw `x-forwarded-proto` header (first hop is authoritative). */
   forwardedProto?: HeaderValue;
+  /** When true, explicitly trust forwarded reverse-proxy headers from non-loopback peers. */
+  trustForwardedPrefix?: boolean;
 }
 
 /**
  * Effective scheme for building the server's own origin. Direct TLS wins;
- * otherwise `X-Forwarded-Proto: https` is accepted solely from a loopback
- * peer so a local TLS-terminating proxy can make same-origin HTTPS requests
- * match. Every other case stays `http`.
+ * otherwise `X-Forwarded-Proto` is honoured when the TCP peer is loopback or
+ * when `trustForwardedPrefix: true` explicitly trusts the upstream proxy.
  */
 export function resolveEffectiveProtocol(input: EffectiveProtocolInput): string {
   if (input.protocol === 'https') return 'https';
+  const trustedProxy =
+    input.trustForwardedPrefix === true || isLoopbackTcpAddress(input.remoteAddress);
   const forwarded = firstHeaderValue(input.forwardedProto)?.toLowerCase();
-  if (forwarded === 'https' && isLoopbackTcpAddress(input.remoteAddress)) return 'https';
+  if (trustedProxy && (forwarded === 'https' || forwarded === 'http')) return forwarded;
   return input.protocol ?? 'http';
 }
 
 export interface SelfOriginInput extends EffectiveProtocolInput {
   /** Raw `host` header (may be `host:port`). */
   host?: HeaderValue;
+  /** Raw `x-forwarded-host` header (honoured only when `trustForwardedPrefix` is true). */
+  forwardedHost?: HeaderValue;
 }
 
 const ORIGIN_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
@@ -135,8 +140,15 @@ export function extractRefererOrigin(value: HeaderValue): string | undefined {
 
 /** Canonical same-origin value for this request, or undefined without a valid host. */
 export function resolveSelfOrigin(input: SelfOriginInput): string | undefined {
-  if (typeof input.host !== 'string') return undefined;
-  const host = input.host.trim();
+  const hasForwardedHost =
+    input.trustForwardedPrefix === true &&
+    ((typeof input.forwardedHost === 'string' && input.forwardedHost.trim().length > 0) ||
+      (Array.isArray(input.forwardedHost) && input.forwardedHost.length > 0));
+  const host = hasForwardedHost
+    ? firstHeaderValue(input.forwardedHost)
+    : typeof input.host === 'string'
+      ? input.host.trim()
+      : undefined;
   if (!host || INVALID_AUTHORITY_CHARS.test(host)) return undefined;
   const protocol = resolveEffectiveProtocol(input);
   if (protocol !== 'http' && protocol !== 'https') return undefined;

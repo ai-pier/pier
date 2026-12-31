@@ -49,6 +49,8 @@ export interface EventStreamOptions {
   /** Optional explicit permission-default settings store & admin predicate (falls back to store-bound server deps). */
   workspacePermissionSettings?: WorkspacePermissionSettings;
   isAdminRequest?: (req: FastifyRequest) => boolean;
+  /** Optional resolver returning the authenticated web_session ID bound to this SSE request. */
+  readWebSessionId?: (req: FastifyRequest) => string | undefined;
 }
 
 interface EphemeralItem {
@@ -109,6 +111,13 @@ export function eventRoutes(
       const closed = new AbortController();
       const signal = AbortSignal.any([closed.signal, shutdown]);
       const sessionFilter = req.query.session;
+      const webSessionId = options?.readWebSessionId?.(req);
+      let disconnectReasonReported = false;
+      const reportDisconnectReason = (reason: SseDisconnectReason) => {
+        if (disconnectReasonReported) return;
+        disconnectReasonReported = true;
+        options?.onDisconnectReason?.(reason);
+      };
 
       let storeDirty = false;
       let directoryDirty = false;
@@ -136,7 +145,7 @@ export function eventRoutes(
         slowConsumerTimeoutMs: options?.slowConsumerTimeoutMs,
         maxWritableBytes: options?.maxWritableBytes,
         onDisconnect: (reason) => {
-          options?.onDisconnectReason?.(reason);
+          reportDisconnectReason(reason);
           onDisconnect();
         },
       });
@@ -162,6 +171,19 @@ export function eventRoutes(
       });
       const unsubscribeBus = eventBus?.subscribe((message) => {
         if (signal.aborted) return;
+        if (message.type === 'web_session.revoked') {
+          if (webSessionId && message.sessionId === webSessionId) {
+            reportDisconnectReason('unauthorized');
+            onDisconnect();
+            try {
+              reply.raw.end();
+              if (!reply.raw.destroyed) reply.raw.destroy();
+            } catch (err) {
+              req.log.debug?.({ err }, 'pier.sse.revoked_close_ignored');
+            }
+          }
+          return;
+        }
         if (message.type === 'catalog.changed') {
           if (!sessionFilter) {
             directoryDirty = true;
@@ -311,6 +333,10 @@ export function eventRoutes(
           ? await readAdminPermissionDefaultRevision(store, options, isAdmin())
           : undefined;
         if (signal.aborted || !reply.sse.isConnected) return;
+        if (isAuthorized && !(await isAuthorized(req))) {
+          reportDisconnectReason('unauthorized');
+          return;
+        }
         const sentReady = await writer.send({
           event: page.reset === undefined ? 'ready' : 'reset',
           id: String(cursor),
@@ -326,7 +352,7 @@ export function eventRoutes(
 
         while (!signal.aborted && reply.sse.isConnected) {
           if (isAuthorized && !(await isAuthorized(req))) {
-            options?.onDisconnectReason?.('unauthorized');
+            reportDisconnectReason('unauthorized');
             break;
           }
           // Named liveness frames are observable through the supported EventSource API;
@@ -469,7 +495,7 @@ export function eventRoutes(
         if (!signal.aborted) throw error;
       } finally {
         if (!writer.reason) {
-          options?.onDisconnectReason?.(shutdown.aborted ? 'server_shutdown' : 'client_closed');
+          reportDisconnectReason(shutdown.aborted ? 'server_shutdown' : 'client_closed');
         }
         cleanup();
       }

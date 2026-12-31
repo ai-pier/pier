@@ -136,23 +136,33 @@ export function attachAutoUpdateToServer(
     if (entry?.event?.sessionId) scheduler.notifyActivity();
   });
 
-  context.app.addHook('onRequest', async (request) => {
+  context.app.addHook('onRequest', async (request, reply) => {
     const method = request.method.toUpperCase();
     const isWrite = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
     const isStreamOrWs = isAnyStreamOrUpgradeRequest(request);
 
-    // P0-2: Only freeze new writes, SSE/event streams, and WebSocket upgrades with retryable 503
-    // during the narrow process-switch (`restarting`) window (1-2s), keeping normal operations
-    // uninterrupted throughout `preparing` / `installing`.
+    // P0-2: Only freeze new external writes, SSE/event streams, and WebSocket upgrades with retryable
+    // 503 during the narrow process-switch (`restarting`) window (1-2s), keeping normal operations
+    // uninterrupted throughout `preparing` / `installing` and allowing inherited ALS internal calls.
+    const activeLease = context.shutdownPhases.barrier.currentLease();
+    const isInheritedInternalCall = activeLease?.kind === 'internal';
     if (
       scheduler.isRestartFreezeActive() &&
+      !isInheritedInternalCall &&
       !isUpdateAdmissionExemptUrl(request.url, method) &&
       (isWrite || isStreamOrWs)
     ) {
+      const retryAfterSec = context.shutdownPhases.barrier.getRetryAfterSeconds();
+      reply
+        .header('Retry-After', String(retryAfterSec))
+        .header('X-Pier-Maintenance', '1')
+        .header('X-Pier-Lifecycle-State', 'draining');
       throw new PierError(
         'daemon_restarting_for_update',
         '服务正在执行自动更新并重启，请稍后重试。',
         503,
+        undefined,
+        { maintenance: true, retryAfterSec },
       );
     }
 
@@ -184,11 +194,34 @@ export function attachAutoUpdateToServer(
     }
   };
 
+  const trackedCloseAttached = new WeakSet<object>();
+  const trackedHandlerStarted = new WeakSet<object>();
+  context.app.addHook('preHandler', async (request) => {
+    if (trackedWrites.has(request)) {
+      trackedHandlerStarted.add(request);
+    }
+  });
+  context.app.addHook('onSend', async (request, reply, payload) => {
+    if (trackedWrites.has(request) || trackedStreams.has(request)) {
+      if (reply.raw.destroyed || reply.raw.closed || reply.raw.writableEnded) {
+        releaseTracked(request);
+      } else if (!trackedCloseAttached.has(request)) {
+        trackedCloseAttached.add(request);
+        reply.raw.once('close', () => releaseTracked(request));
+      }
+    }
+    return payload;
+  });
   context.app.addHook('onResponse', async (request) => {
     releaseTracked(request);
   });
   context.app.addHook('onError', async (request) => {
     releaseTracked(request);
+  });
+  context.app.addHook('onRequestAbort', async (request) => {
+    if (trackedStreams.has(request) || !trackedHandlerStarted.has(request)) {
+      releaseTracked(request);
+    }
   });
 
   context.app.addHook('onReady', async () => {

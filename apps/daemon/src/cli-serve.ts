@@ -34,6 +34,10 @@ import { createRuntimeManagement } from './runtime-management.ts';
 import { collectHubRemoteRuntimeIssues } from './runtime-remote-issues.ts';
 import { splitRuntimeEntries } from './runtimes.ts';
 import { buildServer } from './server.ts';
+import {
+  hasHeldShutdownResource,
+  STORAGE_DEPENDENT_SHUTDOWN_RESOURCES,
+} from './server/runtime-helpers.ts';
 import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { createHubStorage } from './storage/factory.ts';
@@ -317,6 +321,17 @@ export async function runServeCommand({
       'afterTransport',
       'cli-ownership',
       async () => {
+        if (hasHeldShutdownResource(shutdownPhases.barrier, STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)) {
+          builtApp.log.warn(
+            {
+              resource: 'cli-ownership',
+              remaining: shutdownPhases.barrier.activeCount(),
+              pending: shutdownPhases.barrier.snapshotPending(),
+            },
+            'pier.shutdown.skip_dispose_held_resource',
+          );
+          return;
+        }
         await ownership?.close();
       },
       110,
@@ -325,6 +340,17 @@ export async function runServeCommand({
       'afterTransport',
       'cli-quota-store',
       () => {
+        if (hasHeldShutdownResource(shutdownPhases.barrier, STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)) {
+          builtApp.log.warn(
+            {
+              resource: 'cli-quota-store',
+              remaining: shutdownPhases.barrier.activeCount(),
+              pending: shutdownPhases.barrier.snapshotPending(),
+            },
+            'pier.shutdown.skip_dispose_held_resource',
+          );
+          return;
+        }
         quotaStoreRef.close();
       },
       120,

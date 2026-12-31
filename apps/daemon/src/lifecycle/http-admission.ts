@@ -8,6 +8,7 @@ export interface HttpAdmissionOptions {
   readonly barrier: ShutdownBarrier;
   readonly isDraining: () => boolean;
   readonly baseScopePath: string;
+  readonly resolveBaseScopePath?: (req: FastifyRequest) => string;
   readonly authenticateRequest: (req: FastifyRequest) => void;
   readonly applyHeaders: (
     req: FastifyRequest,
@@ -43,7 +44,13 @@ function isAppShellNavigationRequest(
   if (!accept.includes('text/html') || accept.startsWith('application/json')) return false;
   const scope = basePath.endsWith('/') ? basePath : basePath + '/';
   const trimmed = scope.length > 1 ? scope.slice(0, -1) : scope;
-  return pathname === scope || pathname === scope + 'index.html' || pathname === trimmed;
+  return (
+    pathname === '/' ||
+    pathname === '/index.html' ||
+    pathname === scope ||
+    pathname === scope + 'index.html' ||
+    pathname === trimmed
+  );
 }
 
 function classifyLeaseResource(pathname: string): ShutdownResource {
@@ -75,10 +82,66 @@ export function registerHttpShutdownAdmission({
   barrier,
   isDraining,
   baseScopePath,
+  resolveBaseScopePath,
   authenticateRequest,
   applyHeaders,
 }: HttpAdmissionOptions): void {
   const requestLeases = new WeakMap<FastifyRequest, ShutdownLease>();
+  const handlerStarted = new WeakSet<FastifyRequest>();
+  const closeReleaseHooked = new WeakSet<FastifyRequest>();
+  const hijackedRequests = new WeakSet<FastifyRequest>();
+
+  const attachReplyCloseRelease = (
+    req: FastifyRequest,
+    reply: FastifyReply,
+    lease: ShutdownLease,
+  ): void => {
+    if (reply.raw.destroyed || reply.raw.closed || reply.raw.writableEnded) {
+      lease.release();
+      return;
+    }
+    if (closeReleaseHooked.has(req)) return;
+    closeReleaseHooked.add(req);
+    reply.raw.once('close', () => {
+      lease.release();
+    });
+  };
+
+  // Ensure async handlers that settle with `undefined` after a client abort (causing Fastify 5's
+  // wrapThenable to skip `reply.send` / `onSend` / `onResponse`) still release their lease once
+  // handler execution completes.
+  app.addHook('onRoute', (routeOptions) => {
+    if ((routeOptions as { websocket?: unknown }).websocket) return;
+    const originalHandler = routeOptions.handler;
+    routeOptions.handler = function wrappedShutdownAdmissionHandler(req, reply) {
+      const result: unknown = originalHandler.call(this, req, reply);
+      const lease = requestLeases.get(req);
+      if (!lease || lease.kind === 'stream') return result;
+      if (
+        result !== reply &&
+        result !== null &&
+        (typeof result === 'object' || typeof result === 'function') &&
+        typeof (result as PromiseLike<unknown>).then === 'function'
+      ) {
+        return Promise.resolve(result).finally(() => {
+          if (
+            !hijackedRequests.has(req) &&
+            (req.raw.aborted || reply.raw.destroyed || reply.raw.closed)
+          ) {
+            queueMicrotask(() => {
+              if (
+                !hijackedRequests.has(req) &&
+                (req.raw.aborted || reply.raw.destroyed || reply.raw.closed)
+              ) {
+                lease.release();
+              }
+            });
+          }
+        });
+      }
+      return result;
+    };
+  });
 
   // Drain any remaining finite work leases first inside `onClose` before any downstream
   // teardown hooks close projectors, routing stores, plugins, Broker, or databases.
@@ -123,13 +186,14 @@ export function registerHttpShutdownAdmission({
       const parentLease = barrier.currentLease();
       if (drainingNow && !parentLease) {
         const retryAfterSec = barrier.getRetryAfterSeconds();
+        const effectiveScopePath = resolveBaseScopePath ? resolveBaseScopePath(req) : baseScopePath;
         reply
           .header('Retry-After', String(retryAfterSec))
           .header('X-Pier-Maintenance', '1')
           .header('X-Pier-Lifecycle-State', 'draining');
-        if (isAppShellNavigationRequest(req, pathname, baseScopePath)) {
+        if (isAppShellNavigationRequest(req, pathname, effectiveScopePath)) {
           const page = buildDaemonMaintenanceHtml({
-            basePath: baseScopePath,
+            basePath: effectiveScopePath,
             retryAfterSec,
           });
           reply
@@ -163,8 +227,20 @@ export function registerHttpShutdownAdmission({
       requestLeases.set(req, lease);
       if (isStream) {
         const releaseStream = () => lease.release();
-        req.raw.once('close', releaseStream);
-        reply.raw.once('close', releaseStream);
+        if (req.raw.destroyed || reply.raw.destroyed || reply.raw.closed) {
+          releaseStream();
+        } else {
+          req.raw.once('close', releaseStream);
+          reply.raw.once('close', releaseStream);
+        }
+      } else {
+        const originalHijack = reply.hijack.bind(reply);
+        reply.hijack = () => {
+          hijackedRequests.add(req);
+          const hijacked = originalHijack();
+          attachReplyCloseRelease(req, reply, lease);
+          return hijacked;
+        };
       }
       barrier.runWithLease(lease, done);
     } catch (error) {
@@ -187,7 +263,16 @@ export function registerHttpShutdownAdmission({
       done();
       return;
     }
+    handlerStarted.add(req);
     barrier.runWithLease(lease, done);
+  });
+
+  app.addHook('onSend', (req, reply, payload, done) => {
+    const lease = requestLeases.get(req);
+    if (lease && lease.kind !== 'stream') {
+      attachReplyCloseRelease(req, reply, lease);
+    }
+    done(null, payload);
   });
 
   app.addHook('onResponse', (req, _reply, done) => {
@@ -197,7 +282,7 @@ export function registerHttpShutdownAdmission({
 
   app.addHook('onRequestAbort', (req, done) => {
     const lease = requestLeases.get(req);
-    if (lease?.kind === 'stream') {
+    if (lease && (lease.kind === 'stream' || !handlerStarted.has(req))) {
       lease.release();
     }
     done();

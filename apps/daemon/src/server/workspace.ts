@@ -50,6 +50,7 @@ export function registerWorkspaceRoutes(
     detailForRequest,
     shareGrants,
     principals,
+    webSessionIds,
     trustedCallers,
     isDelegatedReadOnlyOwner,
     filterCatalogForPrincipal,
@@ -78,7 +79,15 @@ export function registerWorkspaceRoutes(
     shutdown.signal,
     async (req) => {
       const grant = shareGrants.get(req);
-      return !grant || !!(await journal.resolveShareSession(grant.token));
+      if (grant && !(await journal.resolveShareSession(grant.token))) return false;
+      const webSessionId = webSessionIds.get(req);
+      if (
+        webSessionId &&
+        journal.webSessions &&
+        !(await journal.webSessions.isActive(webSessionId))
+      )
+        return false;
+      return true;
     },
     async (req, sessionId) => {
       const principal = principals.get(req);
@@ -109,7 +118,7 @@ export function registerWorkspaceRoutes(
     maintenanceListeners,
     () => localNotice(journal.directory),
     (req) => (shareGrants.has(req) ? undefined : (principals.get(req)?.id ?? 'admin')),
-    undefined,
+    { readWebSessionId: (req) => webSessionIds.get(req) },
     async (principalId) =>
       typeof journal.attentionDismissalState === 'function'
         ? journal.attentionDismissalState(principalId)

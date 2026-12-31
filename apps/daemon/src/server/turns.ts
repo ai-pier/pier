@@ -29,6 +29,7 @@ export function registerTurnRoutes(
     readRecordedOperation,
     shareGrants,
     principals,
+    webSessionIds,
     authorizePrincipalSession,
   }: ServerContext,
 ) {
@@ -410,6 +411,7 @@ export function registerTurnRoutes(
       return await new Promise<SessionWaitResult>((resolve) => {
         let settled = false;
         const grant = shareGrants.get(req);
+        const webSessionId = webSessionIds.get(req);
         let timer: NodeJS.Timeout | undefined;
         let poll: NodeJS.Timeout | undefined;
         let unsubscribe: (() => void) | undefined;
@@ -456,6 +458,21 @@ export function registerTurnRoutes(
                 });
                 return;
               }
+              if (
+                webSessionId &&
+                journal.webSessions &&
+                !(await journal.webSessions.isActive(webSessionId))
+              ) {
+                finish({
+                  sessionId,
+                  matched: false,
+                  timedOut: true,
+                  reason: 'revoked',
+                  activity,
+                  cursor: seenCursor,
+                });
+                return;
+              }
               const hit = await scanReplay();
               if (hit) finish(hit);
             } finally {
@@ -482,6 +499,21 @@ export function registerTurnRoutes(
           }
         });
         unsubscribeBus = eventBus.subscribe((message) => {
+          if (
+            message.type === 'web_session.revoked' &&
+            webSessionId &&
+            message.sessionId === webSessionId
+          ) {
+            finish({
+              sessionId,
+              matched: false,
+              timedOut: true,
+              reason: 'revoked',
+              activity,
+              cursor: seenCursor,
+            });
+            return;
+          }
           if (
             message.type === 'event.appended' &&
             (!message.sessionId || message.sessionId === sessionId)

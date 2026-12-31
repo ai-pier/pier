@@ -28,7 +28,8 @@ export type HubEventBusMessage =
       type: 'workspace.permission-default.changed';
       revision: number;
       defaultDispatchPermissionMode: WorkspacePermissionDefaultModeValue;
-    };
+    }
+  | { type: 'web_session.revoked'; sessionId: string };
 
 export interface HubEventBusEnvelope {
   readonly originId: string;
@@ -106,6 +107,7 @@ const VALID_MESSAGE_TYPES = new Set([
   'session.read_cursors.updated',
   'session.queue.changed',
   'workspace.permission-default.changed',
+  'web_session.revoked',
 ]);
 
 export interface SplitReadCursorBusMessagesOptions {
@@ -234,6 +236,11 @@ export function parseHubEventBusPayload(raw: string): HubEventBusEnvelope | unde
       !isNonNegativeSafeInt(msgRec.revision) ||
       !isValidWorkspacePermissionDefaultMode(msgRec.defaultDispatchPermissionMode)
     ) {
+      return undefined;
+    }
+  }
+  if (msgRec.type === 'web_session.revoked') {
+    if (typeof msgRec.sessionId !== 'string' || !msgRec.sessionId.trim()) {
       return undefined;
     }
   }

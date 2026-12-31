@@ -5,11 +5,14 @@ import {
   mapWebSessionSummaryRow,
   prepareNewWebSession,
   WEB_SESSION_MAX_ACTIVE,
+  WEB_SESSION_REFRESH_GRACE_MS,
   WEB_SESSION_REVOKED_RETENTION_MS,
+  WebSessionGraceCache,
   type IssuedWebSession,
   type RefreshedWebSession,
   type ResolvedWebSessionAccess,
   type WebSessionAuthMethod,
+  type WebSessionRefreshFailureKind,
   type WebSessionRow,
   type WebSessionStore,
   type WebSessionSummary,
@@ -46,6 +49,7 @@ export function initSqliteWebSessionsSchema(db: DatabaseSync): void {
 export class SqliteWebSessionStore implements WebSessionStore {
   private readonly db: DatabaseSync;
   private readonly runInTransaction: <T>(work: () => T) => T;
+  private readonly graceCache = new WebSessionGraceCache();
 
   constructor(db: DatabaseSync, runInTransaction: <T>(work: () => T) => T) {
     this.db = db;
@@ -125,38 +129,129 @@ export class SqliteWebSessionStore implements WebSessionStore {
         )
         .get(digest, digest, now) as unknown as WebSessionRow | undefined;
       if (!row) return undefined;
-      const transition = computeWebSessionRefreshTransition(row, digest, deviceLabel, now);
+      const cachedGrace = this.graceCache.get(row.id, now);
+      const transition = computeWebSessionRefreshTransition(
+        row,
+        digest,
+        deviceLabel,
+        now,
+        cachedGrace,
+      );
       if (!transition) return undefined;
-      this.db
-        .prepare(
-          `UPDATE web_sessions
-           SET refresh_digest = ?,
-               prev_refresh_digest = ?,
-               prev_grace_until = ?,
-               access_digest = ?,
-               prev_access_digest = ?,
-               prev_access_expires = ?,
-               device_label = ?,
-               last_used_at = ?,
-               access_expires = ?,
-               refresh_expires = ?
-           WHERE id = ? AND revoked_at IS NULL`,
-        )
-        .run(
-          transition.nextRefreshDigest,
-          transition.prevRefreshDigest,
-          transition.prevGraceUntil,
-          transition.nextAccessDigest,
-          transition.prevAccessDigest,
-          transition.prevAccessExpires,
-          transition.nextDeviceLabel,
-          now,
-          transition.nextAccessExpiresMs,
-          transition.nextRefreshExpiresMs,
-          row.id,
-        );
+      if (transition.reusedAccess) {
+        this.db
+          .prepare('UPDATE web_sessions SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL')
+          .run(now, row.id);
+      } else {
+        this.db
+          .prepare(
+            `UPDATE web_sessions
+             SET refresh_digest = ?,
+                 prev_refresh_digest = ?,
+                 prev_grace_until = ?,
+                 access_digest = ?,
+                 prev_access_digest = ?,
+                 prev_access_expires = ?,
+                 device_label = ?,
+                 last_used_at = ?,
+                 access_expires = ?,
+                 refresh_expires = ?
+             WHERE id = ? AND revoked_at IS NULL`,
+          )
+          .run(
+            transition.nextRefreshDigest,
+            transition.prevRefreshDigest,
+            transition.prevGraceUntil,
+            transition.nextAccessDigest,
+            transition.prevAccessDigest,
+            transition.prevAccessExpires,
+            transition.nextDeviceLabel,
+            now,
+            transition.nextAccessExpiresMs,
+            transition.nextRefreshExpiresMs,
+            row.id,
+          );
+        if (transition.prevGraceUntil !== null && transition.prevGraceUntil > now) {
+          this.graceCache.set(
+            row.id,
+            {
+              accessToken: transition.result.accessToken,
+              accessDigest: transition.nextAccessDigest,
+              accessExpiresMs: transition.nextAccessExpiresMs,
+              graceUntilMs: transition.prevGraceUntil,
+            },
+            now,
+          );
+        }
+      }
       return transition.result;
     });
+  }
+
+  async inspectRefreshFailure(refreshToken: string): Promise<WebSessionRefreshFailureKind> {
+    if (!TOKEN_43_REGEX.test(refreshToken)) return 'unknown';
+    const digest = hashSecret(refreshToken);
+    const now = Date.now();
+    const matched = this.db
+      .prepare(
+        `SELECT revoked_at, refresh_expires
+         FROM web_sessions
+         WHERE refresh_digest = ? OR prev_refresh_digest = ?
+         LIMIT 1`,
+      )
+      .get(digest, digest) as { revoked_at: number | null; refresh_expires: number } | undefined;
+    if (matched) {
+      if (matched.revoked_at === null && Number(matched.refresh_expires) > now) {
+        return 'stale_rotation';
+      }
+      if (matched.revoked_at !== null) {
+        const newerActive = this.db
+          .prepare(
+            `SELECT 1 AS ok
+             FROM web_sessions
+             WHERE revoked_at IS NULL
+               AND refresh_expires > ?
+               AND created_at >= ?
+               AND created_at >= ?
+             LIMIT 1`,
+          )
+          .get(now, Number(matched.revoked_at), now - WEB_SESSION_REFRESH_GRACE_MS) as
+          | { ok?: number }
+          | undefined;
+        return newerActive?.ok === 1 ? 'stale_rotation' : 'revoked';
+      }
+      return 'expired';
+    }
+
+    const recentRotation = this.db
+      .prepare(
+        `SELECT 1 AS ok
+         FROM web_sessions
+         WHERE revoked_at IS NULL
+           AND refresh_expires > ?
+           AND (
+             (prev_grace_until IS NOT NULL AND prev_grace_until > ?)
+             OR (prev_refresh_digest IS NOT NULL AND last_used_at > ?)
+           )
+         LIMIT 1`,
+      )
+      .get(now, now, now - WEB_SESSION_REFRESH_GRACE_MS * 4) as { ok?: number } | undefined;
+    return recentRotation?.ok === 1 ? 'stale_rotation' : 'unknown';
+  }
+
+  async isActive(sessionId: string): Promise<boolean> {
+    const id = sessionId.trim();
+    if (!id) return false;
+    const now = Date.now();
+    const row = this.db
+      .prepare(
+        `SELECT 1 AS ok
+         FROM web_sessions
+         WHERE id = ? AND revoked_at IS NULL AND refresh_expires > ?
+         LIMIT 1`,
+      )
+      .get(id, now) as { ok?: number } | undefined;
+    return row?.ok === 1;
   }
 
   async resolveAccess(accessToken: string): Promise<ResolvedWebSessionAccess | undefined> {
@@ -181,26 +276,28 @@ export class SqliteWebSessionStore implements WebSessionStore {
     return row ? { id: row.id, authMethod: row.auth_method } : undefined;
   }
 
-  async revokeByRefresh(refreshToken: string): Promise<boolean> {
-    if (!TOKEN_43_REGEX.test(refreshToken)) return false;
+  async revokeByRefresh(refreshToken: string): Promise<string | undefined> {
+    if (!TOKEN_43_REGEX.test(refreshToken)) return undefined;
     const digest = hashSecret(refreshToken);
     const now = Date.now();
-    const res = this.db
+    const row = this.db
       .prepare(
         `UPDATE web_sessions
          SET revoked_at = ?
          WHERE revoked_at IS NULL
-           AND (refresh_digest = ? OR (prev_refresh_digest = ? AND prev_grace_until > ?))`,
+           AND (refresh_digest = ? OR (prev_refresh_digest = ? AND prev_grace_until > ?))
+         RETURNING id`,
       )
-      .run(now, digest, digest, now);
-    return Number(res.changes) > 0;
+      .get(now, digest, digest, now) as { id?: string } | undefined;
+    if (row?.id) this.graceCache.delete(row.id);
+    return row?.id;
   }
 
-  async revokeByAccess(accessToken: string): Promise<boolean> {
-    if (!TOKEN_43_REGEX.test(accessToken)) return false;
+  async revokeByAccess(accessToken: string): Promise<string | undefined> {
+    if (!TOKEN_43_REGEX.test(accessToken)) return undefined;
     const digest = hashSecret(accessToken);
     const now = Date.now();
-    const res = this.db
+    const row = this.db
       .prepare(
         `UPDATE web_sessions
          SET revoked_at = ?
@@ -208,19 +305,24 @@ export class SqliteWebSessionStore implements WebSessionStore {
            AND (
              (access_digest = ? AND access_expires > ?)
              OR (prev_access_digest = ? AND prev_access_expires > ?)
-           )`,
+           )
+         RETURNING id`,
       )
-      .run(now, digest, now, digest, now);
-    return Number(res.changes) > 0;
+      .get(now, digest, now, digest, now) as { id?: string } | undefined;
+    if (row?.id) this.graceCache.delete(row.id);
+    return row?.id;
   }
 
-  async revokeById(sessionId: string): Promise<boolean> {
+  async revokeById(sessionId: string): Promise<string | undefined> {
     const id = sessionId.trim();
-    if (!id) return false;
-    const res = this.db
-      .prepare('UPDATE web_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
-      .run(Date.now(), id);
-    return Number(res.changes) > 0;
+    if (!id) return undefined;
+    const row = this.db
+      .prepare(
+        'UPDATE web_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL RETURNING id',
+      )
+      .get(Date.now(), id) as { id?: string } | undefined;
+    if (row?.id) this.graceCache.delete(row.id);
+    return row?.id;
   }
 
   async list(currentSessionId?: string): Promise<WebSessionSummary[]> {

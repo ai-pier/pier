@@ -9,7 +9,13 @@ import type {
 } from '@ai-pier/core/plugin';
 import type { ActivePluginWsEntry, ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
 import type { AccessContext } from '../server.ts';
-export function createPluginStreams({ hub, shareGrants, principals }: AccessContext) {
+export function createPluginStreams({
+  hub,
+  shareGrants,
+  principals,
+  webSessionIds,
+  eventBus,
+}: AccessContext) {
   const extensionRouteRegistrations: Array<{
     pluginId: string;
     register: (api: unknown) => void;
@@ -20,7 +26,9 @@ export function createPluginStreams({ hub, shareGrants, principals }: AccessCont
   const extensionWebSocketRegistrations: ExtensionWebSocketRegistration[] = [];
   const pluginWsRoutes = new Map<string, ExtensionWebSocketRegistration>();
   const activePluginWsConnections = new Set<ActivePluginWsEntry>();
+  const activePluginWsSessionIds = new WeakMap<ActivePluginWsEntry, string>();
   const wsConsumedTickets = new WeakMap<object, ConsumedPluginStreamTicket>();
+  const ticketWebSessionIds = new WeakMap<ConsumedPluginStreamTicket, string>();
   const pluginStreamTickets = new Map<string, ConsumedPluginStreamTicket>();
   const DEFAULT_WS_TICKET_TTL_MS = 30_000;
   const MAX_PENDING_WS_TICKETS = 4096;
@@ -40,6 +48,23 @@ export function createPluginStreams({ hub, shareGrants, principals }: AccessCont
       if (entry.getDeviceId() === disconnectedDeviceId) {
         entry.revoke(4001, 'device offline');
       }
+    }
+  });
+  function revokeWebSessionPluginStreams(revokedSessionId: string): void {
+    for (const [key, ticket] of pluginStreamTickets.entries()) {
+      if (ticketWebSessionIds.get(ticket) === revokedSessionId) {
+        pluginStreamTickets.delete(key);
+      }
+    }
+    for (const entry of [...activePluginWsConnections]) {
+      if (activePluginWsSessionIds.get(entry) === revokedSessionId) {
+        entry.revoke(4001, 'session revoked');
+      }
+    }
+  }
+  const unsubscribeWebSessionRevoked = eventBus.subscribe((message) => {
+    if (message.type === 'web_session.revoked') {
+      revokeWebSessionPluginStreams(message.sessionId);
     }
   });
   function pruneExpiredStreamTickets() {
@@ -128,7 +153,7 @@ export function createPluginStreams({ hub, shareGrants, principals }: AccessCont
     const now = Date.now();
     const expiresAt = now + ttlMs;
     const ticket = randomBytes(32).toString('base64url');
-    pluginStreamTickets.set(ticket, {
+    const record: ConsumedPluginStreamTicket = {
       pluginId,
       principal,
       ...(options?.resource && { resource: { ...options.resource } }),
@@ -136,7 +161,14 @@ export function createPluginStreams({ hub, shareGrants, principals }: AccessCont
       ...(metadata && { metadata }),
       issuedAt: now,
       expiresAt,
-    });
+    };
+    const webSessionId = options?.request
+      ? webSessionIds.get(options.request as object)
+      : undefined;
+    if (webSessionId) {
+      ticketWebSessionIds.set(record, webSessionId);
+    }
+    pluginStreamTickets.set(ticket, record);
     return {
       ticket,
       expiresAt: new Date(expiresAt).toISOString(),
@@ -164,10 +196,13 @@ export function createPluginStreams({ hub, shareGrants, principals }: AccessCont
     extensionWebSocketRegistrations,
     pluginWsRoutes,
     activePluginWsConnections,
+    activePluginWsSessionIds,
     wsConsumedTickets,
+    ticketWebSessionIds,
     pluginStreamTickets,
     forbiddenWsQueryTokenKeys,
     unsubscribeDeviceDisconnect,
+    unsubscribeWebSessionRevoked,
     normalizePluginWsPath,
     issuePluginStreamTicket,
     consumePluginStreamTicket,

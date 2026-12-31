@@ -20,6 +20,7 @@ import {
 } from './schemas.ts';
 import { passwordHash, verifyPasswordHash } from './access-helpers.ts';
 import { resolveRequestVerifiedEndpoint } from './request-origin.ts';
+import { resolveCookieBasePath } from '../plugin-asset-auth.ts';
 import { registerHttpShutdownAdmission } from '../lifecycle/index.ts';
 import type { ServerContext } from '../server.ts';
 
@@ -41,6 +42,7 @@ export function registerPublicRoutes({
   expected,
   executeAgentTool,
   authenticateSessionMcp,
+  publishBusMessage,
   trustForwardedPrefix,
   publicBasePath,
 }: ServerContext) {
@@ -64,12 +66,17 @@ export function registerPublicRoutes({
   const barrier = shutdownPhases.barrier;
   const readiness = shutdownPhases.readiness;
   const baseScopePath = publicBasePath ? `${publicBasePath}/` : '/';
+  const trustProxyHeaders = trustForwardedPrefix === true;
 
   registerHttpShutdownAdmission({
     app,
     barrier,
     isDraining,
     baseScopePath,
+    resolveBaseScopePath(req) {
+      const prefix = resolveCookieBasePath(req, publicBasePath, trustProxyHeaders);
+      return prefix ? `${prefix}/` : '/';
+    },
     authenticateRequest: authenticateSessionMcp,
     applyHeaders(req, reply) {
       const pathname = req.url.split('?', 1)[0] ?? '/';
@@ -79,7 +86,9 @@ export function registerPublicRoutes({
         .header('Referrer-Policy', 'no-referrer')
         .header('X-Content-Type-Options', 'nosniff')
         .header('Content-Security-Policy', previewPolicies.get(pathname) ?? appPolicy);
-      const originCheck = checkRequestOrigin(req, allowedOrigins);
+      const originCheck = checkRequestOrigin(req, allowedOrigins, {
+        trustForwardedPrefix: trustProxyHeaders,
+      });
       if (originCheck.corsOrigin) {
         reply
           .header('Access-Control-Allow-Origin', originCheck.corsOrigin)
@@ -371,7 +380,10 @@ export function registerPublicRoutes({
     message: string,
     options?: BrowserAuthOriginOptions,
   ) {
-    const check = evaluateBrowserAuthRequest(req, allowedOrigins, options);
+    const check = evaluateBrowserAuthRequest(req, allowedOrigins, {
+      ...options,
+      trustForwardedPrefix: trustProxyHeaders,
+    });
     if (!check.allowed) {
       req.log.warn(
         {
@@ -451,6 +463,7 @@ export function registerPublicRoutes({
     expected,
     cookieOptions,
     assertBrowserAuthOrigin: (req, message) => assertBrowserAuthOrigin(req, message),
+    onSessionRevoked: (sessionId) => publishBusMessage({ type: 'web_session.revoked', sessionId }),
   });
   app.get<{ Params: { shareId: string } }>(
     '/share/:shareId',

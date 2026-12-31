@@ -1,7 +1,12 @@
 import { channel } from 'node:diagnostics_channel';
 import { readFileSync } from 'node:fs';
 import type { FastifyBaseLogger } from 'fastify';
-import type { ReadinessCheck, ShutdownBarrier } from '../lifecycle/index.ts';
+import type {
+  DrainReport,
+  ReadinessCheck,
+  ShutdownBarrier,
+  ShutdownResource,
+} from '../lifecycle/index.ts';
 import { formatPluginRemediationHint, type PluginLoadFailure } from '../plugins.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from '../runtime-load.ts';
 import { ShutdownPhases } from '../shutdown-phases.ts';
@@ -118,4 +123,34 @@ export function resolveServerShutdownPhases(options: {
     phases.registerReadinessCheck(check);
   }
   return phases;
+}
+
+export const RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES: readonly ShutdownResource[] = [
+  'plugin',
+  'broker',
+  'service',
+];
+
+export const STORAGE_DEPENDENT_SHUTDOWN_RESOURCES: readonly ShutdownResource[] = [
+  'storage',
+  'broker',
+  'plugin',
+  'service',
+];
+
+/**
+ * Check whether any lease matching `resources` is still held after drain (either recorded on
+ * `drainReport` or still live on `barrier`) so teardown skips closing active DB/runtime handles.
+ */
+export function hasHeldShutdownResource(
+  barrier: ShutdownBarrier,
+  resources: readonly ShutdownResource[],
+  drainReport?: DrainReport,
+): boolean {
+  if (drainReport?.timedOut && resources.some((res) => drainReport.heldResources.has(res))) {
+    return true;
+  }
+  if (barrier.activeCount() === 0) return false;
+  const set = new Set<ShutdownResource>(resources);
+  return barrier.snapshotPending().some((item) => set.has(item.resource));
 }

@@ -1,5 +1,10 @@
 import type { DrainReport } from '../lifecycle/index.ts';
 import { localNotice } from '../upgrade-state.ts';
+import {
+  hasHeldShutdownResource,
+  RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES,
+  STORAGE_DEPENDENT_SHUTDOWN_RESOURCES,
+} from './runtime-helpers.ts';
 import type { ServerContext } from '../server.ts';
 
 const MAINTENANCE_SSE_FLUSH_TIMEOUT_MS = 500;
@@ -50,8 +55,11 @@ export function registerServerShutdown(context: ServerContext): void {
     unsubscribeBusDirectory,
     unsubscribeBusDeviceStatus,
     unsubscribeDeviceDisconnect,
+    unsubscribeWebSessionRevoked,
     closePluginSubscriptions,
     closeSessionHooks,
+    routingService,
+    sessionSummaryProjector,
     sessionQueue,
     maintenanceListeners,
     activePluginWsConnections,
@@ -59,6 +67,24 @@ export function registerServerShutdown(context: ServerContext): void {
   } = context;
 
   let drainReport: DrainReport | undefined;
+
+  const shouldSkipDisposeForHeldResources = (
+    resourceLabel: string,
+    dependentResources: readonly (typeof STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)[number][],
+  ): boolean => {
+    if (!hasHeldShutdownResource(shutdownPhases.barrier, dependentResources, drainReport)) {
+      return false;
+    }
+    app.log.warn(
+      {
+        resource: resourceLabel,
+        remaining: drainReport?.remaining ?? shutdownPhases.barrier.activeCount(),
+        pending: drainReport?.pending ?? shutdownPhases.barrier.snapshotPending(),
+      },
+      'pier.shutdown.skip_dispose_held_resource',
+    );
+    return true;
+  };
 
   shutdownPhases.register(
     'beforeTransport',
@@ -120,6 +146,7 @@ export function registerServerShutdown(context: ServerContext): void {
     () => {
       closePluginSubscriptions();
       unsubscribeDeviceDisconnect?.();
+      unsubscribeWebSessionRevoked?.();
       for (const entry of [...activePluginWsConnections]) {
         entry.revoke(1001, 'server stopping');
       }
@@ -218,20 +245,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'dispose-plugins',
     async () => {
-      if (
-        drainReport?.timedOut &&
-        (drainReport.heldResources.has('plugin') ||
-          drainReport.heldResources.has('broker') ||
-          drainReport.heldResources.has('service'))
-      ) {
-        app.log.warn(
-          {
-            resource: 'plugin',
-            remaining: drainReport.remaining,
-            pending: drainReport.pending,
-          },
-          'pier.shutdown.skip_dispose_held_resource',
-        );
+      if (shouldSkipDisposeForHeldResources('plugin', RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES)) {
         return;
       }
       await registry.close(app);
@@ -254,6 +268,9 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'detach-runtime-broker',
     async () => {
+      if (shouldSkipDisposeForHeldResources('broker', RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES)) {
+        return;
+      }
       await onPreClose?.();
     },
     35,
@@ -263,6 +280,9 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'service',
     async () => {
+      if (shouldSkipDisposeForHeldResources('service', RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES)) {
+        return;
+      }
       await service.close();
     },
     40,
@@ -279,9 +299,45 @@ export function registerServerShutdown(context: ServerContext): void {
 
   shutdownPhases.register(
     'afterTransport',
+    'routing-service',
+    async () => {
+      if (
+        shouldSkipDisposeForHeldResources('routing-service', STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)
+      ) {
+        return;
+      }
+      await routingService.close();
+    },
+    55,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
+    'session-summary-projector',
+    () => {
+      if (
+        shouldSkipDisposeForHeldResources(
+          'session-summary-projector',
+          STORAGE_DEPENDENT_SHUTDOWN_RESOURCES,
+        )
+      ) {
+        return;
+      }
+      sessionSummaryProjector.close();
+    },
+    58,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
     'provider-store',
     async () => {
       providerStore.setDaemonOriginProvider(undefined);
+      if (
+        shouldSkipDisposeForHeldResources('provider-store', STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)
+      ) {
+        return;
+      }
       await providerStore.close();
     },
     60,
@@ -300,6 +356,11 @@ export function registerServerShutdown(context: ServerContext): void {
       'afterTransport',
       'quota-store',
       () => {
+        if (
+          shouldSkipDisposeForHeldResources('quota-store', STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)
+        ) {
+          return;
+        }
         quotaStore.close();
       },
       70,
@@ -310,6 +371,14 @@ export function registerServerShutdown(context: ServerContext): void {
       'afterTransport',
       'quota-exhaustions',
       () => {
+        if (
+          shouldSkipDisposeForHeldResources(
+            'quota-exhaustions',
+            STORAGE_DEPENDENT_SHUTDOWN_RESOURCES,
+          )
+        ) {
+          return;
+        }
         quotaExhaustions.close();
       },
       71,
@@ -334,15 +403,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'event-bus-and-events',
     async () => {
-      if (drainReport?.timedOut && drainReport.heldResources.has('storage')) {
-        app.log.warn(
-          {
-            resource: 'events',
-            remaining: drainReport.remaining,
-            pending: drainReport.pending,
-          },
-          'pier.shutdown.skip_dispose_held_resource',
-        );
+      if (shouldSkipDisposeForHeldResources('events', STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)) {
         return;
       }
       if (ownsEventBus) await eventBus.close();
@@ -355,15 +416,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'storage',
     async () => {
-      if (drainReport?.timedOut && drainReport.heldResources.has('storage')) {
-        app.log.warn(
-          {
-            resource: 'storage',
-            remaining: drainReport.remaining,
-            pending: drainReport.pending,
-          },
-          'pier.shutdown.skip_dispose_held_resource',
-        );
+      if (shouldSkipDisposeForHeldResources('storage', STORAGE_DEPENDENT_SHUTDOWN_RESOURCES)) {
         return;
       }
       if (storage) {

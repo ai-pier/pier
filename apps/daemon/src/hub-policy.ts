@@ -155,12 +155,17 @@ export function normalizeAllowedOrigins(origins?: readonly string[]): Set<string
   return normalized;
 }
 
-function resolveRequestSelfOrigin(req: FastifyRequest): string | undefined {
+function resolveRequestSelfOrigin(
+  req: FastifyRequest,
+  trustForwardedPrefix = false,
+): string | undefined {
   return resolveSelfOrigin({
     protocol: req.protocol,
     host: req.headers.host,
     remoteAddress: req.raw.socket?.remoteAddress,
     forwardedProto: req.headers['x-forwarded-proto'],
+    forwardedHost: req.headers['x-forwarded-host'],
+    trustForwardedPrefix,
   });
 }
 
@@ -218,7 +223,12 @@ export interface BrowserAuthOriginCheck {
   diagnostics: BrowserAuthOriginDiagnostics;
 }
 
-export interface BrowserAuthOriginOptions {
+export interface RequestOriginOptions {
+  /** Trust `X-Forwarded-Proto` and `X-Forwarded-Host` from non-loopback reverse proxies. */
+  trustForwardedPrefix?: boolean;
+}
+
+export interface BrowserAuthOriginOptions extends RequestOriginOptions {
   /**
    * Permit headerless non-browser SDK clients that omit Origin, Sec-Fetch-Site, and Referer
    * (e.g. `/api/shares/:shareId/login` called via `PierClient`). Defaults to `false`.
@@ -229,12 +239,13 @@ export interface BrowserAuthOriginOptions {
 export function checkRequestOrigin(
   req: FastifyRequest,
   allowedOrigins: ReadonlySet<string>,
+  options?: RequestOriginOptions,
 ): { allowed: boolean; corsOrigin?: string } {
   const rawOrigin = req.headers.origin;
   if (!rawOrigin) return { allowed: true };
   const normalizedOrigin = normalizeHttpOrigin(rawOrigin);
   if (!normalizedOrigin) return { allowed: false };
-  const selfOrigin = resolveRequestSelfOrigin(req);
+  const selfOrigin = resolveRequestSelfOrigin(req, options?.trustForwardedPrefix === true);
   if (selfOrigin && normalizedOrigin === selfOrigin) return { allowed: true };
   if (allowedOrigins.has(normalizedOrigin)) return { allowed: true, corsOrigin: normalizedOrigin };
   return { allowed: false };
@@ -263,7 +274,7 @@ export function evaluateBrowserAuthRequest(
   const isNullOrigin = typeof rawOrigin === 'string' && rawOrigin.trim().toLowerCase() === 'null';
 
   const secFetch = parseSecFetchSite(req.headers['sec-fetch-site']);
-  const selfOrigin = resolveRequestSelfOrigin(req);
+  const selfOrigin = resolveRequestSelfOrigin(req, options.trustForwardedPrefix === true);
 
   const rawReferer = req.headers.referer;
   const hasReferer = hasHeaderValue(rawReferer);

@@ -11,6 +11,7 @@ export async function registerPluginRoutes(
   {
     hub,
     node,
+    journal,
     app,
     routePluginFailures,
     localDeviceId,
@@ -19,6 +20,7 @@ export async function registerPluginRoutes(
     registry,
     collectPluginFailures,
     principals,
+    webSessionIds,
     requireAdmin,
     routeOwner,
     pluginRouteAuthenticators,
@@ -27,6 +29,7 @@ export async function registerPluginRoutes(
     extensionWebSocketRegistrations,
     pluginWsRoutes,
     activePluginWsConnections,
+    activePluginWsSessionIds,
     wsConsumedTickets,
     extensionHost,
     requestAsRoutes,
@@ -197,8 +200,25 @@ export async function registerPluginRoutes(
         metadata: ticket?.metadata,
         revoke: (code, reason) => closeSocket(code, reason, true),
       };
+      const wsWebSessionId = webSessionIds.get(req);
+      if (wsWebSessionId) {
+        activePluginWsSessionIds.set(activeEntry, wsWebSessionId);
+      }
       wsReg.activeConnections.add(activeEntry);
       activePluginWsConnections.add(activeEntry);
+      if (wsWebSessionId && journal.webSessions) {
+        void journal.webSessions
+          .isActive(wsWebSessionId)
+          .then((active) => {
+            if (!active) closeSocket(4001, 'session revoked', true);
+          })
+          .catch((error: unknown) => {
+            req.log.debug?.(
+              { error: error instanceof Error ? error.message : String(error) },
+              'pier.plugin.ws_session_check_ignored',
+            );
+          });
+      }
       socket.once('close', (code, reasonBuf) => {
         const reason = reasonBuf?.length ? reasonBuf.toString('utf8') : undefined;
         finish({ code, reason, revoked: false });

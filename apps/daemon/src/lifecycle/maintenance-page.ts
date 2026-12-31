@@ -35,13 +35,21 @@ if(en){
   if(btnEl)btnEl.textContent='Retry now';
 }
 var baseMeta=document.querySelector('meta[name="pier-scope"]');
-var basePath=(baseMeta&&baseMeta.content)||'/';
+var metaBase=(baseMeta&&baseMeta.content)||'';
+var basePath=metaBase&&metaBase!=='/'?metaBase:'';
+if(!basePath){
+  var p=location.pathname||'/';
+  if(p.slice(-11)==='/index.html')p=p.slice(0,-10);
+  else if(p!=='/'&&p.charAt(p.length-1)!=='/')p+='/';
+  basePath=p||'/';
+}
 if(basePath.charAt(basePath.length-1)!=='/')basePath+='/';
 var readyzUrl=new URL(basePath+'readyz',location.origin).href;
 var fallbackUrl=new URL(basePath+'api/access/password/status',location.origin).href;
 var schedule=[500,1000,2000,4000,8000];
 var attempt=0;
 var inFlight=false;
+var manualPending=false;
 var timer=null;
 var startedAt=Date.now();
 var GUARD_KEY='ai-pier.maintenance-reload-guard';
@@ -86,13 +94,22 @@ function canReplaceForGen(gen){
     return true;
   }
 }
-function safeRecover(gen){
+function clearReloadGuard(){
+  try{
+    sessionStorage.removeItem(GUARD_KEY);
+  }catch(_e){
+    void _e;
+  }
+}
+function safeRecover(gen,manual){
   try{
     var target=new URL(location.href);
     if((target.protocol!=='http:'&&target.protocol!=='https:')||target.origin!==location.origin){
       return;
     }
-    if(!canReplaceForGen(gen||'ready')){
+    if(manual){
+      clearReloadGuard();
+    }else if(!canReplaceForGen(gen||'ready')){
       setStatus('服务已恢复但页面仍处于维护态，请点击手动重试。','Service is ready; click retry to reopen.');
       showProlonged();
       return;
@@ -103,9 +120,12 @@ function safeRecover(gen){
     location.reload();
   }
 }
-async function probeOnce(){
+async function probeOnce(manual){
+  if(manual)manualPending=true;
   if(inFlight)return;
   inFlight=true;
+  var isManual=Boolean(manual||manualPending);
+  manualPending=false;
   if(timer){clearTimeout(timer);timer=null;}
   var retryAfterMs=0;
   setStatus('正在检查服务就绪状态…','Checking service readiness…');
@@ -124,7 +144,7 @@ async function probeOnce(){
       var data=await res.json();
       if(data&&data.ok===true&&data.status==='ready'){
         var gen=res.headers.get('x-pier-instance-id')||res.headers.get('x-pier-web-build')||'ready';
-        safeRecover(gen);
+        safeRecover(gen,isManual||manualPending);
         return;
       }
     }
@@ -140,7 +160,7 @@ async function probeOnce(){
       if(fb.status===200&&fbType.indexOf('application/json')>=0){
         var fbData=await fb.json();
         if(fbData&&typeof fbData.enabled==='boolean'){
-          safeRecover('legacy-ready');
+          safeRecover('legacy-ready',isManual||manualPending);
           return;
         }
       }
@@ -151,17 +171,22 @@ async function probeOnce(){
   finally{
     inFlight=false;
   }
+  if(manualPending){
+    attempt=0;
+    probeOnce(true);
+    return;
+  }
   attempt+=1;
   if(attempt>=8||Date.now()-startedAt>=45000)showProlonged();
   var waitMs=nextDelay(retryAfterMs);
   var waitSec=Math.max(1,Math.round(waitMs/1000));
   setStatus('服务升级重启中，将在 '+waitSec+' 秒后自动重试…','Restarting, retrying automatically in '+waitSec+'s…');
-  timer=setTimeout(probeOnce,waitMs);
+  timer=setTimeout(function(){probeOnce(false);},waitMs);
 }
-if(btnEl)btnEl.addEventListener('click',function(){attempt=0;probeOnce();});
-window.addEventListener('online',function(){if(!inFlight)probeOnce();});
-document.addEventListener('visibilitychange',function(){if(!document.hidden&&!inFlight)probeOnce();});
-timer=setTimeout(probeOnce,schedule[0]);
+if(btnEl)btnEl.addEventListener('click',function(){attempt=0;probeOnce(true);});
+window.addEventListener('online',function(){if(!inFlight)probeOnce(false);});
+document.addEventListener('visibilitychange',function(){if(!document.hidden&&!inFlight)probeOnce(false);});
+timer=setTimeout(function(){probeOnce(false);},schedule[0]);
 })();`;
 
 const SCRIPT_HASH = createHash('sha256')

@@ -52,6 +52,7 @@ function takeFragmentParameter(name: string, navigationMarker?: string) {
 
 let memoryAccessToken: string | undefined;
 let lastTokenFromFragment = false;
+let lastTokenFromLegacySessionStorage = false;
 
 function safeBrowserStorage(kind: 'session' | 'local'): Storage | null {
   try {
@@ -104,6 +105,9 @@ export function storeToken(token: string) {
   const legacySessionToken = safeStorageGet('session', TOKEN_KEY);
   const changed = previous !== token && legacySessionToken !== token;
   memoryAccessToken = token;
+  if (changed) {
+    lastTokenFromLegacySessionStorage = false;
+  }
   const store = safeBrowserStorage('session');
   if (!store) return;
   try {
@@ -128,8 +132,13 @@ export function clearAccessToken(expectedToken?: string) {
   if (expectedToken !== undefined && memoryAccessToken !== expectedToken) return;
   memoryAccessToken = undefined;
   lastTokenFromFragment = false;
+  lastTokenFromLegacySessionStorage = false;
   safeStorageRemove('session', TOKEN_KEY);
   setDraftAccountScope('');
+}
+
+export function peekMemoryAccessToken(): string | undefined {
+  return memoryAccessToken;
 }
 
 export function consumeTokenFromFragmentFlag(): boolean {
@@ -138,10 +147,17 @@ export function consumeTokenFromFragmentFlag(): boolean {
   return value;
 }
 
+export function consumeLegacySessionTokenFlag(): boolean {
+  const value = lastTokenFromLegacySessionStorage;
+  lastTokenFromLegacySessionStorage = false;
+  return value;
+}
+
 export function takeTokenFromHash(): string | undefined {
   const supplied = takeFragmentParameter('token');
   if (supplied === undefined) return undefined;
   lastTokenFromFragment = true;
+  lastTokenFromLegacySessionStorage = false;
   storeToken(supplied);
   return memoryAccessToken;
 }
@@ -152,8 +168,9 @@ export function readToken(): string | undefined {
   if (memoryAccessToken) return memoryAccessToken;
   const seeded = safeStorageGet('session', TOKEN_KEY);
   if (seeded) {
-    // Lift any pre-seeded test-fixture token into memory and clear plaintext storage.
+    // Lift any legacy sessionStorage token into memory, mark for one-time cookie upgrade, and clear plaintext storage.
     memoryAccessToken = seeded;
+    lastTokenFromLegacySessionStorage = true;
     safeStorageRemove('session', TOKEN_KEY);
     return memoryAccessToken;
   }
@@ -211,6 +228,7 @@ export function forgetPasswordSession(token: string) {
   if (memoryAccessToken === token) {
     memoryAccessToken = undefined;
     lastTokenFromFragment = false;
+    lastTokenFromLegacySessionStorage = false;
   }
   if (safeStorageGet('local', PASSWORD_SESSION_KEY) === token)
     safeStorageRemove('local', PASSWORD_SESSION_KEY);

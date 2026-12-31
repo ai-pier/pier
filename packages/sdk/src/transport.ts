@@ -162,16 +162,25 @@ export class PierTransport {
     this.token = nextToken;
   }
 
-  protected async refreshAccessToken(): Promise<string | undefined> {
+  protected async refreshAccessToken(failedToken?: string): Promise<string | undefined> {
     if (!this.onTokenExpired) return undefined;
+    if (failedToken && this.token && this.token !== failedToken) {
+      return this.token;
+    }
     if (!this.refreshInFlight) {
       const invoke = this.onTokenExpired;
+      const tokenAtStart = this.token;
       this.refreshInFlight = Promise.resolve()
         .then(() => invoke())
         .then((next) => {
           const trimmed = typeof next === 'string' && next.trim() ? next.trim() : undefined;
-          if (trimmed) this.token = trimmed;
-          return trimmed;
+          if (trimmed) {
+            if (this.token === tokenAtStart || !this.token) {
+              this.token = trimmed;
+            }
+            return this.token || trimmed;
+          }
+          return this.token && this.token !== tokenAtStart ? this.token : undefined;
         })
         .finally(() => {
           this.refreshInFlight = undefined;
@@ -211,15 +220,35 @@ export class PierTransport {
       !init.signal?.aborted &&
       !isNonReplayableBody(init.body)
     ) {
-      let nextToken: string | undefined;
       if (this.token && this.token !== attemptedToken) {
-        nextToken = this.token;
-      } else {
-        nextToken = await this.refreshAccessToken();
-      }
-      if (nextToken && nextToken !== attemptedToken && !init.signal?.aborted) {
+        const externalToken = this.token;
         await discardResponseBody(res);
-        res = await this.sendWithToken(path, init, omitAuth, nextToken);
+        res = await this.sendWithToken(path, init, omitAuth, externalToken);
+        if (res.status === 401 && !init.signal?.aborted) {
+          const refreshed = await this.refreshAccessToken(externalToken);
+          const fallbackToken =
+            refreshed && refreshed !== externalToken
+              ? refreshed
+              : this.token && this.token !== externalToken
+                ? this.token
+                : undefined;
+          if (fallbackToken && !init.signal?.aborted) {
+            await discardResponseBody(res);
+            res = await this.sendWithToken(path, init, omitAuth, fallbackToken);
+          }
+        }
+      } else {
+        const refreshed = await this.refreshAccessToken(attemptedToken);
+        const retryToken =
+          refreshed && refreshed !== attemptedToken
+            ? refreshed
+            : this.token && this.token !== attemptedToken
+              ? this.token
+              : undefined;
+        if (retryToken && !init.signal?.aborted) {
+          await discardResponseBody(res);
+          res = await this.sendWithToken(path, init, omitAuth, retryToken);
+        }
       }
     }
     if (!res.ok && !(acceptNotModified && res.status === 304)) {

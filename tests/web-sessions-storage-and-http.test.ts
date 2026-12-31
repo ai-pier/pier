@@ -109,21 +109,30 @@ async function runWebSessionStorageContract(
     authMethod: 'invite',
   });
 
-  // 4a. Concurrent tab replaying old R1 at +15s succeeds without clobbering R2 or A2.
+  // 4a. Concurrent tabs replaying both R1 and R2 inside the 30s grace window reuse the valid
+  // access token without chain-rotating R2 or evicting Tab A's access token.
   now += 15_000;
   const graceHit = await store.refresh(sInvite.refreshToken);
   assert.ok(graceHit);
   assert.equal(graceHit.rotated, false);
   assert.equal(graceHit.refreshToken, undefined);
+  assert.equal(graceHit.accessToken, rotated1.accessToken);
+  const graceHitCurrent = await store.refresh(rotated1.refreshToken);
+  assert.ok(graceHitCurrent);
+  assert.equal(graceHitCurrent.rotated, false);
+  assert.equal(graceHitCurrent.refreshToken, undefined);
+  assert.equal(graceHitCurrent.accessToken, rotated1.accessToken);
   assert.ok(await store.resolveAccess(graceHit.accessToken));
   assert.ok(
     await store.resolveAccess(rotated1.accessToken),
     `${driverLabel}: Tab A access token must stay valid during concurrent grace refresh`,
   );
 
-  // 4b. Replaying R1 after 30s grace window fails, while R2 still works.
+  // 4b. Replaying R1 after 30s grace window fails and classifies as stale_rotation (not revoked),
+  // while R2 rotates cleanly to R3.
   now += WEB_SESSION_REFRESH_GRACE_MS;
   assert.equal(await store.refresh(sInvite.refreshToken), undefined);
+  assert.equal(await store.inspectRefreshFailure?.(sInvite.refreshToken), 'stale_rotation');
   const rotated2 = await store.refresh(rotated1.refreshToken);
   assert.ok(rotated2 && rotated2.rotated && rotated2.refreshToken);
 
@@ -154,24 +163,29 @@ async function runWebSessionStorageContract(
   now = Date.UTC(2026, 0, 1) + 90 * 24 * 60 * 60 * 1000 + 1;
   assert.equal(await store.refresh(currentRefresh), undefined);
 
-  // 6. Revocation immediately invalidates access & refresh tokens (reset clock to fresh session).
+  // 6. Revocation immediately invalidates access, refresh, and isActive() (reset clock to fresh session).
   now = Date.UTC(2026, 5, 1, 0, 0, 0);
   const revokable = await store.issue('invite', 'Chrome · Linux');
+  assert.equal(await store.isActive(revokable.sessionId), true);
   const revokableRotated = await store.refresh(revokable.refreshToken);
   assert.ok(revokableRotated && revokableRotated.refreshToken);
-  assert.equal(await store.revokeById(revokable.sessionId), true);
-  assert.equal(await store.revokeById(revokable.sessionId), false);
+  assert.equal(await store.revokeById(revokable.sessionId), revokable.sessionId);
+  assert.equal(await store.revokeById(revokable.sessionId), undefined);
+  assert.equal(await store.isActive(revokable.sessionId), false);
   assert.equal(await store.resolveAccess(revokableRotated.accessToken), undefined);
   assert.equal(await store.resolveAccess(revokable.accessToken), undefined);
   assert.equal(await store.refresh(revokableRotated.refreshToken), undefined);
+  assert.equal(await store.inspectRefreshFailure?.(revokableRotated.refreshToken), 'revoked');
 
-  // Revoke by refresh & revoke by access.
+  // Revoke by refresh & revoke by access return revoked sessionId.
   const byRefresh = await store.issue('password', 'Safari · macOS');
-  assert.equal(await store.revokeByRefresh(byRefresh.refreshToken), true);
+  assert.equal(await store.revokeByRefresh(byRefresh.refreshToken), byRefresh.sessionId);
+  assert.equal(await store.isActive(byRefresh.sessionId), false);
   assert.equal(await store.resolveAccess(byRefresh.accessToken), undefined);
 
   const byAccess = await store.issue('local_approval', 'Edge · macOS');
-  assert.equal(await store.revokeByAccess(byAccess.accessToken), true);
+  assert.equal(await store.revokeByAccess(byAccess.accessToken), byAccess.sessionId);
+  assert.equal(await store.isActive(byAccess.sessionId), false);
   assert.equal(await store.refresh(byAccess.refreshToken), undefined);
 
   // 7. One-time consumption of legacy password_sessions & browser_grants.

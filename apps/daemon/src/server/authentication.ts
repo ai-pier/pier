@@ -44,15 +44,20 @@ export function registerAuthentication(
     assertPluginDeviceAccess,
     pluginWsRoutes,
     wsConsumedTickets,
+    ticketWebSessionIds,
     forbiddenWsQueryTokenKeys,
     consumePluginStreamTicket,
+    publishBusMessage,
   }: ServerContext,
 ) {
+  const trustProxyHeaders = trustForwardedPrefix === true;
   async function authenticatePluginWebSocketRequest(
     req: FastifyRequest,
     wsReg: ExtensionWebSocketRegistration,
   ) {
-    const originCheck = checkRequestOrigin(req, allowedOrigins);
+    const originCheck = checkRequestOrigin(req, allowedOrigins, {
+      trustForwardedPrefix: trustProxyHeaders,
+    });
     if (
       !originCheck.allowed ||
       (!originCheck.corsOrigin && req.headers['sec-fetch-site'] === 'cross-site')
@@ -86,6 +91,13 @@ export function registerAuthentication(
       consumed = consumePluginStreamTicket(wsReg.pluginId, rawTicket);
       if (!consumed) {
         throw new PierError('invalid_stream_ticket', '一次性连接凭证无效、已过期或已使用。', 401);
+      }
+      const ticketWebSessionId = ticketWebSessionIds.get(consumed);
+      if (ticketWebSessionId) {
+        if (journal.webSessions && !(await journal.webSessions.isActive(ticketWebSessionId))) {
+          throw new PierError('invalid_stream_ticket', '登录会话已失效，请重新登录。', 401);
+        }
+        webSessionIds.set(req, ticketWebSessionId);
       }
       principals.set(req, consumed.principal);
       wsConsumedTickets.set(req, consumed);
@@ -193,7 +205,9 @@ export function registerAuthentication(
     );
   }
   api.addHook('onRequest', async (req) => {
-    if (!checkRequestOrigin(req, allowedOrigins).allowed) {
+    if (
+      !checkRequestOrigin(req, allowedOrigins, { trustForwardedPrefix: trustProxyHeaders }).allowed
+    ) {
       throw new PierError('origin_denied', '请求来源与本地服务不一致', 403);
     }
     if (trustedCallers.has(req)) return;
@@ -290,8 +304,9 @@ export function registerAuthentication(
     webSessionIds,
     cookieOptions: {
       publicBasePath,
-      trustForwardedPrefix: trustForwardedPrefix === true,
+      trustForwardedPrefix: trustProxyHeaders,
     },
+    onSessionRevoked: (sessionId) => publishBusMessage({ type: 'web_session.revoked', sessionId }),
   });
   if (pluginManagement)
     pluginManagementRoutes(

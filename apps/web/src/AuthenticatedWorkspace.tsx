@@ -8,6 +8,7 @@ import { lazyWithChunkRecovery } from './chunk-recovery.ts';
 import type { ThemeMode } from './orchestration.ts';
 import { pierKeys } from './pier-cache.ts';
 import {
+  consumeLegacySessionTokenFlag,
   consumeTokenFromFragmentFlag,
   defaultDraftStore,
   forgetPasswordSession,
@@ -103,22 +104,28 @@ export function AuthenticatedWorkspace({
     });
   }, [api, cache, authUnauthorized, isNodeRole]);
 
-  // Upgrade `#token=` admin fragment credentials into a revocable web_session + HttpOnly cookie
-  // in the background once /api/access confirms admin identity (no remount, no duplicate /api/access).
+  // Upgrade `#token=` admin fragment credentials or legacy `sessionStorage['ai-pier.token']`
+  // credentials into a revocable web_session + HttpOnly cookie in the background once
+  // /api/access confirms admin identity (no remount, no duplicate /api/access).
   useEffect(() => {
     if (!accessQuery.data?.isAdmin) return;
-    if (!consumeTokenFromFragmentFlag()) return;
+    const fromFragment = consumeTokenFromFragmentFlag();
+    const fromLegacySession = consumeLegacySessionTokenFlag();
+    if (!fromFragment && !fromLegacySession) return;
     const currentToken = readToken();
     if (!currentToken) return;
     let cancelled = false;
-    void refreshWebSession({ allowLegacyMigration: false, bearerToken: currentToken })
+    void refreshWebSession({
+      allowLegacyMigration: fromLegacySession,
+      bearerToken: currentToken,
+    })
       .then((res) => {
         if (!cancelled && res.status === 'ok') {
           api.setToken(res.token);
         }
       })
       .catch((error: unknown) => {
-        console.debug('[ai-pier] fragment token upgrade skipped:', error);
+        console.debug('[ai-pier] credential upgrade skipped:', error);
       });
     return () => {
       cancelled = true;

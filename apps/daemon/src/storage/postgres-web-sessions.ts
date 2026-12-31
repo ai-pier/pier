@@ -6,11 +6,14 @@ import {
   mapWebSessionSummaryRow,
   prepareNewWebSession,
   WEB_SESSION_MAX_ACTIVE,
+  WEB_SESSION_REFRESH_GRACE_MS,
   WEB_SESSION_REVOKED_RETENTION_MS,
+  WebSessionGraceCache,
   type IssuedWebSession,
   type RefreshedWebSession,
   type ResolvedWebSessionAccess,
   type WebSessionAuthMethod,
+  type WebSessionRefreshFailureKind,
   type WebSessionRow,
   type WebSessionStore,
   type WebSessionSummary,
@@ -56,6 +59,7 @@ export function buildWebSessionsMigration(
 export class PostgresWebSessionStore implements WebSessionStore {
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
+  private readonly graceCache = new WebSessionGraceCache();
 
   constructor(runner: PgRunner, tables: PostgresTableNames) {
     this.runner = runner;
@@ -127,37 +131,129 @@ export class PostgresWebSessionStore implements WebSessionStore {
       );
       const row = res.rows[0];
       if (!row) return undefined;
-      const transition = computeWebSessionRefreshTransition(row, digest, deviceLabel, now);
-      if (!transition) return undefined;
-      await tx.query(
-        `UPDATE ${this.tables.webSessions}
-         SET refresh_digest = $1,
-             prev_refresh_digest = $2,
-             prev_grace_until = $3,
-             access_digest = $4,
-             prev_access_digest = $5,
-             prev_access_expires = $6,
-             device_label = $7,
-             last_used_at = $8,
-             access_expires = $9,
-             refresh_expires = $10
-         WHERE id = $11 AND revoked_at IS NULL`,
-        [
-          transition.nextRefreshDigest,
-          transition.prevRefreshDigest,
-          transition.prevGraceUntil,
-          transition.nextAccessDigest,
-          transition.prevAccessDigest,
-          transition.prevAccessExpires,
-          transition.nextDeviceLabel,
-          now,
-          transition.nextAccessExpiresMs,
-          transition.nextRefreshExpiresMs,
-          row.id,
-        ],
+      const cachedGrace = this.graceCache.get(row.id, now);
+      const transition = computeWebSessionRefreshTransition(
+        row,
+        digest,
+        deviceLabel,
+        now,
+        cachedGrace,
       );
+      if (!transition) return undefined;
+      if (transition.reusedAccess) {
+        await tx.query(
+          `UPDATE ${this.tables.webSessions}
+           SET last_used_at = $1
+           WHERE id = $2 AND revoked_at IS NULL`,
+          [now, row.id],
+        );
+      } else {
+        await tx.query(
+          `UPDATE ${this.tables.webSessions}
+           SET refresh_digest = $1,
+               prev_refresh_digest = $2,
+               prev_grace_until = $3,
+               access_digest = $4,
+               prev_access_digest = $5,
+               prev_access_expires = $6,
+               device_label = $7,
+               last_used_at = $8,
+               access_expires = $9,
+               refresh_expires = $10
+           WHERE id = $11 AND revoked_at IS NULL`,
+          [
+            transition.nextRefreshDigest,
+            transition.prevRefreshDigest,
+            transition.prevGraceUntil,
+            transition.nextAccessDigest,
+            transition.prevAccessDigest,
+            transition.prevAccessExpires,
+            transition.nextDeviceLabel,
+            now,
+            transition.nextAccessExpiresMs,
+            transition.nextRefreshExpiresMs,
+            row.id,
+          ],
+        );
+        if (transition.prevGraceUntil !== null && transition.prevGraceUntil > now) {
+          this.graceCache.set(
+            row.id,
+            {
+              accessToken: transition.result.accessToken,
+              accessDigest: transition.nextAccessDigest,
+              accessExpiresMs: transition.nextAccessExpiresMs,
+              graceUntilMs: transition.prevGraceUntil,
+            },
+            now,
+          );
+        }
+      }
       return transition.result;
     });
+  }
+
+  async inspectRefreshFailure(refreshToken: string): Promise<WebSessionRefreshFailureKind> {
+    if (!TOKEN_43_REGEX.test(refreshToken)) return 'unknown';
+    const digest = hashSecret(refreshToken);
+    const now = Date.now();
+    const matchedRes = await this.runner.query<{
+      revoked_at: number | string | null;
+      refresh_expires: number | string;
+    }>(
+      `SELECT revoked_at, refresh_expires
+       FROM ${this.tables.webSessions}
+       WHERE refresh_digest = $1 OR prev_refresh_digest = $1
+       LIMIT 1`,
+      [digest],
+    );
+    const matched = matchedRes.rows[0];
+    if (matched) {
+      if (matched.revoked_at === null && Number(matched.refresh_expires) > now) {
+        return 'stale_rotation';
+      }
+      if (matched.revoked_at !== null) {
+        const newerRes = await this.runner.query<{ ok: number }>(
+          `SELECT 1 AS ok
+           FROM ${this.tables.webSessions}
+           WHERE revoked_at IS NULL
+             AND refresh_expires > $1
+             AND created_at >= $2
+             AND created_at >= $3
+           LIMIT 1`,
+          [now, Number(matched.revoked_at), now - WEB_SESSION_REFRESH_GRACE_MS],
+        );
+        return newerRes.rows.length > 0 ? 'stale_rotation' : 'revoked';
+      }
+      return 'expired';
+    }
+
+    const recentRes = await this.runner.query<{ ok: number }>(
+      `SELECT 1 AS ok
+       FROM ${this.tables.webSessions}
+       WHERE revoked_at IS NULL
+         AND refresh_expires > $1
+         AND (
+           (prev_grace_until IS NOT NULL AND prev_grace_until > $1)
+           OR (prev_refresh_digest IS NOT NULL AND last_used_at > $2)
+         )
+       LIMIT 1`,
+      [now, now - WEB_SESSION_REFRESH_GRACE_MS * 4],
+    );
+    return recentRes.rows.length > 0 ? 'stale_rotation' : 'unknown';
+  }
+
+  async isActive(sessionId: string): Promise<boolean> {
+    const id = sessionId.trim();
+    if (!id) return false;
+    const now = Date.now();
+    const res = await this.runner.query<{ ok: number }>(
+      `SELECT 1 AS ok
+       FROM ${this.tables.webSessions}
+       WHERE id = $1 AND revoked_at IS NULL AND refresh_expires > $2
+       LIMIT 1`,
+      [id, now],
+    );
+    return res.rows.length > 0;
   }
 
   async resolveAccess(accessToken: string): Promise<ResolvedWebSessionAccess | undefined> {
@@ -180,8 +276,8 @@ export class PostgresWebSessionStore implements WebSessionStore {
     return row ? { id: row.id, authMethod: row.auth_method } : undefined;
   }
 
-  async revokeByRefresh(refreshToken: string): Promise<boolean> {
-    if (!TOKEN_43_REGEX.test(refreshToken)) return false;
+  async revokeByRefresh(refreshToken: string): Promise<string | undefined> {
+    if (!TOKEN_43_REGEX.test(refreshToken)) return undefined;
     const digest = hashSecret(refreshToken);
     const now = Date.now();
     const res = await this.runner.query<{ id: string }>(
@@ -192,11 +288,13 @@ export class PostgresWebSessionStore implements WebSessionStore {
        RETURNING id`,
       [now, digest],
     );
-    return res.rows.length > 0;
+    const id = res.rows[0]?.id;
+    if (id) this.graceCache.delete(id);
+    return id;
   }
 
-  async revokeByAccess(accessToken: string): Promise<boolean> {
-    if (!TOKEN_43_REGEX.test(accessToken)) return false;
+  async revokeByAccess(accessToken: string): Promise<string | undefined> {
+    if (!TOKEN_43_REGEX.test(accessToken)) return undefined;
     const digest = hashSecret(accessToken);
     const now = Date.now();
     const res = await this.runner.query<{ id: string }>(
@@ -210,12 +308,14 @@ export class PostgresWebSessionStore implements WebSessionStore {
        RETURNING id`,
       [now, digest],
     );
-    return res.rows.length > 0;
+    const id = res.rows[0]?.id;
+    if (id) this.graceCache.delete(id);
+    return id;
   }
 
-  async revokeById(sessionId: string): Promise<boolean> {
+  async revokeById(sessionId: string): Promise<string | undefined> {
     const id = sessionId.trim();
-    if (!id) return false;
+    if (!id) return undefined;
     const res = await this.runner.query<{ id: string }>(
       `UPDATE ${this.tables.webSessions}
        SET revoked_at = $1
@@ -223,7 +323,9 @@ export class PostgresWebSessionStore implements WebSessionStore {
        RETURNING id`,
       [Date.now(), id],
     );
-    return res.rows.length > 0;
+    const revokedId = res.rows[0]?.id;
+    if (revokedId) this.graceCache.delete(revokedId);
+    return revokedId;
   }
 
   async list(currentSessionId?: string): Promise<WebSessionSummary[]> {

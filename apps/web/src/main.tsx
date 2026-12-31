@@ -254,6 +254,9 @@ function App() {
           setAccess((prev) => ({
             phase: 'gate',
             authEpoch: prev.authEpoch,
+            ...(result.message && result.httpStatus && result.httpStatus !== 401
+              ? { message: result.message }
+              : {}),
           }));
           return;
         }
@@ -293,6 +296,11 @@ function App() {
         if (outcome.status === 'recovered') {
           setAccess((prev) => ({
             phase: 'restoring',
+            authEpoch: prev.authEpoch,
+          }));
+        } else if (outcome.status === 'unauthorized') {
+          setAccess((prev) => ({
+            phase: 'gate',
             authEpoch: prev.authEpoch,
           }));
         }

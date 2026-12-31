@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { accessLinkPattern } from '../journal.ts';
 import { isLocalBrowser } from '../local-browser-approval.ts';
+import { TOKEN_43_REGEX } from '../storage/journal-logic.ts';
 import type { JournalStorage } from '../storage/types.ts';
 import {
   summarizeDeviceLabel,
@@ -105,8 +106,10 @@ export function registerPublicWebSessionRoutes(params: {
   readonly expected: Buffer;
   readonly cookieOptions: WebSessionCookieOptions;
   readonly assertBrowserAuthOrigin: (req: FastifyRequest, message: string) => void;
+  readonly onSessionRevoked?: (sessionId: string) => void;
 }): void {
-  const { app, journal, expected, cookieOptions, assertBrowserAuthOrigin } = params;
+  const { app, journal, expected, cookieOptions, assertBrowserAuthOrigin, onSessionRevoked } =
+    params;
 
   app.post<{ Body: RefreshRequestBody | null }>(
     '/api/access/session/refresh',
@@ -178,7 +181,8 @@ export function registerPublicWebSessionRoutes(params: {
         }
       }
 
-      // Allow same-origin `#token=` admin master credential to exchange into a revocable web_session.
+      // Allow same-origin `#token=` admin master credential or legacy sessionStorage password_session
+      // token to exchange into a revocable web_session.
       const header = req.headers.authorization ?? '';
       const authBuf = Buffer.from(header);
       if (authBuf.length === expected.length && timingSafeEqual(authBuf, expected)) {
@@ -191,8 +195,31 @@ export function registerPublicWebSessionRoutes(params: {
           migrated: true,
         });
       }
+      const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+      if (bearer && TOKEN_43_REGEX.test(bearer)) {
+        const consumed = journal.consumePasswordSession
+          ? await journal.consumePasswordSession(bearer)
+          : await journal.hasPasswordSession(bearer);
+        if (consumed) {
+          return issueWebSessionForReply({
+            journal,
+            req,
+            reply,
+            authMethod: 'migrated',
+            cookieOptions,
+            migrated: true,
+          });
+        }
+      }
 
-      if (refreshCookie || hasRawWebSessionCookie(req)) {
+      if (refreshCookie) {
+        const failureKind = await store.inspectRefreshFailure?.(refreshCookie);
+        if (failureKind !== 'stale_rotation') {
+          appendSetCookieHeader(reply, formatClearWebSessionCookie(req, cookieOptions));
+        }
+        throw new PierError('session_expired', '登录状态已失效，请重新登录。', 401);
+      }
+      if (hasRawWebSessionCookie(req)) {
         appendSetCookieHeader(reply, formatClearWebSessionCookie(req, cookieOptions));
         throw new PierError('session_expired', '登录状态已失效，请重新登录。', 401);
       }
@@ -211,15 +238,32 @@ export function registerPublicWebSessionRoutes(params: {
     },
     async (req, reply) => {
       const store = requireWebSessionStore(journal);
+      const revokedIds = new Set<string>();
       let revoked = false;
       const refreshCookie = readWebSessionRefreshCookie(req);
       if (refreshCookie) {
-        revoked = (await store.revokeByRefresh(refreshCookie)) || revoked;
+        const revokedByRefresh = await store.revokeByRefresh(refreshCookie);
+        if (revokedByRefresh) {
+          revokedIds.add(revokedByRefresh);
+          revoked = true;
+        }
       }
       const header = req.headers.authorization ?? '';
       const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
       if (bearer) {
-        revoked = (await store.revokeByAccess(bearer)) || revoked;
+        const revokedByAccess = await store.revokeByAccess(bearer);
+        if (revokedByAccess) {
+          revokedIds.add(revokedByAccess);
+          revoked = true;
+        } else if (journal.consumePasswordSession && TOKEN_43_REGEX.test(bearer)) {
+          const consumedLegacy = await journal.consumePasswordSession(bearer);
+          if (consumedLegacy) {
+            revoked = true;
+          }
+        }
+      }
+      for (const sessionId of revokedIds) {
+        onSessionRevoked?.(sessionId);
       }
       appendSetCookieHeader(reply, formatClearWebSessionCookie(req, cookieOptions));
       return { ok: true, revoked };
@@ -233,8 +277,9 @@ export function registerAuthenticatedWebSessionRoutes(params: {
   readonly requireAdmin: (req: object) => void;
   readonly webSessionIds: WeakMap<object, string>;
   readonly cookieOptions: WebSessionCookieOptions;
+  readonly onSessionRevoked?: (sessionId: string) => void;
 }): void {
-  const { api, journal, requireAdmin, webSessionIds, cookieOptions } = params;
+  const { api, journal, requireAdmin, webSessionIds, cookieOptions, onSessionRevoked } = params;
 
   api.get('/access/sessions', async (req, reply) => {
     requireAdmin(req);
@@ -251,10 +296,11 @@ export function registerAuthenticatedWebSessionRoutes(params: {
     async (req, reply) => {
       requireAdmin(req);
       const store = requireWebSessionStore(journal);
-      const revoked = await store.revokeById(req.params.id);
-      if (!revoked) {
+      const revokedId = await store.revokeById(req.params.id);
+      if (!revokedId) {
         throw new PierError('session_not_found', '登录会话不存在或已失效。', 404);
       }
+      onSessionRevoked?.(revokedId);
       if (webSessionIds.get(req) === req.params.id) {
         appendSetCookieHeader(reply, formatClearWebSessionCookie(req, cookieOptions));
       }

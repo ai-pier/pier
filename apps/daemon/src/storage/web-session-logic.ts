@@ -79,15 +79,74 @@ export type WebSessionSummaryRow = {
   readonly refresh_expires: number | string;
 };
 
+export type WebSessionRefreshFailureKind = 'revoked' | 'expired' | 'stale_rotation' | 'unknown';
+
 export interface WebSessionStore {
   issue(authMethod: WebSessionAuthMethod, deviceLabel?: string): Promise<IssuedWebSession>;
   refresh(refreshToken: string, deviceLabel?: string): Promise<RefreshedWebSession | undefined>;
+  inspectRefreshFailure?(refreshToken: string): Promise<WebSessionRefreshFailureKind>;
   resolveAccess(accessToken: string): Promise<ResolvedWebSessionAccess | undefined>;
-  revokeByRefresh(refreshToken: string): Promise<boolean>;
-  revokeByAccess(accessToken: string): Promise<boolean>;
-  revokeById(sessionId: string): Promise<boolean>;
+  isActive(sessionId: string): Promise<boolean>;
+  revokeByRefresh(refreshToken: string): Promise<string | undefined>;
+  revokeByAccess(accessToken: string): Promise<string | undefined>;
+  revokeById(sessionId: string): Promise<string | undefined>;
   list(currentSessionId?: string): Promise<WebSessionSummary[]>;
   pruneExpired(): Promise<number>;
+}
+
+export interface CachedGraceAccess {
+  readonly accessToken: string;
+  readonly accessDigest: string;
+  readonly accessExpiresMs: number;
+  readonly graceUntilMs: number;
+}
+
+const MAX_GRACE_CACHE_ENTRIES = 256;
+
+/**
+ * Bounded process-local ephemeral cache holding only the active access token during
+ * a session's 30s refresh grace window so 3+ concurrent tabs receive identical valid
+ * tokens without overwriting `access_digest`/`prev_access_digest` or chain-rotating.
+ * Never persisted to disk or database, and purged immediately upon session revocation.
+ */
+export class WebSessionGraceCache {
+  private readonly entries = new Map<string, CachedGraceAccess>();
+
+  get(sessionId: string, nowMs: number): CachedGraceAccess | undefined {
+    const entry = this.entries.get(sessionId);
+    if (!entry) return undefined;
+    if (entry.graceUntilMs <= nowMs || entry.accessExpiresMs <= nowMs) {
+      this.entries.delete(sessionId);
+      return undefined;
+    }
+    return entry;
+  }
+
+  set(sessionId: string, entry: CachedGraceAccess, nowMs: number): void {
+    this.entries.delete(sessionId);
+    if (entry.graceUntilMs <= nowMs || entry.accessExpiresMs <= nowMs) return;
+    if (this.entries.size >= MAX_GRACE_CACHE_ENTRIES) {
+      for (const [key, value] of this.entries) {
+        if (value.graceUntilMs <= nowMs || value.accessExpiresMs <= nowMs) {
+          this.entries.delete(key);
+        }
+      }
+      while (this.entries.size >= MAX_GRACE_CACHE_ENTRIES) {
+        const oldest = this.entries.keys().next().value;
+        if (oldest === undefined) break;
+        this.entries.delete(oldest);
+      }
+    }
+    this.entries.set(sessionId, entry);
+  }
+
+  delete(sessionId: string): void {
+    this.entries.delete(sessionId);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
 }
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]+/g;
@@ -195,6 +254,7 @@ export function mapWebSessionSummaryRow(
 
 export interface PreparedRefreshRotation {
   readonly rotated: boolean;
+  readonly reusedAccess: boolean;
   readonly nextRefreshDigest: string;
   readonly prevRefreshDigest: string | null;
   readonly prevGraceUntil: number | null;
@@ -209,13 +269,17 @@ export interface PreparedRefreshRotation {
 
 /**
  * Pure state-transition math for `web_sessions` refresh rotation and 30s concurrent-tab grace.
- * Keeps both SQLite and PostgreSQL stores 100% symmetric.
+ * Keeps both SQLite and PostgreSQL stores 100% symmetric:
+ * - While `prev_grace_until > nowMs`, refreshes using either current or previous refresh digest
+ *   never chain-rotate `refresh_digest`, and idempotently reuse the cached active access token
+ *   when still valid so 3+ concurrent tabs never evict each other's access or refresh slots.
  */
 export function computeWebSessionRefreshTransition(
   row: WebSessionRow,
   presentedDigest: string,
   deviceLabel: string | undefined,
   nowMs: number,
+  cachedGrace?: CachedGraceAccess,
 ): PreparedRefreshRotation | undefined {
   if (row.revoked_at !== null) return undefined;
   const createdAtMs = Number(row.created_at);
@@ -225,52 +289,56 @@ export function computeWebSessionRefreshTransition(
 
   const authMethod = row.auth_method as WebSessionAuthMethod;
   const currentAccessExpiresMs = Number(row.access_expires);
-  const nextAccessToken = generateOpaqueToken();
-  const nextAccessDigest = hashSecret(nextAccessToken);
-  const nextAccessExpiresMs = nowMs + WEB_SESSION_ACCESS_TTL_MS;
-  const keepPrevAccess = currentAccessExpiresMs > nowMs;
-  const prevAccessDigest = keepPrevAccess ? row.access_digest : null;
-  const prevAccessExpires = keepPrevAccess ? currentAccessExpiresMs : null;
-
-  if (row.refresh_digest === presentedDigest) {
-    const nextRefreshExpiresMs = computeWebSessionRefreshExpiry(createdAtMs, nowMs);
-    if (nextRefreshExpiresMs <= nowMs) return undefined;
-    const nextRefreshToken = generateOpaqueToken();
-    const nextRefreshDigest = hashSecret(nextRefreshToken);
-    const prevGraceUntil = nowMs + WEB_SESSION_REFRESH_GRACE_MS;
-    const nextDeviceLabel = deviceLabel
-      ? normalizeStoredDeviceLabel(deviceLabel)
-      : row.device_label || 'Browser';
-    return {
-      rotated: true,
-      nextRefreshDigest,
-      prevRefreshDigest: row.refresh_digest,
-      prevGraceUntil,
-      nextAccessDigest,
-      prevAccessDigest,
-      prevAccessExpires,
-      nextAccessExpiresMs,
-      nextRefreshExpiresMs,
-      nextDeviceLabel,
-      result: {
-        sessionId: row.id,
-        accessToken: nextAccessToken,
-        accessExpiresAt: new Date(nextAccessExpiresMs).toISOString(),
-        refreshToken: nextRefreshToken,
-        refreshExpiresAt: new Date(nextRefreshExpiresMs).toISOString(),
-        refreshMaxAgeSeconds: computeWebSessionCookieMaxAge(nextRefreshExpiresMs, nowMs),
-        authMethod,
-        deviceLabel: nextDeviceLabel,
-        rotated: true,
-      },
-    };
-  }
-
   const graceUntilMs = row.prev_grace_until === null ? 0 : Number(row.prev_grace_until);
-  if (row.prev_refresh_digest === presentedDigest && graceUntilMs > nowMs) {
+  const withinGrace = graceUntilMs > nowMs;
+  const matchesCurrentRefresh = row.refresh_digest === presentedDigest;
+  const matchesPrevRefreshInGrace = row.prev_refresh_digest === presentedDigest && withinGrace;
+
+  if (!matchesCurrentRefresh && !matchesPrevRefreshInGrace) return undefined;
+
+  if (withinGrace) {
     const existingLabel = row.device_label || 'Browser';
+    const canReuseCachedAccess = Boolean(
+      cachedGrace &&
+      cachedGrace.graceUntilMs > nowMs &&
+      cachedGrace.accessDigest === row.access_digest &&
+      currentAccessExpiresMs > nowMs,
+    );
+    if (canReuseCachedAccess && cachedGrace) {
+      return {
+        rotated: false,
+        reusedAccess: true,
+        nextRefreshDigest: row.refresh_digest,
+        prevRefreshDigest: row.prev_refresh_digest,
+        prevGraceUntil: graceUntilMs,
+        nextAccessDigest: row.access_digest,
+        prevAccessDigest: row.prev_access_digest,
+        prevAccessExpires:
+          row.prev_access_expires === null ? null : Number(row.prev_access_expires),
+        nextAccessExpiresMs: currentAccessExpiresMs,
+        nextRefreshExpiresMs: currentRefreshExpiresMs,
+        nextDeviceLabel: existingLabel,
+        result: {
+          sessionId: row.id,
+          accessToken: cachedGrace.accessToken,
+          accessExpiresAt: new Date(currentAccessExpiresMs).toISOString(),
+          refreshExpiresAt: new Date(currentRefreshExpiresMs).toISOString(),
+          authMethod,
+          deviceLabel: existingLabel,
+          rotated: false,
+        },
+      };
+    }
+
+    const nextAccessToken = generateOpaqueToken();
+    const nextAccessDigest = hashSecret(nextAccessToken);
+    const nextAccessExpiresMs = nowMs + WEB_SESSION_ACCESS_TTL_MS;
+    const keepPrevAccess = currentAccessExpiresMs > nowMs;
+    const prevAccessDigest = keepPrevAccess ? row.access_digest : null;
+    const prevAccessExpires = keepPrevAccess ? currentAccessExpiresMs : null;
     return {
       rotated: false,
+      reusedAccess: false,
       nextRefreshDigest: row.refresh_digest,
       prevRefreshDigest: row.prev_refresh_digest,
       prevGraceUntil: graceUntilMs,
@@ -292,5 +360,43 @@ export function computeWebSessionRefreshTransition(
     };
   }
 
-  return undefined;
+  const nextRefreshExpiresMs = computeWebSessionRefreshExpiry(createdAtMs, nowMs);
+  if (nextRefreshExpiresMs <= nowMs) return undefined;
+  const nextRefreshToken = generateOpaqueToken();
+  const nextRefreshDigest = hashSecret(nextRefreshToken);
+  const prevGraceUntil = nowMs + WEB_SESSION_REFRESH_GRACE_MS;
+  const nextAccessToken = generateOpaqueToken();
+  const nextAccessDigest = hashSecret(nextAccessToken);
+  const nextAccessExpiresMs = nowMs + WEB_SESSION_ACCESS_TTL_MS;
+  const keepPrevAccess = currentAccessExpiresMs > nowMs;
+  const prevAccessDigest = keepPrevAccess ? row.access_digest : null;
+  const prevAccessExpires = keepPrevAccess ? currentAccessExpiresMs : null;
+  const nextDeviceLabel = deviceLabel
+    ? normalizeStoredDeviceLabel(deviceLabel)
+    : row.device_label || 'Browser';
+
+  return {
+    rotated: true,
+    reusedAccess: false,
+    nextRefreshDigest,
+    prevRefreshDigest: row.refresh_digest,
+    prevGraceUntil,
+    nextAccessDigest,
+    prevAccessDigest,
+    prevAccessExpires,
+    nextAccessExpiresMs,
+    nextRefreshExpiresMs,
+    nextDeviceLabel,
+    result: {
+      sessionId: row.id,
+      accessToken: nextAccessToken,
+      accessExpiresAt: new Date(nextAccessExpiresMs).toISOString(),
+      refreshToken: nextRefreshToken,
+      refreshExpiresAt: new Date(nextRefreshExpiresMs).toISOString(),
+      refreshMaxAgeSeconds: computeWebSessionCookieMaxAge(nextRefreshExpiresMs, nowMs),
+      authMethod,
+      deviceLabel: nextDeviceLabel,
+      rotated: true,
+    },
+  };
 }
