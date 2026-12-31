@@ -15,6 +15,7 @@ import {
   artifactLimits,
   classifyArtifactMetadata,
   findBareFileUriMatches,
+  isAllowedRuntimeGeneratedImagePath,
   isRootArtifactPath,
   isSensitiveArtifactPath,
   parseFileLink,
@@ -188,6 +189,47 @@ function hasPdfMagic(buffer: Buffer): boolean {
   return headerSlice.indexOf(pdfMagicHeader) >= 0;
 }
 
+const pngMagicHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function hasValidRasterImageMagic(buffer: Buffer, mimeType: string): boolean {
+  if (buffer.length === 0) return false;
+  switch (mimeType) {
+    case 'image/png':
+      return buffer.length >= 8 && buffer.subarray(0, 8).equals(pngMagicHeader);
+    case 'image/jpeg':
+      return buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+    case 'image/gif': {
+      if (buffer.length < 6) return false;
+      const head = buffer.toString('ascii', 0, 6);
+      return head === 'GIF87a' || head === 'GIF89a';
+    }
+    case 'image/webp':
+      return (
+        buffer.length >= 12 &&
+        buffer.toString('ascii', 0, 4) === 'RIFF' &&
+        buffer.toString('ascii', 8, 12) === 'WEBP'
+      );
+    case 'image/bmp':
+      return buffer.length >= 2 && buffer[0] === 0x42 && buffer[1] === 0x4d;
+    case 'image/avif':
+      return (
+        buffer.length >= 12 &&
+        buffer.toString('ascii', 4, 8) === 'ftyp' &&
+        ['avif', 'avis', 'mif1'].includes(buffer.toString('ascii', 8, 12))
+      );
+    case 'image/x-icon':
+      return (
+        buffer.length >= 4 &&
+        buffer[0] === 0x00 &&
+        buffer[1] === 0x00 &&
+        (buffer[2] === 0x01 || buffer[2] === 0x02) &&
+        buffer[3] === 0x00
+      );
+    default:
+      return false;
+  }
+}
+
 function looksBinary(buffer: Buffer): boolean {
   const sampleLength = Math.min(buffer.length, 8192);
   for (let i = 0; i < sampleLength; i++) {
@@ -230,8 +272,14 @@ export async function readSessionArtifactFile(
   for (const ref of referencedPaths) {
     if (isSensitiveArtifactPath(ref)) continue;
     try {
+      const refIsRuntimeGeneratedImage = isAllowedRuntimeGeneratedImagePath(ref);
+      if (refIsRuntimeGeneratedImage) {
+        const directInfo = await lstat(ref);
+        if (directInfo.isSymbolicLink() || !directInfo.isFile()) continue;
+      }
       const resolved = await realpath(ref);
       if (isRootArtifactPath(resolved) || isSensitiveArtifactPath(resolved)) continue;
+      if (refIsRuntimeGeneratedImage && !isAllowedRuntimeGeneratedImagePath(resolved)) continue;
       const refInfo = await lstat(resolved);
       if (refInfo.isSymbolicLink()) continue;
       if (refInfo.isDirectory()) {
@@ -243,6 +291,19 @@ export async function readSessionArtifactFile(
       }
     } catch {
       /* Ignore missing or dangling references from older transcript turns. */
+    }
+  }
+
+  const requestedIsRuntimeGeneratedImage = isAllowedRuntimeGeneratedImagePath(requestedPath);
+  if (requestedIsRuntimeGeneratedImage) {
+    try {
+      const directTargetInfo = await lstat(requestedPath);
+      if (directTargetInfo.isSymbolicLink() || !directTargetInfo.isFile()) {
+        throw new PierError('artifact_forbidden', '禁止通过软链接或非图像文件访问受控目录。', 403);
+      }
+    } catch (error) {
+      if (error instanceof PierError) throw error;
+      /* Let realpath below distinguish 404 (referenced missing) vs 403 (unreferenced). */
     }
   }
 
@@ -261,7 +322,11 @@ export async function readSessionArtifactFile(
     throw new PierError('artifact_not_referenced', '仅允许预览该会话消息中真实引用过的文件。', 403);
   }
 
-  if (isRootArtifactPath(targetRealPath) || isSensitiveArtifactPath(targetRealPath)) {
+  if (
+    isRootArtifactPath(targetRealPath) ||
+    isSensitiveArtifactPath(targetRealPath) ||
+    (requestedIsRuntimeGeneratedImage && !isAllowedRuntimeGeneratedImagePath(targetRealPath))
+  ) {
     throw new PierError('artifact_forbidden', '禁止预览敏感文件或密钥路径。', 403);
   }
   if (isBroadTopLevelDirectory(targetRealPath, broadDirs)) {
@@ -372,6 +437,9 @@ export async function readSessionArtifactFile(
     const name = basename(targetRealPath);
 
     if (spec.kind === 'image') {
+      if (!hasValidRasterImageMagic(data, spec.mimeType)) {
+        throw new PierError('artifact_invalid_image', '目标文件不是有效的栅格图片。', 415);
+      }
       return {
         path: targetRealPath,
         name,

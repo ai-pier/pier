@@ -137,6 +137,17 @@
   overflow: hidden;
 }
 
+:where([data-pier-ui]) .pier-artifact-image-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--art-border-subtle);
+  background: var(--art-bg);
+  flex-shrink: 0;
+}
+
 :where([data-pier-ui]) .pier-artifact-image-stage .turn-image-actions {
   border-top: 1px solid var(--art-border-subtle);
   background: var(--art-bg);

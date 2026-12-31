@@ -12,6 +12,11 @@ import type { Agent, LiveMessage, Message, ParsedSessionMention, TurnSummary } f
 import type { PierImageLoader, LocalImagePreview } from './image-loader.ts';
 import type { PierToolBodyLoader } from './tool-body-loader.ts';
 import type { PierHtmlLoader } from './flow/Visualization.tsx';
+import {
+  ArtifactImagePreviewContext,
+  type ArtifactImagePreviewScope,
+  type PierArtifactImageLoader,
+} from './flow/InlineArtifactImage.tsx';
 import { CardHistory } from './flow/CardHost.tsx';
 import { HtmlRuntimeAssets } from './flow/HtmlPreview.tsx';
 import { FileLinkHandler, RichText } from './flow/RichText.tsx';
@@ -195,11 +200,7 @@ const Exchange = memo(function Exchange({
                 ) : m.presentation?.kind === 'notice' ? (
                   <FlowStepItem message={m} live={false} />
                 ) : (
-                  <RichText
-                    messageId={m.id}
-                    text={m.text}
-                    active={live && m.id === answer.at(-1)?.id}
-                  />
+                  <RichText messageId={m.id} text={m.text} active={isStreaming} />
                 ),
               )}
               {m.provisional && (
@@ -234,7 +235,7 @@ export interface MessageFlowProps {
   hideClock?: boolean;
   turns?: readonly TurnSummary[];
   /** Enables authenticated native previews in the default attachment renderer. */
-  client?: PierImageLoader & Partial<PierHtmlLoader>;
+  client?: PierImageLoader & Partial<PierHtmlLoader> & Partial<PierArtifactImageLoader>;
   toolBodyLoader?: PierToolBodyLoader;
   /** URL of the deployed HTML preview assets, shared by fenced HTML and native visualizations. */
   htmlRuntimeAssets?: string;
@@ -380,67 +381,78 @@ export function MessageFlow({
     resolveMessageActions,
     onOpenSheet: setSheetExcerpt,
   });
+  const artifactPreviewScope = useMemo<ArtifactImagePreviewScope | undefined>(() => {
+    const readArtifact = client?.readArtifact;
+    if (!readArtifact || !stableOnOpenFile || !sessionId) return undefined;
+    return {
+      client: { readArtifact: readArtifact.bind(client) },
+      sessionId,
+      locale: resolvedIsEn ? 'en' : 'zh',
+    };
+  }, [client, stableOnOpenFile, sessionId, resolvedIsEn]);
   return (
     <HtmlRuntimeAssets.Provider value={htmlRuntimeAssets ?? inheritedAssets}>
       <SessionLinkHandler.Provider value={effectivePreviewSession}>
         <FileLinkHandler.Provider value={stableOnOpenFile}>
-          <CardHistory messages={messages}>
-            <div
-              ref={containerRef}
-              data-pier-ui=""
-              data-pier-transcript=""
-              data-virtualized={range.virtualized ? 'true' : undefined}
-              data-total-exchanges={groups.length}
-              data-mounted-exchanges={mountedGroups.length}
-              data-multiselect={multiSelectActive ? 'true' : undefined}
-              className={className}
-            >
-              {range.virtualized && range.topSpacerPx > 0 && (
-                <div
-                  aria-hidden="true"
-                  data-flow-spacer="top"
-                  style={{ height: range.topSpacerPx }}
-                />
-              )}
-              {mountedGroups.map((exchange, offset) => (
-                <Exchange
-                  key={sessionId + ':' + exchange.id}
-                  host={hostScope}
-                  exchange={exchange}
-                  index={range.startIndex + offset}
-                  registerSlot={range.virtualized ? registerSlot : undefined}
-                />
-              ))}
-              {range.virtualized && range.bottomSpacerPx > 0 && (
-                <div
-                  aria-hidden="true"
-                  data-flow-spacer="bottom"
-                  style={{ height: range.bottomSpacerPx }}
-                />
-              )}
-              {!!pendingOutputs?.length && (
-                <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
-              )}
-            </div>
-            <MessageActionSheet
-              excerpt={multiSelectActive ? null : sheetExcerpt}
-              isEn={resolvedIsEn}
-              onClose={closeSheet}
-              onQuote={stableOnQuote}
-              onForward={stableOnForward}
-              onEnterMultiSelect={stableOnEnterMulti}
-              resolveMessageActions={stableResolveActions}
-            />
-            <TextSelectionActionPopover
-              containerRef={containerRef}
-              sessionId={sessionId}
-              enabled={!multiSelectActive}
-              isEn={resolvedIsEn}
-              onQuote={stableOnQuote}
-              onForward={stableOnForward}
-              resolveMessageActions={stableResolveActions}
-            />
-          </CardHistory>
+          <ArtifactImagePreviewContext.Provider value={artifactPreviewScope}>
+            <CardHistory messages={messages}>
+              <div
+                ref={containerRef}
+                data-pier-ui=""
+                data-pier-transcript=""
+                data-virtualized={range.virtualized ? 'true' : undefined}
+                data-total-exchanges={groups.length}
+                data-mounted-exchanges={mountedGroups.length}
+                data-multiselect={multiSelectActive ? 'true' : undefined}
+                className={className}
+              >
+                {range.virtualized && range.topSpacerPx > 0 && (
+                  <div
+                    aria-hidden="true"
+                    data-flow-spacer="top"
+                    style={{ height: range.topSpacerPx }}
+                  />
+                )}
+                {mountedGroups.map((exchange, offset) => (
+                  <Exchange
+                    key={sessionId + ':' + exchange.id}
+                    host={hostScope}
+                    exchange={exchange}
+                    index={range.startIndex + offset}
+                    registerSlot={range.virtualized ? registerSlot : undefined}
+                  />
+                ))}
+                {range.virtualized && range.bottomSpacerPx > 0 && (
+                  <div
+                    aria-hidden="true"
+                    data-flow-spacer="bottom"
+                    style={{ height: range.bottomSpacerPx }}
+                  />
+                )}
+                {!!pendingOutputs?.length && (
+                  <UnlinkedOutputs key={sessionId} outputs={pendingOutputs} />
+                )}
+              </div>
+              <MessageActionSheet
+                excerpt={multiSelectActive ? null : sheetExcerpt}
+                isEn={resolvedIsEn}
+                onClose={closeSheet}
+                onQuote={stableOnQuote}
+                onForward={stableOnForward}
+                onEnterMultiSelect={stableOnEnterMulti}
+                resolveMessageActions={stableResolveActions}
+              />
+              <TextSelectionActionPopover
+                containerRef={containerRef}
+                sessionId={sessionId}
+                enabled={!multiSelectActive}
+                isEn={resolvedIsEn}
+                onQuote={stableOnQuote}
+                onForward={stableOnForward}
+                resolveMessageActions={stableResolveActions}
+              />
+            </CardHistory>
+          </ArtifactImagePreviewContext.Provider>
         </FileLinkHandler.Provider>
       </SessionLinkHandler.Provider>
     </HtmlRuntimeAssets.Provider>

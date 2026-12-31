@@ -66,6 +66,7 @@ export function AttachmentsBlock({ items }: { items: readonly Message[] }) {
       items={items}
       client={scope.client}
       sessionId={scope.sessionId}
+      locale={scope.isEn ? 'en' : 'zh'}
       imagePreviews={scope.imagePreviews}
       onOpenFile={scope.onOpenFile}
     />

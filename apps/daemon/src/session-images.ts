@@ -28,7 +28,23 @@ export function sessionImageRoutes(api: FastifyInstance, service: PierService) {
       },
     },
     async (req, reply) => {
-      const bytes = Buffer.from(await service.readImage(req.params.id, req.params.key));
+      const controller = new AbortController();
+      const onClose = () => {
+        if (!reply.raw.writableEnded) controller.abort();
+      };
+      req.raw.once('close', onClose);
+      let bytes: Buffer;
+      try {
+        bytes = Buffer.from(
+          await service.readImage(req.params.id, req.params.key, { signal: controller.signal }),
+        );
+      } finally {
+        req.raw.off('close', onClose);
+      }
+      if (controller.signal.aborted) {
+        throw new PierError('request_aborted', '图片读取已取消。', 499);
+      }
+      if (bytes.length === 0) throw new PierError('image_format', '此原图内容为空或已损坏。', 415);
       if (bytes.length > 24 * 1024 * 1024)
         throw new PierError('image_too_large', '该原图超过预览大小限制。', 413);
       if (!rasterType(bytes))
@@ -50,7 +66,12 @@ export function sessionImageRoutes(api: FastifyInstance, service: PierService) {
       } catch {
         throw new PierError('image_format', '原图损坏或超出可解码的像素范围。', 415);
       }
-      return reply.type('image/webp').header('Content-Disposition', 'inline').send(result);
+      return reply
+        .type('image/webp')
+        .header('Content-Disposition', 'inline')
+        .header('Cache-Control', 'no-store')
+        .header('X-Content-Type-Options', 'nosniff')
+        .send(result);
     },
   );
 }

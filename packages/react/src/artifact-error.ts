@@ -97,6 +97,18 @@ export function describeArtifactError(error: unknown, locale: 'zh' | 'en'): Arti
     };
   }
 
+  if (code === 'artifact_invalid_image') {
+    return {
+      title: isEn ? 'Invalid image file' : '图片文件无效',
+      detail: isEn
+        ? 'The target file does not contain a valid raster image and cannot be previewed.'
+        : '目标文件不是有效的栅格图片，无法在线预览。',
+      status: status ?? 415,
+      code,
+      retryable: false,
+    };
+  }
+
   if (code === 'artifact_invalid_pdf') {
     return {
       title: isEn ? 'Invalid PDF file' : 'PDF 文件内容无效',

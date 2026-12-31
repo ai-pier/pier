@@ -30,6 +30,7 @@ export const BROKER_CONNECT_TIMEOUT_MS = 5_000;
 export const BROKER_LAUNCH_TIMEOUT_MS = 15_000;
 export const BROKER_CONTROL_TIMEOUT_MS = 10_000;
 export const BROKER_ATTACH_TIMEOUT_MS = 20_000;
+export const BROKER_READ_IMAGE_TIMEOUT_MS = 30_000;
 /**
  * Safe per-batch serialized UTF-8 byte budget for broker attach/replay frames,
  * well below `DEFAULT_MAX_IPC_FRAME_BYTES` (16 MiB) so large disk-spilled replay

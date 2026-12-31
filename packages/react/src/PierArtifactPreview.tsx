@@ -2,9 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SessionArtifact } from '@ai-pier/core';
 import { ArtifactCodeView } from './ArtifactCodeView.tsx';
 import { ArtifactDirectoryView } from './ArtifactDirectoryView.tsx';
+import { ImageLightbox } from './ImageLightbox.tsx';
 import { ImageViewport } from './ImageViewport.tsx';
 import { ArtifactPdfView } from './ArtifactPdfView.tsx';
 import { describeArtifactError } from './artifact-error.ts';
+import {
+  ArtifactImagePreviewContext,
+  type ArtifactImagePreviewScope,
+} from './flow/InlineArtifactImage.tsx';
 import { RichText } from './flow/RichText.tsx';
 import { formatLineSuffix, type FileLinkRef } from './flow/file-link.ts';
 
@@ -65,6 +70,7 @@ function ArtifactImageView({
 }) {
   const [objectUrl, setObjectUrl] = useState<string>('');
   const [decodeFailed, setDecodeFailed] = useState(false);
+  const [lightboxOpen, setLightboxOpen] = useState(false);
 
   useEffect(() => {
     setDecodeFailed(false);
@@ -95,7 +101,30 @@ function ArtifactImageView({
 
   return (
     <div className="pier-artifact-image-stage" data-testid="artifact-image-preview">
-      <ImageViewport src={objectUrl} mime={mimeType} name={name} page={() => {}} close={() => {}} />
+      <div className="pier-artifact-image-bar">
+        <button
+          type="button"
+          className="pier-sp-action-btn"
+          data-testid="artifact-image-lightbox-open"
+          onClick={() => setLightboxOpen(true)}
+        >
+          {locale === 'en' ? 'Fullscreen lightbox' : '灯箱全屏查看'}
+        </button>
+      </div>
+      <ImageViewport
+        src={objectUrl}
+        mime={mimeType}
+        name={name}
+        locale={locale}
+        page={() => {}}
+        close={() => {}}
+      />
+      <ImageLightbox
+        images={[{ key: name, src: objectUrl, name, mime: mimeType }]}
+        index={lightboxOpen ? 0 : null}
+        onClose={() => setLightboxOpen(false)}
+        locale={locale}
+      />
     </div>
   );
 }
@@ -260,6 +289,11 @@ export function PierArtifactPreview({
       });
     return () => controller.abort();
   }, [client, sessionId, activePath, refreshKey, localRefresh]);
+
+  const markdownImagePreviewScope = useMemo<ArtifactImagePreviewScope | undefined>(
+    () => (onOpenFile ? { client, sessionId, locale } : undefined),
+    [client, sessionId, locale, onOpenFile],
+  );
 
   const mergedRoots = useMemo(() => {
     if (!persistedRoots?.length) return internalRoots;
@@ -469,7 +503,9 @@ export function PierArtifactPreview({
               />
             ) : (
               <div className="pier-artifact-md-stage" data-testid="artifact-markdown-preview">
-                <RichText text={artifact.content ?? ''} onOpenFile={onOpenFile} />
+                <ArtifactImagePreviewContext.Provider value={markdownImagePreviewScope}>
+                  <RichText text={artifact.content ?? ''} onOpenFile={onOpenFile} />
+                </ArtifactImagePreviewContext.Provider>
               </div>
             )
           ) : artifact.kind === 'image' ? (

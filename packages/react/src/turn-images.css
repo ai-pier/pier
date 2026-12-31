@@ -19,6 +19,13 @@
   height: 61px;
   flex: none;
 }
+:where([data-pier-ui]) .turn-image-strip button.is-retryable {
+  cursor: pointer;
+  border-color: color-mix(in srgb, var(--pier-error, #c43d32) 38%, var(--pier-border, #dcdde2));
+}
+:where([data-pier-ui]) .turn-image-strip button.is-retryable:hover {
+  background: var(--pier-hover-fill, #eceef2);
+}
 :where([data-pier-ui]) .turn-image-thumb {
   display: grid;
   place-items: center;
@@ -31,8 +38,35 @@
   object-fit: cover;
 }
 :where([data-pier-ui]) .turn-image-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 2px 3px;
+  text-align: center;
   font-size: 11px;
+  line-height: 1.25;
   color: var(--pier-muted, #696a73);
+}
+:where([data-pier-ui]) .turn-image-status.is-retryable {
+  color: var(--pier-error, #b91c1c);
+}
+:where([data-pier-ui]) .turn-image-retry-hint {
+  font-size: 10px;
+  color: var(--pier-link, #2563eb);
+  font-weight: 500;
+}
+:where([data-pier-ui]) .turn-image-full-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 20px;
+}
+:where([data-pier-ui]) .turn-image-full-error .turn-image-status {
+  font-size: 13px;
 }
 :where([data-pier-ui]).turn-image-lightbox {
   display: contents;
@@ -215,6 +249,44 @@
   background: color-mix(in srgb, var(--pier-surface, #ffffff) 90%, transparent);
   backdrop-filter: blur(6px);
   box-shadow: var(--pier-shadow-sm, 0 2px 8px rgba(17, 24, 39, 0.08));
+}
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .turn-image-strip
+  button.is-retryable {
+  border-color: rgba(248, 113, 113, 0.42);
+}
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .turn-image-strip
+  button.is-retryable:hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .turn-image-status.is-retryable {
+  color: #f87171;
+}
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .turn-image-retry-hint {
+  color: #93c5fd;
 }
 :where(
     [data-theme='dark'] [data-pier-ui],
