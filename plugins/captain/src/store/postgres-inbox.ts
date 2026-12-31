@@ -40,10 +40,11 @@ export class PostgresCaptainInboxRepo {
     const now = new Date().toISOString();
     const res = await this.db.query<RawInboxRow>(
       `INSERT INTO ${this.tables.inbox} (
-         id, captain_id, owner_id, matter_id, matter_title, session_id,
-         source_turn_id, event_cursor, bucket, priority, summary, detail_ref,
-         state, snooze_until, reply_request_id, version, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'open', NULL, NULL, 1, $13, $14)
+         id, captain_id, owner_id, matter_id, matter_title, session_id, session_title,
+         source_turn_id, event_cursor, bucket, priority, severity, source_kind,
+         question, why_needs_user, evidence_json, options_json, triage_reason, verdict,
+         summary, detail_ref, state, snooze_until, reply_request_id, version, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 'open', NULL, NULL, 1, $22, $23)
        ON CONFLICT (captain_id, session_id, source_turn_id) DO NOTHING
        RETURNING *`,
       [
@@ -53,10 +54,19 @@ export class PostgresCaptainInboxRepo {
         input.matterId,
         input.matterTitle,
         input.sessionId,
+        input.sessionTitle ?? null,
         input.sourceTurnId,
         input.eventCursor ?? null,
         input.bucket,
         input.priority,
+        input.severity ?? null,
+        input.sourceKind ?? null,
+        input.question ?? null,
+        input.whyNeedsUser ?? null,
+        input.evidence ? JSON.stringify(input.evidence) : null,
+        input.options ? JSON.stringify(input.options) : null,
+        input.triageReason ?? null,
+        input.verdict ?? null,
         input.summary,
         input.detailRef ?? null,
         now,

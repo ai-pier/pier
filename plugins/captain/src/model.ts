@@ -1,5 +1,13 @@
 import type { Agent } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
+import type {
+  CaptainDecisionOption,
+  CaptainDecisionSeverity,
+  CaptainDecisionSourceKind,
+  CaptainTriageVerdict,
+} from './triage-model.ts';
+
+export * from './triage-model.ts';
 
 export const CAPTAIN_PLUGIN_ID = 'captain';
 export const CAPTAIN_DEFAULT_OWNER_ID = 'admin';
@@ -169,7 +177,7 @@ export interface CaptainChoiceRecord {
 
 export type CaptainInboxBucket = 'action_needed' | 'review' | 'info' | 'filtered';
 export type CaptainInboxPriority = 'urgent' | 'high' | 'normal' | 'low';
-export type CaptainInboxState = 'open' | 'replied' | 'snoozed' | 'dismissed';
+export type CaptainInboxState = 'open' | 'replied' | 'snoozed' | 'dismissed' | 'archived';
 
 export interface CaptainInboxItem {
   id: string;
@@ -178,10 +186,19 @@ export interface CaptainInboxItem {
   matterId: string;
   matterTitle: string;
   sessionId: string;
+  sessionTitle?: string;
   sourceTurnId: string;
   eventCursor?: number;
   bucket: CaptainInboxBucket;
   priority: CaptainInboxPriority;
+  severity?: CaptainDecisionSeverity;
+  sourceKind?: CaptainDecisionSourceKind;
+  question?: string;
+  whyNeedsUser?: string;
+  evidence?: string[];
+  options?: CaptainDecisionOption[];
+  triageReason?: string;
+  verdict?: CaptainTriageVerdict;
   summary: string;
   detailRef?: string;
   state: CaptainInboxState;

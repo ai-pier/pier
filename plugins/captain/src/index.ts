@@ -119,6 +119,8 @@ export * from './schemas.ts';
 export * from './role-pointer.ts';
 export * from './scope.ts';
 export * from './redaction.ts';
+export * from './inbox-rules.ts';
+export * from './triage-pipeline.ts';
 export * from './client.ts';
 export { CaptainService } from './service.ts';
 export { SqliteCaptainStore } from './store/sqlite.ts';

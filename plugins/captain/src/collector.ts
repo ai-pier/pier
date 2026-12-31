@@ -3,15 +3,44 @@ import { PierError, type Detail, type PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
 import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
 import type { CaptainEventPublisher } from './events.ts';
-import { classifyUpstreamTurn } from './inbox-rules.ts';
 import type { MattersRoutingEvidenceResponse } from './matters-client.ts';
 import { CAPTAIN_DEFAULT_OWNER_ID, type CaptainInstance } from './model.ts';
 import { selectCaptainForUpstream } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
+import { isEscalationEventType, runCaptainTriagePipeline } from './triage-pipeline.ts';
 
 const COLLECTOR_CONSUMER_ID = 'upstream-collector';
 
-function extractLastAssistantText(messages: readonly { role: string; text?: string }[]): string {
+const WATCHED_EVENT_TYPES: readonly string[] = [
+  'turn.completed',
+  'turn.failed',
+  'session.failed',
+  'approval.requested',
+  'session.activity',
+  'session.discovered',
+  'plugin.matters.delegation.escalated',
+  'plugin.matters.matter.escalated',
+  'matter.escalated',
+];
+
+function extractAssistantTextForTurn(
+  messages: readonly { role: string; text?: string; turnId?: string }[],
+  turnId?: string,
+): string {
+  if (turnId) {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const msg = messages[i];
+      if (
+        msg &&
+        msg.role === 'assistant' &&
+        msg.turnId === turnId &&
+        typeof msg.text === 'string' &&
+        msg.text.trim()
+      ) {
+        return msg.text.trim();
+      }
+    }
+  }
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg && msg.role === 'assistant' && typeof msg.text === 'string' && msg.text.trim()) {
@@ -26,6 +55,72 @@ function isAccessDeniedError(error: unknown): boolean {
     error instanceof PierError &&
     (error.status === 401 || error.status === 403 || error.status === 404)
   );
+}
+
+function isRelevantCollectorEvent(event: PierEvent): boolean {
+  if (event.type.startsWith('plugin.captain.')) return false;
+  if (isEscalationEventType(event.type)) return true;
+  if (event.source === 'plugin') return false;
+  if (
+    event.type === 'turn.completed' ||
+    event.type === 'turn.failed' ||
+    event.type === 'session.failed' ||
+    event.type === 'approval.requested'
+  ) {
+    return true;
+  }
+  if (event.type === 'session.activity' || event.type === 'session.discovered') {
+    const state = event.activity?.state;
+    return state === 'waiting-approval' || state === 'waiting-input';
+  }
+  return false;
+}
+
+function resolveTargetSessionId(event: PierEvent): string | undefined {
+  if (isEscalationEventType(event.type)) {
+    const supervisorId =
+      event.payload && typeof event.payload.supervisorSessionId === 'string'
+        ? event.payload.supervisorSessionId.trim()
+        : '';
+    if (supervisorId) return supervisorId;
+  }
+  return event.sessionId?.trim() || undefined;
+}
+
+function resolveSourceTurnId(event: PierEvent, detail: Detail): string {
+  const payloadTurnId =
+    event.payload && typeof event.payload.turnId === 'string' ? event.payload.turnId : undefined;
+  const baseTurnId = event.turnId || payloadTurnId || detail.turns?.at(-1)?.id;
+
+  if (isEscalationEventType(event.type)) {
+    const delegationId =
+      event.payload && typeof event.payload.delegationId === 'string'
+        ? event.payload.delegationId
+        : event.resourceId || 'matter';
+    const escRev =
+      event.payload &&
+      (typeof event.payload.escalationRevision === 'number' ||
+        typeof event.payload.escalationRevision === 'string')
+        ? String(event.payload.escalationRevision)
+        : String(event.cursor);
+    return `escalation:${delegationId}:${escRev}`;
+  }
+
+  const activityState = event.activity?.state ?? detail.session?.activity?.state;
+  if (event.type === 'approval.requested' || activityState === 'waiting-approval') {
+    const approvalKey =
+      detail.approvals?.find((a) => !a.outcome)?.key ?? detail.approvals?.[0]?.key;
+    return `approval:${approvalKey || baseTurnId || event.cursor}`;
+  }
+  if (
+    activityState === 'waiting-input' ||
+    (detail.pendingQuestions && detail.pendingQuestions.length > 0)
+  ) {
+    const questionKey = detail.pendingQuestions?.[0]?.key;
+    return `input:${questionKey || baseTurnId || event.cursor}`;
+  }
+
+  return baseTurnId || `cursor:${event.cursor}`;
 }
 
 export class CaptainUpstreamCollector {
@@ -53,7 +148,7 @@ export class CaptainUpstreamCollector {
     const persisted = await this.store.getCursor(workspaceId, COLLECTOR_CONSUMER_ID);
     this.stopWatch = this.host.watchEvents(
       {
-        types: ['turn.completed', 'turn.failed'],
+        types: WATCHED_EVENT_TYPES,
         ...(persisted && { after: { epoch: persisted.epoch, cursor: persisted.cursor } }),
       },
       async (batch) => {
@@ -118,7 +213,7 @@ export class CaptainUpstreamCollector {
       return await this.host.requestAs<Detail>(subject, {
         origin: 'automation',
         method: 'GET',
-        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=1`,
+        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=2`,
       });
     } catch (error) {
       if (!isAccessDeniedError(error)) {
@@ -132,9 +227,8 @@ export class CaptainUpstreamCollector {
   }
 
   async handleEvent(event: PierEvent): Promise<void> {
-    if (event.source === 'plugin') return;
-    if (event.type !== 'turn.completed' && event.type !== 'turn.failed') return;
-    const sessionId = event.sessionId;
+    if (!isRelevantCollectorEvent(event)) return;
+    const sessionId = resolveTargetSessionId(event);
     if (!sessionId) return;
 
     // 1. Exclude Captain sessions, host-protected sessions, and Briefing targets.
@@ -144,7 +238,7 @@ export class CaptainUpstreamCollector {
     // 2. Fail closed if topology capability is unavailable.
     if (typeof this.host.readSessionTopology !== 'function') return;
 
-    // 3. Find enabled captains in this workspace and evaluate each owner independently under their subject ACL.
+    // 3. Evaluate each owner independently under their persisted principal ACL.
     const workspaceId = this.host.workspace().id;
     const captains = await this.store.listCaptains({ workspaceId });
     if (!captains.length) return;
@@ -163,7 +257,6 @@ export class CaptainUpstreamCollector {
         : undefined;
       const baseSubject = await this.resolveOwnerSubject(ownerId, defaultCaptain, ownerCaptains);
 
-      // Authorize Matter topology strictly under this owner's principal.
       const ownerTopology = await this.host.readSessionTopology({
         principal: { id: baseSubject.id, role: baseSubject.role },
       });
@@ -180,55 +273,115 @@ export class CaptainUpstreamCollector {
 
       const winnerSubject = await this.resolveOwnerSubject(ownerId, winner, ownerCaptains);
 
-      // Re-verify full policy-backed Matter ACL and Session ACL as the winning Captain's subject
-      // before reading transcript text or persisting any inbox record.
+      // Re-verify full policy-backed Matter ACL and Session ACL before reading transcript or persisting.
       if (!(await this.canSubjectReadMatter(winnerSubject, topo.groupId))) continue;
       const detail = await this.readAuthorizedSessionDetail(winnerSubject, sessionId);
       if (!detail) continue;
 
-      const assistantText = extractLastAssistantText(detail.messages);
-      const classification = classifyUpstreamTurn({
-        eventType: event.type,
-        text: assistantText,
+      const eventTurnId =
+        event.turnId ||
+        (event.payload && typeof event.payload.turnId === 'string'
+          ? event.payload.turnId
+          : undefined);
+      const assistantText = extractAssistantTextForTurn(detail.messages, eventTurnId);
+      const policies = await this.store.listTriagePolicies({
+        ownerSubject: ownerId,
+        captainId: winner.id,
+        matterId: topo.groupId,
+        includeGlobal: true,
       });
-      if (!classification.shouldSurface) continue;
 
-      const sourceTurnId =
-        (event.payload && typeof event.payload.turnId === 'string' && event.payload.turnId) ||
-        detail.turns?.at(-1)?.id ||
-        `cursor:${event.cursor}`;
-      const summary =
-        assistantText.length > 2000
-          ? assistantText.slice(0, 1999) + '…'
-          : assistantText || '任务异常中断，请查看处理。';
+      const matterTitle = topo.groupTitle || topo.groupId;
+      const sessionTitle = detail.session?.title || undefined;
+      const outcome = runCaptainTriagePipeline({
+        event,
+        captainId: winner.id,
+        matterId: topo.groupId,
+        matterTitle,
+        sessionId,
+        sessionTitle,
+        assistantText,
+        detail,
+        policies,
+      });
 
-      const { item, created } = await this.store.createInboxItem({
+      const sourceTurnId = resolveSourceTurnId(event, detail);
+
+      if (outcome.verdict === 'decision') {
+        const { item, created } = await this.store.createInboxItem({
+          id: randomUUID(),
+          captainId: winner.id,
+          ownerId,
+          matterId: topo.groupId,
+          matterTitle,
+          sessionId,
+          sessionTitle,
+          sourceTurnId,
+          eventCursor: event.cursor,
+          bucket: outcome.bucket,
+          priority: outcome.priority,
+          severity: outcome.severity,
+          sourceKind: outcome.sourceKind,
+          question: outcome.question,
+          whyNeedsUser: outcome.whyNeedsUser,
+          evidence: outcome.evidence,
+          options: outcome.options,
+          triageReason: outcome.triageReason,
+          verdict: 'decision',
+          summary: outcome.summary,
+        });
+
+        if (created) {
+          await this.events.emit({
+            type: 'inbox.updated',
+            ownerId,
+            resourceId: item.id,
+            sessionId,
+            payload: {
+              captainId: winner.id,
+              itemId: item.id,
+              matterId: item.matterId,
+              state: item.state,
+              bucket: item.bucket,
+              priority: item.priority,
+              severity: outcome.severity,
+              sourceKind: outcome.sourceKind,
+            },
+          });
+        }
+        continue;
+      }
+
+      // Non-decision progress/completion/policy-filtered updates archive silently into digest_archive.
+      if (!assistantText.trim() && outcome.verdict === 'ignore' && !outcome.matchedPolicyId) {
+        continue;
+      }
+      const { entry, created } = await this.store.createDigestEntry({
         id: randomUUID(),
         captainId: winner.id,
         ownerId,
         matterId: topo.groupId,
-        matterTitle: topo.groupTitle || topo.groupId,
+        matterTitle,
         sessionId,
         sourceTurnId,
-        eventCursor: event.cursor,
-        bucket: classification.bucket,
-        priority: classification.priority,
-        summary,
+        title: outcome.title,
+        summary: outcome.summary,
+        kind: outcome.kind,
+        needsLook: outcome.needsLook,
       });
 
       if (created) {
         await this.events.emit({
-          type: 'inbox.updated',
+          type: 'digest.ready',
           ownerId,
-          resourceId: item.id,
+          resourceId: entry.id,
           sessionId,
           payload: {
             captainId: winner.id,
-            itemId: item.id,
-            matterId: item.matterId,
-            state: item.state,
-            bucket: item.bucket,
-            priority: item.priority,
+            digestEntryId: entry.id,
+            matterId: topo.groupId,
+            kind: entry.kind,
+            needsLook: entry.needsLook,
           },
         });
       }

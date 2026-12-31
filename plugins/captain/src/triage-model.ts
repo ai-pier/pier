@@ -1,0 +1,116 @@
+import type { CaptainInstance } from './model.ts';
+
+export type CaptainRecord = CaptainInstance;
+
+export type CaptainTriageVerdict = 'decision' | 'digest' | 'ignore';
+
+export type CaptainDecisionSeverity = 'urgent' | 'decision' | 'attention';
+
+export type CaptainDecisionSourceKind = 'approval' | 'input' | 'escalation' | 'failed' | 'triage';
+
+export interface CaptainDecisionOption {
+  id: string;
+  label: string;
+  effect?: string;
+  recommended?: boolean;
+}
+
+export interface CaptainDecisionCard {
+  id: string;
+  captainId: string;
+  matterId?: string;
+  matterTitle?: string;
+  sessionId: string;
+  sessionTitle?: string;
+  severity: CaptainDecisionSeverity;
+  sourceKind: CaptainDecisionSourceKind;
+  question: string;
+  whyNeedsUser: string;
+  evidence: string[];
+  options: CaptainDecisionOption[];
+  createdAt: string;
+  updatedAt: string;
+  triageReason?: string;
+}
+
+export type CaptainTriagePolicyPatternKind = 'matter' | 'category' | 'keyword' | 'source_kind';
+
+export type CaptainTriagePolicyAction = 'digest' | 'ignore' | 'decision';
+
+export interface CaptainTriagePolicy {
+  id: string;
+  ownerSubject: string;
+  captainId?: string;
+  matterId?: string;
+  patternKind: CaptainTriagePolicyPatternKind;
+  patternValue: string;
+  action: CaptainTriagePolicyAction;
+  note?: string;
+  createdAt: string;
+}
+
+export type CaptainDigestEntryKind = 'progress' | 'completed' | 'filtered' | 'daily';
+
+export interface CaptainDigestEntry {
+  id: string;
+  captainId: string;
+  ownerId: string;
+  matterId?: string;
+  matterTitle?: string;
+  sessionId?: string;
+  sourceTurnId?: string;
+  title: string;
+  summary: string;
+  kind: CaptainDigestEntryKind;
+  needsLook: boolean;
+  seen: boolean;
+  createdAt: string;
+}
+
+export interface CaptainRunningMatterSummary {
+  matterId: string;
+  title: string;
+  coordinatorSessionId?: string;
+  state: 'running' | 'waiting' | 'idle';
+  summary?: string;
+  updatedAt: string;
+}
+
+export interface CaptainBootstrapDigestEntry {
+  id: string;
+  matterId?: string;
+  matterTitle?: string;
+  sessionId?: string;
+  title: string;
+  summary: string;
+  kind: CaptainDigestEntryKind;
+  createdAt: string;
+}
+
+export interface CaptainBootstrapDigest {
+  needsLook: boolean;
+  unseenCount: number;
+  latestSummary?: string;
+  entries: CaptainBootstrapDigestEntry[];
+}
+
+export interface CaptainBootstrapResponse {
+  revision: string;
+  captain: CaptainRecord | null;
+  captains: CaptainRecord[];
+  managedMatterCount: number;
+  decisions: CaptainDecisionCard[];
+  runningMatters: CaptainRunningMatterSummary[];
+  digest: CaptainBootstrapDigest;
+  policies: CaptainTriagePolicy[];
+}
+
+export interface CaptainDecideInboxResponse {
+  ok: true;
+  receiptNote: string;
+}
+
+export interface CaptainLearnProgressResponse {
+  ok: true;
+  policy: CaptainTriagePolicy;
+}

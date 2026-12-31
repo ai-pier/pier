@@ -6,6 +6,8 @@ import type {
   CaptainChoiceRecord,
   CaptainChoiceState,
   CaptainCursorRecord,
+  CaptainDecisionSeverity,
+  CaptainDecisionSourceKind,
   CaptainEventType,
   CaptainGeneration,
   CaptainGenerationState,
@@ -25,10 +27,12 @@ import type {
   CaptainSubjectRecord,
   CaptainTriageQueueItem,
   CaptainTriageState,
+  CaptainTriageVerdict,
   CaptainTurnRecord,
   CaptainTurnState,
 } from '../model.ts';
 import { parseCaptainScopeJson } from '../scope.ts';
+import { parseDecisionOptionsJson, parseEvidenceJson } from './triage-mappers.ts';
 
 export interface RawCaptainRow extends Record<string, unknown> {
   workspace_id: string;
@@ -264,10 +268,19 @@ export interface RawInboxRow extends Record<string, unknown> {
   matter_id: string;
   matter_title: string;
   session_id: string;
+  session_title?: string | null;
   source_turn_id: string;
   event_cursor: number | string | null;
   bucket: string;
   priority: string;
+  severity?: string | null;
+  source_kind?: string | null;
+  question?: string | null;
+  why_needs_user?: string | null;
+  evidence_json?: string | null;
+  options_json?: string | null;
+  triage_reason?: string | null;
+  verdict?: string | null;
   summary: string;
   detail_ref: string | null;
   state: string;
@@ -279,6 +292,8 @@ export interface RawInboxRow extends Record<string, unknown> {
 }
 
 export function mapInboxRow(row: RawInboxRow): CaptainInboxItem {
+  const evidence = parseEvidenceJson(row.evidence_json);
+  const options = parseDecisionOptionsJson(row.options_json);
   return {
     id: row.id,
     captainId: row.captain_id,
@@ -286,10 +301,19 @@ export function mapInboxRow(row: RawInboxRow): CaptainInboxItem {
     matterId: row.matter_id,
     matterTitle: row.matter_title,
     sessionId: row.session_id,
+    ...(row.session_title && { sessionTitle: row.session_title }),
     sourceTurnId: row.source_turn_id,
     ...(row.event_cursor !== null && { eventCursor: Number(row.event_cursor) }),
     bucket: row.bucket as CaptainInboxBucket,
     priority: row.priority as CaptainInboxPriority,
+    ...(row.severity && { severity: row.severity as CaptainDecisionSeverity }),
+    ...(row.source_kind && { sourceKind: row.source_kind as CaptainDecisionSourceKind }),
+    ...(row.question && { question: row.question }),
+    ...(row.why_needs_user && { whyNeedsUser: row.why_needs_user }),
+    ...(evidence && { evidence }),
+    ...(options && { options }),
+    ...(row.triage_reason && { triageReason: row.triage_reason }),
+    ...(row.verdict && { verdict: row.verdict as CaptainTriageVerdict }),
     summary: row.summary,
     ...(row.detail_ref && { detailRef: row.detail_ref }),
     state: row.state as CaptainInboxState,

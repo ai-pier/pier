@@ -6,6 +6,11 @@ import type {
   CaptainChoiceRecord,
   CaptainChoiceState,
   CaptainCursorRecord,
+  CaptainDecisionOption,
+  CaptainDecisionSeverity,
+  CaptainDecisionSourceKind,
+  CaptainDigestEntry,
+  CaptainDigestEntryKind,
   CaptainEventType,
   CaptainGeneration,
   CaptainGenerationState,
@@ -23,8 +28,12 @@ import type {
   CaptainRouteState,
   CaptainScope,
   CaptainSubjectRecord,
+  CaptainTriagePolicy,
+  CaptainTriagePolicyAction,
+  CaptainTriagePolicyPatternKind,
   CaptainTriageQueueItem,
   CaptainTriageState,
+  CaptainTriageVerdict,
   CaptainTurnRecord,
   CaptainTurnState,
 } from '../model.ts';
@@ -121,12 +130,46 @@ export interface CreateInboxItemInput {
   matterId: string;
   matterTitle: string;
   sessionId: string;
+  sessionTitle?: string;
   sourceTurnId: string;
   eventCursor?: number;
   bucket: CaptainInboxBucket;
   priority: CaptainInboxPriority;
+  severity?: CaptainDecisionSeverity;
+  sourceKind?: CaptainDecisionSourceKind;
+  question?: string;
+  whyNeedsUser?: string;
+  evidence?: string[];
+  options?: CaptainDecisionOption[];
+  triageReason?: string;
+  verdict?: CaptainTriageVerdict;
   summary: string;
   detailRef?: string;
+}
+
+export interface CreateTriagePolicyInput {
+  id: string;
+  ownerSubject: string;
+  captainId?: string;
+  matterId?: string;
+  patternKind: CaptainTriagePolicyPatternKind;
+  patternValue: string;
+  action: CaptainTriagePolicyAction;
+  note?: string;
+}
+
+export interface CreateDigestEntryInput {
+  id: string;
+  captainId: string;
+  ownerId: string;
+  matterId?: string;
+  matterTitle?: string;
+  sessionId?: string;
+  sourceTurnId?: string;
+  title: string;
+  summary: string;
+  kind: CaptainDigestEntryKind;
+  needsLook?: boolean;
 }
 
 export interface CaptainStore {
@@ -293,6 +336,28 @@ export interface CaptainStore {
     state: Extract<CaptainTriageState, 'completed' | 'failed'>,
   ): MaybePromise<void>;
   listQueuedTriage(captainId?: string): MaybePromise<CaptainTriageQueueItem[]>;
+
+  // Triage policy memory & digest archive (v2 symmetric)
+  createTriagePolicy(
+    input: CreateTriagePolicyInput,
+  ): MaybePromise<{ policy: CaptainTriagePolicy; created: boolean }>;
+  getTriagePolicy(id: string): MaybePromise<CaptainTriagePolicy | undefined>;
+  listTriagePolicies(filter: {
+    ownerSubject: string;
+    captainId?: string;
+    matterId?: string;
+    includeGlobal?: boolean;
+  }): MaybePromise<CaptainTriagePolicy[]>;
+  deleteTriagePolicy(ownerSubject: string, id: string): MaybePromise<boolean>;
+  createDigestEntry(
+    input: CreateDigestEntryInput,
+  ): MaybePromise<{ entry: CaptainDigestEntry; created: boolean }>;
+  listDigestEntries(filter: {
+    ownerId: string;
+    captainId?: string;
+    limit?: number;
+  }): MaybePromise<CaptainDigestEntry[]>;
+  markDigestEntriesSeen(ownerId: string, captainId?: string): MaybePromise<number>;
 
   // Event cursor & outbox
   getCursor(workspaceId: string, consumer: string): MaybePromise<CaptainCursorRecord | undefined>;

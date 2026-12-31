@@ -30,29 +30,26 @@ import type {
   CaptainStore,
   CreateCaptainInput,
   CreateChoiceInput,
+  CreateDigestEntryInput,
   CreateGenerationInput,
   CreateInboxItemInput,
   CreateRouteInput,
+  CreateTriagePolicyInput,
   CreateTurnInput,
   UpdateCaptainInput,
   UpdateRouteInput,
 } from './contract.ts';
 import {
   mapCaptainRow,
-  mapGenerationRow,
-  mapPolicyRow,
   mapPreferenceRow,
-  mapSubjectRow,
   type RawCaptainRow,
-  type RawGenerationRow,
-  type RawPolicyRow,
   type RawPreferenceRow,
-  type RawSubjectRow,
 } from './mappers.ts';
 import { migrateCaptainSqlite } from './migrations.ts';
 import { SqliteCaptainInboxRepo } from './sqlite-inbox.ts';
 import { SqliteCaptainMetaRepo } from './sqlite-meta.ts';
 import { SqliteCaptainRoutingRepo } from './sqlite-routing.ts';
+import { SqliteCaptainTriagePolicyRepo } from './triage-policy-store.ts';
 
 export class SqliteCaptainStore implements CaptainStore {
   readonly dbPath: string;
@@ -60,6 +57,7 @@ export class SqliteCaptainStore implements CaptainStore {
   private readonly routing: SqliteCaptainRoutingRepo;
   private readonly inbox: SqliteCaptainInboxRepo;
   private readonly meta: SqliteCaptainMetaRepo;
+  private readonly triage: SqliteCaptainTriagePolicyRepo;
   private closed = false;
 
   constructor(stateDir: string) {
@@ -70,7 +68,8 @@ export class SqliteCaptainStore implements CaptainStore {
     migrateCaptainSqlite(this.db);
     this.routing = new SqliteCaptainRoutingRepo(this.db, () => this.bumpRevision());
     this.inbox = new SqliteCaptainInboxRepo(this.db, () => this.bumpRevision());
-    this.meta = new SqliteCaptainMetaRepo(this.db);
+    this.meta = new SqliteCaptainMetaRepo(this.db, () => this.bumpRevision());
+    this.triage = new SqliteCaptainTriagePolicyRepo(this.db, () => this.bumpRevision());
   }
 
   close(): void {
@@ -243,59 +242,20 @@ export class SqliteCaptainStore implements CaptainStore {
   }
 
   createGeneration(input: CreateGenerationInput): CaptainGeneration {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO captain_generations (
-           captain_id, generation, create_request_id, session_id, state,
-           seeded_at, retired_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
-      )
-      .run(
-        input.captainId,
-        input.generation,
-        input.createRequestId,
-        input.sessionId ?? null,
-        input.state,
-        input.seededAt ?? null,
-        now,
-        now,
-      );
-    return this.getGenerationByRequestId(input.createRequestId)!;
+    return this.meta.createGeneration(input);
   }
-
   getGenerationByRequestId(createRequestId: string): CaptainGeneration | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM captain_generations WHERE create_request_id = ?')
-      .get(createRequestId) as RawGenerationRow | undefined;
-    return row ? mapGenerationRow(row) : undefined;
+    return this.meta.getGenerationByRequestId(createRequestId);
   }
-
   getGenerationBySessionId(sessionId: string): CaptainGeneration | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM captain_generations WHERE session_id = ?')
-      .get(sessionId) as RawGenerationRow | undefined;
-    return row ? mapGenerationRow(row) : undefined;
+    return this.meta.getGenerationBySessionId(sessionId);
   }
-
   listGenerations(captainId: string): CaptainGeneration[] {
-    const rows = this.db
-      .prepare('SELECT * FROM captain_generations WHERE captain_id = ? ORDER BY generation DESC')
-      .all(captainId) as unknown as RawGenerationRow[];
-    return rows.map(mapGenerationRow);
+    return this.meta.listGenerations(captainId);
   }
-
   listAllCaptainSessionIds(): string[] {
-    const rows = this.db
-      .prepare(
-        `SELECT session_id FROM captain_generations WHERE session_id IS NOT NULL
-         UNION
-         SELECT session_id FROM captains WHERE session_id IS NOT NULL`,
-      )
-      .all() as Array<{ session_id: string }>;
-    return rows.map((r) => r.session_id);
+    return this.meta.listAllCaptainSessionIds();
   }
-
   updateGeneration(
     captainId: string,
     generation: number,
@@ -306,93 +266,22 @@ export class SqliteCaptainStore implements CaptainStore {
       retiredAt?: string;
     },
   ): CaptainGeneration | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM captain_generations WHERE captain_id = ? AND generation = ?')
-      .get(captainId, generation) as RawGenerationRow | undefined;
-    if (!row) return undefined;
-    const current = mapGenerationRow(row);
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `UPDATE captain_generations
-         SET session_id = ?, state = ?, seeded_at = ?, retired_at = ?, updated_at = ?
-         WHERE captain_id = ? AND generation = ?`,
-      )
-      .run(
-        patch.sessionId ?? current.sessionId ?? null,
-        patch.state ?? current.state,
-        patch.seededAt ?? current.seededAt ?? null,
-        patch.retiredAt ?? current.retiredAt ?? null,
-        now,
-        captainId,
-        generation,
-      );
-    const updated = this.db
-      .prepare('SELECT * FROM captain_generations WHERE captain_id = ? AND generation = ?')
-      .get(captainId, generation) as unknown as RawGenerationRow;
-    return mapGenerationRow(updated);
+    return this.meta.updateGeneration(captainId, generation, patch);
   }
-
   saveSubject(captainId: string, subject: PluginSubject): CaptainSubjectRecord {
-    const now = new Date().toISOString();
-    // Never persist bearer tokens or sensitive headers; store only id, role, and sanitized metadata.
-    const metadataJson = subject.metadata ? JSON.stringify(subject.metadata) : null;
-    this.db
-      .prepare(
-        `INSERT INTO captain_subjects (captain_id, subject_id, subject_role, subject_metadata, captured_at)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (captain_id) DO UPDATE SET
-           subject_id = excluded.subject_id,
-           subject_role = excluded.subject_role,
-           subject_metadata = excluded.subject_metadata,
-           captured_at = excluded.captured_at`,
-      )
-      .run(captainId, subject.id, subject.role, metadataJson, now);
-    return this.getSubject(captainId)!;
+    return this.meta.saveSubject(captainId, subject);
   }
-
   getSubject(captainId: string): CaptainSubjectRecord | undefined {
-    const row = this.db
-      .prepare('SELECT * FROM captain_subjects WHERE captain_id = ?')
-      .get(captainId) as RawSubjectRow | undefined;
-    return row ? mapSubjectRow(row) : undefined;
+    return this.meta.getSubject(captainId);
   }
-
   listPolicies(captainId: string): CaptainPolicyEntry[] {
-    const rows = this.db
-      .prepare('SELECT * FROM captain_policies WHERE captain_id = ? ORDER BY key ASC')
-      .all(captainId) as unknown as RawPolicyRow[];
-    return rows.map(mapPolicyRow);
+    return this.meta.listPolicies(captainId);
   }
-
   upsertPolicy(captainId: string, key: string, value: string): CaptainPolicyEntry {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        `INSERT INTO captain_policies (captain_id, key, value, revision, updated_at)
-         VALUES (?, ?, ?, 1, ?)
-         ON CONFLICT (captain_id, key) DO UPDATE SET
-           value = excluded.value,
-           revision = captain_policies.revision + 1,
-           updated_at = excluded.updated_at`,
-      )
-      .run(captainId, key, value, now);
-    this.bumpRevision();
-    const row = this.db
-      .prepare('SELECT * FROM captain_policies WHERE captain_id = ? AND key = ?')
-      .get(captainId, key) as unknown as RawPolicyRow;
-    return mapPolicyRow(row);
+    return this.meta.upsertPolicy(captainId, key, value);
   }
-
   deletePolicy(captainId: string, key: string): boolean {
-    const res = this.db
-      .prepare('DELETE FROM captain_policies WHERE captain_id = ? AND key = ?')
-      .run(captainId, key);
-    if (Number(res.changes) > 0) {
-      this.bumpRevision();
-      return true;
-    }
-    return false;
+    return this.meta.deletePolicy(captainId, key);
   }
 
   createTurn(input: CreateTurnInput): CaptainTurnRecord {
@@ -514,6 +403,34 @@ export class SqliteCaptainStore implements CaptainStore {
   }
   listQueuedTriage(captainId?: string) {
     return this.inbox.listQueuedTriage(captainId);
+  }
+
+  // Triage policy memory & digest archive delegations
+  createTriagePolicy(input: CreateTriagePolicyInput) {
+    return this.triage.createTriagePolicy(input);
+  }
+  getTriagePolicy(id: string) {
+    return this.triage.getTriagePolicy(id);
+  }
+  listTriagePolicies(filter: {
+    ownerSubject: string;
+    captainId?: string;
+    matterId?: string;
+    includeGlobal?: boolean;
+  }) {
+    return this.triage.listTriagePolicies(filter);
+  }
+  deleteTriagePolicy(ownerSubject: string, id: string) {
+    return this.triage.deleteTriagePolicy(ownerSubject, id);
+  }
+  createDigestEntry(input: CreateDigestEntryInput) {
+    return this.triage.createDigestEntry(input);
+  }
+  listDigestEntries(filter: { ownerId: string; captainId?: string; limit?: number }) {
+    return this.triage.listDigestEntries(filter);
+  }
+  markDigestEntriesSeen(ownerId: string, captainId?: string) {
+    return this.triage.markDigestEntriesSeen(ownerId, captainId);
   }
 
   // Cursors & outbox

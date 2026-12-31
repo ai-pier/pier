@@ -83,6 +83,28 @@ export const dismissInboxBodySchema = z.strictObject({
   expectedVersion: z.number().int().min(1),
 });
 
+export const decideInboxBodySchema = z
+  .strictObject({
+    optionId: z.string().min(1).max(128).optional(),
+    replyText: z.string().min(1).max(16_000).optional(),
+    delegateToCaptain: z.boolean().optional(),
+    expectedVersion: z.number().int().min(1).optional(),
+    requestId: z.string().uuid().optional(),
+  })
+  .refine(
+    (data) =>
+      Boolean(data.optionId?.trim()) ||
+      Boolean(data.replyText?.trim()) ||
+      data.delegateToCaptain === true,
+    { message: 'At least one of optionId, replyText, or delegateToCaptain is required.' },
+  );
+
+export const learnProgressBodySchema = z.strictObject({
+  scope: z.enum(['matter', 'global']).default('matter'),
+  note: z.string().max(500).optional(),
+  expectedVersion: z.number().int().min(1).optional(),
+});
+
 export const muteOrIsolateBodySchema = z.strictObject({
   matterId: z.string().min(1).max(128),
   mode: z.enum(['mute', 'unmute', 'isolate', 'unisolate']),

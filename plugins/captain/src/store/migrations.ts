@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import { migrateCaptainPostgresV2, migrateCaptainSqliteV2 } from './migrations-v2.ts';
 
 export interface CaptainPgTables {
   migrations: string;
@@ -9,6 +10,8 @@ export interface CaptainPgTables {
   subjects: string;
   preferences: string;
   policies: string;
+  triagePolicies: string;
+  digestArchive: string;
   turns: string;
   routes: string;
   choices: string;
@@ -27,6 +30,8 @@ export function captainPgTables(schema: string): CaptainPgTables {
     subjects: `${schema}.pier_captain_subjects`,
     preferences: `${schema}.pier_captain_preferences`,
     policies: `${schema}.pier_captain_policies`,
+    triagePolicies: `${schema}.pier_captain_triage_policies`,
+    digestArchive: `${schema}.pier_captain_digest_archive`,
     turns: `${schema}.pier_captain_turns`,
     routes: `${schema}.pier_captain_routes`,
     choices: `${schema}.pier_captain_choices`,
@@ -223,6 +228,7 @@ export function migrateCaptainSqlite(db: DatabaseSync): void {
       updated_at TEXT NOT NULL
     );
   `);
+  migrateCaptainSqliteV2(db);
 }
 
 export async function migrateCaptainPostgres(
@@ -441,4 +447,6 @@ export async function migrateCaptainPostgres(
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });
+
+  await migrateCaptainPostgresV2(db, tables);
 }

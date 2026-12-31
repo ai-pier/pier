@@ -1,14 +1,18 @@
 import type { Agent, Receipt } from '@ai-pier/core';
 import type {
+  CaptainBootstrapResponse,
   CaptainChoiceRecord,
+  CaptainDecideInboxResponse,
   CaptainInboxItem,
   CaptainInboxState,
   CaptainInstance,
+  CaptainLearnProgressResponse,
   CaptainPolicyEntry,
   CaptainProjectionResponse,
   CaptainRouteRecord,
   CaptainScope,
   CaptainStatusResponse,
+  CaptainTriagePolicy,
 } from './model.ts';
 
 export interface CaptainRequester {
@@ -231,5 +235,61 @@ export class CaptainClient {
     if (options?.limit) qs.set('limit', String(options.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
     return this.transport.request(`/api/plugins/captain/projection${suffix}`);
+  }
+
+  bootstrap(options?: { captainId?: string }): Promise<CaptainBootstrapResponse> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(`/api/plugins/captain/bootstrap${suffix}`);
+  }
+
+  decideInbox(
+    itemId: string,
+    input: {
+      optionId?: string;
+      replyText?: string;
+      delegateToCaptain?: boolean;
+      expectedVersion?: number;
+      requestId?: string;
+    },
+  ): Promise<CaptainDecideInboxResponse> {
+    return this.transport.request(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/decide`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  learnProgress(
+    itemId: string,
+    input?: { scope?: 'matter' | 'global'; note?: string; expectedVersion?: number },
+  ): Promise<CaptainLearnProgressResponse> {
+    return this.transport.request(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/learn-progress`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input ?? {}),
+      },
+    );
+  }
+
+  listTriagePolicies(options?: {
+    captainId?: string;
+  }): Promise<{ policies: CaptainTriagePolicy[] }> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(`/api/plugins/captain/policies${suffix}`);
+  }
+
+  deleteTriagePolicy(policyId: string): Promise<{ ok: true; deleted: boolean }> {
+    return this.transport.request(`/api/plugins/captain/policies/${encodeURIComponent(policyId)}`, {
+      method: 'DELETE',
+    });
   }
 }

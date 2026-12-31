@@ -1,26 +1,191 @@
 import type { DatabaseSync } from 'node:sqlite';
+import type { PluginSubject } from '@ai-pier/core/plugin';
 import type {
   CaptainCursorRecord,
   CaptainEventType,
+  CaptainGeneration,
+  CaptainGenerationState,
   CaptainOutboxRecord,
+  CaptainPolicyEntry,
+  CaptainSubjectRecord,
   CaptainTurnRecord,
   CaptainTurnState,
 } from '../model.ts';
-import type { CreateTurnInput } from './contract.ts';
+import type { CreateGenerationInput, CreateTurnInput } from './contract.ts';
 import {
   mapCursorRow,
+  mapGenerationRow,
   mapOutboxRow,
+  mapPolicyRow,
+  mapSubjectRow,
   mapTurnRow,
   type RawCursorRow,
+  type RawGenerationRow,
   type RawOutboxRow,
+  type RawPolicyRow,
+  type RawSubjectRow,
   type RawTurnRow,
 } from './mappers.ts';
 
 export class SqliteCaptainMetaRepo {
   private readonly db: DatabaseSync;
+  private readonly bumpRevision: () => number;
 
-  constructor(db: DatabaseSync) {
+  constructor(db: DatabaseSync, bumpRevision: () => number) {
     this.db = db;
+    this.bumpRevision = bumpRevision;
+  }
+
+  createGeneration(input: CreateGenerationInput): CaptainGeneration {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO captain_generations (
+           captain_id, generation, create_request_id, session_id, state,
+           seeded_at, retired_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(
+        input.captainId,
+        input.generation,
+        input.createRequestId,
+        input.sessionId ?? null,
+        input.state,
+        input.seededAt ?? null,
+        now,
+        now,
+      );
+    return this.getGenerationByRequestId(input.createRequestId)!;
+  }
+
+  getGenerationByRequestId(createRequestId: string): CaptainGeneration | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM captain_generations WHERE create_request_id = ?')
+      .get(createRequestId) as RawGenerationRow | undefined;
+    return row ? mapGenerationRow(row) : undefined;
+  }
+
+  getGenerationBySessionId(sessionId: string): CaptainGeneration | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM captain_generations WHERE session_id = ?')
+      .get(sessionId) as RawGenerationRow | undefined;
+    return row ? mapGenerationRow(row) : undefined;
+  }
+
+  listGenerations(captainId: string): CaptainGeneration[] {
+    const rows = this.db
+      .prepare('SELECT * FROM captain_generations WHERE captain_id = ? ORDER BY generation DESC')
+      .all(captainId) as unknown as RawGenerationRow[];
+    return rows.map(mapGenerationRow);
+  }
+
+  listAllCaptainSessionIds(): string[] {
+    const rows = this.db
+      .prepare(
+        `SELECT session_id FROM captain_generations WHERE session_id IS NOT NULL
+         UNION
+         SELECT session_id FROM captains WHERE session_id IS NOT NULL`,
+      )
+      .all() as Array<{ session_id: string }>;
+    return rows.map((r) => r.session_id);
+  }
+
+  updateGeneration(
+    captainId: string,
+    generation: number,
+    patch: {
+      sessionId?: string;
+      state?: CaptainGenerationState;
+      seededAt?: string;
+      retiredAt?: string;
+    },
+  ): CaptainGeneration | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM captain_generations WHERE captain_id = ? AND generation = ?')
+      .get(captainId, generation) as RawGenerationRow | undefined;
+    if (!row) return undefined;
+    const current = mapGenerationRow(row);
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE captain_generations
+         SET session_id = ?, state = ?, seeded_at = ?, retired_at = ?, updated_at = ?
+         WHERE captain_id = ? AND generation = ?`,
+      )
+      .run(
+        patch.sessionId ?? current.sessionId ?? null,
+        patch.state ?? current.state,
+        patch.seededAt ?? current.seededAt ?? null,
+        patch.retiredAt ?? current.retiredAt ?? null,
+        now,
+        captainId,
+        generation,
+      );
+    const updated = this.db
+      .prepare('SELECT * FROM captain_generations WHERE captain_id = ? AND generation = ?')
+      .get(captainId, generation) as unknown as RawGenerationRow;
+    return mapGenerationRow(updated);
+  }
+
+  saveSubject(captainId: string, subject: PluginSubject): CaptainSubjectRecord {
+    const now = new Date().toISOString();
+    const metadataJson = subject.metadata ? JSON.stringify(subject.metadata) : null;
+    this.db
+      .prepare(
+        `INSERT INTO captain_subjects (captain_id, subject_id, subject_role, subject_metadata, captured_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (captain_id) DO UPDATE SET
+           subject_id = excluded.subject_id,
+           subject_role = excluded.subject_role,
+           subject_metadata = excluded.subject_metadata,
+           captured_at = excluded.captured_at`,
+      )
+      .run(captainId, subject.id, subject.role, metadataJson, now);
+    return this.getSubject(captainId)!;
+  }
+
+  getSubject(captainId: string): CaptainSubjectRecord | undefined {
+    const row = this.db
+      .prepare('SELECT * FROM captain_subjects WHERE captain_id = ?')
+      .get(captainId) as RawSubjectRow | undefined;
+    return row ? mapSubjectRow(row) : undefined;
+  }
+
+  listPolicies(captainId: string): CaptainPolicyEntry[] {
+    const rows = this.db
+      .prepare('SELECT * FROM captain_policies WHERE captain_id = ? ORDER BY key ASC')
+      .all(captainId) as unknown as RawPolicyRow[];
+    return rows.map(mapPolicyRow);
+  }
+
+  upsertPolicy(captainId: string, key: string, value: string): CaptainPolicyEntry {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO captain_policies (captain_id, key, value, revision, updated_at)
+         VALUES (?, ?, ?, 1, ?)
+         ON CONFLICT (captain_id, key) DO UPDATE SET
+           value = excluded.value,
+           revision = captain_policies.revision + 1,
+           updated_at = excluded.updated_at`,
+      )
+      .run(captainId, key, value, now);
+    this.bumpRevision();
+    const row = this.db
+      .prepare('SELECT * FROM captain_policies WHERE captain_id = ? AND key = ?')
+      .get(captainId, key) as unknown as RawPolicyRow;
+    return mapPolicyRow(row);
+  }
+
+  deletePolicy(captainId: string, key: string): boolean {
+    const res = this.db
+      .prepare('DELETE FROM captain_policies WHERE captain_id = ? AND key = ?')
+      .run(captainId, key);
+    if (Number(res.changes) > 0) {
+      this.bumpRevision();
+      return true;
+    }
+    return false;
   }
 
   createTurn(input: CreateTurnInput): CaptainTurnRecord {

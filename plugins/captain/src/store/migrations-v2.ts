@@ -1,0 +1,137 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { CaptainPgTables } from './migrations.ts';
+
+const INBOX_V2_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'session_title', sqlType: 'TEXT' },
+  { name: 'severity', sqlType: 'TEXT' },
+  { name: 'source_kind', sqlType: 'TEXT' },
+  { name: 'question', sqlType: 'TEXT' },
+  { name: 'why_needs_user', sqlType: 'TEXT' },
+  { name: 'evidence_json', sqlType: 'TEXT' },
+  { name: 'options_json', sqlType: 'TEXT' },
+  { name: 'triage_reason', sqlType: 'TEXT' },
+  { name: 'verdict', sqlType: 'TEXT' },
+];
+
+export function migrateCaptainSqliteV2(db: DatabaseSync): void {
+  const existingCols = new Set(
+    (db.prepare('PRAGMA table_info(captain_inbox)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+
+  for (const col of INBOX_V2_COLUMNS) {
+    if (!existingCols.has(col.name)) {
+      db.exec(`ALTER TABLE captain_inbox ADD COLUMN ${col.name} ${col.sqlType};`);
+    }
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS captain_triage_policies (
+      id TEXT PRIMARY KEY,
+      owner_subject TEXT NOT NULL,
+      captain_id TEXT,
+      matter_id TEXT,
+      pattern_kind TEXT NOT NULL,
+      pattern_value TEXT NOT NULL,
+      action TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_captain_triage_policies_owner
+      ON captain_triage_policies(owner_subject, captain_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_captain_triage_policies_matter
+      ON captain_triage_policies(owner_subject, matter_id);
+
+    CREATE TABLE IF NOT EXISTS captain_digest_archive (
+      id TEXT PRIMARY KEY,
+      captain_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      matter_id TEXT,
+      matter_title TEXT,
+      session_id TEXT,
+      source_turn_id TEXT,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      needs_look INTEGER NOT NULL DEFAULT 0,
+      seen INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_captain_digest_turn_dedupe
+      ON captain_digest_archive(captain_id, session_id, source_turn_id)
+      WHERE session_id IS NOT NULL AND source_turn_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_captain_digest_owner_recent
+      ON captain_digest_archive(owner_id, captain_id, created_at DESC);
+  `);
+}
+
+export async function migrateCaptainPostgresV2(
+  db: PluginPostgresDatabaseContext,
+  tables: CaptainPgTables,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const applied = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 2`,
+    );
+    if (applied.rows.length > 0) return;
+
+    for (const col of INBOX_V2_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.inbox} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+
+    await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.triagePolicies} (
+      id TEXT PRIMARY KEY,
+      owner_subject TEXT NOT NULL,
+      captain_id TEXT,
+      matter_id TEXT,
+      pattern_kind TEXT NOT NULL,
+      pattern_value TEXT NOT NULL,
+      action TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL
+    )`);
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_triage_policies_owner
+       ON ${tables.triagePolicies}(owner_subject, captain_id, created_at DESC)`,
+    );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_triage_policies_matter
+       ON ${tables.triagePolicies}(owner_subject, matter_id)`,
+    );
+
+    await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.digestArchive} (
+      id TEXT PRIMARY KEY,
+      captain_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      matter_id TEXT,
+      matter_title TEXT,
+      session_id TEXT,
+      source_turn_id TEXT,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      needs_look BOOLEAN NOT NULL DEFAULT FALSE,
+      seen BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TEXT NOT NULL
+    )`);
+    await tx.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_pier_captain_digest_turn_dedupe
+       ON ${tables.digestArchive}(captain_id, session_id, source_turn_id)
+       WHERE session_id IS NOT NULL AND source_turn_id IS NOT NULL`,
+    );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_digest_owner_recent
+       ON ${tables.digestArchive}(owner_id, captain_id, created_at DESC)`,
+    );
+
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 2, '002_captain_v2_triage_and_digest')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+}

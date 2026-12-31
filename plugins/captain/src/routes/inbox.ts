@@ -3,7 +3,13 @@ import { PierError } from '@ai-pier/core';
 import { filterAuthorizedInboxItems, loadRequestAclContext } from '../acl-filter.ts';
 import { resolveOwnerId } from '../identity.ts';
 import type { CaptainInboxState } from '../model.ts';
-import { dismissInboxBodySchema, replyInboxBodySchema, snoozeInboxBodySchema } from '../schemas.ts';
+import {
+  decideInboxBodySchema,
+  dismissInboxBodySchema,
+  learnProgressBodySchema,
+  replyInboxBodySchema,
+  snoozeInboxBodySchema,
+} from '../schemas.ts';
 import type { CaptainService } from '../service.ts';
 
 export function registerCaptainInboxRoutes(api: FastifyInstance, service: CaptainService): void {
@@ -46,6 +52,28 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
         throw new PierError('invalid_request', '原地回复参数无效。', 400);
       }
       return service.inbox.replyToItem(req, req.params.id, parsed.data);
+    },
+  );
+
+  api.post<{ Params: { id: string }; Body: unknown }>(
+    '/plugins/captain/inbox/:id/decide',
+    async (req) => {
+      const parsed = decideInboxBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new PierError('invalid_request', '决策拍板参数无效。', 400);
+      }
+      return service.inbox.decideItem(req, req.params.id, parsed.data);
+    },
+  );
+
+  api.post<{ Params: { id: string }; Body: unknown }>(
+    '/plugins/captain/inbox/:id/learn-progress',
+    async (req) => {
+      const parsed = learnProgressBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new PierError('invalid_request', '学习归档策略参数无效。', 400);
+      }
+      return service.inbox.learnProgressFromItem(req, req.params.id, parsed.data);
     },
   );
 

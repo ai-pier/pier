@@ -1,18 +1,28 @@
-import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { PluginPostgresDatabaseContext, PluginSubject } from '@ai-pier/core/plugin';
 import type {
   CaptainCursorRecord,
   CaptainEventType,
+  CaptainGeneration,
+  CaptainGenerationState,
   CaptainOutboxRecord,
+  CaptainPolicyEntry,
+  CaptainSubjectRecord,
   CaptainTurnRecord,
   CaptainTurnState,
 } from '../model.ts';
-import type { CreateTurnInput } from './contract.ts';
+import type { CreateGenerationInput, CreateTurnInput } from './contract.ts';
 import {
   mapCursorRow,
+  mapGenerationRow,
   mapOutboxRow,
+  mapPolicyRow,
+  mapSubjectRow,
   mapTurnRow,
   type RawCursorRow,
+  type RawGenerationRow,
   type RawOutboxRow,
+  type RawPolicyRow,
+  type RawSubjectRow,
   type RawTurnRow,
 } from './mappers.ts';
 import type { CaptainPgTables } from './migrations.ts';
@@ -20,10 +30,167 @@ import type { CaptainPgTables } from './migrations.ts';
 export class PostgresCaptainMetaRepo {
   private readonly db: PluginPostgresDatabaseContext;
   private readonly tables: CaptainPgTables;
+  private readonly bumpRevision: () => Promise<number>;
 
-  constructor(db: PluginPostgresDatabaseContext, tables: CaptainPgTables) {
+  constructor(
+    db: PluginPostgresDatabaseContext,
+    tables: CaptainPgTables,
+    bumpRevision: () => Promise<number>,
+  ) {
     this.db = db;
     this.tables = tables;
+    this.bumpRevision = bumpRevision;
+  }
+
+  async createGeneration(input: CreateGenerationInput): Promise<CaptainGeneration> {
+    const now = new Date().toISOString();
+    const res = await this.db.query<RawGenerationRow>(
+      `INSERT INTO ${this.tables.generations} (
+         captain_id, generation, create_request_id, session_id, state,
+         seeded_at, retired_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
+       RETURNING *`,
+      [
+        input.captainId,
+        input.generation,
+        input.createRequestId,
+        input.sessionId ?? null,
+        input.state,
+        input.seededAt ?? null,
+        now,
+        now,
+      ],
+    );
+    return mapGenerationRow(res.rows[0]!);
+  }
+
+  async getGenerationByRequestId(createRequestId: string): Promise<CaptainGeneration | undefined> {
+    const res = await this.db.query<RawGenerationRow>(
+      `SELECT * FROM ${this.tables.generations} WHERE create_request_id = $1`,
+      [createRequestId],
+    );
+    return res.rows[0] ? mapGenerationRow(res.rows[0]) : undefined;
+  }
+
+  async getGenerationBySessionId(sessionId: string): Promise<CaptainGeneration | undefined> {
+    const res = await this.db.query<RawGenerationRow>(
+      `SELECT * FROM ${this.tables.generations} WHERE session_id = $1`,
+      [sessionId],
+    );
+    return res.rows[0] ? mapGenerationRow(res.rows[0]) : undefined;
+  }
+
+  async listGenerations(captainId: string): Promise<CaptainGeneration[]> {
+    const res = await this.db.query<RawGenerationRow>(
+      `SELECT * FROM ${this.tables.generations} WHERE captain_id = $1 ORDER BY generation DESC`,
+      [captainId],
+    );
+    return res.rows.map(mapGenerationRow);
+  }
+
+  async listAllCaptainSessionIds(): Promise<string[]> {
+    const res = await this.db.query<{ session_id: string }>(
+      `SELECT session_id FROM ${this.tables.generations} WHERE session_id IS NOT NULL
+       UNION
+       SELECT session_id FROM ${this.tables.captains} WHERE session_id IS NOT NULL`,
+    );
+    return res.rows.map((r) => r.session_id);
+  }
+
+  async updateGeneration(
+    captainId: string,
+    generation: number,
+    patch: {
+      sessionId?: string;
+      state?: CaptainGenerationState;
+      seededAt?: string;
+      retiredAt?: string;
+    },
+  ): Promise<CaptainGeneration | undefined> {
+    const existing = await this.db.query<RawGenerationRow>(
+      `SELECT * FROM ${this.tables.generations} WHERE captain_id = $1 AND generation = $2`,
+      [captainId, generation],
+    );
+    if (!existing.rows[0]) return undefined;
+    const current = mapGenerationRow(existing.rows[0]);
+    const now = new Date().toISOString();
+    const res = await this.db.query<RawGenerationRow>(
+      `UPDATE ${this.tables.generations}
+       SET session_id = $1, state = $2, seeded_at = $3, retired_at = $4, updated_at = $5
+       WHERE captain_id = $6 AND generation = $7
+       RETURNING *`,
+      [
+        patch.sessionId ?? current.sessionId ?? null,
+        patch.state ?? current.state,
+        patch.seededAt ?? current.seededAt ?? null,
+        patch.retiredAt ?? current.retiredAt ?? null,
+        now,
+        captainId,
+        generation,
+      ],
+    );
+    return res.rows[0] ? mapGenerationRow(res.rows[0]) : undefined;
+  }
+
+  async saveSubject(captainId: string, subject: PluginSubject): Promise<CaptainSubjectRecord> {
+    const now = new Date().toISOString();
+    const metadataJson = subject.metadata ? JSON.stringify(subject.metadata) : null;
+    const res = await this.db.query<RawSubjectRow>(
+      `INSERT INTO ${this.tables.subjects} (captain_id, subject_id, subject_role, subject_metadata, captured_at)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (captain_id) DO UPDATE SET
+         subject_id = EXCLUDED.subject_id,
+         subject_role = EXCLUDED.subject_role,
+         subject_metadata = EXCLUDED.subject_metadata,
+         captured_at = EXCLUDED.captured_at
+       RETURNING *`,
+      [captainId, subject.id, subject.role, metadataJson, now],
+    );
+    return mapSubjectRow(res.rows[0]!);
+  }
+
+  async getSubject(captainId: string): Promise<CaptainSubjectRecord | undefined> {
+    const res = await this.db.query<RawSubjectRow>(
+      `SELECT * FROM ${this.tables.subjects} WHERE captain_id = $1`,
+      [captainId],
+    );
+    return res.rows[0] ? mapSubjectRow(res.rows[0]) : undefined;
+  }
+
+  async listPolicies(captainId: string): Promise<CaptainPolicyEntry[]> {
+    const res = await this.db.query<RawPolicyRow>(
+      `SELECT * FROM ${this.tables.policies} WHERE captain_id = $1 ORDER BY key ASC`,
+      [captainId],
+    );
+    return res.rows.map(mapPolicyRow);
+  }
+
+  async upsertPolicy(captainId: string, key: string, value: string): Promise<CaptainPolicyEntry> {
+    const now = new Date().toISOString();
+    const res = await this.db.query<RawPolicyRow>(
+      `INSERT INTO ${this.tables.policies} (captain_id, key, value, revision, updated_at)
+       VALUES ($1, $2, $3, 1, $4)
+       ON CONFLICT (captain_id, key) DO UPDATE SET
+         value = EXCLUDED.value,
+         revision = ${this.tables.policies}.revision + 1,
+         updated_at = EXCLUDED.updated_at
+       RETURNING *`,
+      [captainId, key, value, now],
+    );
+    await this.bumpRevision();
+    return mapPolicyRow(res.rows[0]!);
+  }
+
+  async deletePolicy(captainId: string, key: string): Promise<boolean> {
+    const res = await this.db.query(
+      `DELETE FROM ${this.tables.policies} WHERE captain_id = $1 AND key = $2`,
+      [captainId, key],
+    );
+    if ((res.rowCount ?? 0) > 0) {
+      await this.bumpRevision();
+      return true;
+    }
+    return false;
   }
 
   async createTurn(input: CreateTurnInput): Promise<CaptainTurnRecord> {
