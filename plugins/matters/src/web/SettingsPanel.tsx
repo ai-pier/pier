@@ -5,7 +5,7 @@ import type {
   PluginExecutionPickerOptions,
   PluginExecutionPickerValue,
 } from '@ai-pier/core/plugin';
-import type { MatterSettings, ProfileRole } from '../model.ts';
+import { rolePromptMaxLength, type MatterSettings, type ProfileRole } from '../model.ts';
 import type { MattersClient } from '../client.ts';
 import { sameProfile } from './preset-ui.ts';
 import { roles as ROLE_PROMPT_ITEMS } from './dispatch-roles.ts';
@@ -313,6 +313,14 @@ export function SettingsPanel({
     ({ key }) => (prompts[key]?.trim() ?? '') !== (savedState.rolePrompts[key] ?? ''),
   );
   const customPromptCount = ROLE_PROMPT_ITEMS.filter(({ key }) => prompts[key]?.trim()).length;
+  const manual = Object.keys(savedState.dispatchProfiles).length > 0;
+  const promptSummary = isEn
+    ? customPromptCount
+      ? `${customPromptCount} custom prompts`
+      : 'Default prompts'
+    : customPromptCount
+      ? `提示词：已自定义 ${customPromptCount} 岗`
+      : '提示词：全部默认';
   const dirty = profilesDirty || promptsDirty;
   const switches = [
     {
@@ -395,18 +403,16 @@ export function SettingsPanel({
                 )}
               </span>
               <span className="matter-settings-note">
-                {isEn ? 'Models · ' : '模型 · '}
-                {activeName ??
-                  (Object.keys(savedState.dispatchProfiles).length
-                    ? isEn
-                      ? 'Manual'
-                      : '已微调'
-                    : isEn
-                      ? 'Automatic'
-                      : '自动路由')}
                 {isEn
-                  ? `　/　${customPromptCount} custom prompts`
-                  : `　/　提示词已自定义 ${customPromptCount} 岗`}
+                  ? (activeName ?? (manual ? 'Manual adjustments' : 'Automatic routing'))
+                  : '模型：' +
+                    (activeName
+                      ? `沿用「${activeName}」`
+                      : manual
+                        ? '已自定义微调'
+                        : '默认自动路由')}
+                {' · '}
+                {promptSummary}
               </span>
             </button>
             {expanded && (
@@ -414,7 +420,7 @@ export function SettingsPanel({
                 <p className="matter-settings-note">
                   {isEn
                     ? 'Role prompts are saved separately from model presets. Switching presets keeps your prompts. Blank prompts use built-in guidance. Read-only and protocol rules always apply.'
-                    : '角色提示词独立保存，切换模型搭配会保留已写的提示词。留空使用内置规范，只读限制和协作协议始终生效。'}
+                    : '角色提示词独立于上方搭配方案持久保留，切换模型搭配不会覆盖已写的提示词。留空使用内置规范，只读限制和协作协议始终生效。'}
                 </p>
                 {ROLE_PROMPT_ITEMS.map((item) => {
                   const current = profiles[item.key];
@@ -472,21 +478,31 @@ export function SettingsPanel({
                         aria-label={isEn ? title + ' prompt' : title + '提示词'}
                         onClick={() => setOpenPrompt(open ? undefined : item.key)}
                       >
-                        {val.trim()
-                          ? isEn
-                            ? 'Custom prompt'
-                            : '已自定义'
-                          : isEn
-                            ? 'Prompt'
-                            : '提示词'}
+                        {val.trim() ? (
+                          <span className="matter-settings-badge">
+                            {isEn ? 'Custom prompt' : '已自定义'}
+                          </span>
+                        ) : isEn ? (
+                          'Prompt'
+                        ) : (
+                          '提示词'
+                        )}
                         <Icon name={open ? 'chevronDown' : 'chevronRight'} size={13} />
                       </button>
                       {open && (
                         <div className="matter-settings-prompt-field">
                           <div className="matter-settings-prompt-head">
-                            <label htmlFor={`matter-prompt-${item.key}`}>
-                              {isEn ? title + ' prompt' : title + '提示词'}
-                            </label>
+                            <span>
+                              <label htmlFor={`matter-prompt-${item.key}`}>
+                                {isEn ? title + ' prompt' : title + '提示词'}
+                              </label>{' '}
+                              <output
+                                className="matter-settings-note"
+                                htmlFor={`matter-prompt-${item.key}`}
+                              >
+                                {val.length} / {rolePromptMaxLength}
+                              </output>
+                            </span>
                             <button
                               type="button"
                               className="matter-intake-btn"
@@ -520,7 +536,7 @@ export function SettingsPanel({
                           <textarea
                             id={`matter-prompt-${item.key}`}
                             rows={4}
-                            maxLength={4000}
+                            maxLength={rolePromptMaxLength}
                             data-testid={`matters-prompt-input-${item.key}`}
                             placeholder={
                               isEn ? 'Leave blank for built-in guidance' : '留空使用内置规范'

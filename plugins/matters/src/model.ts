@@ -70,7 +70,8 @@ const profile = z
     effort: z.string().optional(),
   })
   .optional();
-const prompt = z.string().max(4000).optional();
+export const rolePromptMaxLength = 4000;
+const prompt = z.string().max(rolePromptMaxLength).optional();
 export const matterSettingsSchema = z.strictObject({
   autoGroupEnabled: z.boolean(),
   autoWorktreeEnabled: z.boolean(),

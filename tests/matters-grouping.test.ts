@@ -1678,6 +1678,7 @@ test('Web saves independent switches immediately and saves model and prompt draf
   const adjustments = page.getByTestId('matters-adjustments-toggle');
   await adjustments.waitFor();
   assert.equal(await adjustments.getAttribute('aria-expanded'), 'false');
+  assert.match(await adjustments.innerText(), /默认自动路由.*全部默认/);
   assert.equal(await page.locator('.matter-settings > .matter-settings-card').count(), 4);
   assert.equal(await page.locator('.matter-settings-mode-row').count(), 0);
   assert.equal(await page.getByTestId('matters-settings-panel').locator('select').count(), 0);
@@ -1712,9 +1713,14 @@ test('Web saves independent switches immediately and saves model and prompt draf
   await page.keyboard.press('Escape');
   const togglePrompt = (role: string) => page.getByTestId('matters-prompt-toggle-' + role).click();
   await togglePrompt('debug');
+  const debugPrompt = page.getByTestId('matters-prompt-input-debug');
+  const count = page.getByTestId('matters-profile-debug').locator('output');
+  assert.equal(await count.innerText(), '0 / 4000');
   await page.getByTestId('matters-prompt-fill-debug').click();
-  assert.match(await page.getByTestId('matters-prompt-input-debug').inputValue(), /根因/);
-  await page.getByTestId('matters-prompt-input-debug').fill('Trace failure');
+  assert.match(await debugPrompt.inputValue(), /根因/);
+  assert.equal(await count.innerText(), (await debugPrompt.inputValue()).length + ' / 4000');
+  await debugPrompt.fill('Trace failure');
+  assert.equal(await count.innerText(), '13 / 4000');
   await autoGroup.click();
   await page.getByTestId('matters-autoGroupEnabled-saved').waitFor();
   const toggled = await client.getSettings();
@@ -1722,7 +1728,7 @@ test('Web saves independent switches immediately and saves model and prompt draf
   assert.equal(toggled.autoWorktreeEnabled, true);
   assert.deepEqual(toggled.dispatchProfiles, {});
   assert.deepEqual(toggled.rolePrompts, {});
-  assert.equal(await page.getByTestId('matters-prompt-input-debug').inputValue(), 'Trace failure');
+  assert.equal(await debugPrompt.inputValue(), 'Trace failure');
   await togglePrompt('coordinator');
   await page.getByTestId('matters-prompt-fill-coordinator').click();
   const fullGuidance = await page.getByTestId('matters-prompt-input-coordinator').inputValue();
@@ -1738,6 +1744,7 @@ test('Web saves independent switches immediately and saves model and prompt draf
     return client.getSettings();
   };
   const saved = await save();
+  await page.getByTestId('preset-status').filter({ hasText: '当前：已自定义微调' }).waitFor();
   assert.equal(saved.autoGroupEnabled, false);
   assert.equal(saved.autoWorktreeEnabled, true);
   assert.deepEqual(saved.rolePrompts, { review: 'Check the evidence', debug: 'Trace failure' });
@@ -1768,7 +1775,10 @@ test('Web saves independent switches immediately and saves model and prompt draf
   await page.getByTestId('matters-prompt-reset-review').click();
   await togglePrompt('debug');
   await page.getByTestId('matters-prompt-reset-debug').click();
+  assert.equal(await count.innerText(), '0 / 4000');
   const reset = await save();
+  await page.getByText('当前：默认自动路由').waitFor();
+  assert.match(await adjustments.innerText(), /默认自动路由.*全部默认/);
   assert.deepEqual(reset.dispatchProfiles, {});
   assert.deepEqual(reset.rolePrompts, {});
 });

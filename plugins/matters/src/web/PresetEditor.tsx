@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
+import { focusInputIfDesktop } from '../../../../packages/react/src/primitives/focus-guard.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { MattersClient } from '../client.ts';
 import type { PresetList } from '../dispatch-presets.ts';
@@ -159,6 +160,7 @@ export function PresetEditor({
 }) {
   const t = (zh: string, en: string) => (isEn ? en : zh);
   const ref = useRef<HTMLDialogElement>(null);
+  const nameInput = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(draft.name);
   const [description, setDescription] = useState(draft.description ?? '');
   const [apply, setApply] = useState(draft.apply);
@@ -171,6 +173,7 @@ export function PresetEditor({
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
+    focusInputIfDesktop(nameInput.current);
     return () => dialog.close();
   }, []);
   const grouped = !expanded && sameProfile(profiles.plan, profiles.architecture);
@@ -263,7 +266,7 @@ export function PresetEditor({
                   {t('方案名称', 'Name')}
                   <input
                     required
-                    autoFocus
+                    ref={nameInput}
                     maxLength={64}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
