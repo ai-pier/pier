@@ -446,16 +446,18 @@ pier matter handover "$MATTER_ID" \
 
 ### 协作模型搭配
 
-管理员可在「设置 → 插件 → Matters → 配置」或命令面板的「切换协作模型搭配」中选择强推理旗舰、均衡主力、省额度、单运行时极简，也可选择扩展提供的搭配。先检查设备、账号、模型和思考强度，再查看各角色的变化。原生通道没有声明默认模型时，官方搭配会显示目录首项供确认。
+管理员可在「设置 → 插件 → Matters → 配置」或命令面板的「切换协作模型搭配」中选择强推理旗舰、均衡主力、性价比或单运行时。搭配决定各运行时的分工和档位。每个运行时都可单独选通道，或保留「自动」。
+
+自动模式优先沿用该运行时已配置的唯一通道。未配置时优先使用设备默认通道，默认不可用时会提示确认唯一可用的其他通道。多个角色使用不同通道时需明确选择。已指定或沿用的通道失效时，请修复连接或手动换通道。切换前可核对每个角色的实际模型和思考强度。通道未声明相应档位时使用通道或目录默认模型，缺少默认值时提示确认目录首项。官方搭配的建议强度不受支持时不固定强度，派发时自动决定。自定义快照和评测推荐保留原始配置。
 
 只影响后续新建的主控和派发的子会话。已有会话、原地升格、普通聊天保持原样。手动微调后先保存设置，即可另存为自定义搭配。删除搭配保留生效配置。切换后可撤销一步，后续手调会让旧撤销失效。
 
-命令行使用最近一次列表中的 `version` 修改自定义搭配，使用对应预览的 `token` 切换。每次写入后重新读取。
+命令行使用最近一次列表中的 `version` 修改自定义搭配，使用对应预览的 `token` 切换。每次写入后重新读取。把示例中的 `team` 换成 `channels` 返回的通道 ID，自动选择时省略 `--providers`。
 
 ```sh
 pier matter preset list
-pier matter preset preview official:balanced
-pier matter preset apply official:balanced --token <token> --confirm
+pier matter preset preview official:balanced --providers '{"codex":"team"}'
+pier matter preset apply official:balanced --providers '{"codex":"team"}' --token <token> --confirm
 pier matter preset save "Team" --version <version>
 pier matter preset rename <id> "Team A" --version <version>
 pier matter preset delete <id> --version <version>

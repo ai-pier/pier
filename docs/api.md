@@ -182,8 +182,8 @@ pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代�
 
 协作模型搭配由工作区管理员管理。以下路径相对于 `/api/matters/dispatch-presets`。
 
-- `GET` 接受可选的 `deviceId`，返回当前角色配置、搭配列表、单步撤销候选和 `version`。设备只用于校验，修改对整个工作区生效。
-- `GET /preview?id=…` 预览指定搭配，撤销使用 `id=undo`。`POST /preview` 也接受 `{profiles, preserveExisting}`，供评测报告按需推荐。预览返回 `changes`、`issues`、`skippedRoles` 和 `token`。明确不可用会阻止整套应用，登录状态未知时需人工核实。
+- `GET` 接受可选的 `deviceId`，返回兼容通道 `channels`、当前角色配置、搭配列表、单步撤销候选和 `version`。设备只用于校验，修改对整个工作区生效。
+- `GET /preview?id=…` 预览指定搭配，撤销使用 `id=undo`。官方搭配可传 `providers` 按运行时指定通道，如 `{"codex":"team"}`（GET 查询传 JSON 字符串，POST 和 MCP 传对象）。应用时原样传回。`POST /preview` 也接受 `{profiles, preserveExisting}`，供评测报告按需推荐。预览返回 `changes`、`issues`、`skippedRoles` 和 `token`。明确不可用会阻止整套应用，登录状态未知时需人工核实。
 - `POST /apply` 沿用预览输入，增加 `token` 与 `confirm: true`。配置或可用性变化后需要重新预览。应用时按角色整体替换，空对象恢复自动选择，未声明的角色保留。开启实验增强也会激活已保存的领航和提示词设置。
 - `POST /custom` 接受 `version` 与 `action`。`save` 加 `name` 保存当前所有角色，`rename` 加 `id` 和 `name`，`delete` 加 `id`。工作区最多保存 32 套。
 

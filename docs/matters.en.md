@@ -454,16 +454,18 @@ pier matter handover "$MATTER_ID" \
 
 ### Collaboration models
 
-Administrators can open Settings → Plugins → Matters → Configure, or use “Switch collaboration models” in the command palette. Choose High performance, Balanced, Economical, Single runtime, or an extension preset. Check the device, login, model, effort and role changes. When the native runtime provides no default model, official presets show the first catalog entry for confirmation.
+Administrators can open Settings → Plugins → Matters → Configure, or use “Switch collaboration models” in the command palette. Choose High performance, Balanced, Economical or Single runtime. Each strategy defines how runtimes share the work. Select a provider per runtime or leave it on Auto.
+
+Auto keeps a single provider already used by that runtime. Otherwise it prefers the device default and asks you to confirm a unique available alternative. Conflicting assignments require an explicit choice. If a selected or saved provider fails validation, choose another one or fix the connection. Review the resolved models and effort before applying. Missing tiers use the provider or catalog default, then the first catalog entry with confirmation. Unsupported effort preferences are left unset for automatic selection at dispatch. Custom snapshots and evaluation results retain their exact settings.
 
 Changes apply to future coordinators and delegated sessions. Existing sessions, promotions and ordinary chats stay unchanged. Save manual adjustments before taking a custom snapshot. Deleting a preset keeps the active configuration. Undo is available for one switch until the next manual adjustment.
 
-Use the latest list `version` to edit custom presets and the matching preview `token` to switch. Read again after each write.
+Use the latest list `version` to edit custom presets and the matching preview `token` to switch. Read again after each write. Replace `team` with a provider ID from `channels` or omit `--providers` for Auto.
 
 ```sh
 pier matter preset list
-pier matter preset preview official:balanced
-pier matter preset apply official:balanced --token <token> --confirm
+pier matter preset preview official:balanced --providers '{"codex":"team"}'
+pier matter preset apply official:balanced --providers '{"codex":"team"}' --token <token> --confirm
 pier matter preset save "Team" --version <version>
 pier matter preset rename <id> "Team A" --version <version>
 pier matter preset delete <id> --version <version>

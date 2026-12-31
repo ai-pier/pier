@@ -192,8 +192,8 @@ All six analysis modes keep instructions against writes, limit Pier MCP to read 
 
 Workspace administrators manage collaboration model presets under `/api/matters/dispatch-presets`.
 
-- `GET` returns the current profiles, presets, an optional undo candidate and a `version`. Optional `deviceId` selects the device for validation. Changes apply workspace-wide.
-- `GET /preview?id=…` previews a named preset or `undo`. `POST /preview` also accepts `{profiles, preserveExisting}` for evaluated recommendations. Check `changes`, `issues` and `skippedRoles`. Missing requirements block the entire switch. Verify unknown logins before confirming.
+- `GET` returns compatible `channels`, current profiles, presets, an optional undo candidate and a `version`. Optional `deviceId` selects the device for validation. Changes apply workspace-wide.
+- `GET /preview?id=…` previews a named preset or `undo`. Official presets accept a runtime-to-provider map in `providers`, e.g. `{"codex":"team"}` (JSON-encoded query value for GET, object for POST and MCP). Pass the same map when applying. `POST /preview` also accepts `{profiles, preserveExisting}` for evaluated recommendations. Check `changes`, `issues` and `skippedRoles`. Missing requirements block the entire switch. Verify unknown logins before confirming.
 - `POST /apply` accepts the same input plus the preview `token` and `confirm: true`. Preview again if settings or availability changed. Each declared role replaces its entire profile. An empty object restores automatic selection. Omitted roles keep their settings. Enabling experiments also activates saved Pilot Mode and prompt settings.
 - `POST /custom` accepts `version` and an `action`. Use `save` with `name` for a full snapshot, `rename` with `id` and `name`, or `delete` with `id`. Each workspace can store up to 32 presets.
 

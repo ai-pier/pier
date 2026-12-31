@@ -15,12 +15,13 @@ import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { PGlite } from '@electric-sql/pglite';
 import { makeDirectPluginDb, withPluginDatabase } from './helpers/plugin-db.ts';
 import { chromium } from 'playwright';
+import { pickPierSelectOption, readPierSelectValue } from './helpers/pier-select.ts';
 import { openSessionMenu } from './helpers/mobile-nav.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { type Adapter, type NativeDetail, type PierMcpAccess } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
-import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
+import type { PierPlugin, PierPluginServerHost } from '../packages/core/src/plugin.ts';
 import {
   createMattersPlugin,
   DEFAULT_ROLE_PROMPTS,
@@ -32,7 +33,7 @@ import {
 } from '../plugins/matters/src/index.ts';
 import { PierClient, pierMcpServers } from '../packages/sdk/src/index.ts';
 
-async function fixture(t: TestContext, pg?: PGlite) {
+async function fixture(t: TestContext, pg?: PGlite, gateway?: PierPlugin) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-intake-'));
   const journal = new SendJournal(dir);
   const sessions = new Map<string, NativeDetail>();
@@ -43,6 +44,7 @@ async function fixture(t: TestContext, pg?: PGlite) {
     return {
       agent,
       supportsPierMcp,
+      ...(gateway && agent === 'codex' && { supportedWireApis: ['openai-responses'] as const }),
       async createModels() {
         return {
           controls: { model: true, effort: true },
@@ -108,7 +110,10 @@ async function fixture(t: TestContext, pg?: PGlite) {
     journal,
     service,
     webRoot: resolve('apps/web/dist'),
-    plugins: [withPluginDatabase(createMattersPlugin(), pg && makeDirectPluginDb(pg, 'public'))],
+    plugins: [
+      withPluginDatabase(createMattersPlugin(), pg && makeDirectPluginDb(pg, 'public')),
+      ...(gateway ? [gateway] : []),
+    ],
   });
   t.after(async () => {
     await server.close();
@@ -1489,7 +1494,29 @@ test('Web unbound Pilot stays visible after skip_task and links without losing t
 });
 
 test('Web presets apply, snapshot and undo from settings and the mobile command palette', async (t) => {
-  const { client, base, journal } = await fixture(t);
+  const { client, base, journal } = await fixture(t, undefined, {
+    id: 'team',
+    name: 'Team',
+    version: '1.0.0',
+    protocolVersion: 1,
+    server(host) {
+      host.registerProviderExtension!({
+        providers: [
+          {
+            id: 'team',
+            label: 'Team',
+            wireApi: 'openai-responses',
+            baseUrl: 'http://127.0.0.1:1',
+            async listModels() {
+              return [
+                { id: 'local', acceptsImages: true, efforts: [{ id: 'high', description: '' }] },
+              ];
+            },
+          },
+        ],
+      });
+    },
+  });
   const page = await browserPage(t);
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
@@ -1497,16 +1524,45 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await page.getByTestId('plugin-matters').getByRole('button', { name: '配置' }).click();
   const panel = page.getByTestId('matter-presets');
   const picker = panel.getByRole('combobox', { name: '选择模型搭配' });
-  await picker.selectOption('official:balanced');
+  await picker.waitFor();
+  assert.equal(await readPierSelectValue(picker), 'official:single');
+  await pickPierSelectOption(page, picker, 'official:balanced');
   const apply = panel.getByRole('button', { name: '应用搭配' });
   assert.equal(await apply.isDisabled(), true);
   const { defaultRolePrompts: _, ...before } = await client.getExperimentalSettings();
-  await picker.selectOption('official:single');
+  await picker.focus();
+  await page.keyboard.press('ArrowDown');
+  await page.keyboard.press('End');
+  // A positioned popover can appear under a stationary pointer after the keydown.
+  await page.locator('[role=option][data-value="official:balanced"]').dispatchEvent('mouseover');
+  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+  assert.equal(
+    await page.locator('[role=option].is-highlighted').getAttribute('data-value'),
+    'official:single',
+  );
+  await page.keyboard.press('Enter');
+  assert.equal(await readPierSelectValue(picker), 'official:single');
+  const provider = panel.getByRole('combobox', { name: /codex.*通道/i });
+  await pickPierSelectOption(page, provider, 'team');
+  await panel.getByText(/未声明档位/).waitFor();
+  await picker.click();
+  assert.equal(
+    await page
+      .locator('[role=option][data-value="official:balanced"] .pier-select-option-badge')
+      .count(),
+    0,
+  );
+  await page.keyboard.press('Escape');
+  assert.equal((await client.getExperimentalSettings()).enabled, false);
   await apply.click();
   assert.equal((await client.getExperimentalSettings()).enabled, false);
   await panel.getByRole('button', { name: '确认切换' }).click();
   await panel.getByText('已应用，后续新会话生效。').waitFor();
   await page.getByTestId('matters-profile-coordinator').waitFor();
+  assert.equal(
+    (await client.getExperimentalSettings()).dispatchProfiles.coordinator?.provider,
+    'team',
+  );
   assert.equal(
     (await client.getExperimentalSettings()).dispatchProfiles.coordinator?.effort,
     'high',
@@ -1528,6 +1584,20 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await page.getByTestId('command-palette-search').fill('协作模型');
   await page.getByText('切换协作模型搭配', { exact: true }).click();
   const dialog = page.locator('.matter-preset-dialog');
+  const mobilePicker = dialog.getByRole('combobox', { name: '选择模型搭配' });
+  await mobilePicker.waitFor();
+  assert.equal(await readPierSelectValue(mobilePicker), 'official:single');
+  await mobilePicker.click();
+  await dialog.getByRole('listbox').waitFor();
+  await page.keyboard.press('Home');
+  const highlighted = dialog.locator('[role=option].is-highlighted');
+  assert.equal(await highlighted.getAttribute('data-value'), 'official:flagship');
+  assert.equal(
+    await highlighted.getAttribute('id'),
+    await mobilePicker.getAttribute('aria-activedescendant'),
+  );
+  await page.goBack();
+  await dialog.getByRole('listbox').waitFor({ state: 'detached' });
   await dialog.getByRole('button', { name: '撤销上次切换' }).click();
   assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true);
   await dialog.getByRole('button', { name: '确认切换' }).click();

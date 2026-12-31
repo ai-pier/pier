@@ -626,11 +626,15 @@ export const matterTools: PluginAgentToolDefinition[] = [
   ...(
     [
       ['list', listQuery, '列出工作区协作搭配、设备可用性、预览令牌及自定义搭配版本。'],
-      ['preview', namedPreview, '预览指定搭配 id（undo 撤销）覆盖的角色和风险。'],
+      [
+        'preview',
+        namedPreview,
+        '预览搭配 id（undo 撤销），可用 providers 按运行时指定官方搭配的通道。',
+      ],
       [
         'apply',
         applyInput,
-        '管理员确认预览后原样传回 id 或 profiles、设备及 token。会启用实验增强，请先核实登录状态。',
+        '管理员确认预览后原样传回 id 或 profiles、providers、设备及 token。会启用实验增强，请先核实登录状态。',
       ],
       [
         'custom',
@@ -664,9 +668,10 @@ export const matterTools: PluginAgentToolDefinition[] = [
           });
         }
         if (action === 'preview') {
-          const { deviceId, id, preserveExisting } = namedPreview.parse(parsed.data);
+          const { deviceId, id, providers, preserveExisting } = namedPreview.parse(parsed.data);
           const query = new URLSearchParams({ id });
           if (deviceId) query.set('deviceId', deviceId);
+          if (providers) query.set('providers', JSON.stringify(providers));
           if (preserveExisting) query.set('preserveExisting', 'true');
           return ctx.request({ method: 'GET', url: base + '/preview?' + query });
         }

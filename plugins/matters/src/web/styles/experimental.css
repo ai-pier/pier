@@ -505,7 +505,19 @@
 .matter-preset-bar strong {
   margin-right: auto;
 }
-.matter-presets :is(input, select) {
+.matter-preset-channels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 12px;
+}
+.matter-preset-field {
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+.matter-presets input {
   flex: 1 1 160px;
   color: var(--ink-primary);
   background: var(--bg-canvas);

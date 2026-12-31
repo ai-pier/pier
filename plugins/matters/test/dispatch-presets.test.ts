@@ -132,3 +132,137 @@ test('preview validates inferred targets, keyless extensions, image input, contr
   target.sourceBindingId = 'different-account';
   assert.equal((await preview({ work: profile })).status, 'ready');
 });
+
+test('official strategies resolve provider tiers on the target device without overriding pinned channels or snapshots', async () => {
+  const agent = 'codex';
+  const provider = 'team';
+  const base = { agent, agentLabel: 'Codex', canCreate: true };
+  const catalog: CreateCatalogSnapshot = {
+    deviceId: 'node',
+    defaults: {},
+    exhaustions: [],
+    runtimes: [{ id: agent, label: 'Codex', canCreate: true, sourceBindingId: 'node-source' }],
+    channels: [
+      { ...base, mode: 'native', providerId: 'native', providerLabel: 'Native' },
+      {
+        ...base,
+        mode: 'proxy',
+        providerId: provider,
+        providerLabel: 'Team',
+        isDefaultGateway: true,
+      },
+    ],
+    providers: [
+      { id: provider, mode: 'proxy', label: 'Team', source: 'custom', hasCredentials: true },
+    ],
+  };
+  const models: ReplyModels = {
+    controls: { model: true, effort: false },
+    models: ['large', 'regular', 'small'].map((id, i) => ({
+      id: 'account/' + id,
+      name: id,
+      isDefault: i === 1,
+      acceptsImages: true,
+      efforts: [],
+    })),
+  };
+  const reads: string[] = [];
+  let emptyDefault = false;
+  const host = {
+    captureSubject: () => ({ id: 'admin', role: 'admin' }),
+    listDevices: async () => [{ id: 'node', local: false }],
+    requestAs: async (_: unknown, { url }: { url: string }) => {
+      const query = new URL(url, 'http://localhost').searchParams;
+      assert.equal(query.get('deviceId'), 'node');
+      if (url.startsWith('/api/create/catalog')) return catalog;
+      reads.push(query.get('provider')!);
+      if (emptyDefault && query.get('provider') === provider) return { models: [] };
+      return models;
+    },
+  } as unknown as PierPluginServerHost;
+  const settings = parseExperimentalSettings();
+  const preview = async (input: PreviewInput = {}) =>
+    (
+      await previewPresets(
+        host,
+        {},
+        settings,
+        { custom: [] },
+        { id: 'official:single', deviceId: 'node', ...input },
+      )
+    ).presets[0]!;
+  const plain = await preview();
+  assert.equal(plain.status, 'ready');
+  assert.deepEqual(reads, [provider]);
+  assert.deepEqual(plain.profiles.coordinator, { agent, provider, model: 'account/regular' });
+  assert.equal(plain.issues.filter((i) => i.message.includes('未声明档位')).length, 1);
+  emptyDefault = true;
+  const fallback = await preview();
+  assert.equal(fallback.profiles.work?.provider, 'native');
+  assert.ok(fallback.issues.some((i) => i.message.includes('自动匹配')));
+  assert.deepEqual(reads.slice(1), [provider, 'native']);
+  assert.equal((await preview({ providers: { codex: provider } })).status, 'unavailable');
+  settings.dispatchProfiles.work = { agent, provider };
+  assert.equal((await preview()).status, 'unavailable');
+  delete settings.dispatchProfiles.work;
+  emptyDefault = false;
+  catalog.providers[0]!.hasCredentials = false;
+  assert.equal((await preview()).profiles.work?.provider, provider, 'keyless custom gateway');
+  catalog.providers[0]!.apiKeyEnv = 'TEAM_KEY';
+  assert.equal((await preview({ providers: { codex: provider } })).status, 'unavailable');
+  assert.equal((await preview()).profiles.work?.provider, 'native');
+  delete catalog.providers[0]!.apiKeyEnv;
+  catalog.providers[0]!.hasCredentials = true;
+  const mapping = {
+    flagship: 'large',
+    balanced: 'regular',
+    fast: 'small',
+    referenceUrl: 'https://example.org/models',
+  };
+  catalog.providers[0] = {
+    ...catalog.providers[0]!,
+    source: 'extension',
+    modelTiers: { codex: mapping },
+  };
+  const mapped = await preview();
+  assert.notEqual(mapped.token, plain.token);
+  assert.deepEqual(
+    mapped.references.map((r) => r.url),
+    [mapping.referenceUrl],
+  );
+  assert.equal(mapped.profiles.fast?.model, 'account/small');
+  models.models.push({ ...models.models[0]!, id: 'large' });
+  assert.equal(
+    (await preview()).status,
+    'partial',
+    'ambiguous suffix must not silently pick a model',
+  );
+  models.models.pop();
+  const providers = { codex: provider };
+  assert.notEqual((await preview({ providers })).token, mapped.token);
+  catalog.providers[0] = {
+    ...catalog.providers[0]!,
+    requiresCredentials: true,
+    hasCredentials: false,
+  };
+  assert.equal((await preview({ providers })).status, 'unavailable');
+  const alternate = await preview();
+  assert.equal(alternate.profiles.work?.provider, 'native');
+  assert.ok(alternate.issues.some((issue) => issue.message.includes('自动匹配')));
+  settings.dispatchProfiles.work = { agent, provider };
+  assert.equal(
+    (await preview()).status,
+    'unavailable',
+    'do not silently replace existing assignments',
+  );
+  settings.dispatchProfiles.review = { agent, provider: 'native' };
+  assert.equal((await preview()).status, 'unavailable', 'mixed assignments need a choice');
+  const protectedRoles = await preview({ providers: { codex: 'native' }, preserveExisting: true });
+  assert.equal(protectedRoles.status, 'ready');
+  assert.deepEqual(new Set(protectedRoles.skippedRoles), new Set(['review', 'work']));
+  assert.equal(protectedRoles.profiles.work, undefined);
+  await assert.rejects(preview({ providers: { claude: 'team' } }), { code: 'invalid_request' });
+  await assert.rejects(preview({ id: undefined, profiles: { work: { agent } }, providers }), {
+    code: 'invalid_request',
+  });
+});

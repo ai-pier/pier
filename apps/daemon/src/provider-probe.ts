@@ -247,6 +247,9 @@ export function normalizeExtensionCatalogModels(
     .filter((item) => typeof item.id === 'string' && item.id.trim().length > 0)
     .map((item) => {
       const modelId = item.id.trim();
+      const aliases = Array.isArray(item.aliases)
+        ? item.aliases.filter((a) => typeof a === 'string' && a.trim()).map((a) => a.trim())
+        : [];
       const efforts = normalizeReplyEfforts(item.efforts);
       const rawDefaultEffort = normalizeReplyEffortId(item.defaultEffort);
       const defaultEffort =
@@ -263,6 +266,7 @@ export function normalizeExtensionCatalogModels(
       return {
         id: modelId,
         name: item.name?.trim() || modelId,
+        ...(aliases.length && { aliases }),
         ...(efforts.length > 0 && { efforts }),
         ...(defaultEffort && { defaultEffort }),
         ...(effortKinds && { effortKinds }),
@@ -308,6 +312,7 @@ export function toPublicProviderProfile(
     ...(entry.baseUrl && { baseUrl: entry.baseUrl }),
     ...(entry.defaultModel && { defaultModel: entry.defaultModel }),
     ...(entry.models?.length && { models: entry.models }),
+    ...(entry.modelTiers && { modelTiers: entry.modelTiers }),
     ...(entry.publicHeaders && { publicHeaders: entry.publicHeaders }),
     ...(entry.apiKeyEnv && { apiKeyEnv: entry.apiKeyEnv }),
     ...(entry.agents?.length && { agents: entry.agents }),

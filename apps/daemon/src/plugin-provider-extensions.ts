@@ -14,6 +14,7 @@ import type {
   PluginProviderExtensionContribution,
   ProviderExtensionCallContext,
 } from '@ai-pier/core/plugin';
+import { z } from 'zod';
 import { validateBaseUrl, validateHeaders, type StoredProvider } from './provider-config.ts';
 import {
   DEFAULT_CREDENTIAL_RESOLVE_TIMEOUT_MS,
@@ -22,6 +23,29 @@ import {
   hasResolvedExtensionCredentialsAsync,
 } from './provider-credentials.ts';
 import { toPublicProviderProfile, type RegisteredExtensionProvider } from './provider-probe.ts';
+
+const tierModel = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[^\x00-\x1f\x7f]+$/)
+  .optional();
+const modelTiersSchema = z
+  .record(
+    z.string().regex(agentIdPattern),
+    z.strictObject({
+      flagship: tierModel,
+      balanced: tierModel,
+      fast: tierModel,
+      referenceUrl: z
+        .url({ protocol: /^https$/ })
+        .max(1024)
+        .optional(),
+      referenceDate: z.iso.date().optional(),
+    }),
+  )
+  .optional();
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   return (
@@ -77,6 +101,8 @@ export function normalizeExtensionProviderDefinition(
     ? [...new Set(definition.agents.filter((a) => agentIdPattern.test(a)))]
     : undefined;
   const capabilities = normalizeProviderCapabilities(definition.capabilities);
+  const tiers = modelTiersSchema.safeParse(definition.modelTiers);
+  if (!tiers.success) throw new PierError('invalid_provider', '通道模型档位无效。', 400);
   return {
     id,
     label,
@@ -87,6 +113,7 @@ export function normalizeExtensionProviderDefinition(
     ...(publicHeaders && { publicHeaders }),
     ...(agents?.length && { agents }),
     ...(capabilities && { capabilities }),
+    ...(tiers.data && { modelTiers: tiers.data }),
   };
 }
 

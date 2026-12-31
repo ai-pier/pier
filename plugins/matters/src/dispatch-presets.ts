@@ -4,7 +4,7 @@ import {
   assertEffortAllowedInCatalog,
   providerIdPattern,
   findReplyModel,
-  nativeProviderId,
+  type CreateCatalogChannel,
   PierError,
   type CreateCatalogSnapshot,
   type ReplyModels,
@@ -18,7 +18,6 @@ import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { profileRoles, type MatterExperimentalSettings, type ProfileRole } from './model.ts';
 import { activeVersion, fingerprint, type PresetLibrary, type Profiles } from './preset-store.ts';
 
-const slug = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
 const modelId = z.string().trim().min(1).max(128);
 const profile = z.strictObject({
   agent: z.string().regex(agentIdPattern).optional(),
@@ -27,31 +26,28 @@ const profile = z.strictObject({
   effort: z.string().trim().min(1).max(32).optional(),
 });
 const role = z.enum(profileRoles);
-const definition = z.strictObject({
-  id: slug,
-  name: z.string().trim().min(1).max(80),
-  description: z.string().max(500).optional(),
-  tier: z.enum(['flagship', 'balanced', 'value', 'single']).optional(),
-  referenceUrl: z
-    .url({ protocol: /^https$/ })
-    .max(1024)
-    .optional(),
-  referenceDate: z.iso.date().optional(),
-  profiles: z.partialRecord(
-    role,
-    profile.extend({ modelSuffix: modelId.optional() }).refine((p) => !(p.model && p.modelSuffix)),
-  ),
-});
-type Definition = Omit<z.infer<typeof definition>, 'profiles'> & {
-  source: 'official' | 'extension' | 'custom' | 'preview' | 'undo';
-  profiles: Partial<Record<ProfileRole, NonNullable<Profiles['work']> & { modelSuffix?: string }>>;
+type Strategy = { agent: string; modelTier: 'flagship' | 'balanced' | 'fast'; effort: string };
+type Definition = {
+  id: string;
+  name: string;
+  description?: string;
+  tier?: 'flagship' | 'balanced' | 'value' | 'single';
+  source: 'official' | 'custom' | 'preview' | 'undo';
+  profiles: Partial<
+    Record<ProfileRole, NonNullable<Profiles['work']> & { modelTier?: Strategy['modelTier'] }>
+  >;
   enabled?: boolean;
 };
+export const providerChoices = z.record(
+  z.string().regex(agentIdPattern),
+  z.string().regex(providerIdPattern),
+);
 const deviceId = z.string().trim().min(1).max(128).optional();
 export const listQuery = z.strictObject({ deviceId });
 export const previewInput = z.strictObject({
   deviceId,
   id: z.string().min(1).max(256).optional(),
+  providers: providerChoices.optional(),
   profiles: z.partialRecord(role, profile).optional(),
   preserveExisting: z.boolean().optional(),
 });
@@ -77,31 +73,33 @@ export interface PresetPreview extends Omit<Definition, 'profiles'> {
   skippedRoles: ProfileRole[];
   status: 'ready' | 'partial' | 'unavailable';
   issues: Issue[];
+  references: { url: string; date?: string }[];
   enabled: boolean;
 }
 export interface PresetList {
   deviceId: string;
   version: string;
+  activeId?: string;
   current: Profiles;
   enabled: boolean;
   pilotEnabled: boolean;
+  channels: Pick<
+    CreateCatalogChannel,
+    'agent' | 'agentLabel' | 'providerId' | 'providerLabel' | 'mode' | 'isDefaultGateway'
+  >[];
   presets: PresetPreview[];
   undo?: PresetPreview;
 }
-const codex = (effort: string) => ({ agent: 'codex', provider: nativeProviderId, effort });
-const claude = (model: string, effort: string) => ({
-  agent: 'claude',
-  provider: nativeProviderId,
-  model,
-  effort,
-});
+function strategy(agent: string, modelTier: Strategy['modelTier'], effort: string): Strategy {
+  return { agent, modelTier, effort };
+}
 function official(
   tier: NonNullable<Definition['tier']>,
   name: string,
   description: string,
-  decision: Profiles['work'],
-  work: Profiles['work'],
-  light: Profiles['work'],
+  decision: Strategy,
+  work: Strategy,
+  light: Strategy,
 ): Definition {
   return {
     id: 'official:' + tier,
@@ -123,51 +121,37 @@ function official(
     },
   };
 }
-function definitions(host: PierPluginServerHost, library: PresetLibrary): Definition[] {
-  const defs: Definition[] = [
+function definitions(library: PresetLibrary): Definition[] {
+  const fast = strategy('claude', 'fast', 'low');
+  const balanced = strategy('claude', 'balanced', 'medium');
+  return [
     official(
       'flagship',
       '强推理旗舰',
-      '复杂设计与攻坚。Codex 深度推理，Claude Opus 执行。',
-      codex('xhigh'),
-      claude('opus', 'high'),
-      claude('sonnet', 'medium'),
+      'Codex 深度推理与审查，Claude 用旗舰档攻坚。',
+      strategy('codex', 'flagship', 'xhigh'),
+      strategy('claude', 'flagship', 'high'),
+      balanced,
     ),
     official(
       'balanced',
       '均衡主力',
-      '日常开发。Codex 把关，Sonnet 执行，Haiku 分诊。',
-      codex('high'),
-      claude('sonnet', 'medium'),
-      claude('haiku', 'low'),
+      'Codex 规划与审查，Claude 均衡档开发、快速档分诊。',
+      strategy('codex', 'balanced', 'high'),
+      balanced,
+      fast,
     ),
-    official(
-      'value',
-      '省额度',
-      '高频轻任务。Sonnet 负责规划与审查，Haiku 负责执行。',
-      claude('sonnet', 'medium'),
-      claude('haiku', 'low'),
-      claude('haiku', 'low'),
-    ),
+    official('value', '性价比', 'Claude 均衡档把关，快速档执行高频任务。', balanced, fast, fast),
     official(
       'single',
-      '单运行时极简',
-      '只使用 Codex 原生通道，按任务调整思考强度。',
-      codex('high'),
-      codex('medium'),
-      codex('low'),
+      '单运行时',
+      '全部交给 Codex，按任务调整模型档位与思考强度。',
+      strategy('codex', 'flagship', 'high'),
+      strategy('codex', 'balanced', 'medium'),
+      strategy('codex', 'fast', 'low'),
     ),
+    ...library.custom.map((d) => ({ ...d, source: 'custom' as const })),
   ];
-  for (const { pluginId, value } of host.readContributions?.('matters.dispatchPresets') ?? []) {
-    if (!Array.isArray(value)) continue;
-    for (const item of value.slice(0, 24)) {
-      const parsed = definition.safeParse(item);
-      if (!parsed.success || !Object.keys(parsed.data.profiles).length) continue;
-      const id = 'extension:' + pluginId + ':' + parsed.data.id;
-      if (!defs.some((d) => d.id === id)) defs.push({ ...parsed.data, id, source: 'extension' });
-    }
-  }
-  return [...defs, ...library.custom.map((d) => ({ ...d, source: 'custom' as const }))];
 }
 
 function checkCatalog(host: PierPluginServerHost, request: unknown, device?: string) {
@@ -216,7 +200,7 @@ export async function previewPresets(
   const version = fingerprint(settings, library);
   let defs: Definition[] = input.profiles
     ? [{ source: 'preview', id: 'preview', name: '预览', profiles: input.profiles }]
-    : definitions(host, library);
+    : definitions(library);
   if (library.undo?.after === activeVersion(settings))
     defs.push({
       id: 'undo',
@@ -228,6 +212,13 @@ export async function previewPresets(
   if (!listing) defs = defs.filter((d) => d.id === (input.id ?? 'preview'));
   if (!defs.length)
     throw new PierError('preset_not_found', '找不到搭配或已无法撤销，请刷新。', 404);
+  const agents = new Set(Object.values(defs[0]!.profiles).map((p) => p.agent));
+  if (
+    input.providers &&
+    (defs[0]!.source !== 'official' ||
+      Object.keys(input.providers).some((agent) => !agents.has(agent)))
+  )
+    throw new PierError('invalid_request', '仅可指定官方搭配所用运行时的通道。', 400);
   const reader = checkCatalog(host, request, input.deviceId);
   const catalog = await reader.catalog;
   const remote =
@@ -238,12 +229,66 @@ export async function previewPresets(
   );
   const now = Date.now();
   const current = settings.dispatchProfiles;
+  const channels = catalog.channels.filter((c) => c.canCreate);
+  const providers = new Map(catalog.providers.map((p) => [p.id, p]));
+  function channelState(c: CreateCatalogChannel) {
+    const runtime = catalog.runtimes.find((r) => r.id === c.agent && r.canCreate);
+    const provider = providers.get(c.providerId);
+    const missingAuth =
+      c.mode === 'proxy' &&
+      (!provider ||
+        (!provider.hasCredentials && Boolean(provider.requiresCredentials || provider.apiKeyEnv)));
+    const quota =
+      runtime &&
+      resolveQuotaViewForChannel(overview?.views ?? [], {
+        deviceId: catalog.deviceId,
+        sourceBindingId: runtime.sourceBindingId,
+        agent: c.agent,
+        provider: c.providerId,
+      });
+    const view = quota?.kind === 'matched' ? quota.view : undefined;
+    const login = view?.current.kind === 'unavailable' && view.current.reason === 'auth-required';
+    const verified =
+      view?.connectivity === 'online' &&
+      view.freshness === 'fresh' &&
+      view.current.kind === 'available' &&
+      view.target.accountGeneration.trim()
+        ? view.current.snapshot
+        : undefined;
+    const exhausted =
+      c.exhaustion ||
+      verified?.windows.some((w) => w.modelMatch.kind === 'all' && isQuotaWindowExhausted(w, now));
+    return { missingAuth, login, verified, exhausted };
+  }
+  const states = new Map(channels.map((c) => [c, channelState(c)]));
+  async function automatic(agent: string) {
+    const existing = new Set(
+      Object.values(current)
+        .filter((p) => p.agent === agent && p.provider)
+        .map((p) => p.provider),
+    );
+    if (existing.size) return existing.size === 1 ? [...existing][0] : undefined;
+    const options = channels.filter((c) => c.agent === agent);
+    const available = options.filter((c) => {
+      const state = states.get(c)!;
+      return !state.missingAuth && !state.login && !state.exhausted;
+    });
+    if (available.length === 1) return available[0]!.providerId;
+    const preferred = available.find((c) => c.isDefaultGateway);
+    if (!preferred) return;
+    if ((await reader.models(agent, preferred.providerId))?.models.length)
+      return preferred.providerId;
+    // Only consider an unambiguous alternative. Never probe the entire provider list.
+    if (available.length === 2) return available.find((c) => c !== preferred)!.providerId;
+  }
   const results = await Promise.all(
     defs.map(async (def): Promise<PresetPreview> => {
       const profiles: Profiles = {};
       const skippedRoles: ProfileRole[] = [];
       const enabled = def.enabled ?? true;
       const issues: Issue[] = [];
+      const references = new Map<string, string | undefined>();
+      const warnings = new Set<string>();
       for (const role of profileRoles) {
         const spec = def.profiles[role];
         if (!spec) continue;
@@ -251,22 +296,16 @@ export async function previewPresets(
           skippedRoles.push(role);
           continue;
         }
-        const { modelSuffix, ...p } = spec;
+        const { modelTier, ...p } = spec;
         profiles[role] = p;
-        if (modelSuffix) p.model = modelSuffix;
         if (!enabled || !Object.keys(spec).length) continue;
         function issue(message: string, messageEn: string, blocking = true) {
+          if (!blocking) {
+            const key = [p.agent, p.provider, message].join(':');
+            if (warnings.has(key)) return;
+            warnings.add(key);
+          }
           issues.push({ role, message, messageEn, blocking });
-        }
-        if (
-          p.provider &&
-          !catalog.channels.some((c) => c.providerId === p.provider && c.canCreate)
-        ) {
-          issue(
-            '未找到可用通道 ' + p.provider + '，请检查设备和通道配置。',
-            'Check the device and provider settings for ' + p.provider + '.',
-          );
-          continue;
         }
         let agent = p.agent;
         if (!agent) {
@@ -286,7 +325,7 @@ export async function previewPresets(
           issue(
             '未指定运行时，已按设备上唯一匹配的 ' + agent + ' 检查。',
             'No runtime selected. Checked against the only match on this device, ' + agent + '.',
-            !!modelSuffix,
+            false,
           );
         }
         const runtime = catalog.runtimes.find((r) => r.id === agent && r.canCreate);
@@ -294,66 +333,62 @@ export async function previewPresets(
           issue('请安装并启用运行时 ' + agent + '。', 'Install and enable ' + agent + '.');
           continue;
         }
-        if (!p.provider)
+        const override = input.providers?.[agent];
+        if (modelTier) {
+          p.provider = override ?? (await automatic(agent));
+          if (!p.provider) {
+            issue(
+              '请为 ' + agent + ' 明确选择可用通道。',
+              'Choose an available provider for ' + agent + '.',
+            );
+            continue;
+          }
+        } else if (!p.provider)
           issue(
             '通道随派发环境决定，请核实默认通道。',
             'Check the default provider used for dispatch.',
-            !!modelSuffix,
+            false,
           );
-        const channel = catalog.channels.find(
+        const channel = channels.find(
           (x) =>
-            x.agent === agent &&
-            (p.provider ? x.providerId === p.provider : x.isDefaultGateway) &&
-            x.canCreate,
+            x.agent === agent && (p.provider ? x.providerId === p.provider : x.isDefaultGateway),
         );
-        const providerId = p.provider ?? channel?.providerId ?? nativeProviderId;
-        const provider = catalog.providers.find((x) => x.id === providerId);
         if (!channel) {
+          const target = agent + ' · ' + (p.provider ?? 'default');
           issue(
-            '请配置与 ' + agent + ' 兼容的通道 ' + providerId + '。',
-            'Configure ' + providerId + ' for ' + agent + '.',
+            target + ' 不可用，请检查设备和通道配置。',
+            target + ' is unavailable. Check the device and provider settings.',
           );
           continue;
         }
-        if (channel.exhaustion) {
+        const providerId = channel.providerId;
+        const { exhausted, missingAuth, login, verified } = states.get(channel)!;
+        const target = agent + ' · ' + providerId;
+        if (exhausted) {
           issue(
-            providerId + ' 额度已耗尽，请等待恢复。',
-            providerId + ' quota exhausted. Wait for it to reset.',
+            target + ' 额度已耗尽，请等待恢复。',
+            target + ' quota exhausted. Wait for it to reset.',
+          );
+          continue;
+        }
+        if (missingAuth || login) {
+          issue(
+            '请先登录或配置 ' + target + ' 的凭据。',
+            'Sign in or configure credentials for ' + target + '.',
           );
           continue;
         }
         if (
-          channel.mode === 'proxy' &&
-          !provider?.hasCredentials &&
-          (provider?.source !== 'extension' || provider.requiresCredentials)
-        ) {
+          modelTier &&
+          !override &&
+          !channel.isDefaultGateway &&
+          !Object.values(current).some((v) => v.agent === agent && v.provider === providerId)
+        )
           issue(
-            '请先登录或配置 ' + providerId + ' 的凭据。',
-            'Sign in or configure credentials for ' + providerId + '.',
+            '请确认自动匹配的通道 ' + target + '。',
+            'Confirm the matched provider ' + target + '.',
+            false,
           );
-          continue;
-        }
-        const quota = resolveQuotaViewForChannel(overview?.views ?? [], {
-          deviceId: catalog.deviceId,
-          sourceBindingId: runtime.sourceBindingId,
-          agent: agent,
-          provider: providerId,
-        });
-        const view = quota.kind === 'matched' ? quota.view : undefined;
-        if (view?.current.kind === 'unavailable' && view.current.reason === 'auth-required') {
-          issue(
-            '请重新登录 ' + agent + ' · ' + providerId + '。',
-            'Sign back in to ' + agent + ' · ' + providerId + '.',
-          );
-          continue;
-        }
-        const verified =
-          view?.connectivity === 'online' &&
-          view.freshness === 'fresh' &&
-          view.current.kind === 'available' &&
-          view.target.accountGeneration.trim()
-            ? view.current.snapshot
-            : undefined;
         if (channel.mode === 'native' && !verified)
           issue(
             '请确认 ' + agent + ' 原生账号已登录。',
@@ -371,23 +406,49 @@ export async function previewPresets(
           issue(
             '未取得模型目录，请检查登录和通道连接。',
             'Model catalog unavailable. Check your sign-in and provider connection.',
-            !!(modelSuffix || p.model || p.effort || role === 'visual'),
+            !!(modelTier || p.model || p.effort || role === 'visual'),
           );
           continue;
         }
         const models = catalogModels.models;
-        if (modelSuffix) {
-          const matches = models.filter(
-            (m) => m.id === modelSuffix || m.id.endsWith('/' + modelSuffix),
-          );
-          if (matches.length !== 1) {
-            issue(
-              '请检查模型 ' + modelSuffix + '，目录中需要唯一匹配。',
-              'The catalog needs exactly one match for ' + modelSuffix + '.',
+        const defaultId =
+          channel.defaultModel ??
+          catalogModels.current?.model ??
+          models.find((m) => m.isDefault)?.id;
+        if (modelTier) {
+          const mapping = providers.get(providerId)?.modelTiers?.[agent];
+          const mapped = mapping?.[modelTier];
+          if (mapped) {
+            const matches = models.filter(
+              (m) => m.id === mapped || m.aliases?.includes(mapped) || m.id.endsWith('/' + mapped),
             );
-            continue;
+            if (matches.length !== 1) {
+              issue(
+                target + ' 的模型 ' + mapped + ' 需要在目录中唯一匹配。',
+                target + ' needs exactly one catalog match for ' + mapped + '.',
+              );
+              continue;
+            }
+            p.model = matches[0]!.id;
+            if (mapping.referenceUrl?.startsWith('https://'))
+              references.set(mapping.referenceUrl, mapping.referenceDate);
+          } else {
+            p.model = defaultId ?? models[0]!.id;
+            if (channel.mode !== 'native' || (!defaultId && models.length > 1))
+              issue(
+                target +
+                  ' 未声明档位，使用' +
+                  (defaultId ? '默认模型 ' : '目录首项 ') +
+                  p.model +
+                  '。',
+                target +
+                  ' has no tier mapping. Using ' +
+                  (defaultId ? 'default model ' : 'first catalog model ') +
+                  p.model +
+                  '.',
+                false,
+              );
           }
-          p.model = matches[0]!.id;
         }
         if (p.model && p.model.length > 128) {
           issue(
@@ -396,21 +457,10 @@ export async function previewPresets(
           );
           continue;
         }
-        const defaultId =
-          channel.defaultModel ??
-          catalogModels.current?.model ??
-          models.find((m) => m.isDefault)?.id;
-        const selectFirst = def.source === 'official' && !p.model && !defaultId;
         const model = findReplyModel(
           models,
-          p.model ?? defaultId ?? (selectFirst || models.length === 1 ? models[0]?.id : undefined),
+          p.model ?? defaultId ?? (models.length === 1 ? models[0]?.id : undefined),
         );
-        if (selectFirst && models.length > 1)
-          issue(
-            agent + ' 未声明默认模型，请确认目录首项 ' + model?.id + '。',
-            agent + ' has no default model. Confirm the first catalog entry, ' + model?.id + '.',
-            false,
-          );
         if (p.model && !model) {
           issue(
             '通道中未找到模型 ' + p.model + '。',
@@ -418,7 +468,6 @@ export async function previewPresets(
           );
           continue;
         }
-        if (model && !p.model && def.source === 'official') p.model = model.id;
         if (
           verified?.windows.some(
             (w) =>
@@ -432,25 +481,27 @@ export async function previewPresets(
           );
           continue;
         }
-        if (
-          (p.model && catalogModels.controls?.model === false) ||
-          (p.effort && catalogModels.controls?.effort === false)
-        ) {
-          issue(
-            '目标通道不支持指定模型或思考强度。',
-            'This provider does not allow model or effort selection.',
-          );
+        if (p.model && catalogModels.controls?.model === false) {
+          issue('目标通道不支持指定模型。', 'This provider does not allow model selection.');
           continue;
         }
         if (p.effort) {
           try {
             assertEffortAllowedInCatalog(catalogModels, p, defaultId);
           } catch {
+            if (!modelTier) {
+              issue(
+                '当前模型不支持思考强度 ' + p.effort + '。',
+                'This model does not support effort level ' + p.effort + '.',
+              );
+              continue;
+            }
+            delete p.effort;
             issue(
-              '当前模型不支持思考强度 ' + p.effort + '。',
-              'This model does not support effort level ' + p.effort + '.',
+              target + ' 部分档位不支持预设思考强度，派发时自动决定。',
+              target + ' leaves unsupported effort levels to automatic selection at dispatch.',
+              false,
             );
-            continue;
           }
         }
         if (!model)
@@ -486,6 +537,8 @@ export async function previewPresets(
         version,
         catalog.deviceId,
         def.id,
+        Object.entries(input.providers ?? {}).sort(),
+        [...references],
         enabled,
         profiles,
         issues,
@@ -493,6 +546,7 @@ export async function previewPresets(
       );
       return {
         ...def,
+        references: Array.from(references, ([url, date]) => ({ url, date })),
         deviceId: catalog.deviceId,
         profiles,
         enabled,
@@ -504,13 +558,26 @@ export async function previewPresets(
       };
     }),
   );
+  const presets = results.filter((x) => x.source !== 'undo');
+  const matches = listing && settings.enabled ? presets.filter((p) => !p.changes.length) : [];
   return {
     deviceId: catalog.deviceId,
+    activeId: (matches.find((p) => p.id === library.lastAppliedId) ?? matches[0])?.id,
     version,
     enabled: settings.enabled,
     pilotEnabled: settings.autoGroupEnabled,
     current,
-    presets: results.filter((x) => x.source !== 'undo'),
+    channels: channels.map(
+      ({ agent, agentLabel, providerId, providerLabel, mode, isDefaultGateway }) => ({
+        agent,
+        agentLabel,
+        providerId,
+        providerLabel,
+        mode,
+        isDefaultGateway,
+      }),
+    ),
+    presets,
     undo: results.find((x) => x.source === 'undo'),
   };
 }

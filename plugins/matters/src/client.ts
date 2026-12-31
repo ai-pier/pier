@@ -162,14 +162,15 @@ export class MattersClient {
       options,
     );
   }
-  previewDispatchPreset(input: PreviewInput) {
+  previewDispatchPreset(input: PreviewInput, options: { signal?: AbortSignal } = {}) {
     return this.json<
       PresetPreview & {
         current: PresetList['current'];
+        version: string;
         currentEnabled: boolean;
         pilotEnabled: boolean;
       }
-    >('POST', '/api/matters/dispatch-presets/preview', input);
+    >('POST', '/api/matters/dispatch-presets/preview', input, options);
   }
   applyDispatchPreset(input: PreviewInput & { token: string; confirm: true }) {
     return this.json<{ applied: boolean; settings: MatterExperimentalSettings }>(

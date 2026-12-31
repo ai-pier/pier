@@ -78,6 +78,9 @@ const nativeProfile: ProviderProfile = Object.freeze({
   label: '原生（默认）',
   mode: 'native',
   source: 'native',
+  modelTiers: {
+    claude: { flagship: 'opus', balanced: 'sonnet', fast: 'haiku' },
+  },
   hasCredentials: true,
 });
 

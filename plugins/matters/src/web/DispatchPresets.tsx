@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useMemo } from 'react';
 import type { PierWebState } from '@ai-pier/core/plugin';
 import type { MattersClient } from '../client.ts';
 import type { PresetPreview, PresetList, CustomInput } from '../dispatch-presets.ts';
 import type { MatterExperimentalSettings } from '../model.ts';
+import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { roles } from './dispatch-roles.ts';
 
 type Props = {
@@ -20,17 +21,17 @@ const titles = {
   single: 'Single runtime',
 };
 const descriptions = {
-  flagship: 'For complex designs. Codex handles deep reasoning and Claude Opus implements.',
-  balanced: 'For daily development. Codex reviews, Sonnet implements and Haiku handles triage.',
-  value: 'For frequent light tasks. Sonnet plans and reviews, Haiku implements.',
-  single: 'Use native Codex for all roles and adjust reasoning effort by task.',
+  flagship: 'Codex handles deep reasoning and reviews. Claude tackles complex work.',
+  balanced: 'Codex plans and reviews. Claude implements and handles triage.',
+  value: 'Claude plans with a balanced model and uses a fast model for frequent tasks.',
+  single: 'Codex handles every role with task-specific models and effort.',
 };
-const tiers = ['flagship', 'balanced', 'value', 'single', undefined] as const;
 
 export function DispatchPresets({ client, isEn, devices, dirty, disabled, onApplied }: Props) {
   const [device, setDevice] = useState('');
   const [list, setList] = useState<PresetList>();
   const [choice, setChoice] = useState('');
+  const [providers, setProviders] = useState<Record<string, string>>({});
   const [pending, setPending] = useState<PresetPreview>();
   const [revision, reload] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -59,25 +60,57 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
       });
     return () => controller.abort();
   }, [client, device, revision]);
-  const active =
-    list?.enabled && list.presets.find((x) => !x.changes.length && x.status === 'ready');
+  const active = list?.presets.find((x) => x.id === list.activeId);
+  const balanced = list?.presets.find((x) => x.tier === 'balanced');
   const selected =
     list?.presets.find((x) => x.id === choice) ??
-    list?.presets.find(
-      (x) => x.source === 'extension' && x.tier === 'value' && x.status === 'ready',
-    ) ??
-    (active || undefined) ??
-    list?.presets.find((x) => x.status === 'ready') ??
+    active ??
+    (balanced?.status === 'ready' ? balanced : undefined) ??
+    list?.presets.find((x) => x.source === 'official' && x.status === 'ready') ??
+    balanced ??
     list?.presets[0];
-  const candidate = pending ?? selected;
-  const label = (p: PresetPreview) =>
-    isEn && p.tier && p.source === 'official' ? titles[p.tier] : p.name;
+  const agents = useMemo(
+    () =>
+      selected?.source === 'official'
+        ? [...new Set(Object.values(selected.profiles).flatMap((p) => (p.agent ? [p.agent] : [])))]
+        : [],
+    [selected],
+  );
+  const request = useMemo(() => {
+    const entries = agents.filter((a) => providers[a]).map((a) => [a, providers[a]]);
+    if (selected && entries.length)
+      return {
+        id: selected.id,
+        deviceId: device || undefined,
+        providers: Object.fromEntries(entries),
+      };
+  }, [agents, selected, providers, device]);
+  const [resolved, setResolved] = useState<{ request: typeof request; preview: PresetPreview }>();
+  useEffect(() => {
+    if (!request) return;
+    const controller = new AbortController();
+    client
+      .previewDispatchPreset(request, { signal: controller.signal })
+      .then((preview) => {
+        if (controller.signal.aborted) return;
+        if (preview.version !== list?.version)
+          throw new Error(
+            isEn ? 'Settings changed. Recheck the preset.' : '设置已变化，请重新检测。',
+          );
+        setResolved({ request, preview });
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) setError(e.message);
+      });
+    return () => controller.abort();
+  }, [request, client, list, isEn]);
+  const checking = !!request && resolved?.request !== request;
+  const candidate =
+    pending ?? (request && resolved?.request === request ? resolved.preview : selected);
+  const label = (p: PresetPreview) => (isEn && p.tier ? titles[p.tier] : p.name);
+  const description = (p: PresetPreview) => (isEn && p.tier ? descriptions[p.tier] : p.description);
   const source = (p: PresetPreview) =>
-    p.source === 'official'
-      ? t('官方', 'Official')
-      : p.source === 'custom'
-        ? t('自定义', 'Custom')
-        : t('扩展', 'Extension');
+    p.source === 'official' ? t('官方', 'Official') : t('自定义', 'Custom');
   const status = (p: PresetPreview) =>
     p.status === 'unavailable'
       ? t('不可用', 'Unavailable')
@@ -90,8 +123,18 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
     [p?.agent, p?.provider, p?.model, p?.effort].filter(Boolean).join(' · ') ||
     t('自动选择', 'Automatic');
   const changes = candidate?.changes ?? [];
+  function badge(p: PresetPreview) {
+    if (
+      p.source === 'official' &&
+      Object.values(p.profiles).some((v) => v.agent && providers[v.agent])
+    ) {
+      if (p.id !== selected?.id || checking || !candidate) return;
+      p = candidate;
+    }
+    return p.id === active?.id && !p.changes.length ? t('已应用', 'Applied') : status(p);
+  }
   const manual = list && !active && Object.keys(list.current).length > 0;
-  const blocked = disabled || busy || dirty;
+  const blocked = disabled || busy || dirty || checking;
   const reason =
     candidate &&
     list &&
@@ -126,6 +169,7 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
     try {
       const result = await client.applyDispatchPreset({
         id: p.id,
+        providers: p.source === 'official' ? request?.providers : undefined,
         token: p.token,
         confirm: true,
         deviceId: device || undefined,
@@ -136,6 +180,7 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
           ? t('已撤销切换。', 'Switch undone.')
           : t('已应用，后续新会话生效。', 'Applied to future sessions.'),
       );
+      setProviders({});
       setChoice(p.source === 'undo' ? '' : p.id);
       refresh();
     } catch (e) {
@@ -190,25 +235,30 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
         )}
       </p>
       {devices && devices.length > 1 && (
-        <label className="matter-preset-bar">
-          {t('校验设备', 'Check device')}
-          <select
+        <div className="matter-preset-field">
+          <span>{t('校验设备', 'Check device')}</span>
+          <PierSelect
+            ariaLabel={t('校验设备', 'Check device')}
             disabled={busy}
             value={device}
-            onChange={(e) => {
-              setDevice(e.target.value);
+            onChange={(value) => {
+              setDevice(value);
+              setProviders({});
+              setChoice('');
+              setNotice('');
               refresh();
             }}
-          >
-            <option value="">{t('本机', 'Local device')}</option>
-            {devices.map((d) => (
-              <option key={d.id} value={d.id} disabled={!d.online}>
-                {d.name}
-                {!d.online ? t(' · 离线', ' · offline') : ''}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={[
+              { value: '', label: t('本机', 'Local device') },
+              ...devices.map((d) => ({
+                value: d.id,
+                label: d.name,
+                disabled: !d.online,
+                badge: !d.online ? t('离线', 'Offline') : undefined,
+              })),
+            ]}
+          />
+        </div>
       )}
       {error && (
         <p role="alert" className="matter-intake-error">
@@ -248,97 +298,138 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
             )}
           </div>
           {!pending && (
-            <select
-              className="matter-preset-picker"
-              aria-label={t('选择模型搭配', 'Choose a preset')}
-              value={selected.id}
-              disabled={busy}
-              onChange={(e) => {
-                setChoice(e.target.value);
-                setEdit(undefined);
-                setNotice('');
-                setError('');
-              }}
-            >
-              {tiers.map((tier) => {
-                const items = list.presets.filter((x) => x.tier === tier);
-                return items.length ? (
-                  <optgroup
-                    key={tier ?? 'more'}
-                    label={
-                      tier ? (isEn ? titles[tier] : items[0]!.name) : t('其他搭配', 'Other presets')
-                    }
-                  >
-                    {items.map((x) => (
-                      <option key={x.id} value={x.id}>
-                        {label(x)} · {status(x)}
-                      </option>
-                    ))}
-                  </optgroup>
-                ) : null;
-              })}
-            </select>
+            <>
+              <PierSelect
+                className="matter-preset-picker"
+                ariaLabel={t('选择模型搭配', 'Choose a preset')}
+                value={selected.id}
+                disabled={busy}
+                options={list.presets.map((p) => ({
+                  value: p.id,
+                  label: label(p),
+                  description: description(p),
+                  group: source(p),
+                  badge: badge(p),
+                }))}
+                onChange={(id) => {
+                  setChoice(id);
+                  setEdit(undefined);
+                  setNotice('');
+                  setError('');
+                }}
+              />
+              {!!agents.length && (
+                <div className="matter-preset-channels">
+                  {agents.map((agent) => {
+                    const channels = list.channels.filter((c) => c.agent === agent);
+                    const agentLabel = channels[0]?.agentLabel ?? agent;
+                    const defaultId = Object.values(
+                      (providers[agent] ? selected : candidate).profiles,
+                    ).find((p) => p.agent === agent)?.provider;
+                    const providerName = (c: (typeof channels)[number]) =>
+                      c.mode === 'native' ? t('原生账号', 'Native account') : c.providerLabel;
+                    const auto = channels.find((c) => c.providerId === defaultId);
+                    const title = agentLabel + t(' 通道', ' provider');
+                    const value = providers[agent] ?? '';
+                    const autoLabel = auto ? providerName(auto) : defaultId;
+                    return (
+                      <div key={agent} className="matter-preset-field">
+                        <span>{title}</span>
+                        <PierSelect
+                          ariaLabel={title}
+                          disabled={busy || !channels.length}
+                          value={value}
+                          placeholder={value}
+                          options={[
+                            {
+                              value: '',
+                              label: t('自动', 'Auto') + (autoLabel ? ' · ' + autoLabel : ''),
+                              description: t(
+                                '沿用已配置通道或设备默认值',
+                                'Use the current or device default provider',
+                              ),
+                            },
+                            ...channels.map((c) => ({
+                              value: c.providerId,
+                              label: providerName(c),
+                              description: c.providerId,
+                              badge: c.isDefaultGateway ? t('设备默认', 'Default') : undefined,
+                            })),
+                          ]}
+                          onChange={(next) => {
+                            setEdit(undefined);
+                            setNotice('');
+                            setError('');
+                            setProviders((prev) => ({ ...prev, [agent]: next }));
+                          }}
+                        />
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
           )}
-          <div className="matter-preset-preview">
-            <div className="matter-preset-bar">
-              <strong>
-                {candidate.source === 'undo'
-                  ? t('撤销上次切换', 'Undo last switch')
-                  : label(candidate)}
-              </strong>
-              <span data-state={candidate.status}>
-                {candidate.source !== 'undo' && <>{source(candidate)} · </>}
-                {status(candidate)}
-              </span>
+          {checking ? (
+            !error && <small role="status">{t('正在检查通道…', 'Checking providers…')}</small>
+          ) : (
+            <div className="matter-preset-preview">
+              <div className="matter-preset-bar">
+                <strong>
+                  {candidate.source === 'undo'
+                    ? t('撤销上次切换', 'Undo last switch')
+                    : label(candidate)}
+                </strong>
+                <span data-state={candidate.status}>
+                  {candidate.source !== 'undo' && <>{source(candidate)} · </>}
+                  {status(candidate)}
+                </span>
+              </div>
+              {description(candidate) && (
+                <p className="matter-settings-note">{description(candidate)}</p>
+              )}
+              {candidate.references.map(({ url, date }) => (
+                <a key={url} href={url} target="_blank" rel="noreferrer">
+                  {t('查看选型依据', 'Selection guide')} {date}
+                </a>
+              ))}
+              <details open={!!pending}>
+                <summary>
+                  {t('预览分工与差异', 'Review changes')} · {changes.length}{' '}
+                  {t('个角色将更改', 'roles will change')}
+                </summary>
+                {roles.map(({ key, zh, en }) => {
+                  const before = list.current[key],
+                    after = candidate.profiles[key];
+                  return (
+                    <div className="matter-preset-row" key={key}>
+                      <b>
+                        {isEn ? en : zh}
+                        {candidate.issues.some((i) => i.role === key && i.blocking) && (
+                          <span data-state="unavailable"> · {t('缺失', 'Unavailable')}</span>
+                        )}
+                      </b>
+                      <span>
+                        {changes.includes(key) && (
+                          <>
+                            <del>{format(before)}</del> →{' '}
+                          </>
+                        )}
+                        {after ? format(after) : t('保留原配置', 'Unchanged')}
+                      </span>
+                    </div>
+                  );
+                })}
+              </details>
+              {!!reason?.length && (
+                <ul>
+                  {[...new Set(reason)].map((msg) => (
+                    <li key={msg}>{msg}</li>
+                  ))}
+                </ul>
+              )}
             </div>
-            {candidate.description && (
-              <p className="matter-settings-note">
-                {isEn && candidate.source === 'official' && candidate.tier
-                  ? descriptions[candidate.tier]
-                  : candidate.description}
-              </p>
-            )}
-            {candidate.referenceUrl && (
-              <a href={candidate.referenceUrl} target="_blank" rel="noreferrer">
-                {t('查看选型依据', 'Selection guide')} {candidate.referenceDate}
-              </a>
-            )}
-            <details open={!!pending}>
-              <summary>
-                {t('预览分工与差异', 'Review changes')} · {changes.length}{' '}
-                {t('个角色将更改', 'roles will change')}
-              </summary>
-              {roles.map(({ key, zh, en }) => {
-                const before = list.current[key],
-                  after = candidate.profiles[key];
-                return (
-                  <div className="matter-preset-row" key={key}>
-                    <b>
-                      {isEn ? en : zh}
-                      {candidate.issues.some((i) => i.role === key && i.blocking) && (
-                        <span data-state="unavailable"> · {t('缺失', 'Unavailable')}</span>
-                      )}
-                    </b>
-                    <span>
-                      {changes.includes(key) && (
-                        <>
-                          <del>{format(before)}</del> →{' '}
-                        </>
-                      )}
-                      {after ? format(after) : t('保留原配置', 'Unchanged')}
-                    </span>
-                  </div>
-                );
-              })}
-            </details>
-            {!!reason?.length && (
-              <ul>
-                {[...new Set(reason)].map((msg) => (
-                  <li key={msg}>{msg}</li>
-                ))}
-              </ul>
-            )}
-          </div>
+          )}
           {dirty && (
             <p className="matter-settings-note">
               {t(
@@ -359,11 +450,13 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
                 }
                 onClick={() => void apply(candidate)}
               >
-                {pending
-                  ? t('确认切换', 'Confirm switch')
-                  : !changes.length && list.enabled === candidate.enabled
-                    ? t('已应用', 'Applied')
-                    : t('应用搭配', 'Apply preset')}
+                {checking
+                  ? t('应用搭配', 'Apply preset')
+                  : pending
+                    ? t('确认切换', 'Confirm switch')
+                    : !changes.length && list.enabled === candidate.enabled
+                      ? t('已应用', 'Applied')
+                      : t('应用搭配', 'Apply preset')}
               </button>
               {pending ? (
                 <button

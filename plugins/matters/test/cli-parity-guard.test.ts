@@ -233,7 +233,7 @@ test('HTTP-to-CLI parity guard: every plugin-matters HTTP route maps to a real C
   assert.deepEqual(stale, [], `Stale route entries in parity guard: ${stale.join(', ')}`);
 });
 
-async function createCliServerFixture(t: TestContext) {
+async function createCliServerFixture(t: TestContext, ambiguous = false) {
   const root = await mkdtemp(join(tmpdir(), 'pier-matters-cli-e2e-'));
   const sentMessages: Array<{ nativeId: string; text: string }> = [];
   const sessions = new Map<string, NativeSession>([
@@ -271,6 +271,7 @@ async function createCliServerFixture(t: TestContext) {
 
   const adapter: Adapter = {
     agent: 'codex',
+    supportedWireApis: ['openai-responses'],
     async create() {
       throw new Error('Preset checks must not launch a model');
     },
@@ -329,17 +330,25 @@ async function createCliServerFixture(t: TestContext) {
         version: '1.0.0',
         protocolVersion: 1,
         server(host) {
-          host.registerContribution!('matters.dispatchPresets', [
-            { name: 'bad' },
-            {
-              id: 'team',
-              name: 'Team',
-              profiles: {
-                work: { agent: 'codex', provider: 'native', modelSuffix: 'local' },
-                review: {},
+          host.registerProviderExtension!({
+            providers: [
+              {
+                id: 'team',
+                label: 'Team',
+                wireApi: 'openai-responses',
+                baseUrl: 'http://127.0.0.1:1',
+                modelTiers: { codex: { flagship: 'large', balanced: 'base', fast: 'small' } },
+                async listModels() {
+                  return [
+                    { id: 'model-a', aliases: ['large'], acceptsImages: true },
+                    ...(ambiguous ? [{ id: 'org/large' }] : []),
+                    { id: 'org/base' },
+                    { id: 'org/small' },
+                  ];
+                },
               },
-            },
-          ]);
+            ],
+          });
         },
       },
     ],
@@ -378,6 +387,21 @@ async function createCliServerFixture(t: TestContext) {
   return { runCli, leadId, childId, soloId, sentMessages, server, token: journal.token };
 }
 
+test('a provider alias colliding with another model suffix blocks the preset', async (t) => {
+  const { runCli } = await createCliServerFixture(t, true);
+  const preview = (await runCli([
+    'matter',
+    'preset',
+    'preview',
+    'official:single',
+    '--providers',
+    '{"codex":"team"}',
+  ])) as import('../src/dispatch-presets.ts').PresetPreview;
+  assert.equal(preview.status, 'partial');
+  assert.ok(preview.issues.some((i) => i.blocking && i.message.includes('large')));
+  assert.equal(preview.profiles.coordinator?.model, undefined);
+});
+
 test('workspace preset switching verifies the device, preserves other roles and detects stale writes', async (t) => {
   const { runCli, server, token } = await createCliServerFixture(t);
   const preset = (...args: string[]) => runCli(['matter', 'preset', ...args]);
@@ -403,7 +427,36 @@ test('workspace preset switching verifies the device, preserves other roles and 
     (await tool('apply', { id: single.id, token: single.token, confirm: true })).statusCode,
     403,
   );
-  assert.ok(single.issues.length, 'native login cannot be inferred');
+  assert.equal(single.issues.filter((i) => i.message.includes('原生账号')).length, 1);
+  const providers = { codex: 'team' };
+  const selected = await tool('preview', { id: single.id, providers });
+  assert.equal(selected.statusCode, 200, selected.body);
+  const viaCli = (await preset(
+    'preview',
+    single.id,
+    '--providers',
+    JSON.stringify(providers),
+  )) as typeof single;
+  assert.equal(viaCli.status, 'ready', JSON.stringify(viaCli.issues));
+  assert.equal(selected.json().token, viaCli.token);
+  assert.equal(viaCli.profiles.coordinator?.model, 'model-a');
+  assert.equal(viaCli.profiles.work?.model, 'org/base');
+  assert.equal(viaCli.profiles.fast?.model, 'org/small');
+  assert.equal(viaCli.profiles.work?.effort, undefined);
+  await assert.rejects(apply(viaCli), /重新预览/);
+  await preset(
+    'apply',
+    single.id,
+    '--providers',
+    JSON.stringify(providers),
+    '--token',
+    viaCli.token,
+    '--confirm',
+  );
+  const switched = await list();
+  assert.equal(switched.current.work?.provider, 'team');
+  assert.deepEqual(switched.presets.find((p) => p.id === single.id)!.changes, []);
+  await apply(switched.undo!);
   const partial = initial.presets.find((p) => p.id === 'official:balanced')!;
   assert.equal(partial.status, 'partial');
   await assert.rejects(apply(partial), /claude/i);
@@ -423,9 +476,13 @@ test('workspace preset switching verifies the device, preserves other roles and 
   await assert.rejects(apply(single), /重新预览/);
   const before = await list();
   const { id } = (await preset('save', 'Mine', '--version', before.version)) as { id: string };
-  const saved = await list();
   await assert.rejects(preset('delete', id, '--version', before.version), /重新预览/);
-  await apply(saved.presets.find((p) => p.id === 'extension:recipe:team')!);
+  const profiles = JSON.stringify({
+    work: { agent: 'codex', provider: 'native', model: 'local' },
+    review: {},
+  });
+  const edit = (await preset('preview', '--profiles', profiles)) as typeof single;
+  await preset('apply', '--profiles', profiles, '--token', edit.token, '--confirm');
   const changed = await list();
   assert.equal(changed.enabled, true);
   assert.equal(changed.current.work?.model, 'local');
@@ -455,7 +512,19 @@ test('workspace preset switching verifies the device, preserves other roles and 
   const renamed = await list();
   assert.equal(renamed.presets.find((x) => x.id === id)?.name, 'New');
   await preset('delete', id, '--version', renamed.version);
-  assert.ok(!(await list()).presets.some((x) => x.id === id));
+  const deleted = await list();
+  assert.ok(!deleted.presets.some((x) => x.id === id));
+
+  // Two named presets can resolve to the same concrete profiles.
+  await apply(deleted.presets.find((p) => p.id === single.id)!);
+  const copy = (await preset('save', 'Copy', '--version', (await list()).version)) as {
+    id: string;
+  };
+  await apply((await list()).undo!);
+  await apply((await list()).presets.find((p) => p.id === copy.id)!);
+  assert.equal((await list()).activeId, copy.id);
+  await apply((await list()).undo!);
+  assert.equal((await list()).activeId, undefined);
 });
 
 test('new P0 Matters CLI commands execute end-to-end against live daemon routes', async (t) => {

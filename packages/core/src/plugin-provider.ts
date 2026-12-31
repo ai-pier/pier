@@ -9,6 +9,7 @@ import type {
   ModelServiceTier,
   ProviderCapabilities,
   ProviderProbeResult,
+  ProviderProfile,
   ProviderTranslator,
   ProviderWireApi,
   ReplyEffort,
@@ -30,6 +31,7 @@ export interface ProviderExtensionCallContext {
 export interface ProviderCatalogModel {
   id: string;
   name?: string;
+  aliases?: readonly string[];
   efforts?: readonly ReplyEffort[];
   defaultEffort?: string;
   effortKinds?: ReplyModel['effortKinds'];
@@ -64,6 +66,7 @@ export interface ExtensionProviderDefinition {
     ctx?: ProviderExtensionCallContext,
   ): Promise<string | undefined> | string | undefined;
   defaultModel?: string;
+  readonly modelTiers?: ProviderProfile['modelTiers'];
   /** Optional fallback model list when upstream does not expose /models. */
   models?: readonly string[];
   publicHeaders?: Readonly<Record<string, string>>;

@@ -6,6 +6,7 @@ import {
   listQuery,
   namedPreview,
   previewInput,
+  providerChoices,
   previewPresets,
   type PreviewInput,
 } from '../dispatch-presets.ts';
@@ -74,7 +75,20 @@ export function registerSettingsRoutes(
   api.get('/matters/dispatch-presets/preview', async (req) => {
     assertAdmin(req);
     const query = namedPreview
-      .extend({ preserveExisting: z.stringbool().optional() })
+      .extend({
+        providers: z
+          .string()
+          .transform((raw) => {
+            try {
+              return JSON.parse(raw) as unknown;
+            } catch {
+              return null;
+            }
+          })
+          .pipe(providerChoices)
+          .optional(),
+        preserveExisting: z.stringbool().optional(),
+      })
       .safeParse(req.query);
     if (!query.success) throw new PierError('invalid_request', '搭配参数无效。', 400);
     return describe(req, query.data);
@@ -90,6 +104,7 @@ export function registerSettingsRoutes(
     const { candidate, list } = await preview(req, input);
     return {
       ...candidate,
+      version: list.version,
       current: list.current,
       currentEnabled: list.enabled,
       pilotEnabled: list.pilotEnabled,
@@ -116,13 +131,18 @@ export function registerSettingsRoutes(
     )
       return { applied: false, profiles, skippedRoles, settings };
     const patch = { enabled, dispatchProfiles: profiles };
-    if (candidate.source === 'undo') delete library.undo;
-    else
+    if (candidate.source === 'undo') {
+      library.lastAppliedId = library.undo?.lastAppliedId;
+      delete library.undo;
+    } else {
       library.undo = {
         enabled: settings.enabled,
         profiles: snapshot(settings.dispatchProfiles),
         after: activeVersion(mergeExperimentalSettings(settings, patch)),
+        lastAppliedId: library.lastAppliedId,
       };
+      library.lastAppliedId = candidate.source === 'preview' ? undefined : candidate.id;
+    }
     const saved = await store.updateExperimentalSettings(patch, {
       expected: list.version,
       library,

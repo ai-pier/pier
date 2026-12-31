@@ -9,7 +9,7 @@ import {
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
 import { Icon } from './Icon.tsx';
-import { SelectMenu } from './SelectMenu.tsx';
+import { PierSelect } from '@ai-pier/react';
 import { useLocale } from './i18n.tsx';
 import { problem } from './environment.ts';
 import { forgetProviderModelCatalog } from './model-catalog-cache.ts';
@@ -713,7 +713,7 @@ export function ProvidersDialog({
               </label>
               <label>
                 {pick('上游协议', 'Upstream Wire API')}
-                <SelectMenu
+                <PierSelect
                   variant="field"
                   ariaLabel={pick('上游协议', 'Upstream Wire API')}
                   testId="provider-wire-select"
@@ -872,7 +872,7 @@ export function ProvidersDialog({
                     'Default Model (optional, switchable per session or fork)',
                   )}
                   {discoveredModels.length > 0 && defaultModelMode !== 'manual' ? (
-                    <SelectMenu
+                    <PierSelect
                       variant="field"
                       ariaLabel={pick('默认模型', 'Default Model')}
                       testId="provider-default-model-select"

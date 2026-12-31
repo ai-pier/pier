@@ -82,6 +82,7 @@ export function registerMatterOpsCli(
       .command(op + ' [id]')
       .description('指定搭配 ID 或 undo 撤销。通过 --profiles 预览或应用评测推荐。')
       .option('--device <id>', '校验目标设备')
+      .option('--providers <json>', '按运行时指定官方搭配的通道，如 {"codex":"team"}')
       .option('--profiles <json>', '角色配置')
       .option('--preserve-existing', '保留已配置的角色');
     if (op === 'apply')
@@ -92,6 +93,7 @@ export function registerMatterOpsCli(
       const input = {
         id,
         deviceId: opts.device,
+        providers: opts.providers ? JSON.parse(opts.providers) : undefined,
         profiles: opts.profiles ? JSON.parse(opts.profiles) : undefined,
         preserveExisting: opts.preserveExisting,
       };

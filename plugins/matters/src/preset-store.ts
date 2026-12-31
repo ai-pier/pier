@@ -5,7 +5,9 @@ import { profileRoles, type MatterExperimentalSettings } from './model.ts';
 export type Profiles = MatterExperimentalSettings['dispatchProfiles'];
 export interface PresetLibrary {
   custom: { id: string; name: string; profiles: Profiles }[];
-  undo?: { enabled: boolean; profiles: Profiles; after: string };
+  /** Break ties when multiple presets resolve to exactly the same role settings. */
+  lastAppliedId?: string;
+  undo?: { enabled: boolean; profiles: Profiles; after: string; lastAppliedId?: string };
 }
 export interface PresetWrite {
   expected: string;

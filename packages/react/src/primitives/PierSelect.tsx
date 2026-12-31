@@ -169,6 +169,19 @@ export function PierSelect({
     }
   }, []);
 
+  // A plugin bundle may own a separate React root. Let the host stack its open selector.
+  useEffect(() => {
+    if (!effectiveOpen) return;
+    const controller = new AbortController();
+    triggerElRef.current?.dispatchEvent(
+      new CustomEvent('pier:select-open', {
+        bubbles: true,
+        detail: { dismiss: () => closeMenu(true), signal: controller.signal },
+      }),
+    );
+    return () => controller.abort();
+  }, [effectiveOpen, closeMenu]);
+
   const handleFloatingOpenChange = useCallback(
     (next: boolean) => {
       if (next) openMenu();
@@ -216,7 +229,7 @@ export function PierSelect({
 
   useEffect(() => {
     if (!effectiveOpen) return;
-    if (highlighted < 0 || highlighted >= filteredOptions.length) {
+    if (!filteredOptions[highlighted] || filteredOptions[highlighted].disabled) {
       setHighlighted(firstSelectableIndex(filteredOptions));
     }
   }, [effectiveOpen, filteredOptions, highlighted, firstSelectableIndex]);
@@ -236,7 +249,7 @@ export function PierSelect({
   useEffect(() => {
     if (!effectiveOpen || !isMobile) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing) {
         event.preventDefault();
         event.stopPropagation();
         closeMenu(true);
@@ -281,7 +294,7 @@ export function PierSelect({
 
   const handleNavigationKey = useCallback(
     (event: ReactKeyboardEvent, inSearchInput = false) => {
-      if (disabled) return;
+      if (disabled || event.defaultPrevented || event.nativeEvent.isComposing) return;
       if (!effectiveOpen) {
         if (
           event.key === 'ArrowDown' ||
@@ -463,7 +476,9 @@ export function PierSelect({
             {...getFloatingProps({
               id: undefined,
               role: 'presentation',
-              onKeyDown: (event: ReactKeyboardEvent) => handleNavigationKey(event, false),
+              onKeyDown: (event: ReactKeyboardEvent) => {
+                if (event.target !== searchInputRef.current) handleNavigationKey(event, false);
+              },
             })}
           >
             {listContent}
@@ -494,6 +509,13 @@ export function PierSelect({
               role="dialog"
               aria-modal="true"
               aria-labelledby={sheetTitleId}
+              onKeyDown={(event) => {
+                if (
+                  event.target !== searchInputRef.current &&
+                  !(event.target as HTMLElement).closest('header')
+                )
+                  handleNavigationKey(event);
+              }}
               className={'pier-select-sheet' + (popoverClassName ? ` ${popoverClassName}` : '')}
               data-testid={testId ? `${testId}-sheet` : 'pier-select-sheet'}
             >

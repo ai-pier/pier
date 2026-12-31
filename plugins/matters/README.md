@@ -8,7 +8,9 @@ Zero core pollution: all Matters state lives strictly in `<stateDir>/matters.sql
 
 Administrators can use the [preset workflow](../../docs/matters.en.md#collaboration-models) or the [HTTP API](../../docs/api.en.md). New coordinators and the nine delegation modes share the same workspace settings. A single explicit choice takes precedence.
 
-An optional extension can call `host.registerContribution?.('matters.dispatchPresets', definitions)` during server registration. Supply an array of objects with `id`, `name`, `profiles` and optional `tier` (`flagship`, `balanced`, `value`, `single`), `description`, HTTPS `referenceUrl` and ISO `referenceDate`. Each role declares `agent`, `provider`, `model` and optional `effort`. For account-prefixed IDs, use `modelSuffix` in place of `model`. The selected catalog must contain exactly one exact or slash-delimited suffix match. An empty profile clears the role. Omitted roles are preserved. Contributions are namespaced by the registering plugin, checked on demand and removed on unload.
+The four official strategies assign a runtime, model tier and preferred effort to each role. Pass `providers` (e.g. `{"codex":"team"}`) to preview and apply to pin a compatible channel per runtime. Custom snapshots and evaluated profiles keep their exact settings.
+
+A provider extension can declare optional read-only `modelTiers` directly on its `ExtensionProviderDefinition`. For example, a gateway serving Codex could return `modelTiers: { codex: { flagship: 'large', balanced: 'standard', fast: 'small' } }`. Each runtime entry may include an HTTPS `referenceUrl` and ISO `referenceDate`. A declared model must uniquely match a catalog ID, alias or slash-delimited suffix. Missing tiers use the channel or catalog default. If neither is set, review the first catalog entry before applying. The preview pins the resolved provider and model IDs. Unavailable or ambiguous mappings block application.
 
 ## Continue work after a fork or runtime switch
 
