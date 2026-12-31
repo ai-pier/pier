@@ -8,6 +8,7 @@ import type { Adapter, NativeDetail, NativeSession, PierEvent } from '@ai-pier/c
 import { PierService } from '@ai-pier/core/service';
 import { PierError, type ExternalSessionOwnershipSnapshot } from '@ai-pier/core';
 import { drainPrioritizedHints } from '../src/observer-backfill.ts';
+import type { LiveHintDispatcher } from '../src/observer-catalog-cadence.ts';
 import { NativeObserver } from '../src/observer.ts';
 import { SessionDirectory } from '../src/session-directory.ts';
 import { SqliteSessionOwnershipStore } from '../src/session-ownership-store.ts';
@@ -772,7 +773,19 @@ test('P2-4: NativeObserver.close() clears residual hints, createdHints, and live
     },
   } as unknown as Adapter;
   const service = new PierService([{ source: '/sample', adapter }], () => true);
-  const observer = new NativeObserver(hub.events, service, silentLog(), 60_000);
+  let publishedHints = 0;
+  const spiedEvents = new Proxy(hub.events, {
+    get(target, prop, receiver) {
+      if (prop === 'publishHints') {
+        return async (hints: ReadonlyMap<string, 'session' | 'messages'>) => {
+          publishedHints += hints.size;
+          return target.publishHints(hints);
+        };
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const observer = new NativeObserver(spiedEvents, service, silentLog(), 60_000);
   t.after(async () => {
     await service.close();
     await hub.close();
@@ -782,16 +795,36 @@ test('P2-4: NativeObserver.close() clears residual hints, createdHints, and live
   const internal = observer as unknown as {
     hints: Set<string>;
     createdHints: Set<string>;
-    liveHints: Map<string, 'session' | 'messages'>;
+    liveHints: LiveHintDispatcher;
   };
   internal.hints.add('sample.aaa.s1');
   internal.createdHints.add('sample.aaa.s1');
-  internal.liveHints.set('sample.aaa.s1', 'session');
+  internal.liveHints.enqueue('sample.aaa.s1', 'messages');
+  const flushDeadline = Date.now() + 2_000;
+  while (publishedHints < 1 && Date.now() < flushDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(publishedHints, 1);
+  assert.equal(internal.liveHints.throttlerSize, 1);
+
+  internal.liveHints.enqueue('sample.aaa.s1', 'messages');
+  internal.liveHints.enqueue('sample.aaa.s2', 'session');
+  assert.equal(internal.liveHints.pendingSize, 2);
+  assert.equal(internal.liveHints.hasPendingTimer, true);
 
   await observer.close();
   assert.equal(internal.hints.size, 0);
   assert.equal(internal.createdHints.size, 0);
-  assert.equal(internal.liveHints.size, 0);
+  assert.equal(internal.liveHints.pendingSize, 0);
+  assert.equal(internal.liveHints.hasPendingTimer, false);
+  assert.equal(internal.liveHints.throttlerSize, 0);
+
+  // Post-close enqueue is ignored and cancelled timers never fire.
+  internal.liveHints.enqueue('sample.aaa.s3', 'session');
+  assert.equal(internal.liveHints.pendingSize, 0);
+  assert.equal(internal.liveHints.hasPendingTimer, false);
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.equal(publishedHints, 1);
 });
 
 test('Wave3 P1-1: full batch of 12 and 25 missing hints converge cleanly without lookup/catalog livelock', async (t) => {
