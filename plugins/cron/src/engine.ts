@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import { dispatchCronRun, emitCronRunEvent } from './dispatcher.ts';
+import { dispatchCronRun, emitCronRunEvent, type CronRunDispatcherDeps } from './dispatcher.ts';
 import type {
   CreateCronJobInput,
   CronJob,
@@ -47,6 +47,8 @@ export class CronEngine {
 
   private timer: ReturnType<typeof setTimeout> | undefined;
   private recoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  private recovering = false;
+  private recoveryRequested = false;
   private timerGeneration = 0;
   private scheduledForMs: number | null = null;
   private started = false;
@@ -79,6 +81,20 @@ export class CronEngine {
   }
 
   private async recover(): Promise<void> {
+    this.recovering = true;
+    this.recoveryRequested = false;
+    let nextCheckMs: number | null = null;
+    try {
+      nextCheckMs = await this.scanRunningRuns();
+    } finally {
+      this.recovering = false;
+      if (this.recoveryRequested) this.armRecovery(0);
+      else if (nextCheckMs !== null) this.armRecovery(nextCheckMs);
+    }
+    await this.armTimer();
+  }
+
+  private async scanRunningRuns(): Promise<number | null> {
     const { reconciledCount, nextCheckMs } = await recoverRunningCronRuns({
       store: this.store,
       host: this.host,
@@ -97,21 +113,30 @@ export class CronEngine {
     if (reconciledCount > 0) {
       this.host.log('warn', 'pier.cron.recovered_stale_runs', { count: reconciledCount });
     }
-    // A restart can precede lease expiry even with no remaining scheduled jobs.
-    if (nextCheckMs !== null && !this.closed) {
-      this.recoveryTimer = setTimeout(
-        () => {
-          this.recoveryTimer = undefined;
-          const recovery = this.recover()
-            .catch(() => this.host.log('warn', 'pier.cron.recovery_failed', {}))
-            .finally(() => this.activeExecutions.delete(recovery));
-          this.activeExecutions.add(recovery);
-        },
-        Math.max(100, nextCheckMs),
-      );
-      this.recoveryTimer.unref();
-    }
-    await this.armTimer();
+    return nextCheckMs;
+  }
+
+  // Coalesce local lease losses, including those that occur after a scan took its snapshot.
+  private requestRecovery(): void {
+    if (this.recoveryRequested) return;
+    this.recoveryRequested = true;
+    if (!this.recovering) this.armRecovery(0);
+  }
+
+  private armRecovery(delayMs: number): void {
+    if (!this.started || this.closed || this.store.isClosed()) return;
+    clearTimeout(this.recoveryTimer);
+    this.recoveryTimer = setTimeout(
+      () => {
+        this.recoveryTimer = undefined;
+        const recovery = this.recover()
+          .catch(() => this.host.log('warn', 'pier.cron.recovery_failed', {}))
+          .finally(() => this.activeExecutions.delete(recovery));
+        this.activeExecutions.add(recovery);
+      },
+      Math.max(100, delayMs),
+    );
+    this.recoveryTimer.unref();
   }
 
   private tryAcquireJobSlot(jobId: string): symbol | undefined {
@@ -453,14 +478,28 @@ export class CronEngine {
     this.activeExecutions.add(execPromise);
   }
 
-  private dispatcherDeps() {
-    return {
-      store: this.store,
-      host: this.host,
-      now: this.now,
-      allowElevatedPermissionModes: this.allowElevatedPermissionModes,
-      onceBusyRetryPolicy: this.onceBusyRetryPolicy,
-    };
+  private async withJobSlot(
+    jobId: string,
+    token: symbol | undefined,
+    execute: (deps: CronRunDispatcherDeps) => Promise<{ job: CronJob; run: CronRun }>,
+  ): Promise<{ job: CronJob; run: CronRun }> {
+    let leaseLost = false;
+    try {
+      return await execute({
+        store: this.store,
+        host: this.host,
+        now: this.now,
+        allowElevatedPermissionModes: this.allowElevatedPermissionModes,
+        onceBusyRetryPolicy: this.onceBusyRetryPolicy,
+        onLeaseLost: () => {
+          leaseLost = true;
+        },
+      });
+    } finally {
+      if (token) this.releaseJobSlot(jobId, token);
+      if (leaseLost) this.requestRecovery();
+      await this.armTimer();
+    }
   }
 
   private async executeManualRun(jobId: string): Promise<{ job: CronJob; run: CronRun }> {
@@ -470,7 +509,7 @@ export class CronEngine {
     // Per-process reentrancy guard before DB claim so a same-process tick() that
     // acquired the slot prior to its async DB round-trip cannot overlap with manual run.
     const token = this.tryAcquireJobSlot(jobId);
-    try {
+    return this.withJobSlot(jobId, token, async (deps) => {
       const requestId = randomUUID();
       const claim = await this.store.claimManualRun({
         jobId,
@@ -489,19 +528,14 @@ export class CronEngine {
 
       const payload = getCronRunPayload(claim.run);
       if (!payload) throw new Error('Missing manual claim payload');
-      return await dispatchCronRun(this.dispatcherDeps(), {
+      return dispatchCronRun(deps, {
         job: claim.job,
         run: claim.run,
         payload,
         requestId,
         startMs,
       });
-    } finally {
-      if (token) this.releaseJobSlot(jobId, token);
-      if (!this.closed && !this.store.isClosed()) {
-        await this.armTimer();
-      }
-    }
+    });
   }
 
   private async executeClaimedRun(
@@ -515,20 +549,9 @@ export class CronEngine {
       : this.now();
     const requestId = run.requestId ?? randomUUID();
 
-    try {
-      return await dispatchCronRun(this.dispatcherDeps(), {
-        job,
-        run,
-        payload,
-        requestId,
-        startMs,
-      });
-    } finally {
-      this.releaseJobSlot(job.id, token);
-      if (!this.closed && !this.store.isClosed()) {
-        await this.armTimer();
-      }
-    }
+    return this.withJobSlot(job.id, token, (deps) =>
+      dispatchCronRun(deps, { job, run, payload, requestId, startMs }),
+    );
   }
 
   async waitForIdle(): Promise<void> {

@@ -16,6 +16,7 @@ import type { CronStoreLike, SettleRunningRunInput } from './store-types.ts';
 
 export interface CronRunDispatcherDeps {
   readonly store: CronStoreLike;
+  readonly onLeaseLost: () => void;
   readonly host: PierPluginServerHost;
   readonly now: () => number;
   readonly allowElevatedPermissionModes: boolean;
@@ -156,7 +157,10 @@ async function executeRun(
       result = deliveredTurnResult(receipt.turnStatus === 'failed');
     }
   } catch (err) {
-    if (err instanceof RunLeaseError) throw err;
+    if (err instanceof RunLeaseError) {
+      deps.onLeaseLost();
+      throw err;
+    }
     errorCode = cronErrorCodeOf(err);
     const error = cronErrorMessageOf(err);
     const busy = sendingToExisting && job.kind === 'once' && isRetryableBusyError(err);
@@ -221,6 +225,8 @@ async function executeRun(
       },
     );
     host.notifyWorkspaceChange();
+  } else if (settlement.run?.status === 'running') {
+    deps.onLeaseLost();
   }
   return { job: updatedJob, run: finishedRun };
 }

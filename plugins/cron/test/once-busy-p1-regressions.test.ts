@@ -911,3 +911,58 @@ test('the active dispatcher renews its lease while the catalog is blocked and st
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('SQLite & PGlite: a single engine recovers an expired one-shot lease before and after delivery', async (t) => {
+  for (const backend of await openDualBackends(t, 'local-expiry', 'cron_local_expiry')) {
+    for (const delivered of [false, true]) {
+      const store = await backend.open();
+      const pause = pausePoint();
+      const operations = new Map<string, PluginOperationRecord>();
+      const sends: string[] = [];
+      let now = dueMs - 60_000;
+      const host = makeCronHost({
+        operations,
+        onListSessions: async () => {
+          if (now === dueMs && !delivered) await pause.wait();
+        },
+        onSend: async (sessionId, _text, requestId) => {
+          sends.push(requestId);
+          const receipt = { nativeId: 'target', sessionId };
+          operations.set(requestId, { requestId, sessionId, state: 'completed', receipt });
+          if (delivered) await pause.wait();
+          return receipt;
+        },
+      });
+      const lookup = t.mock.method(host, 'readOperation');
+      const engine = new CronEngine(store, host, { now: () => now });
+      try {
+        await engine.start();
+        const job = await engine.createJob(once);
+        now = dueMs;
+        await engine.tick();
+        await pause.entered;
+        const [run] = await store.listRunningRuns();
+        assert.ok(run.requestId);
+        assert.equal((await store.requireJob(job.id)).nextRunAt, null);
+        await backend.setLeaseDeadline(run.id, 0);
+        now += 31_000;
+        pause.release();
+        await engine.waitForIdle();
+        assert.deepEqual(engine.diagnostics().inFlightJobIds, []);
+        assert.equal(sends.length, Number(delivered));
+        await t.waitFor(() => assert.equal(lookup.mock.callCount(), 1), { timeout: 5_000 });
+        await engine.waitForIdle();
+        assert.deepEqual(lookup.mock.calls[0].arguments, [run.requestId]);
+        assert.deepEqual(sends, [run.requestId]);
+        assert.equal((await store.getRun(run.id))?.status, 'succeeded');
+        const settled = await store.requireJob(job.id);
+        assert.equal(settled.runCount, 1);
+        assert.equal(settled.enabled, false);
+        assert.deepEqual(await store.listRunningRuns(), []);
+      } finally {
+        pause.release();
+        await engine.close();
+      }
+    }
+  }
+});
