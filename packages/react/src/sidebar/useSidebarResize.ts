@@ -37,6 +37,17 @@ function writeStoredWidth(key: string | false, width: number | undefined) {
   }
 }
 
+function findLayoutContainer(el: HTMLElement | null): HTMLElement | null {
+  let current = el?.parentElement ?? null;
+  while (current && typeof window !== 'undefined') {
+    if (window.getComputedStyle(current).display !== 'contents') {
+      return current;
+    }
+    current = current.parentElement;
+  }
+  return current;
+}
+
 export function resolveSidebarMaxWidth(
   parentWidth: number,
   minWidth: number,
@@ -126,7 +137,7 @@ export function useSidebarResize({
 
   useLayoutEffect(() => {
     if (!active) return;
-    const parent = asideRef.current?.parentElement;
+    const parent = findLayoutContainer(asideRef.current);
     if (!parent) return;
     const measure = () => setParentWidth(parent.clientWidth);
     measure();

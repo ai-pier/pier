@@ -310,13 +310,13 @@ for (const theme of ['light', 'dark'] as const) {
         .locator('.side-scroll')
         .getByText('下拉刷新同步的新会话', { exact: true })
         .waitFor();
+      await page
+        .locator('[data-testid="mobile-pull-refresh"][data-ptr-phase="idle"]')
+        .waitFor({ state: 'attached' });
       assert.ok(
         sessionsFetchCount > countBeforeRefresh,
         `expected /api/sessions count to increment (${countBeforeRefresh} -> ${sessionsFetchCount})`,
       );
-      await page
-        .locator('[data-testid="mobile-pull-refresh"][data-ptr-phase="idle"]')
-        .waitFor({ state: 'attached' });
       await page.waitForFunction(() => {
         const el = document.querySelector('[data-testid="mobile-pull-refresh"]');
         return el !== null && el.getBoundingClientRect().height === 0;

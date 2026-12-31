@@ -344,7 +344,14 @@ export function loadModelCatalog(
 export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
   const cache = useQueryClient();
   const { options, known, invalidatedAfter } = modelCatalogOptions(scope, cache);
-  const query = useQuery({ ...options, enabled: enabled && open });
+  const existingState = cache.getQueryState<ReplyModels>(options.queryKey);
+  const activeRefreshFailure = getRefreshFailure(cache, scope);
+  const suppressAutomaticRetry =
+    Boolean(activeRefreshFailure) || isRecentCatalogError(existingState, invalidatedAfter());
+  const query = useQuery({
+    ...options,
+    enabled: enabled && open && !suppressAutomaticRetry,
+  });
   const [refreshError, setRefreshError] = useState<{ key: string; cause: unknown }>();
   const [refreshingKeys, setRefreshingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const key = JSON.stringify(options.queryKey);
@@ -380,14 +387,13 @@ export function useModelCatalog(scope: Scope, enabled: boolean, open: boolean) {
       });
     }
   }
-  const activeRefreshFailure = getRefreshFailure(cache, scope);
   const data: ReplyModels | undefined = query.data ?? known();
   const isLiveData = Boolean(query.data && !query.isPlaceholderData && !activeRefreshFailure);
   return {
     ...query,
     data,
     isLiveData,
-    isPending: query.isPending && !data,
+    isPending: query.isPending && !data && !suppressAutomaticRetry,
     enabled,
     prefetch,
     refresh,

@@ -10,7 +10,12 @@ import type { PierClient } from '@ai-pier/sdk';
 import { buildFailedSendRecord, DELIVERY_UNKNOWN_CODE } from './composer-failed-send.ts';
 import { discardImages, type DraftImage } from './draft-images.ts';
 import type { PersistedDraftAttachment } from './draft-attachments.ts';
-import { getDraftStorageNamespace, navigate, type FailedSendRecord } from './environment.ts';
+import {
+  getDraftStorageNamespace,
+  navigate,
+  sessionInUrl,
+  type FailedSendRecord,
+} from './environment.ts';
 import {
   clearPendingCreationIfOwned,
   dispatchNewSessionCreation,
@@ -77,6 +82,7 @@ export function applyCreationCompletion(
     submitMentions?: readonly SessionMention[];
     effectiveSettings?: ReplySettings;
     clearedHome: boolean;
+    expectedSessionInUrl?: string;
   },
 ): void {
   state.pendingRef.current = undefined;
@@ -106,19 +112,23 @@ export function applyCreationCompletion(
     effectiveSettings: params.effectiveSettings,
     usingProxy: Boolean(state.usingProxy),
   });
-  state.onCreated?.({
-    sessionId: params.sessionId,
-    nativeId: params.nativeId,
-    requestId: params.requestId,
-    text: params.submitText,
-    at: new Date().toISOString(),
-    agent: state.agent,
-    agentLabel: state.agentLabel,
-    cwd: params.submitCwd,
-    mentions: params.submitMentions,
-  });
-  navigate(params.sessionId);
-  state.close?.();
+  const shouldNavigate =
+    params.expectedSessionInUrl === undefined || sessionInUrl() === params.expectedSessionInUrl;
+  if (shouldNavigate) {
+    state.onCreated?.({
+      sessionId: params.sessionId,
+      nativeId: params.nativeId,
+      requestId: params.requestId,
+      text: params.submitText,
+      at: new Date().toISOString(),
+      agent: state.agent,
+      agentLabel: state.agentLabel,
+      cwd: params.submitCwd,
+      mentions: params.submitMentions,
+    });
+    navigate(params.sessionId);
+    state.close?.();
+  }
   void state.cache.invalidateQueries({ queryKey: pierKeys.catalog });
 }
 
@@ -237,6 +247,7 @@ export async function executeNewSessionSubmit(input: {
   const { agent, deviceId, activeProviderId, effectivePermissionMode, usingProxy } = completion;
   submittingRef.current = true;
   const submitNamespace = getDraftStorageNamespace();
+  const submitSessionInUrl = sessionInUrl();
   const submitRequestId = completion.requestRef.current;
   const submitDraftVersion = completion.draftVersionRef.current;
   const submitDraftUpdatedAt = Date.now();
@@ -359,6 +370,7 @@ export async function executeNewSessionSubmit(input: {
       submitMentions,
       effectiveSettings,
       clearedHome,
+      expectedSessionInUrl: submitSessionInUrl,
     });
   } catch (cause) {
     if (getDraftStorageNamespace() !== submitNamespace) return;
@@ -434,6 +446,7 @@ export async function runNewSessionFailedRetry(input: {
   submittingRef.current = true;
   setBusy(true);
   const probeRequestId = completion.requestRef.current;
+  const probeSessionInUrl = sessionInUrl();
   const probeCwd = (options?.cwd ?? cwd).trim();
   const probeText = text;
   const probeMentions = mentions.length ? mentions.slice() : undefined;
@@ -461,6 +474,7 @@ export async function runNewSessionFailedRetry(input: {
         submitText: probeText,
         submitMentions: probeMentions,
         clearedHome: resolution.clearedHome,
+        expectedSessionInUrl: probeSessionInUrl,
       });
     } else if (resolution.action === 'retry-fresh') {
       completion.requestRef.current = crypto.randomUUID();

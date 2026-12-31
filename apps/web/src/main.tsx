@@ -37,6 +37,10 @@ import {
   forgetPasswordSession,
 } from './environment.ts';
 import { Workspace } from './Workspace.tsx';
+import {
+  ATTENTION_DISMISSALS_QUERY_KEY,
+  fetchAttentionDismissalsSnapshot,
+} from './useAttentionDismissals.ts';
 import { initPwaRuntime } from './pwa-install.ts';
 import { consumePairConfirmFromHash, type ParsedPairConfirmRequest } from './pair-url.ts';
 
@@ -116,8 +120,8 @@ function AuthenticatedWorkspace({
       retry: false,
     });
     void cache.prefetchQuery({
-      queryKey: ['attention-dismissals'],
-      queryFn: ({ signal }) => api.attentionDismissals({ signal }),
+      queryKey: ATTENTION_DISMISSALS_QUERY_KEY,
+      queryFn: ({ signal }) => fetchAttentionDismissalsSnapshot(api, signal),
       retry: false,
     });
   }, [api, cache, authUnauthorized, isNodeRole]);

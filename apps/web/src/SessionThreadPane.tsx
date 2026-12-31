@@ -225,7 +225,7 @@ export function SessionThreadPane({
     <main
       ref={pane}
       className="thread"
-      data-session-id={selected || undefined}
+      data-thread-session-id={selected || undefined}
       data-multiselect={messageActions.multiSelectActive ? 'true' : undefined}
       aria-label={ariaLabel || '当前会话'}
       onFocusCapture={onActivatePane}
