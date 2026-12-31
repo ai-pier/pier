@@ -328,11 +328,11 @@ export function SettingsPanel({
       <section className="matter-settings-card">
         <div className="matter-settings-switch-row">
           <div className="matter-settings-copy">
-            <strong>{isEn ? 'Experimental enhancements' : '实验性增强开关'}</strong>
+            <strong>{isEn ? 'Role settings and prompts' : '岗位分工与提示词'}</strong>
             <p>
               {isEn
-                ? 'Off by default. Enable to configure Pilot Mode, dispatch presets and role prompts.'
-                : '默认关闭。开启后可分别配置领航模式、协作模型搭配和角色提示词。'}
+                ? 'Enable role assignments, custom prompts and saved Pilot Mode preferences.'
+                : '开启后可微调各岗位的模型和提示词，已设置的领航模式也会生效。'}
             </p>
           </div>
           <button
@@ -341,7 +341,7 @@ export function SettingsPanel({
             className="settings-switch matter-settings-switch"
             data-testid="matters-exp-enabled"
             aria-checked={draft.enabled}
-            aria-label={isEn ? 'Experimental enhancements' : '实验性增强开关'}
+            aria-label={isEn ? 'Role settings and prompts' : '岗位分工与提示词'}
             disabled={saving}
             onClick={() => {
               setDraft({ ...draft, enabled: !draft.enabled });

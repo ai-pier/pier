@@ -1,4 +1,12 @@
 const paths = {
+  copy: (
+    <g>
+      <rect x="9" y="9" width="12" height="12" rx="2" />
+      <path d="M5 15a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2" />
+    </g>
+  ),
+  edit: <path d="M12 20h9M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />,
+  trash: <path d="M3 6h18M5 6l1 14q0 1 2 1h8q2 0 2-1l1-14M9 6V3h6v3M10 11v6m4-6v6" />,
   matter: (
     <g>
       <path d="M12 2.5 21.5 12 12 21.5 2.5 12Z" />

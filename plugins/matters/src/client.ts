@@ -1,7 +1,7 @@
 import { wrapWriteTransportError } from '@ai-pier/sdk';
 import type { WorktreeInfo } from './worktree.ts';
 import type { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
-import type { Agent, Receipt } from '@ai-pier/core';
+import type { Agent, Receipt, ReplyModels } from '@ai-pier/core';
 import type { MatterContextPacks } from './context-pack.ts';
 import type {
   AssignMatterSessionInput,
@@ -155,11 +155,24 @@ export class MattersClient {
       { signal },
     );
   }
-  listDispatchPresets(deviceId?: string, options: { signal?: AbortSignal } = {}) {
+  getPresetModels(agent: string, provider: string, deviceId: string, signal: AbortSignal) {
+    const search = new URLSearchParams({ provider, deviceId });
+    return this.api.requestJson<ReplyModels>(
+      '/api/sources/' + encodeURIComponent(agent) + '/create-models?' + search,
+      { signal },
+    );
+  }
+  listDispatchPresets(
+    deviceId?: string,
+    options: { signal?: AbortSignal; providers?: Record<string, string> } = {},
+  ) {
+    const search = new URLSearchParams();
+    if (deviceId) search.set('deviceId', deviceId);
+    if (options.providers && Object.keys(options.providers).length)
+      search.set('providers', JSON.stringify(options.providers));
     return this.api.requestJson<PresetList>(
-      '/api/matters/dispatch-presets' +
-        (deviceId ? '?deviceId=' + encodeURIComponent(deviceId) : ''),
-      options,
+      '/api/matters/dispatch-presets' + (search.size ? '?' + search : ''),
+      { signal: options.signal },
     );
   }
   previewDispatchPreset(input: PreviewInput, options: { signal?: AbortSignal } = {}) {
@@ -180,7 +193,11 @@ export class MattersClient {
     );
   }
   editDispatchPreset(input: CustomInput) {
-    return this.json<{ id: string }>('POST', '/api/matters/dispatch-presets/custom', input);
+    return this.json<{
+      id: string;
+      action: CustomInput['action'];
+      settings?: MatterExperimentalSettings;
+    }>('POST', '/api/matters/dispatch-presets/custom', input);
   }
   getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<

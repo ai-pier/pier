@@ -128,8 +128,8 @@ export function ApplyProfileView({
           />
           <span>
             {isZh
-              ? '我确认应用所选搭配，同意按需开启实验增强，并在登录状态未核实时继续。'
-              : 'I approve applying these profiles, enabling experiments if needed and proceeding with unverified logins.'}
+              ? '我确认应用所选搭配并开启岗位分工。已保存的领航模式也会生效。'
+              : 'I approve applying these profiles, enabling role assignments and activating saved Pilot Mode settings.'}
           </span>
         </label>
 

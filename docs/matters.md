@@ -446,11 +446,13 @@ pier matter handover "$MATTER_ID" \
 
 ### 协作模型搭配
 
-管理员可在「设置 → 插件 → Matters → 配置」或命令面板的「切换协作模型搭配」中选择强推理旗舰、均衡主力、性价比或单运行时。搭配决定各运行时的分工和档位。每个运行时都可单独选通道，或保留「自动」。
+管理员可在「设置 → 插件 → Matters → 配置」或命令面板的「切换协作模型搭配」中选择强推理旗舰、均衡主力、性价比优先或单运行时极简。搭配决定各运行时的分工和档位。每个运行时都可单独选通道，或保留「自动」。切换通道可预览各套官方搭配的模型，页面顶部继续显示当前生效的分工。
 
 自动模式优先沿用该运行时已配置的唯一通道。未配置时优先使用设备默认通道，默认不可用时会提示确认唯一可用的其他通道。多个角色使用不同通道时需明确选择。已指定或沿用的通道失效时，请修复连接或手动换通道。切换前可核对每个角色的实际模型和思考强度。通道未声明相应档位时使用通道或目录默认模型，缺少默认值时提示确认目录首项。官方搭配的建议强度不受支持时不固定强度，派发时自动决定。自定义快照和评测推荐保留原始配置。
 
-只影响后续新建的主控和派发的子会话。已有会话、原地升格、普通聊天保持原样。手动微调后先保存设置，即可另存为自定义搭配。删除搭配保留生效配置。切换后可撤销一步，后续手调会让旧撤销失效。
+在配置页选择「新建自定义方案」从空白开始，也可以复制任意方案或直接编辑已有的自定义方案。按岗位指定运行时、通道、模型和思考强度，留空的岗位自动选择。每个工作区最多保存 32 套，每套可写 200 字备注。勾选「保存后立即应用为当前生效方案」时，校验通过后一起保存和切换。取消勾选只保存方案。
+
+切换只影响后续新建的主控和派发的子会话。已有会话、原地升格、普通聊天保持原样。删除方案保留生效配置。切换后可撤销一步，撤销保留已保存的方案。应用配置相同的另一套方案时，当前方案名称会更新，仍可撤销上次配置切换。后续手调会让旧撤销失效。
 
 命令行使用最近一次列表中的 `version` 修改自定义搭配，使用对应预览的 `token` 切换。每次写入后重新读取。把示例中的 `team` 换成 `channels` 返回的通道 ID，自动选择时省略 `--providers`。
 
@@ -459,13 +461,15 @@ pier matter preset list
 pier matter preset preview official:balanced --providers '{"codex":"team"}'
 pier matter preset apply official:balanced --providers '{"codex":"team"}' --token <token> --confirm
 pier matter preset save "Team" --version <version>
+pier matter preset save "Blank" --profiles '{}' --version <version>
+pier matter preset update <id> "Daily" --profiles '{"work":{"agent":"codex","provider":"team"}}' --description "日常开发" --version <version>
 pier matter preset rename <id> "Team A" --version <version>
 pier matter preset delete <id> --version <version>
 pier matter preset preview undo
 pier matter preset apply undo --token <token> --confirm
 ```
 
-MCP 使用 `matter_preset_list`、`matter_preset_preview` 查看，`matter_preset_apply`、`matter_preset_custom` 写入。
+MCP 使用 `matter_preset_list`、`matter_preset_preview` 查看，`matter_preset_apply` 切换。`matter_preset_custom` 的 `save` 和 `update` 操作支持 `profiles` 和 `description`，对应 CLI 的 `--profiles` 和 `--description`。传入角色配置会替换整套快照，省略的岗位改为自动选择。不传角色配置时，新建保存当前分工，编辑保留原方案的分工。传空字符串可清除备注。
 
 ### MCP 工具与 HTTP 端点
 
@@ -476,7 +480,7 @@ MCP 使用 `matter_preset_list`、`matter_preset_preview` 查看，`matter_prese
 
 ### 领航模式（Pilot Mode）
 
-新配置默认关闭。在 Matters 设置里同时启用「实验性增强」和「领航模式」，或执行 `pier matter settings --experimental on --auto-group on`。关闭领航模式时，手动绑定、原有角色提示、派发和托管回调照常工作。已有事项和原生历史会保留。
+新配置默认关闭。在 Matters 设置里同时启用「岗位分工与提示词」和「领航模式」，或执行 `pier matter settings --experimental on --auto-group on`。关闭领航模式时，手动绑定、原有角色提示、派发和托管回调照常工作。已有事项和原生历史会保留。
 
 - 网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。未挂载 MCP 时，主控通过本机 Pier CLI 协作。协作模型搭配和角色提示词可单独配置。
 - 领航主控派发本机可写的 `work` 任务时，默认使用 `worktree=auto`。在 Git 主工作区，Pier 从已提交的代码创建独立工作树，不带入未提交的改动。如果当前目录已在独立工作树中，Pier 会复用它。普通主控或关闭领航模式时默认使用 `none`。单次派发可用 `--worktree none|auto|create` 覆盖默认值。

@@ -182,10 +182,12 @@ pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代�
 
 协作模型搭配由工作区管理员管理。以下路径相对于 `/api/matters/dispatch-presets`。
 
-- `GET` 接受可选的 `deviceId`，返回兼容通道 `channels`、当前角色配置、搭配列表、单步撤销候选和 `version`。设备只用于校验，修改对整个工作区生效。
-- `GET /preview?id=…` 预览指定搭配，撤销使用 `id=undo`。官方搭配可传 `providers` 按运行时指定通道，如 `{"codex":"team"}`（GET 查询传 JSON 字符串，POST 和 MCP 传对象）。应用时原样传回。`POST /preview` 也接受 `{profiles, preserveExisting}`，供评测报告按需推荐。预览返回 `changes`、`issues`、`skippedRoles` 和 `token`。明确不可用会阻止整套应用，登录状态未知时需人工核实。
-- `POST /apply` 沿用预览输入，增加 `token` 与 `confirm: true`。配置或可用性变化后需要重新预览。应用时按角色整体替换，空对象恢复自动选择，未声明的角色保留。开启实验增强也会激活已保存的领航和提示词设置。
-- `POST /custom` 接受 `version` 与 `action`。`save` 加 `name` 保存当前所有角色，`rename` 加 `id` 和 `name`，`delete` 加 `id`。工作区最多保存 32 套。
+- `GET` 接受可选的 `deviceId`，返回兼容通道 `channels`、当前角色配置、搭配列表、单步撤销候选和 `version`。设备只用于校验，修改对整个工作区生效。可用 `providers` 同时预览多套官方搭配，每套返回适用的通道选择，`activeId` 仍指向当前生效的搭配。
+- `GET /preview?id=…` 预览指定搭配，撤销使用 `id=undo`。官方搭配可传 `providers` 按运行时指定通道，如 `{"codex":"team"}`（GET 查询传 JSON 字符串，POST 和 MCP 传对象）。应用时原样传回。`POST /preview` 也接受 `{profiles, preserveExisting}`，供评测报告按需推荐。预览返回 `changes`、`issues`、`skippedRoles` 和 `token`。缺少运行时、可用通道或必需凭据时无法应用。
+- `POST /apply` 沿用预览输入，增加 `token` 与 `confirm: true`。配置或可用性变化后需要重新预览。应用时按角色整体替换，空对象恢复自动选择，未声明的角色保留。开启岗位分工也会激活已保存的领航和提示词设置。
+- `POST /custom` 需要最新的 `version` 与 `action`。`save` 加 `name` 新建，`update` 加 `id` 原地编辑，`rename` 加 `id` 和 `name`，`delete` 加 `id`。名称在工作区内唯一，最长 64 字。每个工作区最多保存 32 套自定义搭配。
+  - `save` 和 `update` 可传 `profiles` 完整快照。未列出的角色按空配置保存，`{}` 表示所有角色自动选择。省略 `profiles` 时，新建保存当前角色配置，编辑保留原快照。可选备注 `description` 最长 200 字，传空串清除。编辑时省略名称或备注会保留原值。
+  - 默认只保存，返回 `{id, action}`。要同时应用，先向 `POST /preview` 传入全部 10 个角色的 `profiles`（自动选择的角色填 `{}`）和可选的 `deviceId`。确认预览后，向 `POST /custom` 传回同一份配置和设备，并附上 `token` 与 `confirm: true`。服务端复验后一次写入搭配和生效设置，返回 `{id, action, settings}`。版本、令牌或可用性校验失败时两者都不变。撤销只恢复生效设置，已保存的搭配保留。
 
 启用实验功能后，新建事项主控和下级主控优先读取 `dispatchProfiles.coordinator`，未配置时下级主控沿用分工预设。每种分工可单独设置 `dispatchProfiles` 和 `rolePrompts`。主控托管派发时优先使用明确指定的选项，其次使用该分工的预设，留空的选项由智能路由选择。`role`（CLI 的 `--route-role`）仅覆盖路由和上下文选择，默认跟随 `mode`。
 

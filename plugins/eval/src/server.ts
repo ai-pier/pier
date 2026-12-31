@@ -193,7 +193,7 @@ export async function registerEvalServer(
       if (body.confirm !== true) {
         throw new PierError(
           'confirmation_required',
-          'Set confirm: true to apply profiles, enable experiments if needed and accept unverified logins.',
+          'Set confirm: true to apply profiles, enable role assignments and activate saved Pilot Mode settings.',
           400,
         );
       }

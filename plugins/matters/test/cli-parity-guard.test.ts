@@ -11,7 +11,9 @@ import type { Adapter, NativeSession } from '@ai-pier/core';
 import { PierService } from '@ai-pier/core/service';
 import { PierClient } from '@ai-pier/sdk';
 import { registerCli } from '../src/cli.ts';
+import { MattersClient } from '../src/client.ts';
 import { createMattersPlugin } from '../src/index.ts';
+import { profileRoles } from '../src/model.ts';
 import { registerBootstrapRoute } from '../src/routes/bootstrap.ts';
 import type { MatterRouteContext } from '../src/routes/context.ts';
 import { registerDelegationRoutes } from '../src/routes/delegations.ts';
@@ -384,7 +386,7 @@ async function createCliServerFixture(t: TestContext, ambiguous = false) {
     return captured;
   }
 
-  return { runCli, leadId, childId, soloId, sentMessages, server, token: journal.token };
+  return { runCli, leadId, childId, soloId, sentMessages, server, token: journal.token, sdkClient };
 }
 
 test('a provider alias colliding with another model suffix blocks the preset', async (t) => {
@@ -427,7 +429,7 @@ test('workspace preset switching verifies the device, preserves other roles and 
     (await tool('apply', { id: single.id, token: single.token, confirm: true })).statusCode,
     403,
   );
-  assert.equal(single.issues.filter((i) => i.message.includes('原生账号')).length, 1);
+  assert.equal(single.issues.filter((i) => i.message.includes('原生账号')).length, 0);
   const providers = { codex: 'team' };
   const selected = await tool('preview', { id: single.id, providers });
   assert.equal(selected.statusCode, 200, selected.body);
@@ -520,11 +522,148 @@ test('workspace preset switching verifies the device, preserves other roles and 
   const copy = (await preset('save', 'Copy', '--version', (await list()).version)) as {
     id: string;
   };
-  await apply((await list()).undo!);
+  const copied = await list();
+  assert.equal(copied.activeId, single.id);
+  await apply(copied.presets.find((p) => p.id === copy.id)!);
+  const selectedCopy = await list();
+  assert.equal(selectedCopy.activeId, copy.id);
+  assert.deepEqual(selectedCopy.undo?.profiles, copied.undo?.profiles);
+  await apply(selectedCopy.undo!);
+  const undone = await list();
+  assert.deepEqual(undone.current, deleted.current);
+  await preset('save', 'Manual', '--version', undone.version);
+  assert.equal(
+    (await list()).activeId,
+    undefined,
+    'saving without applying must not activate a matching snapshot',
+  );
   await apply((await list()).presets.find((p) => p.id === copy.id)!);
   assert.equal((await list()).activeId, copy.id);
   await apply((await list()).undo!);
   assert.equal((await list()).activeId, undefined);
+});
+
+test('custom snapshots replace all roles, while metadata edits keep the saved roles', async (t) => {
+  const { runCli, sdkClient } = await createCliServerFixture(t);
+  const client = new MattersClient(sdkClient);
+  const preset = (...args: string[]) => runCli(['matter', 'preset', ...args]);
+  const current = { review: { agent: 'codex' } };
+  await client.updateExperimentalSettings({ dispatchProfiles: current });
+  const { version } = await client.listDispatchPresets();
+  const { id } = (await preset('save', 'Blank', '--profiles', '{}', '--version', version)) as {
+    id: string;
+  };
+  const blank = await client.previewDispatchPreset({ id });
+  const empty = Object.fromEntries(profileRoles.map((role) => [role, {}]));
+  assert.deepEqual(blank.profiles, empty);
+  const work = { agent: 'codex', provider: 'native', model: 'local' };
+  await preset(
+    'update',
+    id,
+    'Team',
+    '--profiles',
+    JSON.stringify({ work }),
+    '--description',
+    'A'.repeat(200),
+    '--version',
+    blank.version,
+  );
+  const edited = await client.previewDispatchPreset({ id });
+  assert.equal(edited.description, 'A'.repeat(200));
+  assert.deepEqual(edited.profiles, { ...empty, work });
+  const update = { action: 'update', id, version: edited.version } as const;
+  await assert.rejects(client.editDispatchPreset({ ...update, description: 'A'.repeat(201) }), {
+    code: 'invalid_request',
+  });
+  const clear = (access: 'read' | 'read-write') =>
+    sdkClient.callPluginAgentTool('matter_preset_custom', { ...update, description: '' }, access);
+  await assert.rejects(clear('read'), { status: 403 });
+  assert.deepEqual(await clear('read-write'), { id, action: 'update' });
+  const after = await client.previewDispatchPreset({ id });
+  assert.equal(after.name, 'Team');
+  assert.equal(after.description, undefined);
+  assert.deepEqual(after.profiles, edited.profiles);
+  assert.deepEqual(after.current, current);
+  assert.equal(after.currentEnabled, false);
+});
+
+test('saving and applying a custom preset validates the snapshot before either write', async (t) => {
+  const { sdkClient } = await createCliServerFixture(t);
+  const client = new MattersClient(sdkClient);
+  const current = { review: { agent: 'codex' } };
+  await client.updateExperimentalSettings({ dispatchProfiles: current });
+  const { deviceId, version } = await client.listDispatchPresets();
+  const work = { agent: 'codex', provider: 'native', model: 'local' };
+  const profiles = { ...Object.fromEntries(profileRoles.map((role) => [role, {}])), work };
+  const { token } = await client.previewDispatchPreset({ profiles, deviceId });
+  const input = { action: 'save', name: 'Team', profiles, deviceId, version, token } as const;
+  await assert.rejects(client.editDispatchPreset(input), { code: 'invalid_request' });
+  await assert.rejects(client.editDispatchPreset({ ...input, confirm: true, profiles: {} }), {
+    code: 'preset_changed',
+  });
+  const blocked = { ...profiles, work: { ...work, model: 'missing' } };
+  const preview = await client.previewDispatchPreset({ profiles: blocked, deviceId });
+  await assert.rejects(
+    client.editDispatchPreset({ ...input, confirm: true, profiles: blocked, token: preview.token }),
+    { code: 'preset_unavailable' },
+  );
+  assert.equal((await client.listDispatchPresets()).version, version);
+  const saved = await client.editDispatchPreset({ ...input, confirm: true });
+  assert.deepEqual(saved.settings?.dispatchProfiles, { work });
+  const again = await client.previewDispatchPreset({ profiles, deviceId });
+  const updated = await client.editDispatchPreset({
+    ...input,
+    action: 'update',
+    id: saved.id,
+    name: 'Updated',
+    version: again.version,
+    token: again.token,
+    confirm: true,
+  });
+  assert.deepEqual(updated.settings, saved.settings);
+  const applied = await client.listDispatchPresets();
+  assert.equal(applied.activeId, saved.id);
+  assert.equal(applied.presets.find((p) => p.id === saved.id)?.name, 'Updated');
+  assert.equal(applied.enabled, true);
+  const undo = await client.applyDispatchPreset({
+    id: 'undo',
+    token: applied.undo!.token,
+    confirm: true,
+  });
+  assert.deepEqual(undo.settings.dispatchProfiles, current);
+  assert.equal(undo.settings.enabled, false);
+  assert.deepEqual((await client.previewDispatchPreset({ id: saved.id })).profiles, profiles);
+});
+
+test('preserving configured roles without changing any role keeps the applied identity and undo', async (t) => {
+  const { sdkClient } = await createCliServerFixture(t);
+  const client = new MattersClient(sdkClient);
+  const { version } = await client.listDispatchPresets();
+  const blank = await client.editDispatchPreset({
+    action: 'save',
+    name: 'Blank',
+    profiles: {},
+    version,
+  });
+  const work = { agent: 'codex', provider: 'native', model: 'local' };
+  const profiles = { ...Object.fromEntries(profileRoles.map((role) => [role, {}])), work };
+  const preview = await client.previewDispatchPreset({ profiles });
+  const active = await client.editDispatchPreset({
+    action: 'save',
+    name: 'Active',
+    profiles,
+    version: preview.version,
+    token: preview.token,
+    confirm: true,
+  });
+  const input = { id: blank.id, preserveExisting: true };
+  const keep = await client.previewDispatchPreset(input);
+  assert.deepEqual(keep.skippedRoles, ['work']);
+  const result = await client.applyDispatchPreset({ ...input, token: keep.token, confirm: true });
+  assert.equal(result.applied, false);
+  const after = await client.listDispatchPresets();
+  assert.equal(after.activeId, active.id);
+  assert.equal(after.version, keep.version);
 });
 
 test('new P0 Matters CLI commands execute end-to-end against live daemon routes', async (t) => {

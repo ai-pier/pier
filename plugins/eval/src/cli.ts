@@ -261,7 +261,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .option('--tier <tier>', 'cost_efficient | high_performance', 'cost_efficient')
     .option(
       '--confirm',
-      'Approve applying profiles, enabling experiments if needed and proceeding with unverified logins',
+      'Approve applying profiles, enabling role assignments and activating saved Pilot Mode settings',
       false,
     )
     .option(

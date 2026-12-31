@@ -13,7 +13,7 @@ import { matterNativeGroupTools } from './tools-native-groups.ts';
 import { matterDirectoryTools } from './tools-directory.ts';
 import { matterManagementTools } from './tools-management.ts';
 import { matterGlobalMemoryTools } from './tools-global-memory.ts';
-import { listQuery, namedPreview, applyInput, customInput } from './dispatch-presets.ts';
+import { listQuery, namedPreview, applyInput, customEdit } from './dispatch-presets.ts';
 import { matterTemplatesTool } from './tools-templates.ts';
 import { maxBootstrapInitialMemories } from './starter-templates.ts';
 import {
@@ -634,12 +634,12 @@ export const matterTools: PluginAgentToolDefinition[] = [
       [
         'apply',
         applyInput,
-        '管理员确认预览后原样传回 id 或 profiles、providers、设备及 token。会启用实验增强，请先核实登录状态。',
+        '管理员确认预览后原样传回 id 或 profiles、providers、设备及 token。会开启岗位分工，已保存的领航模式也会生效。',
       ],
       [
         'custom',
-        customInput,
-        '用 list 返回的 version 将当前设置保存为自定义搭配，或重命名、删除自定义搭配。',
+        customEdit,
+        '用 list 的 version 和 name 新建（save），或按 id 编辑（update）、重命名（rename）、删除（delete）。新建和编辑可传 description（最多 200 字）和完整 profiles（缺省岗位自动选择）。省略 profiles 时新建保存当前设置，编辑保留原配置。',
       ],
     ] as const
   ).map<PluginAgentToolDefinition>(([action, schema, description]) => {

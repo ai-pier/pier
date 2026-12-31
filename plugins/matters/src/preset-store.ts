@@ -4,8 +4,8 @@ import { profileRoles, type MatterExperimentalSettings } from './model.ts';
 
 export type Profiles = MatterExperimentalSettings['dispatchProfiles'];
 export interface PresetLibrary {
-  custom: { id: string; name: string; profiles: Profiles }[];
-  /** Break ties when multiple presets resolve to exactly the same role settings. */
+  custom: { id: string; name: string; description?: string; profiles: Profiles }[];
+  /** Only the explicitly applied preset can be active while its role settings still match. */
   lastAppliedId?: string;
   undo?: { enabled: boolean; profiles: Profiles; after: string; lastAppliedId?: string };
 }

@@ -1,10 +1,25 @@
-import { useState, useEffect, useRef, useMemo } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { PierWebState } from '@ai-pier/core/plugin';
 import type { MattersClient } from '../client.ts';
-import type { PresetPreview, PresetList, CustomInput } from '../dispatch-presets.ts';
-import type { MatterExperimentalSettings } from '../model.ts';
+import type { PresetPreview, PresetList } from '../dispatch-presets.ts';
+import type { MatterExperimentalSettings, ProfileRole } from '../model.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
-import { roles } from './dispatch-roles.ts';
+import { Icon } from './Icon.tsx';
+import { PresetEditor, type EditorDraft } from './PresetEditor.tsx';
+import {
+  allRoles,
+  coreRoles,
+  effortName,
+  presetName,
+  presetDescription,
+  profileChannel,
+  providerOptions,
+  providerName,
+  roleName,
+  sameProfile,
+  shortModel,
+  type Profile,
+} from './preset-ui.ts';
 
 type Props = {
   client: MattersClient;
@@ -14,240 +29,389 @@ type Props = {
   dirty?: boolean;
   onApplied: (settings: MatterExperimentalSettings) => void;
 };
-const titles = {
-  flagship: 'High performance',
-  balanced: 'Balanced',
-  value: 'Economical',
-  single: 'Single runtime',
-};
-const descriptions = {
-  flagship: 'Codex handles deep reasoning and reviews. Claude tackles complex work.',
-  balanced: 'Codex plans and reviews. Claude implements and handles triage.',
-  value: 'Claude plans with a balanced model and uses a fast model for frequent tasks.',
-  single: 'Codex handles every role with task-specific models and effort.',
-};
+const summaryRows = [
+  ['coordinator', 'plan', '主控 / 规划', 'Lead / Plan'],
+  ['work', 'debug', '开发 / 排障', 'Build / Debug'],
+  ['fast', 'triage', '分诊 / 快速', 'Triage / Fast'],
+] as const;
+
+function Sources({
+  list,
+  official,
+  isEn,
+  muted,
+  busy,
+  providers,
+  choose,
+}: {
+  list: PresetList;
+  official: PresetPreview[];
+  isEn: boolean;
+  muted: boolean;
+  busy: boolean;
+  providers: Record<string, string>;
+  choose: (agent: string, id: string) => void;
+}) {
+  const t = (zh: string, en: string) => (isEn ? en : zh);
+  const profiles = official.flatMap((p) => Object.values(p.profiles));
+  const agents = [...new Set(profiles.flatMap((p) => (p.agent ? [p.agent] : [])))];
+  const refs = new Map(official.flatMap((p) => p.references.map((r) => [r.url, r.date] as const)));
+  return (
+    <div className="mp-box mp-sources" data-muted={muted}>
+      <div className="mp-between">
+        <strong>{t('1. 模型来源（用于官方通用方案）', '1. Providers for official presets')}</strong>
+        {!muted &&
+          Array.from(refs, ([url, date]) => (
+            <a key={url} className="mp-link" href={url} target="_blank" rel="noreferrer">
+              {t('选型依据', 'Selection guide')} {date} ↗
+            </a>
+          ))}
+      </div>
+      <small>
+        {muted
+          ? t(
+              '当前选中自定义方案，按保存时的精确通道生效',
+              'Custom presets use the providers saved with each role.',
+            )
+          : t(
+              '切换通道后，下方 4 套官方方案的模型实时更新',
+              'Changing a provider updates all four official presets.',
+            )}
+      </small>
+      <div className="mp-grid">
+        {agents.map((agent) => {
+          const channels = list.channels.filter((c) => c.agent === agent);
+          const label = (channels[0]?.agentLabel ?? agent) + t(' 通道', ' provider');
+          const chosen = providers[agent] ?? '';
+          const matched = profiles.find((p) => p.agent === agent)?.provider;
+          const automatic = channels.find((c) => c.providerId === matched);
+          return (
+            <div key={agent} className="mp-field">
+              <span>{label}</span>
+              <PierSelect
+                ariaLabel={label}
+                value={chosen}
+                placeholder={chosen}
+                disabled={muted || busy || !channels.length}
+                options={[
+                  {
+                    value: '',
+                    label: !channels.length
+                      ? t('缺少运行时', 'Runtime missing')
+                      : t('自动', 'Auto') +
+                        (!chosen && automatic ? ' · ' + providerName(automatic, isEn) : ''),
+                    description: t('沿用已配置通道或设备默认值', 'Use current or device default'),
+                  },
+                  ...providerOptions(channels, isEn),
+                ]}
+                onChange={(id) => choose(agent, id)}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
 
 export function DispatchPresets({ client, isEn, devices, dirty, disabled, onApplied }: Props) {
   const [device, setDevice] = useState('');
   const [list, setList] = useState<PresetList>();
   const [choice, setChoice] = useState('');
   const [providers, setProviders] = useState<Record<string, string>>({});
-  const [pending, setPending] = useState<PresetPreview>();
   const [revision, reload] = useState(0);
+  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [editor, setEditor] = useState<EditorDraft>();
+  const [expanded, setExpanded] = useState(false);
+  const [diff, setDiff] = useState(false);
   const [notice, setNotice] = useState('');
-  const [edit, setEdit] = useState<CustomInput['action']>();
-  const [name, setName] = useState('');
+  const anchor = useRef<HTMLElement>(null);
   const t = (zh: string, en: string) => (isEn ? en : zh);
-  function refresh() {
-    setPending(undefined);
-    setEdit(undefined);
-    setList(undefined);
-    reload((n) => n + 1);
-  }
+
   useEffect(() => {
     const controller = new AbortController();
+    setLoading(true);
     setError('');
     client
-      .listDispatchPresets(device || undefined, { signal: controller.signal })
+      .listDispatchPresets(device || undefined, { signal: controller.signal, providers })
       .then((data) => {
-        if (controller.signal.aborted) return;
-        setList(data);
+        if (!controller.signal.aborted) {
+          setList(data);
+          setLoading(false);
+        }
       })
       .catch((e) => {
-        if (!controller.signal.aborted) setError(e.message);
+        if (!controller.signal.aborted) {
+          setError(e.message);
+          setLoading(false);
+          setList(undefined);
+        }
       });
     return () => controller.abort();
-  }, [client, device, revision]);
-  const active = list?.presets.find((x) => x.id === list.activeId);
-  const balanced = list?.presets.find((x) => x.tier === 'balanced');
+  }, [client, device, providers, revision]);
+
+  const official = list?.presets.filter((p) => p.source === 'official') ?? [];
+  const custom = list?.presets.filter((p) => p.source === 'custom') ?? [];
+  const active = list?.presets.find((p) => p.id === list.activeId);
+  const manual = !!list?.enabled && !active && Object.keys(list.current).length > 0;
+  const balanced = official.find((p) => p.tier === 'balanced');
   const selected =
-    list?.presets.find((x) => x.id === choice) ??
+    list?.presets.find((p) => p.id === choice) ??
     active ??
-    (balanced?.status === 'ready' ? balanced : undefined) ??
-    list?.presets.find((x) => x.source === 'official' && x.status === 'ready') ??
-    balanced ??
-    list?.presets[0];
-  const agents = useMemo(
-    () =>
-      selected?.source === 'official'
-        ? [...new Set(Object.values(selected.profiles).flatMap((p) => (p.agent ? [p.agent] : [])))]
-        : [],
-    [selected],
-  );
-  const request = useMemo(() => {
-    const entries = agents.filter((a) => providers[a]).map((a) => [a, providers[a]]);
-    if (selected && entries.length)
-      return {
-        id: selected.id,
-        deviceId: device || undefined,
-        providers: Object.fromEntries(entries),
-      };
-  }, [agents, selected, providers, device]);
-  const [resolved, setResolved] = useState<{ request: typeof request; preview: PresetPreview }>();
-  useEffect(() => {
-    if (!request) return;
-    const controller = new AbortController();
-    client
-      .previewDispatchPreset(request, { signal: controller.signal })
-      .then((preview) => {
-        if (controller.signal.aborted) return;
-        if (preview.version !== list?.version)
-          throw new Error(
-            isEn ? 'Settings changed. Recheck the preset.' : '设置已变化，请重新检测。',
-          );
-        setResolved({ request, preview });
-      })
-      .catch((e) => {
-        if (!controller.signal.aborted) setError(e.message);
-      });
-    return () => controller.abort();
-  }, [request, client, list, isEn]);
-  const checking = !!request && resolved?.request !== request;
-  const candidate =
-    pending ?? (request && resolved?.request === request ? resolved.preview : selected);
-  const label = (p: PresetPreview) => (isEn && p.tier ? titles[p.tier] : p.name);
-  const description = (p: PresetPreview) => (isEn && p.tier ? descriptions[p.tier] : p.description);
-  const source = (p: PresetPreview) =>
-    p.source === 'official' ? t('官方', 'Official') : t('自定义', 'Custom');
-  const status = (p: PresetPreview) =>
-    p.status === 'unavailable'
-      ? t('不可用', 'Unavailable')
-      : p.status === 'partial'
-        ? t('部分缺失', 'Partially available')
-        : p.issues.length
-          ? t('待确认', 'Check required')
-          : t('完全就绪', 'Ready');
-  const format = (p: PresetList['current']['work']) =>
-    [p?.agent, p?.provider, p?.model, p?.effort].filter(Boolean).join(' · ') ||
-    t('自动选择', 'Automatic');
-  const changes = candidate?.changes ?? [];
-  function badge(p: PresetPreview) {
-    if (
-      p.source === 'official' &&
-      Object.values(p.profiles).some((v) => v.agent && providers[v.agent])
-    ) {
-      if (p.id !== selected?.id || checking || !candidate) return;
-      p = candidate;
+    (balanced?.status === 'ready' ? balanced : official.find((p) => p.status === 'ready')) ??
+    balanced;
+  const locked = !!(disabled || busy || dirty || loading);
+  const name = (p: PresetPreview) => presetName(p, isEn);
+  const live = (p: PresetPreview) => active?.id === p.id && !p.changes.length;
+  const model = (p?: Profile) => (p?.model ? shortModel(p.model) : t('自动选择', 'Automatic'));
+  const channel = (p?: Profile) => profileChannel(p ?? {}, list!.channels, isEn);
+  function finished(id: string, settings?: MatterExperimentalSettings) {
+    setEditor(undefined);
+    setChoice(id);
+    setDiff(false);
+    setNotice(
+      settings
+        ? id
+          ? t('已应用，后续新任务生效。', 'Applied to future tasks.')
+          : t('已撤销上次切换。', 'Switch undone.')
+        : id
+          ? t('自定义方案已保存。', 'Preset saved.')
+          : t('方案已删除，当前分工不变。', 'Preset deleted. Active assignments kept.'),
+    );
+    setLoading(true);
+    if (settings) {
+      setProviders({});
+      onApplied(settings);
     }
-    return p.id === active?.id && !p.changes.length ? t('已应用', 'Applied') : status(p);
+    reload((n) => n + 1);
+    anchor.current?.scrollIntoView({ block: 'start' });
   }
-  const manual = list && !active && Object.keys(list.current).length > 0;
-  const blocked = disabled || busy || dirty || checking;
-  const reason =
-    candidate &&
-    list &&
-    [
-      !list.enabled && candidate.enabled
-        ? t(
-            '会开启实验增强，已有的角色提示词也会生效。',
-            'Enables experimental features including saved role prompts.',
-          )
-        : null,
-      !list.enabled && candidate.enabled && list.pilotEnabled
-        ? t('已保存的领航模式将同时生效。', 'Saved Pilot Mode will also become active.')
-        : null,
-      manual && changes.some((r) => list.current[r])
-        ? t(
-            '将覆盖现有微调，可先保存当前搭配。',
-            'Replaces manual changes. You can save a copy first.',
-          )
-        : null,
-      ...candidate.issues.map((x) => t(x.message, x.messageEn)),
-    ].filter(Boolean);
   async function apply(p: PresetPreview) {
-    if (!list || blocked || p.status !== 'ready') return;
-    if (!pending && (p.source === 'undo' || reason?.length)) {
-      setPending(p);
-      setEdit(undefined);
-      return;
-    }
+    if (locked || p.status !== 'ready') return;
     setBusy(true);
-    setNotice('');
     setError('');
     try {
       const result = await client.applyDispatchPreset({
         id: p.id,
-        providers: p.source === 'official' ? request?.providers : undefined,
+        providers: p.providers,
+        deviceId: device || undefined,
         token: p.token,
         confirm: true,
-        deviceId: device || undefined,
       });
-      onApplied(result.settings);
-      setNotice(
-        p.source === 'undo'
-          ? t('已撤销切换。', 'Switch undone.')
-          : t('已应用，后续新会话生效。', 'Applied to future sessions.'),
-      );
-      setProviders({});
-      setChoice(p.source === 'undo' ? '' : p.id);
-      refresh();
+      finished(p.source === 'undo' ? '' : p.id, result.settings);
     } catch (e) {
       setError((e as Error).message);
-      setPending(undefined);
+      anchor.current?.scrollIntoView({ block: 'start' });
     } finally {
       setBusy(false);
     }
   }
-  async function manage() {
-    if (!edit || !list || blocked) return;
-    setBusy(true);
-    setNotice('');
-    setError('');
-    try {
-      const result = await client.editDispatchPreset({
-        action: edit,
-        version: list.version,
-        id: edit === 'save' ? undefined : selected?.id,
-        name: edit === 'delete' ? undefined : name.trim(),
-      });
-      setChoice(edit === 'delete' ? '' : result.id);
-      refresh();
-      setNotice(
-        edit === 'delete'
-          ? t('已删除，当前生效配置不变。', 'Deleted. Active settings were kept.')
-          : t('自定义搭配已保存。', 'Custom preset saved.'),
-      );
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
+  function tools(p: PresetPreview) {
+    const actions =
+      p.source === 'custom' ? (['copy', 'edit', 'trash'] as const) : (['copy'] as const);
+    return (
+      <span className="mp-tools">
+        {actions.map((action) => {
+          const copy = action === 'copy';
+          const label = copy
+            ? t('复制方案', 'Copy preset')
+            : action === 'edit'
+              ? t('编辑方案', 'Edit preset')
+              : t('删除方案', 'Delete preset');
+          return (
+            <button
+              type="button"
+              className="mp-icon"
+              key={action}
+              disabled={locked}
+              title={label + ' · ' + name(p)}
+              aria-label={label}
+              onClick={() =>
+                setEditor({
+                  source: copy
+                    ? isEn
+                      ? 'Copy of ' + name(p)
+                      : '复制自「' + name(p) + '」'
+                    : t('自定义', 'Custom'),
+                  name: copy ? name(p).slice(0, 59) + t(' · 副本', ' copy') : name(p),
+                  id: copy ? undefined : p.id,
+                  description: presetDescription(p, isEn),
+                  profiles: p.profiles,
+                  apply: copy || live(p),
+                  deleting: action === 'trash',
+                })
+              }
+            >
+              <Icon name={action} size={15} />
+            </button>
+          );
+        })}
+      </span>
+    );
   }
-  function startEdit(action: CustomInput['action']) {
-    setEdit(action);
-    setName(action === 'rename' ? (selected?.name ?? '') : '');
-    setPending(undefined);
-  }
-  return (
-    <section className="matter-settings-card matter-presets" data-testid="matter-presets">
-      <div className="matter-settings-switch-row">
-        <strong>{t('协作模型搭配', 'Collaboration models')}</strong>
-        <button type="button" className="btn" disabled={busy} onClick={refresh}>
-          {t('重新检测', 'Recheck')}
-        </button>
+
+  function card(p: PresetPreview) {
+    const picked = selected?.id === p.id;
+    const blocked = p.status !== 'ready';
+    const tag = p.tier
+      ? {
+          flagship: t('攻坚', 'Complex'),
+          balanced: t('推荐', 'Recommended'),
+          value: t('省额', 'Budget'),
+          single: t('仅 Codex', 'Codex only'),
+        }[p.tier]
+      : t('自定义', 'Custom');
+    return (
+      <div
+        key={p.id}
+        className="mp-card"
+        data-preset={p.id}
+        onClick={(e) => {
+          if (!busy && !(e.target as Element).closest('.mp-tools')) {
+            setChoice(p.id);
+            setDiff(false);
+            setNotice('');
+            setError('');
+          }
+        }}
+        data-picked={picked}
+        data-live={live(p)}
+        data-blocked={blocked}
+      >
+        <div className="mp-card-head">
+          <button
+            type="button"
+            className="mp-pick"
+            aria-pressed={picked}
+            title={name(p)}
+            disabled={busy}
+          >
+            {name(p)}
+          </button>
+          <span className="mp-tag" data-kind={p.tier ? 'accent' : undefined}>
+            {tag}
+          </span>
+          {tools(p)}
+          {blocked ? (
+            <span className="mp-tag" data-kind="error">
+              {t('缺通道', 'Unavailable')}
+            </span>
+          ) : live(p) ? (
+            <span className="mp-tag" data-kind="active">
+              {t('✓ 生效中', '✓ Active')}
+            </span>
+          ) : picked ? (
+            <span className="mp-tag" data-kind="preview">
+              {t('预览中', 'Preview')}
+            </span>
+          ) : null}
+        </div>
+        <div className="mp-desc">
+          {presetDescription(p, isEn) ||
+            t(
+              '按岗位使用保存的运行时、通道与模型。',
+              'Saved runtime, provider and model for each role.',
+            )}
+        </div>
+        <div className="mp-summary">
+          {summaryRows.map(([key, other, zh, en]) => {
+            const v = p.profiles[key];
+            const missing = p.issues.some((i) => i.role === key && i.blocking);
+            return (
+              <div key={key}>
+                <span>{sameProfile(v, p.profiles[other]) ? t(zh, en) : roleName(key, isEn)}</span>
+                <strong title={v?.model} data-missing={missing}>
+                  {missing ? t('不可用', 'Unavailable') : model(v)}
+                </strong>
+                {!missing && <small>{effortName(v?.effort, isEn)}</small>}
+              </div>
+            );
+          })}
+        </div>
       </div>
-      <p className="matter-settings-note">
-        {t(
-          '切换整个工作区后续新建的主控和子会话。已有会话、普通聊天不变。',
-          'For future coordinators and delegated sessions in this workspace. Existing sessions and ordinary chats stay unchanged.',
+    );
+  }
+
+  function tile(p: PresetPreview, key: ProfileRole) {
+    const profile = p.profiles[key];
+    const old = list?.current[key];
+    const issue = p.issues.find((i) => i.role === key && i.blocking);
+    const changed = diff && p.changes.includes(key);
+    const grouped = !expanded && sameProfile(p.profiles.plan, p.profiles.architecture);
+    return (
+      <div
+        className="mp-role"
+        key={key}
+        data-changed={changed}
+        data-blocked={!!issue}
+        data-role={key}
+      >
+        <div>
+          <strong>{roleName(key, isEn, grouped)}</strong>
+          <small>{channel(profile)}</small>
+        </div>
+        <div>
+          {changed && (
+            <del>
+              {channel(old)} · {model(old)} · {effortName(old?.effort, isEn)}
+            </del>
+          )}
+          <strong title={profile?.model}>{model(profile)}</strong>
+          <small>
+            {issue ? t('需检查配置', 'Check settings') : effortName(profile?.effort, isEn)}
+          </small>
+        </div>
+      </div>
+    );
+  }
+  const errors = (p: PresetPreview) => [
+    ...new Set(p.issues.filter((i) => i.blocking).map((i) => t(i.message, i.messageEn))),
+  ];
+  const hints = [
+    ...new Set(selected?.issues.filter((i) => !i.blocking).map((i) => t(i.message, i.messageEn))),
+  ];
+  return (
+    <section
+      className="matter-settings-card matter-presets"
+      data-testid="matter-presets"
+      ref={anchor}
+      aria-busy={loading}
+    >
+      <div className="mp-head">
+        <div>
+          <strong>{t('协作模型搭配', 'Collaboration models')}</strong>
+          <p>
+            {t(
+              '决定后续新建事项的主控与子会话各自用什么模型。已有会话和普通聊天不变。',
+              'Choose models for new coordinators and delegated sessions. Existing sessions and chats stay unchanged.',
+            )}
+          </p>
+        </div>
+        {list && (
+          <span
+            className="mp-status"
+            data-kind={active ? 'active' : manual ? 'manual' : 'auto'}
+            data-testid="preset-status"
+          >
+            {active
+              ? isEn
+                ? 'Active · ' + name(active)
+                : '当前生效：' + name(active)
+              : manual
+                ? t('当前：已自定义微调', 'Current · Manual adjustments')
+                : t('当前：默认自动路由', 'Current · Automatic routing')}
+          </span>
         )}
-      </p>
+      </div>
       {devices && devices.length > 1 && (
-        <div className="matter-preset-field">
-          <span>{t('校验设备', 'Check device')}</span>
+        <div className="mp-device">
+          {t('校验设备', 'Check device')}
           <PierSelect
             ariaLabel={t('校验设备', 'Check device')}
-            disabled={busy}
             value={device}
-            onChange={(value) => {
-              setDevice(value);
-              setProviders({});
-              setChoice('');
-              setNotice('');
-              refresh();
-            }}
+            disabled={busy}
             options={[
               { value: '', label: t('本机', 'Local device') },
               ...devices.map((d) => ({
@@ -257,289 +421,226 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
                 badge: !d.online ? t('离线', 'Offline') : undefined,
               })),
             ]}
+            onChange={(id) => {
+              setLoading(true);
+              setDevice(id);
+              setProviders({});
+              setChoice('');
+              setNotice('');
+              setDiff(false);
+            }}
           />
         </div>
       )}
       {error && (
-        <p role="alert" className="matter-intake-error">
-          {error}
-        </p>
+        <div role="alert" className="mp-error">
+          {error}{' '}
+          <button className="mp-link" type="button" onClick={() => reload((n) => n + 1)}>
+            {t('重新检测', 'Recheck')}
+          </button>
+        </div>
       )}
-      {!list && !error && (
-        <span role="status" className="matter-settings-note">
-          {t('正在检查运行时与模型…', 'Checking runtimes and models…')}
-        </span>
-      )}
-      {list && candidate && selected && (
+      {!list && loading && <span role="status">{t('正在读取模型…', 'Loading models…')}</span>}
+      {list && selected && (
         <>
-          <div className="matter-preset-bar">
+          {(notice || list.undo) && (
+            <div className="mp-notice mp-between" role="status">
+              <span>
+                {notice ||
+                  t(
+                    '后续新建的协作任务将按当前分工运行。',
+                    'New tasks will use the active assignments.',
+                  )}
+              </span>
+              {list.undo && (
+                <button
+                  type="button"
+                  className="mp-link"
+                  disabled={locked || list.undo.status !== 'ready'}
+                  onClick={() => void apply(list.undo!)}
+                >
+                  {t('撤销上次切换', 'Undo last switch')}
+                </button>
+              )}
+              {list.undo && list.undo.status !== 'ready' && (
+                <span className="mp-error">{errors(list.undo).join(' ')}</span>
+              )}
+            </div>
+          )}
+          <Sources
+            {...{ list, official, isEn, providers, busy }}
+            muted={selected.source === 'custom'}
+            choose={(agent, id) => {
+              setChoice(selected.id);
+              setNotice('');
+              setLoading(true);
+              const next = { ...providers };
+              if (id) next[agent] = id;
+              else delete next[agent];
+              setProviders(next);
+            }}
+          />
+          <div className="mp-between">
+            <strong>{t('2. 官方通用方案', '2. Official presets')}</strong>
             <small>
-              {t('当前 · ', 'Current · ')}
-              {!list.enabled
-                ? t('未启用', 'Off')
-                : active
-                  ? label(active)
-                  : manual
-                    ? t('手动配置', 'Manual')
-                    : t('自动选择', 'Automatic')}
+              {loading
+                ? t('正在更新模型…', 'Updating models…')
+                : t('随上方通道自动匹配档位', 'Models follow the providers above')}
             </small>
-            {list.undo && !pending && (
+          </div>
+          <div className="mp-grid">{official.map(card)}</div>
+          <div className="mp-between">
+            <strong>
+              {t('3. 我的自定义方案', '3. My presets')}（{custom.length}）
+            </strong>
+            <small>{t('按岗位自由混搭运行时与通道', 'Mix runtimes and providers by role')}</small>
+          </div>
+          <div className="mp-grid">
+            {custom.map(card)}
+            <button
+              type="button"
+              disabled={locked}
+              className="mp-add"
+              aria-label={t('新建自定义方案', 'New custom preset')}
+              onClick={() =>
+                setEditor({
+                  name: '',
+                  source: t('空白新建', 'Blank preset'),
+                  profiles: {},
+                  apply: false,
+                })
+              }
+            >
+              <span>
+                <Icon name="plus" size={18} />
+              </span>
+              <strong>{t('新建自定义方案', 'New custom preset')}</strong>
+              <small>
+                {t(
+                  '从空白配置开始，按岗位自由选择运行时与模型',
+                  'Start with automatic routing for every role.',
+                )}
+              </small>
+            </button>
+          </div>
+          {selected.status !== 'ready' && (
+            <div className="mp-error mp-between" role="alert">
+              <span>{errors(selected).join(' ')}</span>
               <button
                 type="button"
-                className="btn"
-                disabled={blocked}
-                onClick={() => {
-                  setEdit(undefined);
-                  setPending(list.undo);
-                }}
+                className="mp-link"
+                disabled={loading}
+                onClick={() => reload((n) => n + 1)}
               >
-                {t('撤销上次切换', 'Undo last switch')}
+                {t('重新检测', 'Recheck')}
               </button>
-            )}
-          </div>
-          {!pending && (
-            <>
-              <PierSelect
-                className="matter-preset-picker"
-                ariaLabel={t('选择模型搭配', 'Choose a preset')}
-                value={selected.id}
-                disabled={busy}
-                options={list.presets.map((p) => ({
-                  value: p.id,
-                  label: label(p),
-                  description: description(p),
-                  group: source(p),
-                  badge: badge(p),
-                }))}
-                onChange={(id) => {
-                  setChoice(id);
-                  setEdit(undefined);
-                  setNotice('');
-                  setError('');
-                }}
-              />
-              {!!agents.length && (
-                <div className="matter-preset-channels">
-                  {agents.map((agent) => {
-                    const channels = list.channels.filter((c) => c.agent === agent);
-                    const agentLabel = channels[0]?.agentLabel ?? agent;
-                    const defaultId = Object.values(
-                      (providers[agent] ? selected : candidate).profiles,
-                    ).find((p) => p.agent === agent)?.provider;
-                    const providerName = (c: (typeof channels)[number]) =>
-                      c.mode === 'native' ? t('原生账号', 'Native account') : c.providerLabel;
-                    const auto = channels.find((c) => c.providerId === defaultId);
-                    const title = agentLabel + t(' 通道', ' provider');
-                    const value = providers[agent] ?? '';
-                    const autoLabel = auto ? providerName(auto) : defaultId;
-                    return (
-                      <div key={agent} className="matter-preset-field">
-                        <span>{title}</span>
-                        <PierSelect
-                          ariaLabel={title}
-                          disabled={busy || !channels.length}
-                          value={value}
-                          placeholder={value}
-                          options={[
-                            {
-                              value: '',
-                              label: t('自动', 'Auto') + (autoLabel ? ' · ' + autoLabel : ''),
-                              description: t(
-                                '沿用已配置通道或设备默认值',
-                                'Use the current or device default provider',
-                              ),
-                            },
-                            ...channels.map((c) => ({
-                              value: c.providerId,
-                              label: providerName(c),
-                              description: c.providerId,
-                              badge: c.isDefaultGateway ? t('设备默认', 'Default') : undefined,
-                            })),
-                          ]}
-                          onChange={(next) => {
-                            setEdit(undefined);
-                            setNotice('');
-                            setError('');
-                            setProviders((prev) => ({ ...prev, [agent]: next }));
-                          }}
-                        />
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </>
+            </div>
           )}
-          {checking ? (
-            !error && <small role="status">{t('正在检查通道…', 'Checking providers…')}</small>
-          ) : (
-            <div className="matter-preset-preview">
-              <div className="matter-preset-bar">
-                <strong>
-                  {candidate.source === 'undo'
-                    ? t('撤销上次切换', 'Undo last switch')
-                    : label(candidate)}
-                </strong>
-                <span data-state={candidate.status}>
-                  {candidate.source !== 'undo' && <>{source(candidate)} · </>}
-                  {status(candidate)}
-                </span>
+          <div className="mp-box mp-details">
+            <div className="mp-between">
+              <strong>
+                {isEn
+                  ? name(selected) + ' · Role assignments'
+                  : '「' + name(selected) + '」岗位分工明细'}
+              </strong>
+              <div className="mp-tools">
+                {tools(selected)}
+                {!!selected.changes.length && (
+                  <button
+                    type="button"
+                    className="mp-link"
+                    aria-pressed={diff}
+                    onClick={() => setDiff(!diff)}
+                  >
+                    {diff ? t('隐藏对比', 'Hide changes') : t('变更对比', 'Compare changes')}
+                  </button>
+                )}
               </div>
-              {description(candidate) && (
-                <p className="matter-settings-note">{description(candidate)}</p>
-              )}
-              {candidate.references.map(({ url, date }) => (
-                <a key={url} href={url} target="_blank" rel="noreferrer">
-                  {t('查看选型依据', 'Selection guide')} {date}
-                </a>
+            </div>
+            <div className="mp-grid">
+              {(expanded ? allRoles : coreRoles).map((k) => tile(selected, k))}
+            </div>
+            <div className="mp-between mp-aux">
+              <small>
+                {expanded
+                  ? t('已展示全部 10 个岗位', 'Showing all 10 roles')
+                  : t('另有 6 个岗位可查看', '6 more roles')}
+              </small>
+              <button
+                type="button"
+                className="mp-link"
+                aria-expanded={expanded}
+                onClick={() => setExpanded(!expanded)}
+              >
+                {expanded
+                  ? t('收起辅助岗位 ▴', 'Show less ▴')
+                  : t('展开全部岗位 ▾', 'Show all roles ▾')}
+              </button>
+            </div>
+          </div>
+          {hints.length > 0 && (
+            <div className="mp-hints">
+              {hints.map((h) => (
+                <small key={h}>{h}</small>
               ))}
-              <details open={!!pending}>
-                <summary>
-                  {t('预览分工与差异', 'Review changes')} · {changes.length}{' '}
-                  {t('个角色将更改', 'roles will change')}
-                </summary>
-                {roles.map(({ key, zh, en }) => {
-                  const before = list.current[key],
-                    after = candidate.profiles[key];
-                  return (
-                    <div className="matter-preset-row" key={key}>
-                      <b>
-                        {isEn ? en : zh}
-                        {candidate.issues.some((i) => i.role === key && i.blocking) && (
-                          <span data-state="unavailable"> · {t('缺失', 'Unavailable')}</span>
-                        )}
-                      </b>
-                      <span>
-                        {changes.includes(key) && (
-                          <>
-                            <del>{format(before)}</del> →{' '}
-                          </>
-                        )}
-                        {after ? format(after) : t('保留原配置', 'Unchanged')}
-                      </span>
-                    </div>
-                  );
-                })}
-              </details>
-              {!!reason?.length && (
-                <ul>
-                  {[...new Set(reason)].map((msg) => (
-                    <li key={msg}>{msg}</li>
-                  ))}
-                </ul>
-              )}
             </div>
           )}
           {dirty && (
-            <p className="matter-settings-note">
-              {t(
-                '页面有未保存的微调，请先保存设置。',
-                'Save the changes on this page before switching.',
-              )}
-            </p>
+            <small>
+              {t('请先保存页面上未提交的微调。', 'Save your role adjustments before switching.')}
+            </small>
           )}
-          {!edit ? (
-            <div className="matter-preset-bar">
+          <div className="mp-between mp-action">
+            <div className="mp-tools">
               <button
-                className="btn primary"
                 type="button"
-                disabled={
-                  blocked ||
-                  candidate.status !== 'ready' ||
-                  (!changes.length && list.enabled === candidate.enabled)
-                }
-                onClick={() => void apply(candidate)}
+                className="btn primary"
+                disabled={locked || selected.status !== 'ready' || live(selected)}
+                onClick={() => void apply(selected)}
               >
-                {checking
-                  ? t('应用搭配', 'Apply preset')
-                  : pending
-                    ? t('确认切换', 'Confirm switch')
-                    : !changes.length && list.enabled === candidate.enabled
-                      ? t('已应用', 'Applied')
-                      : t('应用搭配', 'Apply preset')}
+                {live(selected)
+                  ? t('✓ 已是当前生效方案', '✓ Active preset')
+                  : isEn
+                    ? 'Apply “' + name(selected) + '”'
+                    : '应用「' + name(selected) + '」'}
               </button>
-              {pending ? (
+              {manual && (
                 <button
                   type="button"
                   className="btn"
-                  disabled={busy}
-                  onClick={() => setPending(undefined)}
+                  disabled={locked}
+                  onClick={() =>
+                    setEditor({
+                      source: t('来自当前手动微调', 'Current adjustments'),
+                      name: t('我的手调搭配', 'My settings'),
+                      profiles: list.current,
+                      apply: false,
+                    })
+                  }
                 >
-                  {t('取消', 'Cancel')}
+                  {t('把当前手调存为卡片', 'Save current adjustments')}
                 </button>
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    className="btn"
-                    disabled={blocked}
-                    onClick={() => startEdit('save')}
-                  >
-                    {t('保存当前为自定义', 'Save current as…')}
-                  </button>
-                  {selected.source === 'custom' && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={blocked}
-                        onClick={() => startEdit('rename')}
-                      >
-                        {t('改名', 'Rename')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn"
-                        disabled={blocked}
-                        onClick={() => startEdit('delete')}
-                      >
-                        {t('删除', 'Delete')}
-                      </button>
-                    </>
-                  )}
-                </>
               )}
             </div>
-          ) : (
-            <div className="matter-preset-bar">
-              {edit === 'delete' ? (
-                <span>
-                  {t('删除搭配', 'Delete')} “{selected.name}”?
-                </span>
-              ) : (
-                <input
-                  autoFocus
-                  maxLength={64}
-                  placeholder={t('搭配名称', 'Preset name')}
-                  aria-label={t('搭配名称', 'Preset name')}
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              )}
-              <button
-                type="button"
-                className="btn primary"
-                disabled={blocked || (edit !== 'delete' && !name.trim())}
-                onClick={() => void manage()}
-              >
-                {edit === 'delete' ? t('确认删除', 'Confirm delete') : t('保存', 'Save')}
-              </button>
-              <button
-                type="button"
-                className="btn"
-                disabled={busy}
-                onClick={() => setEdit(undefined)}
-              >
-                {t('取消', 'Cancel')}
-              </button>
-            </div>
+            <small>
+              {!list.enabled
+                ? t('首次应用将自动开启协作岗位分工', 'Applying enables role assignments.')
+                : t('切换方案后可撤销上一步', 'You can undo the last switch.')}
+              {!list.enabled &&
+                list.pilotEnabled &&
+                t('，已保存的领航模式也会生效', ' Saved Pilot Mode will also apply.')}
+            </small>
+          </div>
+          {editor && (
+            <PresetEditor
+              {...{ client, list, isEn }}
+              device={device || undefined}
+              draft={editor}
+              close={() => setEditor(undefined)}
+              saved={finished}
+            />
           )}
         </>
-      )}
-      {notice && (
-        <span className="matter-settings-saved" role="status">
-          {notice}
-        </span>
       )}
     </section>
   );

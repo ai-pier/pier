@@ -1523,59 +1523,93 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await page.goto(`${base}/?view=plugins#token=${encodeURIComponent(journal.token)}`);
   await page.getByTestId('plugin-matters').getByRole('button', { name: '配置' }).click();
   const panel = page.getByTestId('matter-presets');
-  const picker = panel.getByRole('combobox', { name: '选择模型搭配' });
-  await picker.waitFor();
-  assert.equal(await readPierSelectValue(picker), 'official:single');
-  await pickPierSelectOption(page, picker, 'official:balanced');
-  const apply = panel.getByRole('button', { name: '应用搭配' });
-  assert.equal(await apply.isDisabled(), true);
+  const single = panel.locator('[data-preset="official:single"]');
+  const provider = panel.getByRole('combobox', { name: /codex.*通道/i });
+  await single.locator('[aria-pressed=true]').waitFor();
+  await panel.getByText('当前：默认自动路由').waitFor();
+  assert.equal(await panel.locator('.mp-role').count(), 4);
+  assert.equal(await panel.locator('del').count(), 0);
+  await panel.getByRole('button', { name: '变更对比' }).click();
+  assert.equal(await panel.locator('del').count(), 4);
   const { defaultRolePrompts: _, ...before } = await client.getExperimentalSettings();
-  await picker.focus();
+  await provider.focus();
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('End');
   // A positioned popover can appear under a stationary pointer after the keydown.
-  await page.locator('[role=option][data-value="official:balanced"]').dispatchEvent('mouseover');
+  await page.locator('[role=option][data-value="native"]').dispatchEvent('mouseover');
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
   assert.equal(
     await page.locator('[role=option].is-highlighted').getAttribute('data-value'),
-    'official:single',
-  );
-  await page.keyboard.press('Enter');
-  assert.equal(await readPierSelectValue(picker), 'official:single');
-  const provider = panel.getByRole('combobox', { name: /codex.*通道/i });
-  await pickPierSelectOption(page, provider, 'team');
-  await panel.getByText(/未声明档位/).waitFor();
-  await picker.click();
-  assert.equal(
-    await page
-      .locator('[role=option][data-value="official:balanced"] .pier-select-option-badge')
-      .count(),
-    0,
-  );
-  await page.keyboard.press('Escape');
-  assert.equal((await client.getExperimentalSettings()).enabled, false);
-  await apply.click();
-  assert.equal((await client.getExperimentalSettings()).enabled, false);
-  await panel.getByRole('button', { name: '确认切换' }).click();
-  await panel.getByText('已应用，后续新会话生效。').waitFor();
-  await page.getByTestId('matters-profile-coordinator').waitFor();
-  assert.equal(
-    (await client.getExperimentalSettings()).dispatchProfiles.coordinator?.provider,
     'team',
   );
-  assert.equal(
-    (await client.getExperimentalSettings()).dispatchProfiles.coordinator?.effort,
-    'high',
-  );
+  await page.keyboard.press('Enter');
+  await single.locator('[title="local"]').first().waitFor();
+  await panel.locator('[data-preset="official:balanced"] [title="local"]').first().waitFor();
+  await panel
+    .getByText(/未声明档位/)
+    .first()
+    .waitFor();
+  assert.equal((await client.getExperimentalSettings()).enabled, false);
+  await panel.getByRole('button', { name: '应用「单运行时极简」' }).click();
+  await panel.getByText('当前生效：单运行时极简').waitFor();
+  await page.getByTestId('matters-profile-coordinator').waitFor();
+  const current = await client.getExperimentalSettings();
+  assert.equal(current.dispatchProfiles.coordinator?.provider, 'team');
+  assert.equal(current.dispatchProfiles.coordinator?.effort, 'high');
   await assert.rejects(
     client.updateExperimentalSettings({ enabled: false, expectedSettings: before }),
     { code: 'preset_changed' },
   );
-  await panel.getByRole('button', { name: '保存当前为自定义' }).click();
-  await panel.getByRole('textbox').fill('Focus');
-  await panel.getByRole('button', { name: '保存', exact: true }).click();
-  await panel.getByText('自定义搭配已保存。').waitFor();
-  assert.ok((await client.listDispatchPresets()).presets.some((p) => p.name === 'Focus'));
+  await pickPierSelectOption(page, provider, 'native');
+  await single.locator('[title="codex-review"]').first().waitFor();
+  assert.equal(await single.getAttribute('data-live'), 'false');
+  await panel.getByText('当前生效：单运行时极简').waitFor();
+  await pickPierSelectOption(page, provider, 'team');
+  await panel.locator('[data-live=true]').waitFor();
+  const editor = page.locator('.mp-editor');
+  const name = editor.locator('.mp-field input').first();
+  await panel.getByRole('button', { name: '新建自定义方案' }).click();
+  assert.equal(await name.inputValue(), '');
+  assert.equal(await editor.locator('.mp-editor-row').count(), 4);
+  await editor.getByRole('button', { name: '展开全部 10 岗' }).click();
+  assert.deepEqual(
+    await editor
+      .getByRole('combobox')
+      .evaluateAll((els) => els.map((el) => el.getAttribute('data-value'))),
+    Array(40).fill(''),
+  );
+  await editor.getByRole('button', { name: '取消' }).click();
+  await single.getByRole('button', { name: '复制方案' }).click();
+  assert.equal(await name.inputValue(), '单运行时极简 · 副本');
+  assert.equal(
+    await readPierSelectValue(editor.getByRole('combobox', { name: '主控 · 通道' })),
+    'team',
+  );
+  await name.fill('Focus');
+  await editor.getByRole('checkbox').uncheck();
+  await editor.getByRole('button', { name: '保存方案' }).click();
+  const custom = panel.locator('[data-preset^="custom:"]');
+  const id = await custom.getAttribute('data-preset');
+  await custom.getByRole('button', { name: '编辑方案' }).click();
+  await name.fill('Mixed');
+  await pickPierSelectOption(page, editor.getByRole('combobox', { name: '开发 · 运行时' }), 'agy');
+  await pickPierSelectOption(page, editor.getByRole('combobox', { name: '开发 · 通道' }), 'native');
+  await pickPierSelectOption(
+    page,
+    editor.getByRole('combobox', { name: '开发 · 模型' }),
+    'agy-review',
+  );
+  await editor.getByRole('button', { name: '保存修改' }).click();
+  await custom.getByText('Mixed').waitFor();
+  assert.equal(await custom.getAttribute('data-preset'), id);
+  assert.equal(
+    (await client.listDispatchPresets()).presets.find((p) => p.id === id)?.profiles.work?.model,
+    'agy-review',
+  );
+  assert.deepEqual(
+    (await client.getExperimentalSettings()).dispatchProfiles,
+    current.dispatchProfiles,
+  );
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => localStorage.setItem('ai-pier.theme', 'dark'));
   await page.goto(base + '/');
@@ -1584,14 +1618,14 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await page.getByTestId('command-palette-search').fill('协作模型');
   await page.getByText('切换协作模型搭配', { exact: true }).click();
   const dialog = page.locator('.matter-preset-dialog');
-  const mobilePicker = dialog.getByRole('combobox', { name: '选择模型搭配' });
+  const mobilePicker = dialog.getByRole('combobox', { name: /codex.*通道/i });
   await mobilePicker.waitFor();
-  assert.equal(await readPierSelectValue(mobilePicker), 'official:single');
+  await dialog.getByText('当前生效：单运行时极简').waitFor();
   await mobilePicker.click();
   await dialog.getByRole('listbox').waitFor();
   await page.keyboard.press('Home');
   const highlighted = dialog.locator('[role=option].is-highlighted');
-  assert.equal(await highlighted.getAttribute('data-value'), 'official:flagship');
+  assert.equal(await highlighted.getAttribute('data-value'), '');
   assert.equal(
     await highlighted.getAttribute('id'),
     await mobilePicker.getAttribute('aria-activedescendant'),
@@ -1600,8 +1634,7 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await dialog.getByRole('listbox').waitFor({ state: 'detached' });
   await dialog.getByRole('button', { name: '撤销上次切换' }).click();
   assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true);
-  await dialog.getByRole('button', { name: '确认切换' }).click();
-  await dialog.getByText('已撤销切换。').waitFor();
+  await dialog.getByText('当前：默认自动路由').waitFor();
   const restored = await client.getExperimentalSettings();
   assert.equal(restored.enabled, false);
   assert.deepEqual(restored.dispatchProfiles, {});

@@ -88,7 +88,7 @@ export function registerMatterOpsCli(
     if (op === 'apply')
       cmd
         .requiredOption('--token <token>', '预览返回的 token')
-        .requiredOption('--confirm', '确认切换和启用实验增强，已核实登录状态');
+        .requiredOption('--confirm', '确认切换并开启岗位分工，已保存的领航模式也会生效');
     cmd.action(async (id, opts) => {
       const input = {
         id,
@@ -108,20 +108,30 @@ export function registerMatterOpsCli(
       );
     });
   }
-  for (const action of ['save', 'rename', 'delete'] as const) {
+  for (const action of ['save', 'update', 'rename', 'delete'] as const) {
     const cmd = presets
-      .command(
-        action + (action === 'save' ? ' <name>' : action === 'rename' ? ' <id> <name>' : ' <id>'),
-      )
+      .command(action)
       .requiredOption('--version <version>', 'list 返回的配置版本');
+    if (action !== 'save') cmd.argument('<id>');
+    if (action !== 'delete') cmd.argument(action === 'update' ? '[name]' : '<name>');
+    if (action === 'save' || action === 'update')
+      cmd
+        .option(
+          '--profiles <json>',
+          '完整角色快照，{} 为全自动。省略时新建保存当前设置，编辑保留原配置',
+        )
+        .option('--description <text>', '搭配备注，最多 200 字，空串清除');
     cmd.action(async (...args) => {
       const [first, second] = args;
+      const { version, profiles, description } = cmd.opts();
       output(
         await client().editDispatchPreset({
           action,
-          version: cmd.opts().version,
+          version,
           id: action === 'save' ? undefined : first,
           name: action === 'delete' ? undefined : action === 'save' ? first : second,
+          profiles: profiles === undefined ? undefined : JSON.parse(profiles),
+          description,
         }),
       );
     });

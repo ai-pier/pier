@@ -57,17 +57,37 @@ export const applyInput = previewInput.extend({
   confirm: z.literal(true),
 });
 export type PreviewInput = z.infer<typeof previewInput>;
-export const customInput = z.strictObject({
-  action: z.enum(['save', 'rename', 'delete']),
+export const customEdit = z.strictObject({
+  action: z.enum(['save', 'update', 'rename', 'delete']),
   id: z.string().max(256).optional(),
   name: z.string().trim().min(1).max(64).optional(),
+  description: z.string().trim().max(200).optional(),
+  profiles: previewInput.shape.profiles,
   version: z.string().length(64),
 });
+export const customInput = customEdit
+  .extend({
+    deviceId,
+    token: applyInput.shape.token.optional(),
+    confirm: applyInput.shape.confirm.optional(),
+  })
+  .refine((input) => {
+    if (input.action === 'save' || input.action === 'update')
+      return Boolean(input.token) === Boolean(input.confirm);
+    return (
+      !input.profiles &&
+      input.description === undefined &&
+      !input.deviceId &&
+      !input.token &&
+      !input.confirm
+    );
+  });
 export type CustomInput = z.infer<typeof customInput>;
 type Issue = { role: ProfileRole; message: string; messageEn: string; blocking: boolean };
 export interface PresetPreview extends Omit<Definition, 'profiles'> {
   deviceId: string;
   token: string;
+  providers?: Record<string, string>;
   profiles: Profiles;
   changes: ProfileRole[];
   skippedRoles: ProfileRole[];
@@ -83,10 +103,16 @@ export interface PresetList {
   current: Profiles;
   enabled: boolean;
   pilotEnabled: boolean;
-  channels: Pick<
+  channels: (Pick<
     CreateCatalogChannel,
-    'agent' | 'agentLabel' | 'providerId' | 'providerLabel' | 'mode' | 'isDefaultGateway'
-  >[];
+    | 'agent'
+    | 'agentLabel'
+    | 'providerId'
+    | 'providerLabel'
+    | 'mode'
+    | 'isDefaultGateway'
+    | 'defaultModel'
+  > & { hasModelTiers: boolean })[];
   presets: PresetPreview[];
   undo?: PresetPreview;
 }
@@ -128,7 +154,7 @@ function definitions(library: PresetLibrary): Definition[] {
     official(
       'flagship',
       '强推理旗舰',
-      'Codex 深度推理与审查，Claude 用旗舰档攻坚。',
+      '适合复杂架构和高风险改动，核心岗位优先使用旗舰模型。',
       strategy('codex', 'flagship', 'xhigh'),
       strategy('claude', 'flagship', 'high'),
       balanced,
@@ -136,16 +162,23 @@ function definitions(library: PresetLibrary): Definition[] {
     official(
       'balanced',
       '均衡主力',
-      'Codex 规划与审查，Claude 均衡档开发、快速档分诊。',
+      '日常开发用主力模型，关键决策和审查加深推理，分诊用快速档。',
       strategy('codex', 'balanced', 'high'),
       balanced,
       fast,
     ),
-    official('value', '性价比', 'Claude 均衡档把关，快速档执行高频任务。', balanced, fast, fast),
+    official(
+      'value',
+      '性价比优先',
+      '用均衡档把关规划与审查，快速档处理高频任务。',
+      balanced,
+      fast,
+      fast,
+    ),
     official(
       'single',
-      '单运行时',
-      '全部交给 Codex，按任务调整模型档位与思考强度。',
+      '单运行时极简',
+      '只需一套 Codex 工具，按岗位调整模型和思考强度。',
       strategy('codex', 'flagship', 'high'),
       strategy('codex', 'balanced', 'medium'),
       strategy('codex', 'fast', 'low'),
@@ -212,11 +245,13 @@ export async function previewPresets(
   if (!listing) defs = defs.filter((d) => d.id === (input.id ?? 'preview'));
   if (!defs.length)
     throw new PierError('preset_not_found', '找不到搭配或已无法撤销，请刷新。', 404);
-  const agents = new Set(Object.values(defs[0]!.profiles).map((p) => p.agent));
+  const officialDefs = defs.filter((d) => d.source === 'official');
+  const agents = new Set(
+    officialDefs.flatMap((d) => Object.values(d.profiles).map((p) => p.agent)),
+  );
   if (
     input.providers &&
-    (defs[0]!.source !== 'official' ||
-      Object.keys(input.providers).some((agent) => !agents.has(agent)))
+    (!officialDefs.length || Object.keys(input.providers).some((agent) => !agents.has(agent)))
   )
     throw new PierError('invalid_request', '仅可指定官方搭配所用运行时的通道。', 400);
   const reader = checkCatalog(host, request, input.deviceId);
@@ -281,8 +316,21 @@ export async function previewPresets(
     // Only consider an unambiguous alternative. Never probe the entire provider list.
     if (available.length === 2) return available.find((c) => c !== preferred)!.providerId;
   }
+  // Keep the applied identity independent of the channels being previewed.
+  // Both projections share one catalog, quota snapshot and per-channel model cache.
+  const requested = defs.map((def) => ({ def, choices: listing ? undefined : input.providers }));
+  if (listing && input.providers) {
+    for (const def of officialDefs) {
+      const choices = Object.fromEntries(
+        Object.entries(input.providers).filter(([agent]) =>
+          Object.values(def.profiles).some((p) => p.agent === agent),
+        ),
+      );
+      if (Object.keys(choices).length) requested.push({ def, choices });
+    }
+  }
   const results = await Promise.all(
-    defs.map(async (def): Promise<PresetPreview> => {
+    requested.map(async ({ def, choices }): Promise<PresetPreview> => {
       const profiles: Profiles = {};
       const skippedRoles: ProfileRole[] = [];
       const enabled = def.enabled ?? true;
@@ -333,7 +381,7 @@ export async function previewPresets(
           issue('请安装并启用运行时 ' + agent + '。', 'Install and enable ' + agent + '.');
           continue;
         }
-        const override = input.providers?.[agent];
+        const override = choices?.[agent];
         if (modelTier) {
           p.provider = override ?? (await automatic(agent));
           if (!p.provider) {
@@ -387,12 +435,6 @@ export async function previewPresets(
           issue(
             '请确认自动匹配的通道 ' + target + '。',
             'Confirm the matched provider ' + target + '.',
-            false,
-          );
-        if (channel.mode === 'native' && !verified)
-          issue(
-            '请确认 ' + agent + ' 原生账号已登录。',
-            'Confirm you are signed in to ' + agent + ' with the native account.',
             false,
           );
         if (remote && !verified)
@@ -537,7 +579,7 @@ export async function previewPresets(
         version,
         catalog.deviceId,
         def.id,
-        Object.entries(input.providers ?? {}).sort(),
+        Object.entries(choices ?? {}).sort(),
         [...references],
         enabled,
         profiles,
@@ -546,6 +588,7 @@ export async function previewPresets(
       );
       return {
         ...def,
+        providers: choices,
         references: Array.from(references, ([url, date]) => ({ url, date })),
         deviceId: catalog.deviceId,
         profiles,
@@ -558,26 +601,33 @@ export async function previewPresets(
       };
     }),
   );
-  const presets = results.filter((x) => x.source !== 'undo');
-  const matches = listing && settings.enabled ? presets.filter((p) => !p.changes.length) : [];
+  const projected = results.slice(defs.length);
+  const presets = results.slice(0, defs.length).filter((x) => x.source !== 'undo');
+  // Saving a snapshot of manual or automatic routing must not activate it.
+  const active =
+    listing && settings.enabled
+      ? presets.find((p) => p.id === library.lastAppliedId && !p.changes.length)
+      : undefined;
   return {
     deviceId: catalog.deviceId,
-    activeId: (matches.find((p) => p.id === library.lastAppliedId) ?? matches[0])?.id,
+    activeId: active?.id,
     version,
     enabled: settings.enabled,
     pilotEnabled: settings.autoGroupEnabled,
     current,
     channels: channels.map(
-      ({ agent, agentLabel, providerId, providerLabel, mode, isDefaultGateway }) => ({
+      ({ agent, agentLabel, providerId, providerLabel, mode, isDefaultGateway, defaultModel }) => ({
         agent,
         agentLabel,
         providerId,
         providerLabel,
         mode,
         isDefaultGateway,
+        defaultModel,
+        hasModelTiers: !!providers.get(providerId)?.modelTiers?.[agent],
       }),
     ),
-    presets,
+    presets: presets.map((p) => projected.find((x) => x.id === p.id) ?? p),
     undo: results.find((x) => x.source === 'undo'),
   };
 }
