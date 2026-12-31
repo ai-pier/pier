@@ -57,7 +57,9 @@ export function resolveActionLinkLabel(link: TurnFailureLink, isEn: boolean): st
   if (/support|help|docs/.test(target)) {
     return isEn ? 'Learn more' : '查看说明';
   }
-  if (/billing|pricing|upgrade|quota|plan/.test(target)) {
+  // Links are normalized before rendering. A query value or a partial word
+  // on an unrelated page is not an account action.
+  if (/(?:^|\/)(?:billing|upgrade|quota|plans?)(?:\/|$)/i.test(new URL(link.url).pathname)) {
     return isEn ? 'Manage quota' : '查看额度';
   }
   return isEn ? 'Open link' : '打开链接';

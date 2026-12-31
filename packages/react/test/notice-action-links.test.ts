@@ -70,6 +70,24 @@ async function createSsrHarness(): Promise<{
   };
 }
 
+test('Notice infers quota actions only from explicit labels or billing path segments', async (t) => {
+  const { harness, cleanup } = await createSsrHarness();
+  t.after(cleanup);
+  const root = 'https://example.com/';
+  for (const path of ['pricing', 'explanation', 'details?from=quota', 'planet']) {
+    assert.match(harness.renderActionLinks([{ url: root + path }]), /打开链接/);
+  }
+  assert.match(harness.renderActionLinks([{ url: root + 'account/billing?x=1' }]), /查看额度/);
+  assert.match(
+    harness.renderActionLinks([{ url: root + 'pricing', label: 'Manage billing' }]),
+    /查看额度/,
+  );
+  assert.match(
+    harness.renderActionLinks([{ url: root + 'plans' }], { isEn: true }),
+    /Manage quota/,
+  );
+});
+
 test('Notice renders clickable action links, copy controls, highlighted detail URLs, and rejects unsafe protocols', async (t) => {
   const { harness, cleanup } = await createSsrHarness();
   t.after(cleanup);
