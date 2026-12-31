@@ -323,9 +323,12 @@ test(
           );
           proxy.on('error', (err) => res.destroy(err));
           req.pipe(proxy);
+        } else if (url === '/favicon.ico') {
+          res.writeHead(204).end();
         } else if (url.startsWith('/?')) {
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
           res.end(`<!doctype html><html lang="zh"><meta name="viewport" content="width=device-width">
+          <link rel="icon" href="data:,">
           <link rel="stylesheet" href="/entry.css">
           <style>*{box-sizing:border-box}body{margin:0}.layout{display:flex;height:100vh}
           .layout > header{display:flex;align-items:center;align-self:flex-start;gap:6px;flex:1;min-width:0;padding:8px}

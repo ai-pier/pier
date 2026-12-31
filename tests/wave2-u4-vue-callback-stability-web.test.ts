@@ -20,6 +20,7 @@ const SESSION_ID = 's1';
 const SESSION_PATH_RE = /^\/api\/sessions\/[^/]+$/;
 
 const shellHtml = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/host.css">
 <style>
   html, body { margin: 0; padding: 0; height: 100%; background: #fff; }
@@ -171,6 +172,10 @@ async function serveHarness(t: { after: (fn: () => void) => void }): Promise<Har
           turns: [{ id: 't1', status: 'completed' }],
         }),
       );
+      return;
+    }
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204).end();
       return;
     }
     if (pathname === '/') {
@@ -365,7 +370,7 @@ test(
 // wrappers hand to the Veaury/React boundary across repeated parent renders.
 // The hoisted setup-scope handlers must be referentially stable; the old
 // per-render closures fail this assertion.
-const identityShellHtml = `<!doctype html><html><head><meta charset="utf-8"></head>
+const identityShellHtml = `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head>
 <body><div id="root"></div><script type="module" src="/identity.js"></script></body></html>`;
 
 const identityHarnessSource = `
@@ -454,6 +459,10 @@ async function serveIdentityHarness(t: { after: (fn: () => void) => void }): Pro
     assets.set('/' + basename(file.path), Buffer.from(file.contents));
   const server: Server = createServer((req, res) => {
     const pathname = (req.url ?? '/').split('?')[0]!;
+    if (pathname === '/favicon.ico') {
+      res.writeHead(204).end();
+      return;
+    }
     if (pathname === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(identityShellHtml);

@@ -157,6 +157,11 @@ export async function checkHeaderActions(page: Page, theme: string, layout: Head
   const trigger = menu.getByTestId('thread-matter-menu');
   const initial = await trigger.evaluate((el) => {
     const css = getComputedStyle(el);
+    const firstChild = el.firstElementChild;
+    const contentStart =
+      el.getBoundingClientRect().left +
+      parseFloat(css.borderLeftWidth) +
+      parseFloat(css.paddingLeft);
     return {
       marker: getComputedStyle(el, '::marker').content,
       listStyle: css.listStyleType,
@@ -164,7 +169,8 @@ export async function checkHeaderActions(page: Page, theme: string, layout: Head
       style: css.borderTopStyle,
       radius: parseFloat(css.borderRadius),
       padding: [css.paddingTop, css.paddingRight, css.paddingBottom, css.paddingLeft],
-      alignment: [css.alignItems, css.justifyContent],
+      alignment: [css.alignItems, css.justifyContent] as [string, string],
+      startOffset: firstChild ? firstChild.getBoundingClientRect().left - contentStart : null,
       background: css.backgroundColor,
       color: css.borderTopColor,
     };
@@ -175,7 +181,22 @@ export async function checkHeaderActions(page: Page, theme: string, layout: Head
   assert.equal(initial.style, web ? 'none' : 'solid');
   assert.ok(initial.radius > 0);
   assert.deepEqual(initial.padding, vertical ? ['0px', '8px', '0px', '8px'] : Array(4).fill('4px'));
-  assert.deepEqual(initial.alignment, ['center', vertical ? 'flex-start' : 'center']);
+  assert.equal(initial.alignment[0], 'center');
+  if (vertical) {
+    // Chrome 159+ canonicalizes computed `justify-content: flex-start` to `flow-start`
+    // (CSS Box Alignment); older Chromium reports `flex-start`. Also verify the leading
+    // child aligns with the start padding edge so real centering regressions fail.
+    assert.ok(
+      initial.alignment[1] === 'flex-start' || initial.alignment[1] === 'flow-start',
+      `expected vertical justify-content flex-start/flow-start, got ${initial.alignment[1]}`,
+    );
+    assert.ok(
+      initial.startOffset !== null && Math.abs(initial.startOffset) <= 1.5,
+      `expected vertical trigger content flush with start padding, got ${initial.startOffset}px`,
+    );
+  } else {
+    assert.equal(initial.alignment[1], 'center');
+  }
   if (!standalone) assert.equal(initial.background, (await colors(tools)).background);
   await trigger.hover();
   const hover = await colors(trigger);

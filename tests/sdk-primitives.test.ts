@@ -474,11 +474,15 @@ test(
     const files = new Map<string, Uint8Array>();
     let cfgJson = '{}';
     const renderHtml = (entry: string) =>
-      `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/${entry}.css"></head>` +
+      `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/${entry}.css"></head>` +
       `<body><div id="app"></div><script>window.__PIER_CFG__=${cfgJson};</script><script type="module" src="/${entry}.js"></script></body></html>`;
 
     const hostServer = createServer((req, res) => {
       const url = req.url ?? '/';
+      if (url === '/favicon.ico') {
+        res.writeHead(204).end();
+        return;
+      }
       if (url === '/react') {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(renderHtml('react-host'));
@@ -1228,10 +1232,14 @@ function onDualEvent(file: FileLinkRef) {
     }
 
     const renderPage = (entry: string) =>
-      `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/${entry}.css"></head>` +
+      `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/${entry}.css"></head>` +
       `<body><div id="app"></div><script type="module" src="/${entry}.js"></script></body></html>`;
 
     const server = createServer((req, res) => {
+      if (req.url === '/favicon.ico') {
+        res.writeHead(204).end();
+        return;
+      }
       if (req.url === '/react') {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(renderPage('react-app'));
@@ -1618,11 +1626,15 @@ test(
     const files = new Map<string, Uint8Array>();
     let cfgJson = '{}';
     const renderHtml = (entry: string) =>
-      `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/${entry}.css"></head>` +
+      `<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"><link rel="stylesheet" href="/${entry}.css"></head>` +
       `<body><div id="app"></div><script>window.__PIER_CFG__=${cfgJson};</script><script type="module" src="/${entry}.js"></script></body></html>`;
 
     const hostServer = createServer((req, res) => {
       const url = req.url ?? '/';
+      if (url === '/favicon.ico') {
+        res.writeHead(204).end();
+        return;
+      }
       if (url === '/react') {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(renderHtml('react-dq'));

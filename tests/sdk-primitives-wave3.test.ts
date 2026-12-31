@@ -381,12 +381,17 @@ test(
     let cfgJson = '{}';
     const renderHtml = (entry: string) =>
       `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
+      `<link rel="icon" href="data:,">` +
       `<style>body{margin:0;background:#f7f8fa}body[data-theme="dark"]{background:#0b0e14}</style>` +
       `<link rel="stylesheet" href="/${entry}.css"></head>` +
       `<body><div id="app"></div><script>window.__PIER_CFG__=${cfgJson};</script><script type="module" src="/${entry}.js"></script></body></html>`;
 
     const hostServer = createServer((req, res) => {
       const url = (req.url ?? '/').split('?', 1)[0];
+      if (url === '/favicon.ico') {
+        res.writeHead(204).end();
+        return;
+      }
       if (url === '/react' || url === '/vue') {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(renderHtml(url === '/react' ? 'react-wave3' : 'vue-wave3'));

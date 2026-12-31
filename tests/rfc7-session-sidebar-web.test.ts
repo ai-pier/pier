@@ -106,6 +106,7 @@ async function bundle(dir: string, framework: 'react' | 'vue') {
     join(dir, framework + '.html'),
     `<!doctype html><html lang="zh">
    <meta charset="utf-8"><meta name="viewport" content="width=device-width">
+   <link rel="icon" href="data:,">
    <link rel="stylesheet" href="/${framework}.css">
    <style>body{margin:0}#app{display:flex;height:100dvh}</style>
    <main id="app"></main><script type="module" src="/${framework}.js"></script></html>`,
