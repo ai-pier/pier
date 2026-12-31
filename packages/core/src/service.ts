@@ -73,6 +73,7 @@ import { assertNativeReplySettingsAllowed } from './service-settings-validation.
 import {
   deduplicateProjectedUserInputs,
   projectInputBindingsOntoMessages,
+  syncObservedNativeBindings,
 } from './input-binding/projection.ts';
 
 export interface PierServiceOptions {
@@ -470,7 +471,11 @@ export class PierService {
 
   private async projectBoundMessages(id: string, messages: readonly Message[]): Promise<Message[]> {
     if (!messages.length) return [];
-    const bindings = this.inputBindings ? await this.inputBindings.listBySession(id) : [];
+    const loaded = this.inputBindings ? await this.inputBindings.listBySession(id) : [];
+    const bindings =
+      loaded.length && this.inputBindings
+        ? await syncObservedNativeBindings(this.inputBindings, messages, loaded)
+        : loaded;
     return bindings.length
       ? projectInputBindingsOntoMessages(messages, bindings)
       : deduplicateProjectedUserInputs(messages);

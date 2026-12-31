@@ -1,5 +1,10 @@
-import type { Message } from '../index.ts';
-import { isProvableBindingProof, type InputBinding } from './contract.ts';
+import { PierError, type Message } from '../index.ts';
+import {
+  isProvableBindingProof,
+  type InputBinding,
+  type InputBindingLookup,
+  type ObservedNativeBindingConfirmation,
+} from './contract.ts';
 
 function isUserInputMessage(message: Message): boolean {
   return (
@@ -113,8 +118,7 @@ function enrichMessageWithBinding(
     }
   }
 
-  const needsSourceUpdate = !message.sourceMessageId || message.sourceMessageId === nativeGroupId;
-  const nextSourceId = needsSourceUpdate ? canonicalSourceId : message.sourceMessageId;
+  const nextSourceId = canonicalSourceId;
 
   if (
     message.operationId === binding.operationId &&
@@ -329,4 +333,127 @@ export function projectInputBindingsOntoMessages(
   }
 
   return deduplicateProjectedUserInputs(enrichedAny ? enriched : messages);
+}
+
+/**
+ * Inspect committed (`!provisional`) native user messages against existing unbound
+ * non-terminal `InputBinding` records for the same session.
+ *
+ * When a runtime echoes `operationId` or `sourceMessageId` on committed native user
+ * messages (including via transient in-memory overlays), collecting and persisting the
+ * observed native IDs (`nativeGroupId`, `nativeInputIds`, `nativeTurnId`) preserves
+ * exact causal linkage across daemon restarts even if the runtime later falls back to
+ * synthetic native step identifiers.
+ */
+export function collectObservedNativeBindings(
+  messages: readonly Message[],
+  bindings: readonly InputBinding[],
+): ObservedNativeBindingConfirmation[] {
+  if (!messages.length || !bindings.length) return [];
+
+  const unboundByKey = new Map<string, InputBinding>();
+  const boundNativeIds = new Set<string>();
+  let hasUnbound = false;
+
+  for (const binding of bindings) {
+    if (isProvenBinding(binding)) {
+      if (binding.nativeGroupId) boundNativeIds.add(binding.nativeGroupId);
+      for (const inputId of binding.nativeInputIds ?? []) boundNativeIds.add(inputId);
+      continue;
+    }
+    if (binding.state === 'failed' || binding.state === 'cancelled') continue;
+    hasUnbound = true;
+    const prevOp = unboundByKey.get(binding.operationId);
+    if (!prevOp || binding.revision >= prevOp.revision) {
+      unboundByKey.set(binding.operationId, binding);
+    }
+    if (binding.clientMessageId) {
+      const prevClient = unboundByKey.get(binding.clientMessageId);
+      if (!prevClient || binding.revision >= prevClient.revision) {
+        unboundByKey.set(binding.clientMessageId, binding);
+      }
+    }
+  }
+  if (!hasUnbound) return [];
+
+  const grouped = new Map<string, { binding: InputBinding; messages: Message[] }>();
+  for (const message of messages) {
+    if (!isUserInputMessage(message) || message.provisional) continue;
+    const binding =
+      (message.operationId ? unboundByKey.get(message.operationId) : undefined) ??
+      (message.sourceMessageId ? unboundByKey.get(message.sourceMessageId) : undefined);
+    if (!binding) continue;
+    let entry = grouped.get(binding.operationId);
+    if (!entry) {
+      entry = { binding, messages: [] };
+      grouped.set(binding.operationId, entry);
+    }
+    entry.messages.push(message);
+  }
+
+  const confirmations: ObservedNativeBindingConfirmation[] = [];
+  for (const { binding, messages: group } of grouped.values()) {
+    const first = group[0];
+    if (!first) continue;
+    // Refuse to confirm if the same operation key spans multiple distinct turns.
+    if (group.some((item) => item.turnId !== first.turnId)) continue;
+    const nativeGroupId = first.nativeGroupId?.trim() || first.id.trim();
+    if (!nativeGroupId) continue;
+    const nativeInputIds = [...new Set(group.map((item) => item.id).filter(Boolean))];
+    if (
+      boundNativeIds.has(nativeGroupId) ||
+      nativeInputIds.some((inputId) => boundNativeIds.has(inputId))
+    ) {
+      continue;
+    }
+    boundNativeIds.add(nativeGroupId);
+    for (const inputId of nativeInputIds) boundNativeIds.add(inputId);
+    const nativeTurnId = first.turnId ?? binding.nativeTurnId;
+    confirmations.push({
+      workspaceId: binding.workspaceId,
+      source: binding.source,
+      sessionId: binding.sessionId,
+      nativeSessionId: binding.nativeSessionId,
+      operationId: binding.operationId,
+      ordinal: binding.ordinal,
+      clientMessageId: binding.clientMessageId ?? binding.operationId,
+      nativeGroupId,
+      ...(nativeTurnId && { nativeTurnId }),
+      ...(nativeInputIds.length ? { nativeInputIds } : {}),
+      proofKind: 'native-echo',
+      state: 'bound',
+    });
+  }
+
+  return confirmations;
+}
+
+/**
+ * Persist any newly observed causal native bindings for a session and return the
+ * updated binding list. Concurrent 409 binding conflicts are ignored so reads remain
+ * fail-open while unexpected storage errors propagate cleanly.
+ */
+export async function syncObservedNativeBindings(
+  lookup: InputBindingLookup,
+  messages: readonly Message[],
+  bindings: readonly InputBinding[],
+): Promise<readonly InputBinding[]> {
+  if (!bindings.length || !lookup.confirmNativeBinding) return bindings;
+  const observed = collectObservedNativeBindings(messages, bindings);
+  if (!observed.length) return bindings;
+
+  const updated = [...bindings];
+  for (const confirmation of observed) {
+    try {
+      const saved = await lookup.confirmNativeBinding(confirmation);
+      const idx = updated.findIndex(
+        (item) => item.operationId === saved.operationId && item.ordinal === saved.ordinal,
+      );
+      if (idx >= 0) updated[idx] = saved;
+      else updated.push(saved);
+    } catch (error) {
+      if (!(error instanceof PierError && error.status === 409)) throw error;
+    }
+  }
+  return updated;
 }

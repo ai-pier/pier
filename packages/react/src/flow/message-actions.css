@@ -12,14 +12,20 @@
   position: sticky;
   bottom: 4px;
   width: fit-content;
-  height: 31px;
-  margin-bottom: -31px;
-  padding-top: 3px;
+  height: 34px;
+  margin-bottom: -34px;
+  padding-top: 4px;
   box-sizing: border-box;
   z-index: 6;
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease;
+}
+
+/* Reserve bottom clearance after the final exchange so the sticky hover/focus bar
+   never overlaps trailing disclosure/status cards or the last line at scroll end. */
+:where([data-pier-ui]) .flow-exchange:last-child:has(.flow-msg-actions) {
+  margin-block-end: 42px;
 }
 
 :where([data-pier-ui]) .flow-user > .flow-msg-actions {
@@ -96,6 +102,10 @@
 @media (max-width: 760px) {
   :where([data-pier-ui]) .flow-msg-actions {
     display: none;
+  }
+
+  :where([data-pier-ui]) .flow-exchange:last-child:has(.flow-msg-actions) {
+    margin-block-end: 0;
   }
 
   :where([data-pier-ui]) .flow-msg-mobile-bar {

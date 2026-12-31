@@ -97,6 +97,23 @@ export interface InputBindingSummary {
   updatedAt: string;
 }
 
+/** Payload for persisting a causally observed native user input binding. */
+export interface ObservedNativeBindingConfirmation {
+  workspaceId?: string;
+  source: string;
+  sessionId: string;
+  nativeSessionId: string;
+  operationId: string;
+  ordinal?: number;
+  clientMessageId?: string;
+  nativeGroupId: string;
+  nativeTurnId?: string;
+  nativeInputIds?: readonly string[];
+  proofKind: Extract<InputBindingProofKind, 'native-echo' | 'bridge-token' | 'stable-binding'>;
+  state?: Extract<InputBindingState, 'bound' | 'nativeReady'>;
+  minRevision?: number;
+}
+
 /** Read-only binding and controlled-asset lookup consumed by `PierService`. */
 export interface InputBindingLookup {
   listBySession(sessionId: string): Promise<readonly InputBinding[]> | readonly InputBinding[];
@@ -104,6 +121,9 @@ export interface InputBindingLookup {
     operationId: string,
     ordinal?: number,
   ): Promise<InputBinding | undefined> | InputBinding | undefined;
+  confirmNativeBinding?(
+    input: ObservedNativeBindingConfirmation,
+  ): Promise<InputBinding> | InputBinding;
   resolveReadableAsset?(
     sessionId: string,
     key: string,

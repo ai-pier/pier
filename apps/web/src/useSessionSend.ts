@@ -186,7 +186,7 @@ export function useSubmissionPreviews(detail: Detail, options?: { detailUpdatedA
       acceptedAt: prev?.acceptedAt ?? result?.acceptedAt,
       images: result?.images,
       clientId: result?.receipt.clientMessageId ?? prev?.clientId,
-      receiptTurnId: result?.receipt.turnId ?? outgoing.delivery?.turnId ?? prev?.receiptTurnId,
+      receiptTurnId: result?.receipt.turnId?.trim() || prev?.receiptTurnId,
       deliveryMode,
       stored: Boolean(prev?.stored),
       queuedReceipt: receiptQueued,

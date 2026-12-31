@@ -21,5 +21,11 @@ export {
   type InputBindingState,
   type InputBindingSummary,
   type InputIdentityCapability,
+  type ObservedNativeBindingConfirmation,
 } from './contract.ts';
-export { deduplicateProjectedUserInputs, projectInputBindingsOntoMessages } from './projection.ts';
+export {
+  collectObservedNativeBindings,
+  deduplicateProjectedUserInputs,
+  projectInputBindingsOntoMessages,
+  syncObservedNativeBindings,
+} from './projection.ts';
