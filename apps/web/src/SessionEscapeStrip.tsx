@@ -6,6 +6,7 @@ import {
   type ProviderProfile,
 } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
+import { FailureActionLinks } from '@ai-pier/react';
 import { ContinueInNewSessionDialog } from './ContinueInNewSessionDialog.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
 import {
@@ -104,6 +105,9 @@ export function SessionEscapeActions({
           {failureSummary.detail && (
             <span className="escape-failure-detail">{failureSummary.detail}</span>
           )}
+          {lastFailure?.links?.length ? (
+            <FailureActionLinks links={lastFailure.links} isEn={isEn} compact />
+          ) : null}
         </div>
       )}
       <div className="escape-actions-row">

@@ -3,6 +3,7 @@
 @import './embed.css';
 @import './side-pane.css';
 @import './flow-content.css';
+@import './flow/notice-links.css';
 @import './flow-transcript.css';
 @import './flow/message-actions.css';
 @import './flow/message-multiselect.css';

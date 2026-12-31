@@ -8,6 +8,7 @@ import {
   type SessionMention,
   type SessionTurnFailure,
 } from '@ai-pier/core';
+import { FailureActionLinks } from '@ai-pier/react';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { AgentLogo } from './AgentLogo.tsx';
 import { Icon } from './Icon.tsx';
@@ -323,6 +324,9 @@ export function ContinueInNewSessionDialog({
             {failureBanner.detail && (
               <span className="escape-failure-detail">{failureBanner.detail}</span>
             )}
+            {lastFailure?.links?.length ? (
+              <FailureActionLinks links={lastFailure.links} isEn={isEn} compact />
+            ) : null}
           </div>
         )}
 

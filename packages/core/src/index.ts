@@ -3,7 +3,7 @@ import type { ProviderWireApi } from './providers.ts';
 import type { ActivityWaitItem } from './waiting.ts';
 import type { SessionNativeGroup } from './native-groups.ts';
 import type { SourceIssueSeverity } from './issues.ts';
-import type { SessionTurnFailure } from './turn-failure.ts';
+import type { SessionTurnFailure, TurnFailureLink } from './turn-failure.ts';
 export * from './error.ts';
 export * from './send-in-progress.ts';
 export * from './issues.ts';
@@ -203,7 +203,13 @@ export type Presentation =
       imageSource?: 'input' | 'viewed' | 'generated';
     }
   | { kind: 'visualization'; htmlKey: string; mode: 'regular' | 'wide'; title: string }
-  | { kind: 'notice'; title: string; status?: StepStatus; detail?: unknown };
+  | {
+      kind: 'notice';
+      title: string;
+      status?: StepStatus;
+      detail?: unknown;
+      links?: TurnFailureLink[];
+    };
 
 export interface NativeSession {
   activity?: Activity;

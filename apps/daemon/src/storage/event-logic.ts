@@ -105,6 +105,7 @@ export function failureSignature(failure?: SessionTurnFailure): string {
     failure.kind,
     failure.code ?? null,
     failure.detail,
+    failure.links ?? null,
     failure.resetsAt ?? null,
     failure.observedAt ?? null,
   ]);

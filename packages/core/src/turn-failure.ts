@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import type {
   Access,
   Agent,
@@ -9,6 +10,17 @@ import type {
 } from './index.ts';
 import { parsePromptEnvelopes } from './mentions.ts';
 import {
+  MAX_TURN_FAILURE_LINKS,
+  extractTurnFailureLinks,
+  normalizeTurnFailureLinks,
+  sanitizeActionLabel,
+  sanitizeActionUrl,
+  splitTextWithSafeUrls,
+  turnFailureLinkSchema,
+  type TextUrlSegment,
+  type TurnFailureLink,
+} from './turn-failure-links.ts';
+import {
   collectFailureFields,
   parseResetTimestamp,
   sanitizeFailureDetail,
@@ -16,6 +28,17 @@ import {
 } from './turn-failure-parse.ts';
 
 export { parseResetTimestamp, sanitizeFailureDetail } from './turn-failure-parse.ts';
+export {
+  MAX_TURN_FAILURE_LINKS,
+  extractTurnFailureLinks,
+  normalizeTurnFailureLinks,
+  sanitizeActionLabel,
+  sanitizeActionUrl,
+  splitTextWithSafeUrls,
+  turnFailureLinkSchema,
+  type TextUrlSegment,
+  type TurnFailureLink,
+} from './turn-failure-links.ts';
 
 export const turnFailureKinds = [
   'quota_exhausted',
@@ -31,6 +54,7 @@ export interface SessionTurnFailure {
   kind: TurnFailureKind;
   code?: string;
   detail: string;
+  links?: TurnFailureLink[];
   resetsAt?: string;
   retryable: boolean;
   observedAt?: string;
@@ -38,9 +62,22 @@ export interface SessionTurnFailure {
   providerId?: string;
 }
 
+export const sessionTurnFailureSchema = z.object({
+  kind: z.enum(turnFailureKinds),
+  code: z.string().min(1).max(128).optional(),
+  detail: z.string(),
+  links: z.array(turnFailureLinkSchema).max(MAX_TURN_FAILURE_LINKS).optional(),
+  resetsAt: z.string().min(1).max(100).optional(),
+  retryable: z.boolean(),
+  observedAt: z.string().min(1).max(100).optional(),
+  agent: z.string().min(1).max(64).optional(),
+  providerId: z.string().min(1).max(128).optional(),
+});
+
 export interface ClassifyTurnFailureInput {
   text?: string;
   detail?: unknown;
+  links?: readonly TurnFailureLink[];
   code?: string;
   observedAt?: string;
   agent?: Agent;
@@ -67,6 +104,8 @@ const AUTH_CODES = new Set([
   'unauthorized',
   'token_expired',
   'permission_denied',
+  'validation_required',
+  'verification_required',
 ]);
 
 const CONTEXT_CODES = new Set([
@@ -114,7 +153,7 @@ export function classifyTurnFailure(input: ClassifyTurnFailureInput): SessionTur
   const hasAuthSignal =
     lowerCodes.some((c) => AUTH_CODES.has(c)) ||
     extracted.statuses.includes(401) ||
-    /\b401\b.*(?:unauthoriz|auth|invalid|expired|key|token)|invalid[\s_-]?api[\s_-]?key|authentication[\s_-]?(?:failed|required|error)|not logged in|please log in|re-authenticate|sign in again|login required|unauthorized|\b403\b.*(?:forbidden|access denied|permission)|api key.*(?:invalid|expired|missing)|登录已过期|需要重新登录|鉴权失败/i.test(
+    /\b401\b.*(?:unauthoriz|auth|invalid|expired|key|token)|invalid[\s_-]?api[\s_-]?key|authentication[\s_-]?(?:failed|required|error)|not logged in|please log in|re-authenticate|sign in again|login required|unauthorized|\b403\b.*(?:forbidden|access denied|permission|validation|verif)|validation[\s_-]?required|verification[\s_-]?required|verify your account|api key.*(?:invalid|expired|missing)|账号需要验证|登录已过期|需要重新登录|鉴权失败/i.test(
       combined,
     );
 
@@ -152,17 +191,66 @@ export function classifyTurnFailure(input: ClassifyTurnFailureInput): SessionTur
   const rawDetail = specificMessage ?? allTexts[0] ?? extracted.codes[0] ?? 'Turn failed';
   const detail = sanitizeFailureDetail(rawDetail) || 'Turn failed';
   const primaryCode = extracted.codes.find((c) => /^[a-z0-9._:-]{2,64}$/i.test(c));
+  const links = extractTurnFailureLinks({
+    links: input.links,
+    detail: input.detail,
+    text: input.text,
+  });
 
   return {
     kind,
     ...(primaryCode && { code: primaryCode }),
     detail,
+    ...(links.length > 0 && { links }),
     ...(resetsAt && { resetsAt }),
     retryable,
     ...(input.observedAt && { observedAt: input.observedAt }),
     ...(input.agent && { agent: input.agent }),
     ...(input.providerId && { providerId: input.providerId }),
   };
+}
+
+/**
+ * Redact secrets in `failure.detail` and sanitize/deduplicate/cap `failure.links`,
+ * also opportunistically extracting safe actionable URLs embedded in `failure.detail`.
+ */
+export function sanitizeTurnFailure(failure: SessionTurnFailure): SessionTurnFailure {
+  const detail = sanitizeFailureDetail(failure.detail) || 'Turn failed';
+  const links = extractTurnFailureLinks({
+    links: failure.links,
+    text: failure.detail,
+  });
+  const { links: _rawLinks, ...rest } = failure;
+  return {
+    ...rest,
+    detail,
+    ...(links.length > 0 && { links }),
+  };
+}
+
+function isStructuredTurnFailure(
+  value: SessionTurnFailure | ClassifyTurnFailureInput,
+): value is SessionTurnFailure {
+  return (
+    'kind' in value &&
+    typeof value.kind === 'string' &&
+    (turnFailureKinds as readonly string[]).includes(value.kind) &&
+    typeof value.retryable === 'boolean' &&
+    typeof value.detail === 'string'
+  );
+}
+
+/**
+ * Normalize either an already-classified `SessionTurnFailure` or raw classifier
+ * input into a sanitized `SessionTurnFailure` with validated `http(s)` links.
+ */
+export function normalizeTurnFailure(
+  input: SessionTurnFailure | ClassifyTurnFailureInput,
+): SessionTurnFailure {
+  if (isStructuredTurnFailure(input)) {
+    return sanitizeTurnFailure(input);
+  }
+  return classifyTurnFailure(input);
 }
 
 function isFailedOutcomeMessage(message: Message): boolean {
@@ -184,9 +272,12 @@ export function extractLastTurnFailure(
       if (isFailedOutcomeMessage(msg)) {
         const noticeDetail =
           msg.presentation?.kind === 'notice' ? msg.presentation.detail : undefined;
+        const noticeLinks =
+          msg.presentation?.kind === 'notice' ? msg.presentation.links : undefined;
         return classifyTurnFailure({
           text: msg.text,
           detail: noticeDetail,
+          links: noticeLinks,
           observedAt: msg.completedAt ?? msg.at,
           agent: context?.agent,
           providerId: context?.providerId,
@@ -224,9 +315,12 @@ export function extractLastTurnFailure(
   if (!outcome) return undefined;
   const noticeDetail =
     outcome.presentation?.kind === 'notice' ? outcome.presentation.detail : undefined;
+  const noticeLinks =
+    outcome.presentation?.kind === 'notice' ? outcome.presentation.links : undefined;
   return classifyTurnFailure({
     text: outcome.text,
     detail: noticeDetail,
+    links: noticeLinks,
     observedAt: outcome.completedAt ?? outcome.at ?? input.session.updatedAt,
     agent: context?.agent ?? input.session.agent,
     providerId:
@@ -277,15 +371,15 @@ export function attachScopedDetailFailure(
   session: Session;
   lastFailure?: SessionTurnFailure;
 } {
-  const lastFailure =
-    detail.lastFailure ??
-    extractLastTurnFailure({
-      messages: detail.messages,
-      turns: detail.turns,
-      session: baseSession,
-      provider: baseSession.provider ?? detail.provider,
-      replySelection: detail.replySelection,
-    });
+  const lastFailure = detail.lastFailure
+    ? sanitizeTurnFailure(detail.lastFailure)
+    : extractLastTurnFailure({
+        messages: detail.messages,
+        turns: detail.turns,
+        session: baseSession,
+        provider: baseSession.provider ?? detail.provider,
+        replySelection: detail.replySelection,
+      });
   const { lastFailure: _rawFailure, ...restDetail } = detail;
   return {
     ...restDetail,

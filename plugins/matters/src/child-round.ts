@@ -29,10 +29,15 @@ export {
 } from './child-round-window.ts';
 
 const identity = z.string().min(1).optional();
+const turnFailureLink = z.object({
+  url: z.string().min(1).max(2048),
+  label: identity,
+});
 const turnFailure = z.object({
   kind: z.enum(turnFailureKinds),
   code: identity,
   detail: z.string(),
+  links: z.array(turnFailureLink).max(4).optional(),
   resetsAt: identity,
   retryable: z.boolean(),
   observedAt: identity,

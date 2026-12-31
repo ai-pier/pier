@@ -132,11 +132,16 @@ function compactEnvelopeFields(
       truncatedFields.add('pendingQuestions');
     }
   }
-  if (env.lastFailure && estimateJsonBytesBounded(env.lastFailure, 2048) > 2048) {
+  if (env.lastFailure && estimateJsonBytesBounded(env.lastFailure, 4096) > 4096) {
+    const keptLinks = env.lastFailure.links?.slice(0, 2);
     env.lastFailure = {
       ...env.lastFailure,
       detail: truncateUtf8ToBudget(env.lastFailure.detail, 1024),
+      ...(keptLinks?.length ? { links: keptLinks } : {}),
     };
+    if (!keptLinks?.length && 'links' in env.lastFailure) {
+      delete env.lastFailure.links;
+    }
     truncatedFields.add('lastFailure');
   }
   if (estimateJsonBytesBounded(env.session, share) > share) {
