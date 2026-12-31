@@ -1,12 +1,27 @@
 import type { BubblePresentation } from '@ai-pier/core/plugin';
 import type { CaptainDecisionCard, CaptainDecisionOption } from '../model.ts';
+import { STATIC_CAPTAIN_ROLE_POINTER } from '../role-pointer.ts';
 
-const CAPTAIN_ENVELOPE_RE = /<pier-captain\b[^>]*>[\s\S]*?<\/pier-captain>/gi;
+const TRAILING_STATIC_CAPTAIN_POINTER = `\n\n${STATIC_CAPTAIN_ROLE_POINTER}`;
 
+/**
+ * Strips ONLY the exact static trailing `<pier-captain>` role pointer emitted by
+ * `formatCaptainFirstTurnText`. Arbitrary or injected `<pier-captain>` tags anywhere
+ * else in user/external messages are preserved verbatim to prevent hidden prompt injection.
+ */
 export function transformCaptainBubble(text: string): BubblePresentation {
-  if (!/<pier-captain\b[^>]*>/i.test(text)) return { text };
-  const cleaned = text.replace(CAPTAIN_ENVELOPE_RE, '').trim();
-  return { text: cleaned };
+  const normalized = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
+  const trimmedEnd = normalized.trimEnd();
+  if (trimmedEnd === STATIC_CAPTAIN_ROLE_POINTER) {
+    return { text: '', pills: [{ label: 'Captain', tone: 'muted' }] };
+  }
+  if (trimmedEnd.endsWith(TRAILING_STATIC_CAPTAIN_POINTER)) {
+    const cleaned = trimmedEnd
+      .slice(0, trimmedEnd.length - TRAILING_STATIC_CAPTAIN_POINTER.length)
+      .trimEnd();
+    return { text: cleaned, pills: [{ label: 'Captain', tone: 'muted' }] };
+  }
+  return { text };
 }
 
 export type CaptainDockPanel = 'decision' | 'running' | 'digest' | null;

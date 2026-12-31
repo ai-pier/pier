@@ -323,6 +323,7 @@ export class SqliteCaptainStore implements CaptainStore {
   }
   listRoutes(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     states?: readonly CaptainRouteState[];
     limit?: number;
   }) {
@@ -353,7 +354,12 @@ export class SqliteCaptainStore implements CaptainStore {
   getPendingChoiceByRouteId(routeId: string) {
     return this.routing.getPendingChoiceByRouteId(routeId);
   }
-  listChoices(filter?: { captainId?: string; state?: CaptainChoiceState }): CaptainChoiceRecord[] {
+  listChoices(filter?: {
+    captainId?: string;
+    captainIds?: readonly string[];
+    state?: CaptainChoiceState;
+    limit?: number;
+  }): CaptainChoiceRecord[] {
     return this.routing.listChoices(filter);
   }
   claimChoice(id: string, captainId: string, optionId: string, expectedVersion: number) {
@@ -380,6 +386,14 @@ export class SqliteCaptainStore implements CaptainStore {
   }
   claimInboxReply(id: string, captainId: string, expectedVersion: number, replyRequestId: string) {
     return this.inbox.claimInboxReply(id, captainId, expectedVersion, replyRequestId);
+  }
+  releaseInboxReplyClaim(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    replyRequestId: string,
+  ) {
+    return this.inbox.releaseInboxReplyClaim(id, captainId, expectedVersion, replyRequestId);
   }
   updateInboxState(
     id: string,

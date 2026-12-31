@@ -95,6 +95,7 @@ export class SqliteCaptainRoutingRepo {
 
   listRoutes(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     states?: readonly CaptainRouteState[];
     limit?: number;
   }): CaptainRouteRecord[] {
@@ -103,6 +104,12 @@ export class SqliteCaptainRoutingRepo {
     if (filter?.captainId) {
       clauses.push('captain_id = ?');
       params.push(filter.captainId);
+    }
+    if (filter?.captainIds !== undefined) {
+      const uniqueIds = [...new Set(filter.captainIds)];
+      if (!uniqueIds.length) return [];
+      clauses.push(`captain_id IN (${uniqueIds.map(() => '?').join(', ')})`);
+      params.push(...uniqueIds);
     }
     if (filter?.states?.length) {
       clauses.push(`state IN (${filter.states.map(() => '?').join(', ')})`);
@@ -253,20 +260,33 @@ export class SqliteCaptainRoutingRepo {
     return row ? mapChoiceRow(row) : undefined;
   }
 
-  listChoices(filter?: { captainId?: string; state?: CaptainChoiceState }): CaptainChoiceRecord[] {
+  listChoices(filter?: {
+    captainId?: string;
+    captainIds?: readonly string[];
+    state?: CaptainChoiceState;
+    limit?: number;
+  }): CaptainChoiceRecord[] {
     const clauses: string[] = [];
-    const params: string[] = [];
+    const params: Array<string | number> = [];
     if (filter?.captainId) {
       clauses.push('captain_id = ?');
       params.push(filter.captainId);
+    }
+    if (filter?.captainIds !== undefined) {
+      const uniqueIds = [...new Set(filter.captainIds)];
+      if (!uniqueIds.length) return [];
+      clauses.push(`captain_id IN (${uniqueIds.map(() => '?').join(', ')})`);
+      params.push(...uniqueIds);
     }
     if (filter?.state) {
       clauses.push('state = ?');
       params.push(filter.state);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
+    params.push(limit);
     const rows = this.db
-      .prepare(`SELECT * FROM captain_choices ${where} ORDER BY created_at DESC LIMIT 100`)
+      .prepare(`SELECT * FROM captain_choices ${where} ORDER BY created_at DESC LIMIT ?`)
       .all(...params) as unknown as RawChoiceRow[];
     return rows.map(mapChoiceRow);
   }

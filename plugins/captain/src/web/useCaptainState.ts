@@ -114,6 +114,7 @@ export function useCaptainState({
   const selectedIdRef = useRef<string | undefined>(selectedCaptainId);
   selectedIdRef.current = selectedCaptainId;
   const hasLoadedRef = useRef(false);
+  const hasLoadedChoicesRef = useRef(false);
   const checkedMattersRef = useRef(false);
   const dirtyWhileHiddenRef = useRef(false);
   const choicesDirtyRef = useRef(false);
@@ -121,6 +122,7 @@ export function useCaptainState({
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const noteTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const pendingDecisionReqRef = useRef<Map<string, { sig: string; requestId: string }>>(new Map());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -186,8 +188,10 @@ export function useCaptainState({
         setLoading(false);
         onPendingCountChange?.(snap.decisions.length);
 
+        const prevResolvedId = selectedIdRef.current;
         const resolvedId = snap.captain?.id;
-        if (resolvedId !== selectedIdRef.current) {
+        const captainChanged = resolvedId !== prevResolvedId;
+        if (captainChanged) {
           selectedIdRef.current = resolvedId;
           setSelectedCaptainId(resolvedId);
         }
@@ -198,8 +202,22 @@ export function useCaptainState({
           void checkMattersStatusOnce();
         }
 
-        if (opts?.includeChoices || choicesDirtyRef.current) {
+        if (Array.isArray(snap.choices)) {
           choicesDirtyRef.current = false;
+          hasLoadedChoicesRef.current = true;
+          setChoices(snap.choices);
+        } else if (!resolvedId) {
+          choicesDirtyRef.current = false;
+          hasLoadedChoicesRef.current = true;
+          setChoices([]);
+        } else if (
+          !hasLoadedChoicesRef.current ||
+          captainChanged ||
+          opts?.includeChoices ||
+          choicesDirtyRef.current
+        ) {
+          choicesDirtyRef.current = false;
+          hasLoadedChoicesRef.current = true;
           const choiceRes = await api.listPendingChoices(resolvedId);
           if (seq === seqRef.current) {
             setChoices(choiceRes.choices);
@@ -240,18 +258,22 @@ export function useCaptainState({
       return;
     }
     if (!hasLoadedRef.current || dirtyWhileHiddenRef.current) {
-      void refreshBootstrap({ includeChoices: choicesDirtyRef.current });
+      void refreshBootstrap({
+        includeChoices: !hasLoadedRef.current || choicesDirtyRef.current,
+      });
     }
   }, [visible, refreshBootstrap]);
 
   // Cleanup timers on unmount only.
   useEffect(() => {
     const timers = noteTimersRef.current;
+    const pendingDecisionReqs = pendingDecisionReqRef.current;
     return () => {
       if (toastTimerRef.current !== undefined) clearTimeout(toastTimerRef.current);
       if (debounceTimerRef.current !== undefined) clearTimeout(debounceTimerRef.current);
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      pendingDecisionReqs.clear();
     };
   }, []);
 
@@ -273,7 +295,7 @@ export function useCaptainState({
     (id: string) => {
       selectedIdRef.current = id;
       setSelectedCaptainId(id);
-      void refreshBootstrap({ captainId: id });
+      void refreshBootstrap({ captainId: id, includeChoices: true });
     },
     [refreshBootstrap],
   );
@@ -286,7 +308,7 @@ export function useCaptainState({
       });
       selectedIdRef.current = res.captain.id;
       setSelectedCaptainId(res.captain.id);
-      await refreshBootstrap({ captainId: res.captain.id });
+      await refreshBootstrap({ captainId: res.captain.id, includeChoices: true });
       return res.captain;
     },
     [api, refreshBootstrap],
@@ -299,24 +321,42 @@ export function useCaptainState({
         selectedIdRef.current = undefined;
         setSelectedCaptainId(undefined);
       }
-      await refreshBootstrap({ captainId: undefined });
+      await refreshBootstrap({ captainId: undefined, includeChoices: true });
     },
     [api, refreshBootstrap],
   );
 
   const decideDecision = useCallback(
     async (card: CaptainDecisionCard, input: DecideInboxRequest): Promise<string> => {
-      const res = await api.decideInbox(card.id, {
-        ...input,
-        requestId: input.requestId ?? generateClientUuid(),
+      const sig = JSON.stringify({
+        o: input.optionId ?? '',
+        r: input.replyText ?? '',
+        d: Boolean(input.delegateToCaptain),
       });
-      setDecisions((prev) => {
-        const next = prev.filter((d) => d.id !== card.id);
-        onPendingCountChange?.(next.length);
-        return next;
-      });
-      void refreshBootstrap();
-      return res.receiptNote;
+      const existingPending = pendingDecisionReqRef.current.get(card.id);
+      const requestId =
+        input.requestId ??
+        (existingPending?.sig === sig ? existingPending.requestId : generateClientUuid());
+      if (!input.requestId) {
+        pendingDecisionReqRef.current.set(card.id, { sig, requestId });
+      }
+      try {
+        const res = await api.decideInbox(card.id, {
+          ...input,
+          requestId,
+        });
+        pendingDecisionReqRef.current.delete(card.id);
+        setDecisions((prev) => {
+          const next = prev.filter((d) => d.id !== card.id);
+          onPendingCountChange?.(next.length);
+          return next;
+        });
+        void refreshBootstrap();
+        return res.receiptNote;
+      } catch (err) {
+        void refreshBootstrap();
+        throw err;
+      }
     },
     [api, onPendingCountChange, refreshBootstrap],
   );

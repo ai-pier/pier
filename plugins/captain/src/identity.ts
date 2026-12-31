@@ -4,32 +4,40 @@ import { CAPTAIN_DEFAULT_OWNER_ID, type CaptainInstance } from './model.ts';
 import type { CaptainStore } from './store/contract.ts';
 
 export function resolveOwnerId(host: PierPluginServerHost, request?: unknown): string {
-  if (!request) return CAPTAIN_DEFAULT_OWNER_ID;
+  if (request === undefined) return CAPTAIN_DEFAULT_OWNER_ID;
+  if (host.getTrustedCallerSession?.(request)) {
+    throw new PierError('forbidden', '受限会话凭据禁止直接访问船长接口。', 403);
+  }
   const principal = host.getRequestPrincipal(request);
-  return principal?.id?.trim() || CAPTAIN_DEFAULT_OWNER_ID;
+  const id = principal?.id?.trim();
+  if (!id) {
+    throw new PierError('forbidden', '缺少已认证用户主体，拒绝访问。', 403);
+  }
+  return id;
 }
 
 export function isAdminPrincipal(principal?: PluginPrincipal): boolean {
-  return !principal || principal.role === 'admin';
+  return principal?.role === 'admin';
 }
 
 export function captureRecoverableSubject(
   host: PierPluginServerHost,
   request: unknown,
 ): PluginSubject {
+  if (host.getTrustedCallerSession?.(request)) {
+    throw new PierError('forbidden', '受限会话凭据禁止捕获用户主体。', 403);
+  }
   const captured = host.captureSubject(request);
   if (captured) return captured;
   const principal = host.getRequestPrincipal(request);
-  if (principal) {
+  const id = principal?.id?.trim();
+  if (principal && id) {
     return {
-      id: principal.id,
+      id,
       role: principal.role,
     };
   }
-  return {
-    id: CAPTAIN_DEFAULT_OWNER_ID,
-    role: 'admin',
-  };
+  throw new PierError('forbidden', '缺少已认证用户主体，拒绝访问。', 403);
 }
 
 export interface ResolvedMcpCaptain {

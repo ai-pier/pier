@@ -1,4 +1,4 @@
-import type { CaptainInstance } from './model.ts';
+import type { CaptainChoiceRecord, CaptainInstance } from './model.ts';
 
 export type CaptainRecord = CaptainInstance;
 
@@ -103,6 +103,7 @@ export interface CaptainBootstrapResponse {
   runningMatters: CaptainRunningMatterSummary[];
   digest: CaptainBootstrapDigest;
   policies: CaptainTriagePolicy[];
+  choices?: CaptainChoiceRecord[];
 }
 
 export interface CaptainDecideInboxResponse {

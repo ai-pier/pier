@@ -132,6 +132,7 @@ export class CaptainService {
       : allCaptains;
     const captainIds = new Set(filteredCaptains.map((c) => c.id));
 
+    const filteredCaptainIds = filteredCaptains.map((c) => c.id);
     const [revision, pendingAll, routesAll] = await Promise.all([
       this.store.getRevision(),
       this.store.listInboxItems({
@@ -140,10 +141,14 @@ export class CaptainService {
         state: 'open',
         limit: 100,
       }),
-      this.store.listRoutes({
-        ...(options?.captainId && { captainId: options.captainId }),
-        limit: 100,
-      }),
+      filteredCaptainIds.length
+        ? this.store.listRoutes({
+            ...(options?.captainId
+              ? { captainId: options.captainId }
+              : { captainIds: filteredCaptainIds }),
+            limit: 100,
+          })
+        : Promise.resolve([]),
     ]);
 
     const captainById = new Map(filteredCaptains.map((c) => [c.id, c]));

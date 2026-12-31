@@ -106,6 +106,7 @@ export class PostgresCaptainRoutingRepo {
 
   async listRoutes(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     states?: readonly CaptainRouteState[];
     limit?: number;
   }): Promise<CaptainRouteRecord[]> {
@@ -114,6 +115,15 @@ export class PostgresCaptainRoutingRepo {
     if (filter?.captainId) {
       params.push(filter.captainId);
       clauses.push(`captain_id = $${params.length}`);
+    }
+    if (filter?.captainIds !== undefined) {
+      const uniqueIds = [...new Set(filter.captainIds)];
+      if (!uniqueIds.length) return [];
+      const placeholders = uniqueIds.map((cid) => {
+        params.push(cid);
+        return `$${params.length}`;
+      });
+      clauses.push(`captain_id IN (${placeholders.join(', ')})`);
     }
     if (filter?.states?.length) {
       const placeholders = filter.states.map((state) => {
@@ -272,7 +282,9 @@ export class PostgresCaptainRoutingRepo {
 
   async listChoices(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     state?: CaptainChoiceState;
+    limit?: number;
   }): Promise<CaptainChoiceRecord[]> {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -280,13 +292,24 @@ export class PostgresCaptainRoutingRepo {
       params.push(filter.captainId);
       clauses.push(`captain_id = $${params.length}`);
     }
+    if (filter?.captainIds !== undefined) {
+      const uniqueIds = [...new Set(filter.captainIds)];
+      if (!uniqueIds.length) return [];
+      const placeholders = uniqueIds.map((cid) => {
+        params.push(cid);
+        return `$${params.length}`;
+      });
+      clauses.push(`captain_id IN (${placeholders.join(', ')})`);
+    }
     if (filter?.state) {
       params.push(filter.state);
       clauses.push(`state = $${params.length}`);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
+    params.push(limit);
     const res = await this.db.query<RawChoiceRow>(
-      `SELECT * FROM ${this.tables.choices} ${where} ORDER BY created_at DESC LIMIT 100`,
+      `SELECT * FROM ${this.tables.choices} ${where} ORDER BY created_at DESC LIMIT $${params.length}`,
       params,
     );
     return res.rows.map(mapChoiceRow);

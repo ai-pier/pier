@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
@@ -14,9 +14,12 @@ import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { createPostgresHubStorage } from '../apps/daemon/src/storage/postgres.ts';
 import {
+  PostgresCaptainStore,
+  SqliteCaptainStore,
   createCaptainPlugin,
   type CaptainProjectionResponse,
   type CaptainStatusResponse,
+  type CaptainStore,
 } from '../plugins/captain/src/index.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
@@ -189,6 +192,69 @@ async function runMultiTenantInboxAclFlow(backend: 'sqlite' | 'postgres') {
     ? createPostgresHubStorage({ stateDir: dir, executor: pglite })
     : undefined;
   if (storage) await storage.init();
+
+  // Seed multi-tenant Captain records cleanly before starting the Hub
+  // (non-admin hub-local startCaptain must fail closed with 403 and 0 zombie rows).
+  const seedStore: CaptainStore = pglite
+    ? new PostgresCaptainStore({
+        driver: 'postgres',
+        schema: 'public',
+        async ping() {
+          return true;
+        },
+        async query<T extends Record<string, unknown> = Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ) {
+          const res = await pglite.query<T>(sql, params ? [...params] : undefined);
+          return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+        },
+        async transaction<T>(
+          fn: (tx: {
+            query<R extends Record<string, unknown> = Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[],
+            ): Promise<{ rows: R[]; rowCount: number }>;
+          }) => Promise<T>,
+        ): Promise<T> {
+          return pglite.transaction(async (tx) =>
+            fn({
+              async query<R extends Record<string, unknown> = Record<string, unknown>>(
+                sql: string,
+                params?: readonly unknown[],
+              ) {
+                const res = await tx.query<R>(sql, params ? [...params] : undefined);
+                return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+              },
+            }),
+          );
+        },
+      })
+    : new SqliteCaptainStore(dir);
+  await seedStore.init?.();
+  const wsId = hostname();
+  await seedStore.createCaptain({
+    workspaceId: wsId,
+    ownerId: 'user-a',
+    id: 'cap-hardening-a',
+    name: '船长A',
+    agent: 'codex',
+    cwd: dir,
+    sessionId: 'codex.hardening-cap-a',
+  });
+  await seedStore.saveSubject('cap-hardening-a', { id: 'user-a', role: 'user' });
+  await seedStore.createCaptain({
+    workspaceId: wsId,
+    ownerId: 'user-b',
+    id: 'cap-hardening-b',
+    name: '船长B',
+    agent: 'codex',
+    cwd: dir,
+    sessionId: 'codex.hardening-cap-b',
+  });
+  await seedStore.saveSubject('cap-hardening-b', { id: 'user-b', role: 'user' });
+  await seedStore.close();
+
   const journal = storage ? storage.journal : new SendJournal(dir);
   const events = storage ? storage.events : new EventStore(dir);
 
@@ -240,36 +306,52 @@ async function runMultiTenantInboxAclFlow(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(mBRes.statusCode, 200, mBRes.body);
 
-    // Both User A and User B register Captains with default scope.kind = 'all'
-    // (In hub-only mode non-admin users cannot spawn hub-local sessions without a paired device,
-    // yet their Captain instance + persisted subject still participate in upstream collection.)
+    // Non-admin hub-local startCaptain must fail closed with 403 and leave ZERO zombie rows.
     const startA = await app.inject({
       method: 'POST',
       url: '/api/plugins/captain/captains/start',
       headers: headersA,
-      payload: { name: '船长A', agent: 'codex', cwd: dir, requestId: randomUUID() },
+      payload: {
+        id: 'cap-a-denied',
+        name: '被拒船长A',
+        agent: 'codex',
+        cwd: dir,
+        requestId: randomUUID(),
+      },
     });
-    assert.ok(startA.statusCode === 200 || startA.statusCode === 403, startA.body);
+    assert.equal(startA.statusCode, 403, startA.body);
     const listA = await app.inject({
       method: 'GET',
       url: '/api/plugins/captain/captains',
       headers: headersA,
     });
-    assert.equal((listA.json() as { captains: unknown[] }).captains.length, 1);
+    assert.deepEqual(
+      (listA.json() as { captains: Array<{ id: string }> }).captains.map((c) => c.id),
+      ['cap-hardening-a'],
+    );
 
     const startB = await app.inject({
       method: 'POST',
       url: '/api/plugins/captain/captains/start',
       headers: headersB,
-      payload: { name: '船长B', agent: 'codex', cwd: dir, requestId: randomUUID() },
+      payload: {
+        id: 'cap-b-denied',
+        name: '被拒船长B',
+        agent: 'codex',
+        cwd: dir,
+        requestId: randomUUID(),
+      },
     });
-    assert.ok(startB.statusCode === 200 || startB.statusCode === 403, startB.body);
+    assert.equal(startB.statusCode, 403, startB.body);
     const listB = await app.inject({
       method: 'GET',
       url: '/api/plugins/captain/captains',
       headers: headersB,
     });
-    assert.equal((listB.json() as { captains: unknown[] }).captains.length, 1);
+    assert.deepEqual(
+      (listB.json() as { captains: Array<{ id: string }> }).captains.map((c) => c.id),
+      ['cap-hardening-b'],
+    );
 
     // User A's private lead session produces a decision message with confidential text
     adapter.completeAssistantTurn(

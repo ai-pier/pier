@@ -1,10 +1,13 @@
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
-import { filterAuthorizedRoutes, loadRequestAclContext } from '../acl-filter.ts';
+import {
+  filterAuthorizedChoices,
+  filterAuthorizedRoutes,
+  loadRequestAclContext,
+} from '../acl-filter.ts';
 import { resolveOwnerId } from '../identity.ts';
 import { resolveChoiceBodySchema } from '../schemas.ts';
 import type { CaptainService } from '../service.ts';
-import { evaluateCaptainScope } from '../scope.ts';
 
 export function registerCaptainRoutingRoutes(api: FastifyInstance, service: CaptainService): void {
   api.get<{ Querystring: { captainId?: string; limit?: string } }>(
@@ -17,11 +20,16 @@ export function registerCaptainRoutingRoutes(api: FastifyInstance, service: Capt
       if (req.query.captainId && !captainById.has(req.query.captainId)) {
         throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);
       }
+      if (!captains.length) {
+        return { routes: [] };
+      }
       const limit = req.query.limit
         ? Math.max(1, Math.min(200, Number(req.query.limit) || 50))
         : 50;
       const rawRoutes = await service.store.listRoutes({
-        ...(req.query.captainId && { captainId: req.query.captainId }),
+        ...(req.query.captainId
+          ? { captainId: req.query.captainId }
+          : { captainIds: captains.map((c) => c.id) }),
         limit,
       });
       // Re-verify live Matter ACL, Session ACL, and scope isolation on read boundary.
@@ -45,32 +53,23 @@ export function registerCaptainRoutingRoutes(api: FastifyInstance, service: Capt
       if (req.query.captainId && !captainById.has(req.query.captainId)) {
         throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);
       }
+      if (!captains.length) {
+        return { choices: [] };
+      }
       const choices = await service.store.listChoices({
-        ...(req.query.captainId && { captainId: req.query.captainId }),
+        ...(req.query.captainId
+          ? { captainId: req.query.captainId }
+          : { captainIds: captains.map((c) => c.id) }),
         ...(req.query.state && {
           state: req.query.state as 'pending' | 'claimed' | 'resolved' | 'cancelled' | 'expired',
         }),
       });
       const acl = await loadRequestAclContext(service.host, req);
-      const visible = choices
-        .filter((c) => captainById.has(c.captainId))
-        .map((c) => {
-          const cap = captainById.get(c.captainId)!;
-          return {
-            ...c,
-            options: c.options.filter((opt) => {
-              if (!opt.matterId) return true;
-              const ancestors = acl.ancestorIdsByMatter.get(opt.matterId) ?? [];
-              if (
-                !evaluateCaptainScope(cap.scope, opt.matterId, ancestors, cap.scopeCorrupted)
-                  .visibleDownstream
-              ) {
-                return false;
-              }
-              return !acl.topologyAvailable || acl.authorizedMatterIds.has(opt.matterId);
-            }),
-          };
-        });
+      const visible = filterAuthorizedChoices({
+        acl,
+        captainById,
+        choices,
+      });
       return { choices: visible };
     },
   );

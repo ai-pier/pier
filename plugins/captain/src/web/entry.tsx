@@ -19,7 +19,7 @@ function runtimeSignature(state: PierWebState): string {
 
 export function register(host: PierWebPluginHost): () => void {
   let pendingCount = 0;
-  let mountedViewCount = 0;
+  let visibleViewCount = 0;
   let badgeSeq = 0;
   let badgeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -32,12 +32,12 @@ export function register(host: PierWebPluginHost): () => void {
   };
 
   const fetchBadgeFromBootstrap = () => {
-    if (mountedViewCount > 0) return;
+    if (visibleViewCount > 0) return;
     const seq = ++badgeSeq;
     void host
       .request<CaptainBootstrapResponse>('/api/plugins/captain/bootstrap')
       .then((snap) => {
-        if (seq !== badgeSeq || mountedViewCount > 0) return;
+        if (seq !== badgeSeq || visibleViewCount > 0) return;
         updateBadge(snap.decisions.length);
       })
       .catch((err) => {
@@ -50,7 +50,7 @@ export function register(host: PierWebPluginHost): () => void {
   };
 
   const scheduleBadgeRefresh = () => {
-    if (mountedViewCount > 0) return;
+    if (visibleViewCount > 0) return;
     if (badgeTimer !== undefined) clearTimeout(badgeTimer);
     badgeTimer = setTimeout(() => {
       badgeTimer = undefined;
@@ -86,12 +86,6 @@ export function register(host: PierWebPluginHost): () => void {
     placement: 'primary',
     getBadgeCount: () => (pendingCount > 0 ? pendingCount : undefined),
     mount(container: HTMLElement, initialCtx: PierWorkspaceViewContext) {
-      mountedViewCount += 1;
-      if (badgeTimer !== undefined) {
-        clearTimeout(badgeTimer);
-        badgeTimer = undefined;
-      }
-
       const root = createRoot(container, {
         onUncaughtError: (error) => {
           console.error('[pier.captain] View render error:', error);
@@ -103,6 +97,31 @@ export function register(host: PierWebPluginHost): () => void {
       let lastSig = runtimeSignature(currentState);
       let viewVisible = host.viewVisible ?? initialCtx.isActive;
       let disposed = false;
+
+      if (viewVisible) {
+        visibleViewCount += 1;
+        badgeSeq += 1;
+        if (badgeTimer !== undefined) {
+          clearTimeout(badgeTimer);
+          badgeTimer = undefined;
+        }
+      }
+
+      const setViewVisible = (nextVisible: boolean) => {
+        if (nextVisible === viewVisible) return;
+        viewVisible = nextVisible;
+        if (nextVisible) {
+          visibleViewCount += 1;
+          badgeSeq += 1;
+          if (badgeTimer !== undefined) {
+            clearTimeout(badgeTimer);
+            badgeTimer = undefined;
+          }
+        } else {
+          visibleViewCount = Math.max(0, visibleViewCount - 1);
+        }
+        render();
+      };
 
       const stablePreview = (sessionId: string) => {
         if (currentCtx.previewSession) {
@@ -147,9 +166,7 @@ export function register(host: PierWebPluginHost): () => void {
       };
 
       const unsubVisibility = host.onViewVisibilityChange?.((nextVisible) => {
-        if (nextVisible === viewVisible) return;
-        viewVisible = nextVisible;
-        render();
+        setViewVisible(nextVisible);
       });
 
       // Only re-render when runtimes or principalRole change — never on full-session catalog churn.
@@ -167,17 +184,21 @@ export function register(host: PierWebPluginHost): () => void {
       return {
         update(nextCtx: PierWorkspaceViewContext) {
           currentCtx = nextCtx;
-          if (!host.onViewVisibilityChange) {
-            viewVisible = nextCtx.isActive;
-          }
           const nextState = host.getState();
           lastSig = runtimeSignature(nextState);
           currentState = nextState;
+          if (!host.onViewVisibilityChange && nextCtx.isActive !== viewVisible) {
+            setViewVisible(nextCtx.isActive);
+            return;
+          }
           render();
         },
         dispose() {
           disposed = true;
-          mountedViewCount = Math.max(0, mountedViewCount - 1);
+          if (viewVisible) {
+            viewVisible = false;
+            visibleViewCount = Math.max(0, visibleViewCount - 1);
+          }
           unsubVisibility?.();
           unsubHost();
           queueMicrotask(() => root.unmount());

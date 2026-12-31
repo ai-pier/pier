@@ -13,6 +13,7 @@ import { PierSelect } from './pier-react.ts';
 
 export interface PolicyDrawerProps {
   open: boolean;
+  visible?: boolean;
   onClose: () => void;
   pushOverlayLayer?: (onDismiss: () => void) => () => void;
   copy: CaptainCopy;
@@ -36,6 +37,7 @@ export interface PolicyDrawerProps {
 
 export function PolicyDrawer({
   open,
+  visible = true,
   onClose,
   pushOverlayLayer,
   copy,
@@ -61,8 +63,10 @@ export function PolicyDrawer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const effectiveOpen = open && visible;
+
   useEffect(() => {
-    if (!open) return;
+    if (!effectiveOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose();
     };
@@ -72,7 +76,7 @@ export function PolicyDrawer({
       window.removeEventListener('keydown', onKeyDown);
       popOverlay?.();
     };
-  }, [open, onClose, pushOverlayLayer]);
+  }, [effectiveOpen, onClose, pushOverlayLayer]);
 
   const knownMatters = useMemo(() => {
     const map = new Map<string, string>();
@@ -100,7 +104,7 @@ export function PolicyDrawer({
     return [...map.entries()].map(([id, title]) => ({ id, title }));
   }, [captain, decisions, digestEntries, runningMatters]);
 
-  if (!open) return null;
+  if (!effectiveOpen) return null;
 
   const mutedSet = new Set(captain?.scope.excludeGroupIds ?? []);
   const isolatedSet = new Set(captain?.scope.isolatedGroupIds ?? []);

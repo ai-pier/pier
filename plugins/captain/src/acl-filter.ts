@@ -1,5 +1,10 @@
 import type { PierPluginServerHost, SessionTopologyInfo } from '@ai-pier/core/plugin';
-import type { CaptainInboxItem, CaptainInstance, CaptainRouteRecord } from './model.ts';
+import type {
+  CaptainChoiceRecord,
+  CaptainInboxItem,
+  CaptainInstance,
+  CaptainRouteRecord,
+} from './model.ts';
 import { evaluateCaptainScope } from './scope.ts';
 
 export interface RequestAclContext {
@@ -134,6 +139,34 @@ export async function filterAuthorizedRoutes(params: {
       continue;
     }
     out.push(route);
+  }
+  return out;
+}
+
+export function filterAuthorizedChoices(params: {
+  acl: RequestAclContext;
+  captainById: ReadonlyMap<string, CaptainInstance>;
+  choices: readonly CaptainChoiceRecord[];
+}): CaptainChoiceRecord[] {
+  const { acl, captainById, choices } = params;
+  const out: CaptainChoiceRecord[] = [];
+  for (const choice of choices) {
+    const cap = captainById.get(choice.captainId);
+    if (!cap || cap.scopeCorrupted) continue;
+    out.push({
+      ...choice,
+      options: choice.options.filter((opt) => {
+        if (!opt.matterId) return true;
+        const ancestors = acl.ancestorIdsByMatter.get(opt.matterId) ?? [];
+        if (
+          !evaluateCaptainScope(cap.scope, opt.matterId, ancestors, cap.scopeCorrupted)
+            .visibleDownstream
+        ) {
+          return false;
+        }
+        return !acl.topologyAvailable || acl.authorizedMatterIds.has(opt.matterId);
+      }),
+    });
   }
   return out;
 }

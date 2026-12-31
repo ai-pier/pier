@@ -2,7 +2,7 @@ import type { Agent } from './index.ts';
 import type { Receipt } from './adapter.ts';
 import type { PeerMessageReplyMode } from './peer-message.ts';
 import { parsePeerMessageEnvelope } from './peer-message.ts';
-import { parseMentionEnvelope, stripCaptainEnvelope } from './mentions.ts';
+import { parseMentionEnvelope } from './mentions.ts';
 import { replyImageLimits } from './replies.ts';
 
 export const queuedMessageSenderKinds = ['user', 'agent', 'cron', 'plugin', 'system'] as const;
@@ -121,11 +121,6 @@ export function stripQueuedMessagePreview(raw: string): {
     if (mentions.mentions.length > 0) {
       mentionCount += mentions.mentions.length;
       body = mentions.text;
-    }
-
-    const captain = stripCaptainEnvelope(body);
-    if (captain.stripped) {
-      body = captain.text;
     }
 
     const trailingPointer = TRAILING_POINTER_ENVELOPE.exec(body);

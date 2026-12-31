@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,6 +13,7 @@ import {
   SqliteCaptainStore,
   inboxItemToDecisionCard,
   type CaptainBootstrapResponse,
+  type CaptainStore,
   type CaptainTriagePolicy,
 } from '../src/index.ts';
 import {
@@ -589,6 +590,35 @@ async function runCrossUserAclSuite(backend: 'sqlite' | 'postgres') {
   const sessionOwner = new Map<string, string>();
   let revokeB = false;
 
+  // Provision valid per-user Captains cleanly in storage BEFORE starting the Hub
+  // (non-admin users are denied hub-local session creation without leaving zombie DB rows).
+  const seedStore: CaptainStore = pglite
+    ? new PostgresCaptainStore(createPgliteContext(pglite))
+    : new SqliteCaptainStore(dir);
+  await seedStore.init?.();
+  const wsId = hostname();
+  await seedStore.createCaptain({
+    workspaceId: wsId,
+    ownerId: 'user-a',
+    id: 'cap-user-a',
+    name: '船长A',
+    agent: 'codex',
+    cwd: dir,
+    sessionId: 'codex.seeded-cap-user-a',
+  });
+  await seedStore.saveSubject('cap-user-a', { id: 'user-a', role: 'user' });
+  await seedStore.createCaptain({
+    workspaceId: wsId,
+    ownerId: 'user-b',
+    id: 'cap-user-b',
+    name: '船长B',
+    agent: 'codex',
+    cwd: dir,
+    sessionId: 'codex.seeded-cap-user-b',
+  });
+  await seedStore.saveSubject('cap-user-b', { id: 'user-b', role: 'user' });
+  await seedStore.close();
+
   const policy: HubAuthPolicy = {
     async resolvePrincipal(req) {
       if (req.headers.authorization === 'Bearer tok-a') return { id: 'user-a', role: 'user' };
@@ -643,31 +673,29 @@ async function runCrossUserAclSuite(backend: 'sqlite' | 'postgres') {
       payload: { title: 'B协作项目', summary: '仅B可见', coordinatorSessionId: pubB },
     });
 
-    // Register captains for A and B (session creation may return 403 in hub-only user mode, captain record is persisted)
-    await hub.app.inject({
+    // Non-admin user cannot spawn hub-local Captain session and must leave ZERO zombie rows.
+    const deniedStart = await hub.app.inject({
       method: 'POST',
       url: '/api/plugins/captain/captains/start',
       headers: headersA,
       payload: {
-        id: 'cap-user-a',
-        name: '船长A',
+        id: 'cap-user-a-denied',
+        name: '被拒船长',
         agent: 'codex',
         cwd: dir,
         requestId: randomUUID(),
       },
     });
-    await hub.app.inject({
-      method: 'POST',
-      url: '/api/plugins/captain/captains/start',
-      headers: headersB,
-      payload: {
-        id: 'cap-user-b',
-        name: '船长B',
-        agent: 'codex',
-        cwd: dir,
-        requestId: randomUUID(),
-      },
+    assert.equal(deniedStart.statusCode, 403);
+    const listAfterDenied = await hub.app.inject({
+      method: 'GET',
+      url: '/api/plugins/captain/captains',
+      headers: headersA,
     });
+    assert.deepEqual(
+      (listAfterDenied.json() as { captains: Array<{ id: string }> }).captains.map((c) => c.id),
+      ['cap-user-a'],
+    );
 
     // User A gets 1 routine digest + 1 open decision
     const tA1 = adapter.completeTurn(leadA.id, 'A秘密模块单测已完成并通过。', 'a-digest-1');

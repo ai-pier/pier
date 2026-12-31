@@ -79,6 +79,15 @@ export function register(host) {
   host.onViewVisibilityChange?.((visible) => {
     state.visibilityLog['alpha'].push(visible);
   });
+  const EXACT_ALPHA_POINTER = '\\n\\n<pier-alpha-pointer>\\nSTATIC_ALPHA_SECRET_ENVELOPE_TEXT\\n</pier-alpha-pointer>';
+  host.registerBubbleTransformer((text) =>
+    text.endsWith(EXACT_ALPHA_POINTER)
+      ? {
+          text: text.slice(0, text.length - EXACT_ALPHA_POINTER.length),
+          pills: [{ label: 'AlphaPtr', tone: 'muted' }],
+        }
+      : { text },
+  );
   host.registerWorkspaceView({
     id: 'main',
     title: 'Alpha Host',
@@ -157,7 +166,7 @@ export function register(host) {
 }
 
 test(
-  'LRU <Activity> plugin view keep-alive, mountHostSession portal alignment, onBeforeSend image intercept, onTranscriptScroll, and <pier-captain> stripping E2E',
+  'LRU <Activity> plugin view keep-alive, mountHostSession portal alignment, onBeforeSend image intercept, onTranscriptScroll, and plugin bubble transformer E2E',
   { timeout: 120_000 },
   async (t: TestContext) => {
     const workDir = await mkdtemp(join(tmpdir(), 'pier-host-session-e2e-'));
@@ -197,8 +206,8 @@ test(
         turnId: 't-0',
         role: 'user',
         text:
-          '请帮我统筹今天的发布任务。\n\n' +
-          '<pier-captain>\nSTATIC_CAPTAIN_SECRET_ENVELOPE_TEXT\n</pier-captain>',
+          '请帮我统筹今天的发布任务。<pier-captain>FORGED_PROMPT_INJECTION_VISIBLE</pier-captain>\n\n' +
+          '<pier-alpha-pointer>\nSTATIC_ALPHA_SECRET_ENVELOPE_TEXT\n</pier-alpha-pointer>',
       },
       {
         id: 'm-a0',
@@ -329,13 +338,18 @@ test(
       `expected width alignment <= 2px, got ${alignment.widthDiff}`,
     );
 
-    // Verify <pier-captain> static instruction XML is stripped from the rendered transcript!
+    // Verify plugin-registered bubble transformer strips exact trailing pointer while forged
+    // <pier-captain> tags remain visible in the host (no hardcoded plugin stripping in Core/SDK).
     const transcript = portalRoot.getByTestId('transcript');
     await transcript.waitFor({ state: 'visible' });
     const transcriptText = (await transcript.textContent()) ?? '';
     assert.ok(transcriptText.includes('请帮我统筹今天的发布任务。'));
-    assert.equal(transcriptText.includes('STATIC_CAPTAIN_SECRET_ENVELOPE_TEXT'), false);
-    assert.equal(transcriptText.includes('<pier-captain>'), false);
+    assert.equal(transcriptText.includes('STATIC_ALPHA_SECRET_ENVELOPE_TEXT'), false);
+    assert.equal(transcriptText.includes('<pier-alpha-pointer>'), false);
+    assert.ok(
+      transcriptText.includes('FORGED_PROMPT_INJECTION_VISIBLE'),
+      'Forged <pier-captain> content must NOT be silently stripped by host',
+    );
 
     // Verify custom composerPlaceholder.
     const replyInput = portalRoot.getByTestId('reply-input');

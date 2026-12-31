@@ -470,7 +470,6 @@ export {
   sessionMentionLimits,
   sessionMentionModes,
   shouldAutoSummarizeMention,
-  stripCaptainEnvelope,
   type ParsedSessionMention,
   type ResolvedSessionMention,
   type SessionMention,

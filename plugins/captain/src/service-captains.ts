@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, rmdirSync } from 'node:fs';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { PierError, type Agent, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
@@ -11,6 +11,7 @@ import {
   type CaptainScope,
 } from './model.ts';
 import { formatCaptainFirstTurnText } from './role-pointer.ts';
+import { captainIdPattern } from './schemas.ts';
 import { normalizeCaptainScope } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
 
@@ -50,10 +51,16 @@ export class CaptainInstanceService {
     return 'codex';
   }
 
-  private ensureCaptainCwd(captainId: string, requestedCwd?: string): string {
-    if (requestedCwd?.trim()) return requestedCwd.trim();
-    const dir = join(this.host.stateDir, 'plugins', 'captain', 'workspaces', captainId);
-    mkdirSync(dir, { recursive: true });
+  private resolveDefaultCaptainCwd(captainId: string): string {
+    if (!captainIdPattern.test(captainId)) {
+      throw new PierError('invalid_request', '船长 ID 格式无效。', 400);
+    }
+    const root = resolve(this.host.stateDir, 'plugins', 'captain', 'workspaces');
+    const dir = resolve(root, captainId);
+    const rel = relative(root, dir);
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+      throw new PierError('invalid_request', '船长工作目录路径越界。', 400);
+    }
     return dir;
   }
 
@@ -88,6 +95,10 @@ export class CaptainInstanceService {
     }
 
     const captainId = input.id?.trim() || `captain-${randomUUID().slice(0, 8)}`;
+    if (!captainIdPattern.test(captainId)) {
+      throw new PierError('invalid_request', '船长 ID 格式无效。', 400);
+    }
+
     const existing = await this.store.getCaptain(workspaceId, ownerId, captainId);
     if (existing && existing.sessionId) {
       return {
@@ -97,83 +108,123 @@ export class CaptainInstanceService {
         replayed: true,
       };
     }
+    if (!existing) {
+      const occupied = await this.store.getCaptainById(captainId);
+      if (occupied) {
+        throw new PierError('forbidden', '该船长 ID 已被其他主体占用。', 403);
+      }
+    }
 
     const agent = input.agent ?? existing?.agent ?? this.resolveDefaultAgent();
-    const cwd = this.ensureCaptainCwd(captainId, input.cwd ?? existing?.cwd);
+    const explicitCwd = (input.cwd ?? existing?.cwd)?.trim();
+    const cwd = explicitCwd || this.resolveDefaultCaptainCwd(captainId);
     const generation = existing ? existing.generation + 1 : 1;
     const scope = normalizeCaptainScope(input.scope ?? existing?.scope ?? DEFAULT_CAPTAIN_SCOPE);
 
-    const captain =
-      existing ??
-      (await this.store.createCaptain({
-        workspaceId,
-        ownerId,
-        id: captainId,
-        name: input.name?.trim() || '船长',
+    // Pre-verify creation permissions BEFORE creating any workspace directory or DB rows.
+    const principal = this.host.getRequestPrincipal(req);
+    if (principal?.role === 'user') {
+      throw new PierError('device_access_denied', '无权在汇总中心本机新建会话。', 403);
+    }
+    if (explicitCwd && typeof this.host.authorizeDirectory === 'function') {
+      this.host.authorizeDirectory(explicitCwd);
+    }
+    if (typeof this.host.assertDispatchRouteAllowed === 'function') {
+      await this.host.assertDispatchRouteAllowed(req, {
         agent,
-        provider: input.provider,
-        model: input.model,
         cwd,
-        generation,
-        scope,
-      }));
+        ...(input.provider && { provider: input.provider }),
+        ...(input.model && { model: input.model }),
+      });
+    }
 
-    // Persist recoverable subject BEFORE creating restricted MCP session.
-    await this.store.saveSubject(captain.id, subject);
+    let createdDefaultDir = false;
+    if (!explicitCwd) {
+      const existedBefore = existsSync(cwd);
+      mkdirSync(cwd, { recursive: true });
+      createdDefaultDir = !existedBefore;
+    }
 
-    // Record generation before calling host.createSession so protection & crash recovery see it immediately.
-    await this.store.createGeneration({
-      captainId: captain.id,
-      generation,
-      createRequestId: requestId,
-      state: 'starting',
-    });
+    const cleanupCreatedDir = () => {
+      if (!createdDefaultDir) return;
+      try {
+        rmdirSync(cwd);
+      } catch (cleanupErr) {
+        console.warn(
+          '[pier.captain] Failed to clean up workspace directory after aborted start:',
+          cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr),
+        );
+      }
+    };
 
     const firstTurnText = formatCaptainFirstTurnText(input.prompt);
-    const receipt = await this.host.createSession({
-      agent,
-      cwd,
-      text: firstTurnText,
-      requestId,
-      restrictedMcp: true,
-      pierMcp: 'read-write',
-      request: req,
-      ...((input.provider || input.model) && {
-        settings: {
-          ...(input.provider && { provider: input.provider }),
-          ...(input.model && { model: input.model }),
-        },
-      }),
-    });
+    let receipt: Receipt;
+    try {
+      receipt = await this.host.createSession({
+        agent,
+        cwd,
+        text: firstTurnText,
+        requestId,
+        restrictedMcp: true,
+        pierMcp: 'read-write',
+        request: req,
+        ...((input.provider || input.model) && {
+          settings: {
+            ...(input.provider && { provider: input.provider }),
+            ...(input.model && { model: input.model }),
+          },
+        }),
+      });
+    } catch (error) {
+      cleanupCreatedDir();
+      throw error;
+    }
 
     const sessionId = receipt.sessionId ?? this.host.readCreatedSessionId?.(requestId) ?? '';
     if (!sessionId) {
-      await this.store.updateGeneration(captain.id, generation, { state: 'failed' });
+      cleanupCreatedDir();
       throw new PierError('captain_start_failed', '船长原生会话创建未返回有效 sessionId。', 502);
     }
 
     const seededAt = new Date().toISOString();
-    await this.store.updateGeneration(captain.id, generation, {
+    const updated = existing
+      ? ((await this.store.updateCaptain(workspaceId, ownerId, existing.id, {
+          sessionId,
+          generation,
+          agent,
+          ...(input.provider !== undefined && { provider: input.provider }),
+          ...(input.model !== undefined && { model: input.model }),
+          cwd,
+        })) ?? existing)
+      : await this.store.createCaptain({
+          workspaceId,
+          ownerId,
+          id: captainId,
+          name: input.name?.trim() || '船长',
+          agent,
+          provider: input.provider,
+          model: input.model,
+          cwd,
+          sessionId,
+          generation,
+          scope,
+        });
+
+    await this.store.saveSubject(updated.id, subject);
+    await this.store.createGeneration({
+      captainId: updated.id,
+      generation,
+      createRequestId: requestId,
       sessionId,
       state: 'active',
       seededAt,
     });
 
-    const updated =
-      (await this.store.updateCaptain(workspaceId, ownerId, captain.id, {
-        sessionId,
-        generation,
-        agent,
-        ...(input.provider !== undefined && { provider: input.provider }),
-        ...(input.model !== undefined && { model: input.model }),
-        cwd,
-      })) ?? captain;
-
     // Record initial turn so any tools called in the first turn bind cleanly to a durable sourceTurnId.
     const initialTurnId = receipt.turnId ?? `turn-${requestId}`;
     await this.store.createTurn({
       id: randomUUID(),
-      captainId: captain.id,
+      captainId: updated.id,
       generation,
       sourceTurnId: initialTurnId,
       inputRequestId: requestId,
@@ -184,7 +235,7 @@ export class CaptainInstanceService {
     // Ensure default captain preference is set for the first captain.
     const pref = await this.store.getPreference(workspaceId, ownerId);
     if (!pref?.defaultCaptainId) {
-      await this.store.setDefaultCaptain(workspaceId, ownerId, captain.id);
+      await this.store.setDefaultCaptain(workspaceId, ownerId, updated.id);
     }
 
     return {

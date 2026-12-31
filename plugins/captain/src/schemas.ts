@@ -38,8 +38,10 @@ export const captainRouteInputSchema = z.discriminatedUnion('action', [
 export type CaptainCandidatesInput = z.infer<typeof captainCandidatesInputSchema>;
 export type CaptainRouteInput = z.infer<typeof captainRouteInputSchema>;
 
+export const captainIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+
 export const startCaptainBodySchema = z.strictObject({
-  id: z.string().min(1).max(64).optional(),
+  id: z.string().regex(captainIdPattern).optional(),
   name: z.string().min(1).max(80).optional(),
   agent: z.string().regex(agentIdPattern).optional(),
   provider: z.string().regex(providerIdPattern).optional(),

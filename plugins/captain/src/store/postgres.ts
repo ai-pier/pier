@@ -339,6 +339,7 @@ export class PostgresCaptainStore implements CaptainStore {
   }
   listRoutes(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     states?: readonly CaptainRouteState[];
     limit?: number;
   }) {
@@ -371,7 +372,9 @@ export class PostgresCaptainStore implements CaptainStore {
   }
   listChoices(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     state?: CaptainChoiceState;
+    limit?: number;
   }): Promise<CaptainChoiceRecord[]> {
     return this.routing.listChoices(filter);
   }
@@ -399,6 +402,14 @@ export class PostgresCaptainStore implements CaptainStore {
   }
   claimInboxReply(id: string, captainId: string, expectedVersion: number, replyRequestId: string) {
     return this.inbox.claimInboxReply(id, captainId, expectedVersion, replyRequestId);
+  }
+  releaseInboxReplyClaim(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    replyRequestId: string,
+  ) {
+    return this.inbox.releaseInboxReplyClaim(id, captainId, expectedVersion, replyRequestId);
   }
   updateInboxState(
     id: string,

@@ -255,6 +255,7 @@ export interface CaptainStore {
   getRouteByRequestId(requestId: string): MaybePromise<CaptainRouteRecord | undefined>;
   listRoutes(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     states?: readonly CaptainRouteState[];
     limit?: number;
   }): MaybePromise<CaptainRouteRecord[]>;
@@ -277,7 +278,9 @@ export interface CaptainStore {
   getPendingChoiceByRouteId(routeId: string): MaybePromise<CaptainChoiceRecord | undefined>;
   listChoices(filter?: {
     captainId?: string;
+    captainIds?: readonly string[];
     state?: CaptainChoiceState;
+    limit?: number;
   }): MaybePromise<CaptainChoiceRecord[]>;
   claimChoice(
     id: string,
@@ -303,6 +306,12 @@ export interface CaptainStore {
     limit?: number;
   }): MaybePromise<CaptainInboxItem[]>;
   claimInboxReply(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    replyRequestId: string,
+  ): MaybePromise<CaptainInboxItem | undefined>;
+  releaseInboxReplyClaim(
     id: string,
     captainId: string,
     expectedVersion: number,

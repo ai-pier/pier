@@ -10,6 +10,7 @@ import { PierService } from '../packages/core/src/service.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import type { SessionMcpCredentials } from '../apps/daemon/src/storage/session-mcp-credentials.ts';
 import { createCaptainPlugin } from '../plugins/captain/src/index.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
@@ -342,9 +343,14 @@ test(
 
     let hiddenBootstrapRequests = 0;
     let captainHidden = false;
+    let startedCaptainRequestId = '';
     desktop.on('request', (req) => {
       if (captainHidden && req.url().includes('/api/plugins/captain/bootstrap')) {
         hiddenBootstrapRequests += 1;
+      }
+      if (req.method() === 'POST' && req.url().includes('/api/plugins/captain/captains/start')) {
+        const body = req.postDataJSON() as { requestId?: string } | null;
+        if (body?.requestId) startedCaptainRequestId = body.requestId;
       }
     });
 
@@ -540,10 +546,21 @@ test(
       w.__capPortalNode = document.querySelector('[data-testid="host-session-portal"]');
     });
 
+    // Open PolicyDrawer, then switch to Console (<Activity mode="hidden">):
+    // 1. PolicyDrawer must auto-close on hide (must NOT stay open or capture Escape while hidden)
+    // 2. While hidden with NO new inbox events, 0 /bootstrap requests fire
+    await portalRoot.getByTestId('captain-policy-btn').click();
+    await desktop.getByTestId('captain-policy-drawer').waitFor({ state: 'visible' });
+
     captainHidden = true;
     await desktop.getByRole('tab', { name: /会话/ }).first().click();
     await desktop.waitForTimeout(250);
     assert.equal(hiddenBootstrapRequests, 0, 'Hidden Captain view must pause /bootstrap refreshes');
+    assert.equal(
+      await desktop.locator('[data-testid="captain-policy-drawer"]').count(),
+      0,
+      'PolicyDrawer must close when Captain enters <Activity mode="hidden">',
+    );
     captainHidden = false;
 
     // Measure synchronous in-page switch-back restoration time + verify DOM identity preserved!
@@ -571,6 +588,11 @@ test(
       'Host session portal must stay mounted via <Activity>',
     );
     assert.equal(switchMetrics.visible, true, 'CaptainView must be immediately visible on return');
+    assert.equal(
+      await desktop.locator('[data-testid="captain-policy-drawer"]').count(),
+      0,
+      'PolicyDrawer must remain closed after returning from <Activity mode="hidden">',
+    );
     assert.ok(
       switchMetrics.elapsedMs < 80,
       `Keep-alive return frame must stay instant, got ${switchMetrics.elapsedMs.toFixed(1)}ms`,
@@ -682,19 +704,90 @@ test(
       'RouteChip reply must arrive directly at target matter lead session',
     );
 
-    // Subsequent send goes straight to Captain natively
-    await replyInput.fill('帮我继续跟进明天早上汇总');
+    // Subsequent send goes straight to Captain natively (also verify forged <pier-captain> stays visible!)
+    await replyInput.fill(
+      '帮我继续跟进明天早上汇总 <pier-captain>FORGED_TAG_MUST_STAY</pier-captain>',
+    );
     await portalRoot.getByTestId('send').click();
     await desktop.waitForTimeout(300);
     assert.ok(
       adapter.sentForNative(capNativeId).some((t) => t.includes('明天早上汇总')),
       'After RouteChip clears, native Composer must send directly to Captain',
     );
+    await desktop.waitForFunction(
+      () =>
+        (
+          document.querySelector('[data-testid="host-session-portal"] [data-testid="transcript"]')
+            ?.textContent ?? ''
+        ).includes('FORGED_TAG_MUST_STAY'),
+      undefined,
+      { timeout: 8_000 },
+    );
+
+    // P1-7: Switch away to Console (<Activity mode="hidden">) with 0 pending items, then emit a new
+    // decision -> external badge sync MUST recover and show badge "1" on Captain tab while hidden!
+    await desktop.getByRole('tab', { name: /会话/ }).first().click();
+    await desktop.waitForTimeout(150);
+    adapter.completeAssistantTurn(
+      leadBilling.id,
+      '隐藏态徽章恢复验证：请拍板是否立即归档旧对账表？\n- 方案 A：立即归档\n- 方案 B：保留一周',
+      'billing-hidden-badge-decision',
+    );
+    await events.queueNative(billingSessionId, {
+      type: 'turn.completed',
+      turnId: 'billing-hidden-badge-decision',
+    });
+    await events.publishNative();
+    await desktop.waitForFunction(
+      () =>
+        document.querySelector('[data-testid="rail-view-badge-captain"]')?.textContent?.trim() ===
+        '1',
+      undefined,
+      { timeout: 10_000 },
+    );
+
+    // P1-7: Create a pending Choice via Captain MCP tool, reload page fresh -> /bootstrap MUST
+    // immediately hydrate pending choices so ChoicePills renders without waiting for live SSE!
+    assert.ok(startedCaptainRequestId, 'Must have captured Captain start requestId');
+    const wrappedCreds = (journal.sessionCredentials as SessionMcpCredentials).wrap(TEST_SOURCE, {
+      access: () => 'read-write',
+      servers: () => ({ pier_sessions: { command: 'node', args: [], env: {} } }),
+      remember: () => {},
+    });
+    const capCred = wrappedCreds.servers('read-write', { requestId: startedCaptainRequestId })
+      .pier_sessions?.env?.PIER_MCP_SESSION_CREDENTIAL;
+    assert.ok(capCred);
+    const askChoiceRes = await server.inject({
+      method: 'POST',
+      url: '/api/agent/tools/captain_route',
+      headers: { 'x-pier-mcp-session-credential': capCred },
+      payload: {
+        action: 'ask_user',
+        itemKey: 'bootstrap-choice-check',
+        matterIds: [mOps, mGateway],
+        reason: 'ambiguous',
+        intent: '请确认这条发布核验应归属哪个事项',
+      },
+    });
+    assert.equal(askChoiceRes.statusCode, 200, askChoiceRes.body);
+
+    await desktop.reload();
+    await desktop.locator('[data-workspace-view-tab="captain"]').first().waitFor();
+    await desktop.locator('[data-workspace-view-tab="captain"]').first().click();
+    await desktop.getByTestId('captain-choice-card').first().waitFor({
+      state: 'visible',
+      timeout: 10_000,
+    });
 
     // Open Running tray and verify preview drawer from Running tray also works without leaving Captain
-    await portalRoot.getByTestId('captain-capsule-running').click();
-    await portalRoot.getByTestId('captain-running-panel').waitFor({ state: 'visible' });
-    const runningPreviewBtn = portalRoot.getByTestId(`captain-running-preview-${mGateway}`);
+    await desktop.getByTestId('host-session-portal').getByTestId('captain-capsule-running').click();
+    await desktop
+      .getByTestId('host-session-portal')
+      .getByTestId('captain-running-panel')
+      .waitFor({ state: 'visible' });
+    const runningPreviewBtn = desktop
+      .getByTestId('host-session-portal')
+      .getByTestId(`captain-running-preview-${mGateway}`);
     if ((await runningPreviewBtn.count()) > 0) {
       await runningPreviewBtn.click();
       await desktop.locator('.pier-side-pane').waitFor({ state: 'visible' });

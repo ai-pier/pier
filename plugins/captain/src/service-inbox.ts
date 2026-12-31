@@ -80,6 +80,157 @@ export class CaptainInboxService {
     }
   }
 
+  private async inspectDeliveryOperation(
+    requestId: string,
+  ): Promise<
+    { kind: 'completed'; receipt?: Receipt } | { kind: 'not_delivered' } | { kind: 'uncertain' }
+  > {
+    try {
+      const op = await this.host.readOperation(requestId);
+      if (!op || op.state === 'failed') return { kind: 'not_delivered' };
+      if (op.state === 'completed') return { kind: 'completed', receipt: op.receipt };
+      return { kind: 'uncertain' };
+    } catch (error) {
+      console.warn(
+        '[pier.captain] Failed to inspect inbox reply operation; keeping claim locked:',
+        error instanceof Error ? error.message : String(error),
+      );
+      return { kind: 'uncertain' };
+    }
+  }
+
+  private async finalizeRepliedItem(params: {
+    ownerId: string;
+    captain: CaptainInstance;
+    item: CaptainInboxItem;
+    requestId: string;
+    targetSessionId: string;
+    eventExtra?: Record<string, unknown>;
+  }): Promise<CaptainInboxItem> {
+    const { ownerId, captain, item, requestId, targetSessionId, eventExtra } = params;
+    const replied =
+      (await this.store.updateInboxState(item.id, captain.id, item.version, {
+        state: 'replied',
+        replyRequestId: requestId,
+      })) ?? item;
+
+    await this.events.emit({
+      type: 'inbox.updated',
+      ownerId,
+      resourceId: replied.id,
+      sessionId: targetSessionId,
+      payload: {
+        captainId: captain.id,
+        itemId: replied.id,
+        matterId: replied.matterId,
+        state: replied.state,
+        ...eventExtra,
+      },
+    });
+    return replied;
+  }
+
+  private async deliverClaimedInboxReply(params: {
+    req: unknown;
+    ownerId: string;
+    captain: CaptainInstance;
+    item: CaptainInboxItem;
+    expectedVersion: number;
+    requestId: string;
+    targetSessionId: string;
+    text: string;
+    eventExtra?: Record<string, unknown>;
+  }): Promise<{ item: CaptainInboxItem; receipt: Receipt }> {
+    const { req, ownerId, captain, requestId, targetSessionId, text, eventExtra } = params;
+    let current = params.item;
+    let expectedVersion = params.expectedVersion;
+
+    // Self-heal any stale reply_request_id left behind from an interrupted attempt.
+    if (current.state === 'open' && current.replyRequestId) {
+      const prior = await this.inspectDeliveryOperation(current.replyRequestId);
+      if (prior.kind === 'completed') {
+        const reconciled = await this.finalizeRepliedItem({
+          ownerId,
+          captain,
+          item: current,
+          requestId: current.replyRequestId,
+          targetSessionId,
+          eventExtra,
+        });
+        if (current.replyRequestId === requestId) {
+          return {
+            item: reconciled,
+            receipt: prior.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId },
+          };
+        }
+        throw new PierError('version_conflict', '该待拍板条目已完成回复。', 409);
+      }
+      if (prior.kind === 'not_delivered') {
+        const released = await this.store.releaseInboxReplyClaim(
+          current.id,
+          captain.id,
+          current.version,
+          current.replyRequestId,
+        );
+        if (released) {
+          if (expectedVersion === current.version) {
+            expectedVersion = released.version;
+          }
+          current = released;
+        }
+      }
+    }
+
+    const claimed = await this.store.claimInboxReply(
+      current.id,
+      captain.id,
+      expectedVersion,
+      requestId,
+    );
+    if (!claimed) {
+      throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
+    }
+
+    const subject = captureRecoverableSubject(this.host, req);
+    let receipt: Receipt;
+    try {
+      receipt = await this.host.requestAs<Receipt>(subject, {
+        origin: 'human',
+        method: 'POST',
+        url: `/api/sessions/${encodeURIComponent(targetSessionId)}/messages`,
+        payload: {
+          text,
+          requestId,
+        },
+      });
+    } catch (error) {
+      const outcome = await this.inspectDeliveryOperation(requestId);
+      if (outcome.kind === 'completed') {
+        receipt = outcome.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId };
+      } else {
+        if (outcome.kind === 'not_delivered') {
+          await this.store.releaseInboxReplyClaim(
+            claimed.id,
+            captain.id,
+            claimed.version,
+            requestId,
+          );
+        }
+        throw error;
+      }
+    }
+
+    const replied = await this.finalizeRepliedItem({
+      ownerId,
+      captain,
+      item: claimed,
+      requestId,
+      targetSessionId,
+      eventExtra,
+    });
+    return { item: replied, receipt };
+  }
+
   /**
    * Inline reply directly to the originating Matter lead session (`origin: 'human'`).
    * Hard invariant: ZERO interaction with the Captain session, ZERO Captain turns or model calls.
@@ -102,48 +253,16 @@ export class CaptainInboxService {
 
     await this.verifyLeadDeliveryAcl({ req, captain, item: existing });
 
-    const requestId = input.requestId ?? randomUUID();
-    const claimed = await this.store.claimInboxReply(
-      existing.id,
-      captain.id,
-      input.expectedVersion,
-      requestId,
-    );
-    if (!claimed) {
-      throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
-    }
-
-    const subject = captureRecoverableSubject(this.host, req);
-    const receipt = await this.host.requestAs<Receipt>(subject, {
-      origin: 'human',
-      method: 'POST',
-      url: `/api/sessions/${encodeURIComponent(existing.sessionId)}/messages`,
-      payload: {
-        text: input.text,
-        requestId,
-      },
-    });
-
-    const replied =
-      (await this.store.updateInboxState(claimed.id, captain.id, claimed.version, {
-        state: 'replied',
-        replyRequestId: requestId,
-      })) ?? claimed;
-
-    await this.events.emit({
-      type: 'inbox.updated',
+    return this.deliverClaimedInboxReply({
+      req,
       ownerId,
-      resourceId: replied.id,
-      sessionId: existing.sessionId,
-      payload: {
-        captainId: captain.id,
-        itemId: replied.id,
-        matterId: replied.matterId,
-        state: replied.state,
-      },
+      captain,
+      item: existing,
+      expectedVersion: input.expectedVersion,
+      requestId: input.requestId ?? randomUUID(),
+      targetSessionId: existing.sessionId,
+      text: input.text,
     });
-
-    return { item: replied, receipt };
   }
 
   /**
@@ -214,45 +333,16 @@ export class CaptainInboxService {
       }
     }
 
-    const expectedVersion = input.expectedVersion ?? existing.version;
-    const requestId = input.requestId ?? randomUUID();
-    const claimed = await this.store.claimInboxReply(
-      existing.id,
-      captain.id,
-      expectedVersion,
-      requestId,
-    );
-    if (!claimed) {
-      throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
-    }
-
-    const subject = captureRecoverableSubject(this.host, req);
-    const receipt = await this.host.requestAs<Receipt>(subject, {
-      origin: 'human',
-      method: 'POST',
-      url: `/api/sessions/${encodeURIComponent(targetSessionId)}/messages`,
-      payload: {
-        text: outboundText,
-        requestId,
-      },
-    });
-
-    const replied =
-      (await this.store.updateInboxState(claimed.id, captain.id, claimed.version, {
-        state: 'replied',
-        replyRequestId: requestId,
-      })) ?? claimed;
-
-    await this.events.emit({
-      type: 'inbox.updated',
+    const { item: replied, receipt } = await this.deliverClaimedInboxReply({
+      req,
       ownerId,
-      resourceId: replied.id,
-      sessionId: targetSessionId,
-      payload: {
-        captainId: captain.id,
-        itemId: replied.id,
-        matterId: replied.matterId,
-        state: replied.state,
+      captain,
+      item: existing,
+      expectedVersion: input.expectedVersion ?? existing.version,
+      requestId: input.requestId ?? randomUUID(),
+      targetSessionId,
+      text: outboundText,
+      eventExtra: {
         delegated: Boolean(input.delegateToCaptain),
         ...(selectedOption && { optionId: selectedOption.id }),
       },

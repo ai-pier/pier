@@ -145,6 +145,28 @@ export class PostgresCaptainInboxRepo {
     return mapInboxRow(res.rows[0]);
   }
 
+  async releaseInboxReplyClaim(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    replyRequestId: string,
+  ): Promise<CaptainInboxItem | undefined> {
+    const now = new Date().toISOString();
+    const res = await this.db.query<RawInboxRow>(
+      `UPDATE ${this.tables.inbox}
+       SET reply_request_id = NULL,
+           version = version + 1,
+           updated_at = $1
+       WHERE id = $2 AND captain_id = $3 AND state = 'open'
+         AND version = $4 AND reply_request_id = $5
+       RETURNING *`,
+      [now, id, captainId, expectedVersion, replyRequestId],
+    );
+    if (!res.rows[0]) return undefined;
+    await this.bumpRevision();
+    return mapInboxRow(res.rows[0]);
+  }
+
   async updateInboxState(
     id: string,
     captainId: string,

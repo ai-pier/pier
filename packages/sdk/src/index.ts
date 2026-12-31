@@ -61,7 +61,6 @@ export {
   shareModes,
   shouldAutoSummarizeMention,
   sortAttentionItems,
-  stripCaptainEnvelope,
   stripQueuedMessagePreview,
   uplinkAccessLevels,
 } from '@ai-pier/core';

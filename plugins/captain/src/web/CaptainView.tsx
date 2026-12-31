@@ -141,6 +141,17 @@ export function CaptainView({
     }
   }, [visible]);
 
+  // Close transient PolicyDrawer whenever Captain enters <Activity mode="hidden">.
+  useEffect(() => {
+    if (!visible) {
+      setPolicyDrawerOpen(false);
+    }
+  }, [visible]);
+
+  const handleClosePolicyDrawer = useCallback(() => {
+    setPolicyDrawerOpen(false);
+  }, []);
+
   const handleRouteBeforeSend = useCallback(
     async (payload: HostSessionBeforeSendPayload): Promise<{ handled: boolean }> => {
       const target = routeTargetRef.current;
@@ -478,8 +489,9 @@ export function CaptainView({
         : null}
 
       <PolicyDrawer
-        open={policyDrawerOpen}
-        onClose={() => setPolicyDrawerOpen(false)}
+        open={visible && policyDrawerOpen}
+        visible={visible}
+        onClose={handleClosePolicyDrawer}
         pushOverlayLayer={pushOverlayLayer}
         copy={copy}
         locale={locale}

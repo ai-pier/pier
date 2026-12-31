@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import {
+  filterAuthorizedChoices,
   filterAuthorizedInboxItems,
   loadRequestAclContext,
   type RequestAclContext,
@@ -202,7 +203,7 @@ export function registerCaptainBootstrapRoutes(
           null;
       }
 
-      const [acl, rawOpenItems, rawDigestEntries, policies] = await Promise.all([
+      const [acl, rawOpenItems, rawDigestEntries, policies, rawPendingChoices] = await Promise.all([
         loadRequestAclContext(service.host, req),
         service.store.listInboxItems({
           ownerId,
@@ -220,7 +221,19 @@ export function registerCaptainBootstrapRoutes(
           ...(captain && { captainId: captain.id }),
           includeGlobal: true,
         }),
+        captain
+          ? service.store.listChoices({
+              captainId: captain.id,
+              state: 'pending',
+            })
+          : Promise.resolve([]),
       ]);
+
+      const choices = filterAuthorizedChoices({
+        acl,
+        captainById,
+        choices: rawPendingChoices,
+      });
 
       const [authorizedOpenItems, authorizedDigest, matterSummary] = await Promise.all([
         filterAuthorizedInboxItems({
@@ -277,6 +290,7 @@ export function registerCaptainBootstrapRoutes(
           entries: digestEntries,
         },
         policies,
+        choices,
       };
 
       const digestHash = createHash('sha256')

@@ -1,4 +1,4 @@
-import { stripCaptainEnvelope, type Session } from '@ai-pier/core';
+import type { Session } from '@ai-pier/core';
 import type {
   BubblePresentation,
   MentionRank,
@@ -34,13 +34,6 @@ export function transformBubblePresentation(
     const result = fn(text);
     text = result.text;
     if (result.pills) pills.push(...result.pills);
-  }
-  const captain = stripCaptainEnvelope(text);
-  if (captain.stripped) {
-    text = captain.text;
-    if (!pills.some((pill) => pill.label === 'Captain')) {
-      pills.push({ label: 'Captain', tone: 'muted' });
-    }
   }
   return { text, pills };
 }

@@ -135,6 +135,28 @@ export class SqliteCaptainInboxRepo {
     return this.getInboxItem(id);
   }
 
+  releaseInboxReplyClaim(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    replyRequestId: string,
+  ): CaptainInboxItem | undefined {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE captain_inbox
+         SET reply_request_id = NULL,
+             version = version + 1,
+             updated_at = ?
+         WHERE id = ? AND captain_id = ? AND state = 'open'
+           AND version = ? AND reply_request_id = ?`,
+      )
+      .run(now, id, captainId, expectedVersion, replyRequestId);
+    if (Number(res.changes) !== 1) return undefined;
+    this.bumpRevision();
+    return this.getInboxItem(id);
+  }
+
   updateInboxState(
     id: string,
     captainId: string,

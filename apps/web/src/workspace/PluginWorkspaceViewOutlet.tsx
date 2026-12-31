@@ -58,6 +58,16 @@ function CachedPluginWorkspaceView({
   const handleRef = useRef<PierWorkspaceViewCleanup>(undefined);
   const scrollOffsetsRef = useRef<Map<HTMLElement, { top: number; left: number }>>(new Map());
   const wasActiveRef = useRef(active);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+
+  const pushOverlayLayer = useCallback(
+    (onDismiss: () => void) => {
+      if (!activeRef.current) return () => {};
+      return overlayStack.push(onDismiss);
+    },
+    [overlayStack],
+  );
 
   const onEvent = useCallback(
     (listener: (event: PierEvent) => void) => {
@@ -89,11 +99,11 @@ function CachedPluginWorkspaceView({
     () => ({
       ...baseContext,
       isActive: active,
-      pushOverlayLayer: overlayStack.push,
+      pushOverlayLayer,
       onEvent,
       onPluginEvent,
     }),
-    [baseContext, active, overlayStack.push, onEvent, onPluginEvent],
+    [baseContext, active, pushOverlayLayer, onEvent, onPluginEvent],
   );
 
   const latestContextRef = useRef(context);
