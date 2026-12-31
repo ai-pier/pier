@@ -9,6 +9,9 @@ const CACHE_NAME = 'pier-static-dev';
 const MAINTENANCE_SCRIPT_SHA256 = 'dev';
 const HASHED_ASSET_PATTERN = /^assets\/[a-zA-Z0-9._-]+-[A-Za-z0-9]{8,}\.(?:js|css|woff2?|svg|png)$/;
 const EXCLUDED_NAV_QUERY_KEYS = ['share', 'invite', 'token', 'download', 'pair', 'ca-ticket'];
+// Tracks in-flight Cache Storage writes keyed by request URL so an immediate follow-up
+// request awaits the committing put() instead of observing a read-after-write cache miss.
+const pendingStaticWrites = new Map();
 
 // prettier-ignore
 const MAINTENANCE_INLINE_SCRIPT = "(function(){var r=document.documentElement;try{var s=localStorage.getItem('ai-pier.theme'),d=s==='dark'||(s!=='light'&&window.matchMedia&&matchMedia('(prefers-color-scheme:dark)').matches),t=d?'dark':'light';r.dataset.theme=t;r.style.colorScheme=t;}catch(e){r.dataset.theme='light';void e;}var lang='zh';try{var q=new URLSearchParams(location.search).get('lang'),sl=localStorage.getItem('ai-pier.locale'),raw=(q||sl||navigator.language||'zh').toLowerCase();if(raw.indexOf('en')===0)lang='en';}catch(e){lang='zh';void e;}var en=lang==='en',tEl=document.getElementById('m-title'),sEl=document.getElementById('m-sub'),stEl=document.getElementById('m-status'),dEl=document.getElementById('m-diag'),bEl=document.getElementById('m-retry');if(en){document.title='AI Pier · Upgrading & Restarting';if(tEl)tEl.textContent='Service upgrading and restarting, recovering automatically…';if(sEl)sEl.textContent='The service is completing a controlled restart. You will return automatically once ready.';if(bEl)bEl.textContent='Retry now';}var bm=document.querySelector('meta[name=\"pier-scope\"]'),mb=(bm&&bm.content)||'',bp=mb&&mb!=='/'?mb:'';if(!bp){var p=location.pathname||'/';if(p.slice(-11)==='/index.html')p=p.slice(0,-10);else if(p!=='/'&&p.charAt(p.length-1)!=='/')p+='/';bp=p||'/';}if(bp.charAt(bp.length-1)!=='/')bp+='/';var rUrl=new URL(bp+'readyz',location.origin).href,fUrl=new URL(bp+'api/access/password/status',location.origin).href,sched=[500,1000,2000,4000,8000],att=0,busy=false,mp=false,tm=null,t0=Date.now(),GK='ai-pier.maintenance-reload-guard';function msg(z,e){if(stEl)stEl.textContent=en?e:z;}function prolonged(){if(!dEl)return;dEl.hidden=false;dEl.textContent=en?'Recovery is taking longer than usual. Run pier status or pier doctor on the host if this persists.':'恢复时间较长，若持续未恢复请在宿主机执行 pier status 或 pier doctor 查看诊断信息。';}function parseRA(v){if(!v)return 0;var sec=Number(v);if(Number.isFinite(sec)&&sec>0)return Math.min(60000,Math.max(500,Math.round(sec*1000)));var dt=Date.parse(v);if(Number.isFinite(dt)){var dl=dt-Date.now();if(dl>0)return Math.min(60000,Math.max(500,dl));}return 0;}function delayMs(ra){var base=sched[Math.min(att,sched.length-1)],j=base*(0.8+Math.random()*0.4),hf=document.hidden?3:1;return Math.max(Math.round(j*hf),ra||0);}function allowOnce(g){try{var raw=sessionStorage.getItem(GK),now=Date.now(),rec=raw?JSON.parse(raw):null;if(rec&&rec.gen===g&&typeof rec.at==='number'&&now-rec.at<15000&&rec.count>=1)return false;sessionStorage.setItem(GK,JSON.stringify({gen:g,at:now,count:1}));return true;}catch(e){void e;return true;}}function clearGuard(){try{sessionStorage.removeItem(GK);}catch(e){void e;}}function recover(g,m){try{var u=new URL(location.href);if((u.protocol!=='http:'&&u.protocol!=='https:')||u.origin!==location.origin)return;if(m){clearGuard();}else if(!allowOnce(g||'ready')){msg('服务已恢复但页面仍处于维护态，请点击手动重试。','Service is ready; click retry to reopen.');prolonged();return;}msg('服务已恢复，正在返回工作台…','Service ready, returning to workspace…');location.replace(u.href);}catch(e){void e;location.reload();}}async function probe(m){if(m)mp=true;if(busy)return;busy=true;var isM=Boolean(m||mp);mp=false;if(tm){clearTimeout(tm);tm=null;}var ra=0;msg('正在检查服务就绪状态…','Checking service readiness…');try{var res=await fetch(rUrl,{method:'GET',cache:'no-store',credentials:'same-origin',redirect:'error',headers:{Accept:'application/json'}});ra=parseRA(res.headers.get('retry-after'));var maint=res.headers.get('x-pier-maintenance')==='1',ct=(res.headers.get('content-type')||'').toLowerCase();if(res.status===200&&!maint&&ct.indexOf('application/json')>=0){var data=await res.json();if(data&&data.ok===true&&data.status==='ready'){recover(res.headers.get('x-pier-instance-id')||res.headers.get('x-pier-web-build')||'ready',isM||mp);return;}}if(res.status===404){var fb=await fetch(fUrl,{method:'GET',cache:'no-store',credentials:'same-origin',redirect:'error',headers:{Accept:'application/json'}});var ft=(fb.headers.get('content-type')||'').toLowerCase();if(fb.status===200&&ft.indexOf('application/json')>=0){var fd=await fb.json();if(fd&&typeof fd.enabled==='boolean'){recover('legacy-ready',isM||mp);return;}}}}catch(err){r.dataset.lastProbeError=(err&&err.name)||'network';}finally{busy=false;}if(mp){att=0;probe(true);return;}att+=1;if(att>=8||Date.now()-t0>=45000)prolonged();var w=delayMs(ra),ws=Math.max(1,Math.round(w/1000));msg('服务升级重启中，将在 '+ws+' 秒后自动重试…','Restarting, retrying automatically in '+ws+'s…');tm=setTimeout(function(){probe(false);},w);}if(bEl)bEl.addEventListener('click',function(){att=0;probe(true);});window.addEventListener('online',function(){if(!busy)probe(false);});document.addEventListener('visibilitychange',function(){if(!document.hidden&&!busy)probe(false);});tm=setTimeout(function(){probe(false);},sched[0]);})();";
@@ -256,6 +259,53 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+async function waitForPendingStaticWrite(cacheKey) {
+  let pending = pendingStaticWrites.get(cacheKey);
+  while (pending) {
+    await pending;
+    const next = pendingStaticWrites.get(cacheKey);
+    pending = next && next !== pending ? next : undefined;
+  }
+}
+
+/**
+ * Clone `response` synchronously before returning it to the page and start
+ * `cache.put()` immediately while registering a per-URL write barrier so
+ * back-to-back requests never observe a read-after-write cache miss.
+ */
+function scheduleStaticCacheWrite(cache, request, response, event) {
+  let responseForCache;
+  try {
+    responseForCache = response.clone();
+  } catch (error) {
+    void error;
+    return null;
+  }
+  const cacheKey = request.url;
+  let putPromise;
+  try {
+    putPromise = Promise.resolve(cache.put(request, responseForCache));
+  } catch (error) {
+    void error;
+    return null;
+  }
+  const write = putPromise
+    .catch((error) => {
+      // Cache writes may fail under quota limits or restricted browsing modes; keep fetch live.
+      void error;
+    })
+    .finally(() => {
+      if (pendingStaticWrites.get(cacheKey) === write) {
+        pendingStaticWrites.delete(cacheKey);
+      }
+    });
+  pendingStaticWrites.set(cacheKey, write);
+  if (typeof event.waitUntil === 'function') {
+    event.waitUntil(write);
+  }
+  return write;
+}
+
 self.addEventListener('fetch', (event) => {
   const request = event && event.request;
   const scopeHref = self.registration.scope;
@@ -271,7 +321,8 @@ self.addEventListener('fetch', (event) => {
             return buildMaintenanceFallbackResponse(scopeHref, retryAfter);
           }
           return response;
-        } catch {
+        } catch (error) {
+          void error;
           return buildMaintenanceFallbackResponse(scopeHref, '2');
         }
       })(),
@@ -283,24 +334,23 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     (async () => {
       const cacheStorage = typeof caches !== 'undefined' ? caches : self.caches;
+      const cacheKey = request.url;
       let cache = null;
       if (cacheStorage && typeof cacheStorage.open === 'function') {
         try {
           cache = await cacheStorage.open(CACHE_NAME);
+          await waitForPendingStaticWrite(cacheKey);
           const cached = await cache.match(request);
           if (cached) return cached;
-        } catch {
+        } catch (error) {
+          void error;
           cache = null;
         }
       }
       const response = await fetchFn(request);
       if (cache && isCacheableStaticResponse(response, request)) {
-        const write = Promise.resolve()
-          .then(() => cache.put(request, response.clone()))
-          .catch(() => {});
-        if (typeof event.waitUntil === 'function') {
-          event.waitUntil(write);
-        } else {
+        const write = scheduleStaticCacheWrite(cache, request, response, event);
+        if (write && typeof event.waitUntil !== 'function') {
           await write;
         }
       }

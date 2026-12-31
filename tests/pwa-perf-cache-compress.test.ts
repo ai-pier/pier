@@ -775,6 +775,197 @@ test('built sw.js enforces strict static-asset allowlist, Cache-First hits, resp
   await subpathAssetPromise;
 });
 
+test('built sw.js clones responses synchronously and serializes follow-up reads behind in-flight cache.put writes', async () => {
+  const swSource = await readFile(resolve('apps/web/dist/sw.js'), 'utf8');
+  const cacheMatch = swSource.match(/const CACHE_NAME = '(pier-static-[0-9a-f]{12})';/);
+  assert.ok(cacheMatch, 'built sw.js must embed a fingerprinted CACHE_NAME');
+  const activeCacheName = cacheMatch[1];
+
+  const listeners = new Map<string, (event: unknown) => void>();
+  const cacheBuckets = new Map<string, Map<string, MockResponse>>();
+  let putGate: Promise<void> | undefined;
+  let putFailNext = false;
+  let putStarted = 0;
+
+  const cachesMock = {
+    async keys() {
+      return [...cacheBuckets.keys()];
+    },
+    async delete(name: string) {
+      return cacheBuckets.delete(name);
+    },
+    async open(name: string) {
+      let bucket = cacheBuckets.get(name);
+      if (!bucket) {
+        bucket = new Map<string, MockResponse>();
+        cacheBuckets.set(name, bucket);
+      }
+      return {
+        async match(request: { url: string }) {
+          return bucket!.get(request.url);
+        },
+        async put(request: { url: string }, response: MockResponse) {
+          putStarted += 1;
+          if (putGate) await putGate;
+          if (putFailNext) {
+            putFailNext = false;
+            throw new Error('QuotaExceededError');
+          }
+          bucket!.set(request.url, response);
+        },
+      };
+    },
+  };
+
+  let networkCalls = 0;
+  let cloneFailNext = false;
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    Headers,
+    caches: cachesMock,
+    fetch: async (req: { url: string }) => {
+      networkCalls += 1;
+      let consumed = false;
+      const failClone = cloneFailNext;
+      cloneFailNext = false;
+      const headers = new Headers({
+        'content-type': defaultContentTypeForUrl(req.url),
+        'cache-control': 'public, max-age=31536000, immutable',
+      });
+      const live: MockResponse & { markConsumed(): void } = {
+        ok: true,
+        status: 200,
+        type: 'basic',
+        url: req.url,
+        redirected: false,
+        body: `net#${networkCalls}:${req.url}`,
+        headers,
+        markConsumed() {
+          consumed = true;
+        },
+        clone() {
+          if (consumed || failClone) {
+            throw new TypeError("Failed to execute 'clone' on 'Response': body is already used");
+          }
+          return makeResponse(live.body, {
+            url: live.url,
+            headers: Object.fromEntries(headers.entries()),
+          });
+        },
+      };
+      return live;
+    },
+    self: {
+      registration: {
+        scope: 'https://pier.example.com/',
+        showNotification: async () => {},
+      },
+      skipWaiting: () => {},
+      clients: {
+        claim: async () => {},
+        matchAll: async () => [],
+        openWindow: async () => undefined,
+      },
+      addEventListener(type: string, fn: (event: unknown) => void) {
+        listeners.set(type, fn);
+      },
+    },
+  };
+
+  vm.runInNewContext(swSource, sandbox);
+  const onFetch = listeners.get('fetch');
+  assert.ok(onFetch, 'sw.js must register fetch');
+
+  function startFetch(url: string) {
+    let responsePromise: Promise<MockResponse & { markConsumed?: () => void }> | undefined;
+    const waits: Promise<unknown>[] = [];
+    onFetch!({
+      request: {
+        method: 'GET',
+        mode: 'cors',
+        url,
+        headers: new Headers(),
+      },
+      respondWith(p: Promise<MockResponse & { markConsumed?: () => void }>) {
+        responsePromise = p;
+      },
+      waitUntil(p: Promise<unknown>) {
+        waits.push(p);
+      },
+    });
+    assert.ok(responsePromise, `must intercept ${url}`);
+    return { responsePromise, waits };
+  }
+
+  // 1. Slow disk cache.put() must NOT block r1 from streaming to the page, must clone synchronously
+  //    before r1's body is consumed, and must prevent an immediate follow-up r2 from missing cache.
+  let releasePut!: () => void;
+  putGate = new Promise<void>((resolve) => {
+    releasePut = resolve;
+  });
+  const targetUrl = 'https://pier.example.com/assets/slow-put-AAAA1111.js';
+  const r1 = startFetch(targetUrl);
+  const r1Res = await r1.responsePromise;
+  // Simulate browser immediately consuming r1's body stream on return; any post-return clone() would throw.
+  r1Res.markConsumed?.();
+  assert.throws(() => r1Res.clone(), /already used/);
+  assert.equal(networkCalls, 1, 'r1 must fetch once from network');
+  assert.equal(putStarted, 1, 'r1 must start cache.put synchronously before returning response');
+  assert.equal(
+    cacheBuckets.get(activeCacheName)?.has(targetUrl) ?? false,
+    false,
+    'r1 must return before slow cache.put finishes committing',
+  );
+
+  // Immediately fire r2 while r1's cache.put is still committing
+  const r2 = startFetch(targetUrl);
+  let r2SettledBeforeCommit = false;
+  void r2.responsePromise.then(() => {
+    r2SettledBeforeCommit = true;
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(r2SettledBeforeCommit, false, 'r2 must wait on in-flight write for same URL');
+
+  // Commit r1's write -> r2 must resolve directly from cache with 0 extra network requests
+  releasePut();
+  const r2Res = await r2.responsePromise;
+  await Promise.all([...r1.waits, ...r2.waits]);
+  assert.equal(networkCalls, 1, 'r2 must hit SW cache instead of issuing a second network request');
+  assert.equal(r2Res.body, r1Res.body);
+  assert.equal(cacheBuckets.get(activeCacheName)?.has(targetUrl), true);
+
+  // 2. A rejected cache.put() (e.g., quota exceeded) must resolve cleanly without poisoning future fetches
+  let releaseFailPut!: () => void;
+  putGate = new Promise<void>((resolve) => {
+    releaseFailPut = resolve;
+  });
+  putFailNext = true;
+  const failUrl = 'https://pier.example.com/assets/quota-fail-BBBB2222.js';
+  const f1 = startFetch(failUrl);
+  const f1Res = await f1.responsePromise;
+  assert.equal(networkCalls, 2);
+  const f2 = startFetch(failUrl);
+  releaseFailPut();
+  putGate = undefined;
+  const f2Res = await f2.responsePromise;
+  await Promise.all([...f1.waits, ...f2.waits]);
+  assert.equal(networkCalls, 3, 'after failed cache write, follow-up fetch falls back cleanly');
+  assert.equal(f1Res.status, 200);
+  assert.equal(f2Res.status, 200);
+  assert.equal(cacheBuckets.get(activeCacheName)?.has(failUrl), true);
+
+  // 3. Uncloneable response body must still deliver the live response cleanly without caching
+  cloneFailNext = true;
+  const uncloneableUrl = 'https://pier.example.com/assets/uncloneable-CCCC3333.js';
+  const u1 = startFetch(uncloneableUrl);
+  const u1Res = await u1.responsePromise;
+  await Promise.all(u1.waits);
+  assert.equal(u1Res.status, 200);
+  assert.equal(cacheBuckets.get(activeCacheName)?.has(uncloneableUrl), false);
+});
+
 test('manifest.webmanifest declares stable id, desktop launch/shortcuts metadata, and separated icon purposes', async () => {
   const manifest = JSON.parse(
     await readFile(resolve('apps/web/dist/manifest.webmanifest'), 'utf8'),
