@@ -1,5 +1,9 @@
 import { LRUCache } from 'lru-cache';
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  estimateMarkRowBytes,
+  STAGE1_DAEMON_MEMORY_BUDGETS,
+} from './observation-budget/memory-budget.ts';
 import { eventHash } from './storage/event-logic.ts';
 
 export interface StoredMarkRow {
@@ -58,31 +62,54 @@ export function primeMessageDigest(message: unknown, digest: string): void {
 export const MARK_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 /** Hard backstop for total mark rows; oldest stale sessions are reaped first. */
 export const MARK_TOTAL_HARD_CAP = 250_000;
+/** Hard backstop for total persisted mark bytes; oldest stale sessions are reaped first. */
+export const MARK_TOTAL_HARD_CAP_BYTES = 64 * 1024 * 1024;
 export const MARK_MAINTENANCE_INTERVAL_MS = 10 * 60 * 1000;
 
 export const MARK_BASELINE_MAX_SESSIONS = 32;
 /** Total cached mark rows across all sessions in memory; bounds RSS for large transcripts. */
 export const MARK_BASELINE_MAX_TOTAL_ROWS = 100_000;
+/** Total cached mark bytes across all sessions in memory (Stage-1 budget: 24 MiB). */
+export const MARK_BASELINE_MAX_TOTAL_BYTES = STAGE1_DAEMON_MEMORY_BUDGETS.marksBaselineBytes;
+
+interface CachedSessionMarks {
+  rows: Map<string, StoredMarkRow>;
+  bytes: number;
+}
+
+function estimateMarksMapBytes(marks: ReadonlyMap<string, StoredMarkRow>): number {
+  let bytes = 0;
+  for (const row of marks.values()) {
+    bytes += estimateMarkRowBytes(row);
+  }
+  return Math.max(1, bytes);
+}
 
 /**
- * In-memory baseline of `marks` rows per session.
- *
- * The hot observation path re-diffs every message against the session's mark
- * rows; loading tens of thousands of rows from SQLite on every scan dominated
- * that path. The cache stores the full session map once and is kept current by
- * write-through mutations; session-wide deletes evict the entry.
+ * In-memory baseline of `marks` rows per session, bounded by BOTH row count
+ * (`maxTotalRows`) and estimated UTF-16 heap bytes (`maxTotalBytes`).
  */
 export class MarkBaselineCache {
   readonly maxTotalRows: number;
-  private readonly sessions: LRUCache<string, Map<string, StoredMarkRow>>;
+  readonly maxTotalBytes: number;
+  private readonly sessions: LRUCache<string, CachedSessionMarks>;
   private readonly oversized = new Set<string>();
+  private cachedRows = 0;
+  private cachedBytes = 0;
 
-  constructor(options: { maxSessions?: number; maxTotalRows?: number } = {}) {
+  constructor(
+    options: { maxSessions?: number; maxTotalRows?: number; maxTotalBytes?: number } = {},
+  ) {
     this.maxTotalRows = options.maxTotalRows ?? MARK_BASELINE_MAX_TOTAL_ROWS;
-    this.sessions = new LRUCache<string, Map<string, StoredMarkRow>>({
+    this.maxTotalBytes = options.maxTotalBytes ?? MARK_BASELINE_MAX_TOTAL_BYTES;
+    this.sessions = new LRUCache<string, CachedSessionMarks>({
       max: options.maxSessions ?? MARK_BASELINE_MAX_SESSIONS,
-      maxSize: this.maxTotalRows,
-      sizeCalculation: (marks) => Math.max(1, marks.size),
+      maxSize: this.maxTotalBytes,
+      sizeCalculation: (entry) => entry.bytes,
+      dispose: (entry) => {
+        this.cachedRows = Math.max(0, this.cachedRows - entry.rows.size);
+        this.cachedBytes = Math.max(0, this.cachedBytes - entry.bytes);
+      },
     });
   }
 
@@ -92,8 +119,12 @@ export class MarkBaselineCache {
 
   get totalRows(): number {
     let total = 0;
-    for (const marks of this.sessions.values()) total += marks.size;
+    for (const entry of this.sessions.values()) total += entry.rows.size;
     return total;
+  }
+
+  get totalBytes(): number {
+    return this.cachedBytes;
   }
 
   isOversized(sessionId: string): boolean {
@@ -106,16 +137,26 @@ export class MarkBaselineCache {
   }
 
   get(sessionId: string): Map<string, StoredMarkRow> | undefined {
-    return this.sessions.get(sessionId);
+    return this.sessions.get(sessionId)?.rows;
   }
 
   set(sessionId: string, marks: Map<string, StoredMarkRow>): void {
-    if (marks.size > this.maxTotalRows) {
+    const bytes = estimateMarksMapBytes(marks);
+    if (marks.size > this.maxTotalRows || bytes > this.maxTotalBytes) {
       this.markOversized(sessionId);
       return;
     }
     this.oversized.delete(sessionId);
-    this.sessions.set(sessionId, marks);
+    this.sessions.delete(sessionId);
+    this.cachedRows += marks.size;
+    this.cachedBytes += bytes;
+    this.sessions.set(sessionId, { rows: marks, bytes });
+    while (this.totalRows > this.maxTotalRows && this.sessions.size > 1) {
+      // Evict least-recently-used entry (oldest key in LRUCache iteration).
+      const oldestKey = [...this.sessions.keys()].at(-1);
+      if (!oldestKey || oldestKey === sessionId) break;
+      this.sessions.delete(oldestKey);
+    }
   }
 
   delete(sessionId: string): void {
@@ -124,10 +165,10 @@ export class MarkBaselineCache {
   }
 
   deletePrefix(prefix: string): void {
-    for (const sessionId of this.sessions.keys()) {
+    for (const sessionId of [...this.sessions.keys()]) {
       if (sessionId.startsWith(prefix)) this.sessions.delete(sessionId);
     }
-    for (const sessionId of this.oversized) {
+    for (const sessionId of [...this.oversized]) {
       if (sessionId.startsWith(prefix)) this.oversized.delete(sessionId);
     }
   }
@@ -135,6 +176,8 @@ export class MarkBaselineCache {
   clear(): void {
     this.sessions.clear();
     this.oversized.clear();
+    this.cachedRows = 0;
+    this.cachedBytes = 0;
   }
 }
 
@@ -155,10 +198,13 @@ export interface MarkPruneOptions {
   now?: number;
   retentionMs?: number;
   hardCap?: number;
+  /** Hard byte ceiling for total persisted mark rows (dual rows+bytes retention). */
+  hardCapBytes?: number;
 }
 
 export interface MarkPruneResult {
   deletedMarks: number;
+  deletedBytes?: number;
   /** Sessions whose marks were removed; the caller must evict their baseline maps. */
   prunedSessions: string[];
   /** Sessions removed because they have no observed row. */
@@ -173,21 +219,20 @@ export interface MarkPrunePlan {
 interface SessionMarkCount {
   session: string;
   n: number;
+  bytes: number;
 }
+
+const SQLITE_MARK_ROW_BYTES_EXPR =
+  'SUM(LENGTH(m.session) + LENGTH(m.id) + LENGTH(m.digest) + COALESCE(LENGTH(m.status), 0) + COALESCE(LENGTH(m.turn_id), 0) + 64)';
 
 /**
  * Selects the sessions whose reconstructible mark baselines should be reaped.
- * Age is taken from `local_catalog.payload$.updatedAt` because the events table
- * is truncated to the newest 20k rows and cannot date a long-lived session.
- * Sessions without a parseable age are never TTL-reaped.
- *
- * Read-only; the caller decides transaction boundaries. The hard-cap backstop
- * only fires when retention + orphan removal still leave more than `hardCap`
- * rows, and reaps oldest catalog activity first (age-less sessions sort last).
+ * Enforces 14-day TTL, orphan removal, and dual row-count + byte-size hard caps.
  */
 export function planMarkPrune(db: DatabaseSync, options: MarkPruneOptions = {}): MarkPrunePlan {
   const retentionMs = options.retentionMs ?? MARK_RETENTION_MS;
   const hardCap = options.hardCap ?? MARK_TOTAL_HARD_CAP;
+  const hardCapBytes = options.hardCapBytes ?? MARK_TOTAL_HARD_CAP_BYTES;
   const now = options.now ?? Date.now();
   const cutoff = new Date(now - retentionMs).toISOString();
   const sessions = new Set<string>();
@@ -195,22 +240,27 @@ export function planMarkPrune(db: DatabaseSync, options: MarkPruneOptions = {}):
 
   const expired = db
     .prepare(
-      `SELECT m.session AS session, COUNT(*) AS n
+      `SELECT m.session AS session, COUNT(*) AS n, ${SQLITE_MARK_ROW_BYTES_EXPR} AS bytes
          FROM marks m
          JOIN local_catalog l ON l.id = m.session
         WHERE julianday(json_extract(l.payload, '$.updatedAt')) < julianday(?)
         GROUP BY m.session`,
     )
     .all(cutoff) as unknown as SessionMarkCount[];
-  let remaining = Number(db.prepare('SELECT COUNT(*) AS c FROM marks').get()?.c ?? 0);
+  const totals = db
+    .prepare(`SELECT COUNT(*) AS c, COALESCE(${SQLITE_MARK_ROW_BYTES_EXPR}, 0) AS b FROM marks m`)
+    .get() as { c?: number; b?: number } | undefined;
+  let remaining = Number(totals?.c ?? 0);
+  let remainingBytes = Number(totals?.b ?? 0);
   for (const row of expired) {
     sessions.add(row.session);
-    remaining -= row.n;
+    remaining -= Number(row.n);
+    remainingBytes -= Number(row.bytes ?? 0);
   }
 
   const orphans = db
     .prepare(
-      `SELECT m.session AS session, COUNT(*) AS n
+      `SELECT m.session AS session, COUNT(*) AS n, ${SQLITE_MARK_ROW_BYTES_EXPR} AS bytes
          FROM marks m
          LEFT JOIN observed o ON o.id = m.session
         WHERE o.id IS NULL
@@ -222,24 +272,26 @@ export function planMarkPrune(db: DatabaseSync, options: MarkPruneOptions = {}):
     sessions.add(row.session);
     orphanSessions += 1;
     remaining -= Number(row.n);
+    remainingBytes -= Number(row.bytes ?? 0);
   }
 
-  if (remaining > hardCap) {
+  if (remaining > hardCap || remainingBytes > hardCapBytes) {
     const candidates = db
       .prepare(
-        `SELECT m.session AS session, COUNT(*) AS n,
+        `SELECT m.session AS session, COUNT(*) AS n, ${SQLITE_MARK_ROW_BYTES_EXPR} AS bytes,
                 COALESCE(julianday(json_extract(l.payload, '$.updatedAt')), 9999999.0) AS age
            FROM marks m
            LEFT JOIN local_catalog l ON l.id = m.session
           GROUP BY m.session
-          ORDER BY age ASC, n DESC`,
+          ORDER BY age ASC, bytes DESC, n DESC`,
       )
       .all() as unknown as Array<SessionMarkCount & { age: number }>;
     for (const row of candidates) {
-      if (remaining <= hardCap) break;
+      if (remaining <= hardCap && remainingBytes <= hardCapBytes) break;
       if (sessions.has(row.session)) continue;
       sessions.add(row.session);
-      remaining -= row.n;
+      remaining -= Number(row.n);
+      remainingBytes -= Number(row.bytes ?? 0);
     }
   }
 
@@ -293,6 +345,7 @@ export interface ChunkedMarkPruneOptions extends MarkPruneOptions {
 interface MarkSessionClassification {
   session: string;
   n: number;
+  bytes: number;
   /** Julian day of catalog activity, or the sort-sentinel for age-less rows. */
   age: number;
 }
@@ -319,6 +372,7 @@ export async function pruneMarksChunked(
   const sessionPageSize = options.sessionPageSize ?? 32;
   const retentionMs = options.retentionMs ?? MARK_RETENTION_MS;
   const hardCap = options.hardCap ?? MARK_TOTAL_HARD_CAP;
+  const hardCapBytes = options.hardCapBytes ?? MARK_TOTAL_HARD_CAP_BYTES;
   const now = options.now ?? Date.now();
   const cutoff = new Date(now - retentionMs).toISOString();
   const cutoffJulian = Number(
@@ -328,6 +382,7 @@ export async function pruneMarksChunked(
     options.yieldToEventLoop ?? (() => new Promise<void>((resolve) => setImmediate(resolve)));
   const result: MarkPruneResult = {
     deletedMarks: 0,
+    deletedBytes: 0,
     prunedSessions: [],
     orphanSessions: 0,
   };
@@ -357,20 +412,25 @@ export async function pruneMarksChunked(
     'UPDATE observed SET marks_resync=1 WHERE id=? AND COALESCE(marks_resync,0)=0',
   );
   const pageSessions = db.prepare(
-    `SELECT session AS session, COUNT(*) AS n
-       FROM marks
-      WHERE session > ?
-      GROUP BY session
-      ORDER BY session
+    `SELECT m.session AS session, COUNT(*) AS n, ${SQLITE_MARK_ROW_BYTES_EXPR} AS bytes
+       FROM marks m
+      WHERE m.session > ?
+      GROUP BY m.session
+      ORDER BY m.session
       LIMIT ?`,
   );
 
   const reaped = new Set<string>();
   const retained: MarkSessionClassification[] = [];
   let totalRows = 0;
+  let totalBytes = 0;
 
-  const reapSession = async (session: string, orphan: boolean): Promise<number> => {
-    if (reaped.has(session)) return 0;
+  const reapSession = async (
+    session: string,
+    orphan: boolean,
+    estimatedBytes: number,
+  ): Promise<{ deleted: number; deletedBytes: number }> => {
+    if (reaped.has(session)) return { deleted: 0, deletedBytes: 0 };
     reaped.add(session);
     // Set the coarse-resync boundary before any batch is visible as committed.
     // The chunked DELETEs autocommit, so an observer between batches must see
@@ -385,9 +445,11 @@ export async function pruneMarksChunked(
       result.deletedMarks += changes;
       if (changes < batchRows) break;
       await yieldToEventLoop();
-      if (options.shouldStop?.()) return deleted;
+      if (options.shouldStop?.()) return { deleted, deletedBytes: estimatedBytes };
     }
 
+    const bytesRemoved = deleted > 0 ? estimatedBytes : 0;
+    result.deletedBytes = (result.deletedBytes ?? 0) + bytesRemoved;
     // A concurrent observe may have cleared the one-shot flag after the early
     // write; restore it after the final batch so the emptied baseline rebuilds.
     flagResync.run(session);
@@ -395,8 +457,8 @@ export async function pruneMarksChunked(
     result.prunedSessions.push(session);
     if (orphan) result.orphanSessions += 1;
     await yieldToEventLoop();
-    if (options.shouldStop?.()) return deleted;
-    return deleted;
+    if (options.shouldStop?.()) return { deleted, deletedBytes: bytesRemoved };
+    return { deleted, deletedBytes: bytesRemoved };
   };
 
   let cursor = '';
@@ -404,19 +466,28 @@ export async function pruneMarksChunked(
     const page = pageSessions.all(cursor, sessionPageSize) as unknown as {
       session: string;
       n: number;
+      bytes: number;
     }[];
     if (page.length === 0) break;
     for (const row of page) {
-      totalRows += Number(row.n);
+      const rowCount = Number(row.n);
+      const rowBytes = Number(row.bytes ?? 0);
+      totalRows += rowCount;
+      totalBytes += rowBytes;
       const age = ageBySession.get(row.session);
       const expired = age !== undefined && age !== null && age < cutoffJulian;
       if (expired) {
         // TTL takes precedence over orphan counting, matching planMarkPrune.
-        await reapSession(row.session, false);
+        await reapSession(row.session, false, rowBytes);
       } else if (!observedSessions.has(row.session)) {
-        await reapSession(row.session, true);
+        await reapSession(row.session, true, rowBytes);
       } else {
-        retained.push({ session: row.session, n: Number(row.n), age: age ?? 9999999.0 });
+        retained.push({
+          session: row.session,
+          n: rowCount,
+          bytes: rowBytes,
+          age: age ?? 9999999.0,
+        });
       }
       if (options.shouldStop?.()) return result;
     }
@@ -425,16 +496,21 @@ export async function pruneMarksChunked(
     if (options.shouldStop?.()) return result;
   }
 
-  // Hard-cap backstop: oldest catalog activity first (age-less sessions sort
-  // last), then largest session on an age tie. Recompute from actual deletions
-  // so overlapping TTL/orphan rows are never double-counted.
+  // Dual hard-cap backstop (rows + bytes): oldest catalog activity first
+  // (age-less sessions sort last), then largest session on an age tie.
   let remaining = totalRows - result.deletedMarks;
-  if (remaining > hardCap) {
-    retained.sort((a, b) => a.age - b.age || b.n - a.n);
+  let remainingBytes = totalBytes - (result.deletedBytes ?? 0);
+  if (remaining > hardCap || remainingBytes > hardCapBytes) {
+    retained.sort((a, b) => a.age - b.age || b.bytes - a.bytes || b.n - a.n);
     for (const candidate of retained) {
-      if (remaining <= hardCap) break;
-      const deleted = await reapSession(candidate.session, false);
+      if (remaining <= hardCap && remainingBytes <= hardCapBytes) break;
+      const { deleted, deletedBytes } = await reapSession(
+        candidate.session,
+        false,
+        candidate.bytes,
+      );
       remaining -= deleted;
+      remainingBytes -= deletedBytes;
       if (options.shouldStop?.()) return result;
     }
   }

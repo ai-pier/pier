@@ -3,6 +3,12 @@ import { PierError, type NativeLiveText } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote } from './device-hub.ts';
 import { LiveTextScopeGate } from './live-text-scope-gate.ts';
+import { getSharedObservationReadBudget } from './observation-budget/read-budget.ts';
+import {
+  lookupAndUpsertHintedSession,
+  runObserverPendingBackfillPass,
+  TieredPendingBackfill,
+} from './observation-budget/tiered-backfill.ts';
 import { CatalogCadenceController, LiveHintDispatcher } from './observer-catalog-cadence.ts';
 import {
   DEFAULT_BACKFILL_YIELD_MS,
@@ -19,7 +25,6 @@ import {
   failureCode,
   raceWithTimeout,
   reconcileUnknownHints,
-  runBoundedBackfillPass,
   runBoundedHintPass,
   runBoundedPostCatalogHints,
   type NativeObserverOptions,
@@ -38,6 +43,7 @@ export class NativeObserver {
   private readonly hints = new Set<string>();
   private readonly createdHints = new Set<string>();
   private readonly backfill = new PendingBackfillScheduler();
+  private readonly tieredBackfill = new TieredPendingBackfill();
   private urgentHint = false;
   private nativePending = false;
   private hasRemainingBackfill = false;
@@ -144,43 +150,36 @@ export class NativeObserver {
               ),
             );
           }
+          const queueHistoryErr = (error: unknown) => {
+            if (!this.closed) {
+              this.log.warn(
+                { session: id, code: failureCode(error) },
+                'pier.events.history_queue_failed',
+              );
+            }
+            throw error;
+          };
           const turnId = changedTurn ?? transition?.turnId;
           if (historyRewritten) {
-            writes.push(
-              this.store.queueHistory(id, '').catch((error) => {
-                if (!this.closed) {
-                  this.log.warn(
-                    { session: id, code: failureCode(error) },
-                    'pier.events.history_queue_failed',
-                  );
-                }
-                throw error;
-              }),
-            );
+            writes.push(this.store.queueHistory(id, '').catch(queueHistoryErr));
           } else if (turnId) {
-            writes.push(
-              this.store.queueHistory(id, turnId).catch((error) => {
-                if (!this.closed) {
-                  this.log.warn(
-                    { session: id, code: failureCode(error) },
-                    'pier.events.history_queue_failed',
-                  );
-                }
-                throw error;
-              }),
-            );
+            writes.push(this.store.queueHistory(id, turnId).catch(queueHistoryErr));
           }
         }
         this.cadence.markActive();
         this.backfill.clearFailure(id);
+        this.tieredBackfill.clearFailure(id);
         this.hints.add(id);
         if (transition && alreadyPersisted) {
           this.nativePending = true;
         }
-        this.liveHints.enqueue(id, scope);
+        // Raw file-watcher session hints never spoof `session.updated` before real diff runs.
+        if (scope === 'messages') {
+          this.liveHints.enqueue(id, scope);
+        }
         this.schedule(transition ? 0 : 150);
         if (writes.length) {
-          void Promise.all(writes).catch(() => {});
+          void Promise.allSettled(writes);
         }
       },
       (agent, error, sessionId) => {
@@ -208,6 +207,7 @@ export class NativeObserver {
     this.cadence.markActive();
     this.liveTextScopeGate.invalidate(sessionId);
     this.backfill.clearFailure(sessionId);
+    this.tieredBackfill.clearFailure(sessionId);
     this.hints.add(sessionId);
     this.createdHints.add(sessionId);
     this.urgentHint = true;
@@ -248,7 +248,11 @@ export class NativeObserver {
             if (!needsScan) {
               try {
                 needsScan = await this.store.catalogNeedsScan();
-              } catch {
+              } catch (error) {
+                this.log.debug(
+                  { code: failureCode(error) },
+                  'pier.events.catalog_needs_scan_failed',
+                );
                 needsScan = false;
               }
             }
@@ -409,17 +413,24 @@ export class NativeObserver {
         flushNative: flushNativePostCatalog,
       });
       if (postCatalogAborted) return;
-      const rawPending = (await this.store.pending()).filter((id) => !parseRemote(id));
-      const backfillResult = await runBoundedBackfillPass({
-        scheduler: this.backfill,
-        pendingIds: rawPending,
+      const backfillResult = await runObserverPendingBackfillPass({
+        store: this.store,
+        tiered: this.tieredBackfill,
+        fallback: this.backfill,
         excluded: attempted,
         maxPerPass: this.maxPendingPerPass,
         maxBudgetMs: this.maxPendingBudgetMs,
         isClosed: () => this.closed,
         hasUrgentWork: () => this.nativePending || this.urgentHint || this.hints.size > 0,
+        isRemote,
         collectOne: (id) => this.collectSession(id, catalogReady),
         flushNativeIfPending: flushNativePostCatalog,
+        onLongFailing: (sessionId, attempts) => {
+          this.log.warn(
+            { session: sessionId, attempts },
+            'pier.events.pending_backfill_repeated_failure',
+          );
+        },
       });
       this.hasRemainingBackfill = backfillResult.hasRemaining;
       this.backfillNextRetryAt = backfillResult.nextRetryAt;
@@ -493,50 +504,28 @@ export class NativeObserver {
     if (fence && this.service.isVisibilityFenceValid?.(fence, id, cwd) === false) return false;
     return !this.service.hasPendingVisibilityExclusion(id) && this.service.visibleRecord(id, cwd);
   }
-  private async upsertHintedSession(
-    id: string,
-  ): Promise<'upserted' | 'excluded' | 'stale' | 'missing'> {
-    const hasStatusApi = typeof this.service.lookupSessionSummaryStatus === 'function';
-    if (!hasStatusApi && typeof this.service.lookupSessionSummary !== 'function') return 'missing';
-    try {
-      const fence = this.service.captureVisibilityFence?.(id);
-      const result = hasStatusApi
-        ? await this.service.lookupSessionSummaryStatus(id)
-        : await this.service
-            .lookupSessionSummary(id)
-            .then((session) =>
-              session ? ({ status: 'found', session } as const) : ({ status: 'stale' } as const),
-            );
-      if (result.status !== 'found') return result.status;
-      const { session } = result;
-      if (this.closed) return 'upserted';
-      if (
-        (!this.service.ownershipEnabled && !this.isWriteFenceValid(fence, id, session.cwd)) ||
-        this.service.hasPendingVisibilityExclusion(id) ||
-        !this.service.visibleRecord(session.id, session.cwd)
-      ) {
-        return 'excluded';
-      }
-      await this.store.upsertCatalogSession(session);
-      return 'upserted';
-    } catch (error) {
-      this.log.debug(
-        { session: id, code: failureCode(error) },
-        'pier.events.hint_lookup_unavailable',
-      );
-      return 'missing';
-    }
+  private upsertHintedSession(id: string) {
+    return lookupAndUpsertHintedSession({
+      id,
+      service: this.service,
+      store: this.store,
+      isClosed: () => this.closed,
+      isWriteFenceValid: (fence, sid, cwd) => this.isWriteFenceValid(fence, sid, cwd),
+      onUnavailable: (error) =>
+        this.log.debug(
+          { session: id, code: failureCode(error) },
+          'pier.events.hint_lookup_unavailable',
+        ),
+    });
   }
   private async collectSession(id: string, catalogReady = false): Promise<boolean> {
     try {
       const started = performance.now();
       const work = await this.store.historyWork(id);
-      const fence =
-        typeof this.service.captureVisibilityFence === 'function'
-          ? this.service.captureVisibilityFence(id)
-          : undefined;
+      const fence = this.service.captureVisibilityFence?.(id);
+      const readBudget = getSharedObservationReadBudget(this.service);
       const { detail, history } = await raceWithTimeout(
-        this.service.readObserved(id, work),
+        readBudget.run('observer', () => this.service.readObserved(id, work), { priority: 10 }),
         this.collectSessionTimeoutMs,
         () => new PierError('observe_timeout', '观测读取会话超时', 504),
         (lateError) => {
@@ -551,11 +540,9 @@ export class NativeObserver {
       if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
       if (catalogReady) {
         const alreadyKnown = await this.store.known(id);
-        // Zero-await boundary right before upsertCatalogSession after `await store.known(id)`.
         if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
         if (!alreadyKnown) {
           await this.store.upsertCatalogSession(detail.session);
-          // Zero-await boundary right before store.detail after `await upsertCatalogSession`.
           if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
         }
       }
@@ -582,6 +569,7 @@ export class NativeObserver {
     this.liveTextScopeGate.clear();
     this.liveHints.clear();
     this.backfill.clear();
+    this.tieredBackfill.clear();
     this.sourceIssues.clear();
     clearTimeout(this.timer);
     const stop = await this.observing;

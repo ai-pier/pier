@@ -17,7 +17,7 @@ export function initializeEventSchema(db: DatabaseSync) {
       CREATE TABLE IF NOT EXISTS catalog_change_log (
         revision INTEGER NOT NULL,
         seq INTEGER NOT NULL,
-        op TEXT NOT NULL CHECK(op IN ('upsert','remove')),
+        op TEXT NOT NULL CHECK(op IN ('upsert','remove','source.status')),
         session_id TEXT NOT NULL,
         cwd TEXT NOT NULL DEFAULT '',
         payload TEXT,
@@ -26,6 +26,28 @@ export function initializeEventSchema(db: DatabaseSync) {
         PRIMARY KEY(revision, seq)
       );
       CREATE INDEX IF NOT EXISTS catalog_change_log_recorded_at ON catalog_change_log(recorded_at);
+      CREATE TABLE IF NOT EXISTS source_health (
+        workspace_id TEXT NOT NULL DEFAULT 'local',
+        device_id TEXT NOT NULL DEFAULT 'local',
+        source_key TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('healthy','degraded','warning')),
+        category TEXT NOT NULL DEFAULT 'healthy',
+        severity TEXT NOT NULL DEFAULT 'info',
+        published_code TEXT NOT NULL DEFAULT '',
+        published_message TEXT NOT NULL DEFAULT '',
+        last_error_code TEXT,
+        last_error_message TEXT,
+        failure_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        consecutive_successes INTEGER NOT NULL DEFAULT 0,
+        last_scan_seq INTEGER NOT NULL DEFAULT 0,
+        state_version INTEGER NOT NULL DEFAULT 1,
+        first_failed_at TEXT,
+        last_failed_at TEXT,
+        last_succeeded_at TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY(workspace_id, device_id, source_key)
+      );
       CREATE TABLE IF NOT EXISTS remote_cursors (device TEXT NOT NULL, epoch TEXT NOT NULL, cursor INTEGER NOT NULL, PRIMARY KEY(device,epoch));
       CREATE TABLE IF NOT EXISTS live_messages (session TEXT NOT NULL, request TEXT NOT NULL, message TEXT NOT NULL, source TEXT, text TEXT NOT NULL, at TEXT NOT NULL, interrupted INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session,request,message));
       CREATE TABLE IF NOT EXISTS stream_ends (session TEXT NOT NULL, request TEXT NOT NULL, slot TEXT NOT NULL, outcome TEXT NOT NULL CHECK(outcome IN ('failed','completed','interrupted')), PRIMARY KEY(session,request,slot));
@@ -49,7 +71,36 @@ export function initializeEventSchema(db: DatabaseSync) {
       db.exec('ALTER TABLE observed ADD COLUMN wait_signature TEXT');
     if (!db.prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='marks_resync'").get())
       db.exec('ALTER TABLE observed ADD COLUMN marks_resync INTEGER NOT NULL DEFAULT 0');
+    if (
+      !db.prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='pending_reason'").get()
+    )
+      db.exec('ALTER TABLE observed ADD COLUMN pending_reason TEXT');
+    if (
+      !db
+        .prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='pending_generation'")
+        .get()
+    )
+      db.exec('ALTER TABLE observed ADD COLUMN pending_generation INTEGER NOT NULL DEFAULT 0');
+    if (
+      !db
+        .prepare(
+          "SELECT 1 FROM pragma_table_info('observed') WHERE name='pending_content_revision'",
+        )
+        .get()
+    )
+      db.exec('ALTER TABLE observed ADD COLUMN pending_content_revision TEXT');
+    if (
+      !db
+        .prepare("SELECT 1 FROM pragma_table_info('observed') WHERE name='pending_updated_at'")
+        .get()
+    )
+      db.exec('ALTER TABLE observed ADD COLUMN pending_updated_at INTEGER NOT NULL DEFAULT 0');
     db.exec('CREATE INDEX IF NOT EXISTS marks_session_turn ON marks(session,turn_id)');
+    db.exec('CREATE INDEX IF NOT EXISTS marks_session_turn_id ON marks(session,turn_id,id)');
+    db.exec(
+      'CREATE INDEX IF NOT EXISTS observed_pending_tier_idx ON observed(pending, pending_reason, agent, id) WHERE pending=1',
+    );
+    migrateSqliteCatalogChangeLogConstraint(db);
     initializeSqliteCatalogLogFloor(db);
     db.exec('COMMIT');
   } catch (error) {
@@ -57,6 +108,31 @@ export function initializeEventSchema(db: DatabaseSync) {
     throw error;
   }
   migrateLegacyEventAutoVacuum(db);
+}
+
+function migrateSqliteCatalogChangeLogConstraint(db: DatabaseSync): void {
+  const row = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='catalog_change_log'")
+    .get() as { sql?: string } | undefined;
+  if (!row?.sql || row.sql.includes("'source.status'")) return;
+  db.exec(`
+    CREATE TABLE catalog_change_log_v2 (
+      revision INTEGER NOT NULL,
+      seq INTEGER NOT NULL,
+      op TEXT NOT NULL CHECK(op IN ('upsert','remove','source.status')),
+      session_id TEXT NOT NULL,
+      cwd TEXT NOT NULL DEFAULT '',
+      payload TEXT,
+      byte_size INTEGER NOT NULL DEFAULT 0,
+      recorded_at INTEGER NOT NULL,
+      PRIMARY KEY(revision, seq)
+    );
+    INSERT INTO catalog_change_log_v2 (revision, seq, op, session_id, cwd, payload, byte_size, recorded_at)
+    SELECT revision, seq, op, session_id, cwd, payload, byte_size, recorded_at FROM catalog_change_log;
+    DROP TABLE catalog_change_log;
+    ALTER TABLE catalog_change_log_v2 RENAME TO catalog_change_log;
+    CREATE INDEX IF NOT EXISTS catalog_change_log_recorded_at ON catalog_change_log(recorded_at);
+  `);
 }
 
 /**

@@ -1,4 +1,9 @@
 import type { Session, SessionContentMatch } from '@ai-pier/core';
+import {
+  BoundedSearchQueue,
+  type BoundedSearchQueueStats,
+  type BoundedSearchWorkItem,
+} from '../observation-budget/search-queue.ts';
 import { buildSnippetAndRanges, parseSearchTerms } from './session-search-text.ts';
 import type { SessionSearchHit, SessionSearchStorage } from './session-search-types.ts';
 
@@ -109,14 +114,27 @@ export function classifySearchEvent(
   return { action: 'ignore' };
 }
 
-const MAX_RUNNING_SESSIONS = 4_096;
+export type { BoundedSearchQueueStats, BoundedSearchWorkItem };
 
 export interface ActivityDebounceScheduler {
   markRunning(sessionId: string): void;
   clearRunning(sessionId: string): void;
   isRunning(sessionId: string): boolean;
   hasRunningTimer(sessionId: string): boolean;
-  schedule(sessionId: string, kind: 'standard' | 'running'): void;
+  schedule(
+    sessionId: string,
+    kind: 'standard' | 'running',
+    opts?: {
+      expectedUpdatedAt?: string;
+      forceCheck?: boolean;
+      bypassCache?: boolean;
+      priority?: number;
+    },
+  ): void;
+  popNextDue(now?: number): BoundedSearchWorkItem | undefined;
+  consumeOverflowPending(): boolean;
+  hasOverflowPending(): boolean;
+  stats(): BoundedSearchQueueStats;
   cancel(sessionId: string): void;
   clear(): void;
 }
@@ -124,66 +142,39 @@ export interface ActivityDebounceScheduler {
 export function createActivityDebounceScheduler(options: {
   debounceMs: number;
   runningDebounceMs: number;
+  maxResidentIds?: number;
   isClosed: () => boolean;
-  onFire: (sessionId: string) => void;
+  onReady: () => void;
 }): ActivityDebounceScheduler {
-  const pending = new Map<
-    string,
-    { timer: ReturnType<typeof setTimeout>; kind: 'standard' | 'running' }
-  >();
-  const running = new Set<string>();
-
-  function markRunning(sessionId: string): void {
-    if (running.has(sessionId)) return;
-    if (running.size >= MAX_RUNNING_SESSIONS) {
-      const oldest = running.values().next().value;
-      if (oldest !== undefined) running.delete(oldest);
-    }
-    running.add(sessionId);
-  }
-
-  function cancel(sessionId: string): void {
-    const prev = pending.get(sessionId);
-    if (prev) {
-      clearTimeout(prev.timer);
-      pending.delete(sessionId);
-    }
-  }
+  const queue = new BoundedSearchQueue({
+    maxResidentIds: options.maxResidentIds,
+    debounceMs: options.debounceMs,
+    runningDebounceMs: options.runningDebounceMs,
+    isClosed: options.isClosed,
+    onReady: options.onReady,
+  });
 
   return {
-    markRunning,
-    clearRunning(sessionId) {
-      running.delete(sessionId);
-    },
-    isRunning(sessionId) {
-      return running.has(sessionId);
-    },
-    hasRunningTimer(sessionId) {
-      return pending.get(sessionId)?.kind === 'running';
-    },
-    schedule(sessionId, kind) {
+    markRunning: (sessionId) => queue.markRunning(sessionId),
+    clearRunning: (sessionId) => queue.clearRunning(sessionId),
+    isRunning: (sessionId) => queue.isRunning(sessionId),
+    hasRunningTimer: (sessionId) => queue.hasRunningTimer(sessionId),
+    schedule(sessionId, kind, opts) {
       const id = sessionId.trim();
       if (options.isClosed() || !id || isRemoteSessionId(id)) return;
-      const prev = pending.get(id);
-      if (kind === 'running' && prev) return;
-      if (prev) clearTimeout(prev.timer);
-      const delayMs =
-        kind === 'running'
-          ? Math.max(options.debounceMs, options.runningDebounceMs)
-          : options.debounceMs;
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        if (!options.isClosed()) options.onFire(id);
-      }, delayMs);
-      timer.unref();
-      pending.set(id, { timer, kind });
+      queue.enqueue(id, kind, {
+        forceCheck: opts?.forceCheck ?? true,
+        bypassCache: opts?.bypassCache ?? false,
+        expectedUpdatedAt: opts?.expectedUpdatedAt,
+        priority: opts?.priority,
+      });
     },
-    cancel,
-    clear() {
-      for (const entry of pending.values()) clearTimeout(entry.timer);
-      pending.clear();
-      running.clear();
-    },
+    popNextDue: (now) => queue.popNextDue(now),
+    consumeOverflowPending: () => queue.consumeOverflowPending(),
+    hasOverflowPending: () => queue.hasOverflowPending(),
+    stats: () => queue.stats(),
+    cancel: (sessionId) => queue.cancel(sessionId),
+    clear: () => queue.clear(),
   };
 }
 
@@ -346,4 +337,167 @@ export function projectSessionContentMatches(
     });
   }
   return contentMatches;
+}
+
+export async function runSearchBackfillPass(ctx: {
+  isClosed: () => boolean;
+  ensureIndexedCache: () => Promise<Map<string, string>>;
+  readDirectory: () => Promise<{
+    sessions: Session[];
+    issues: Array<{ deviceId?: string; code: string; severity?: 'error' | 'warning' }>;
+    catalog?: { refreshState?: 'stale' };
+  }>;
+  storage: Pick<SessionSearchStorage, 'deleteSession' | 'checkpoint'>;
+  perSession: PerSessionCoordinator;
+  activityDebouncer: Pick<ActivityDebounceScheduler, 'markRunning'>;
+  sessionFingerprints: Map<string, string>;
+  needsRepairSessions: Set<string>;
+  indexSession: (
+    sessionId: string,
+    updatedAt?: string,
+    opts?: { bypassCache?: boolean },
+  ) => Promise<SessionIndexOutcome>;
+  sleepUnref: (ms: number) => Promise<void>;
+  yieldMs: number;
+  passiveCheckpointInterval: number;
+  hasBlockingIssue: (
+    issues: readonly Array<{
+      deviceId?: string;
+      code: string;
+      severity?: 'error' | 'warning';
+    }>[number][],
+  ) => boolean;
+  log?: {
+    debug(fields: Record<string, unknown>, msg: string): void;
+    warn(fields: Record<string, unknown>, msg: string): void;
+  };
+}): Promise<{ indexed: number; skipped: number; failed: number; deleted: number }> {
+  let indexed = 0;
+  let deleted = 0;
+  let skipped = 0;
+  let failed = 0;
+  try {
+    const [cache, list] = await Promise.all([ctx.ensureIndexedCache(), ctx.readDirectory()]);
+    if (ctx.isClosed()) return { indexed, skipped, failed, deleted };
+    const locals = list.sessions
+      .filter(isLocalSession)
+      .sort((a, b) => sortSessionTimestamp(b.updatedAt) - sortSessionTimestamp(a.updatedAt));
+    for (const session of locals) {
+      if (isWorkingSearchState(session.activity?.state)) {
+        ctx.activityDebouncer.markRunning(session.id);
+      }
+    }
+
+    if (!ctx.hasBlockingIssue(list.issues) && list.catalog?.refreshState !== 'stale') {
+      const currentLocalIds = new Set(locals.map((s) => s.id));
+      for (const indexedId of [...cache.keys()]) {
+        if (ctx.isClosed()) break;
+        if (isRemoteSessionId(indexedId) || currentLocalIds.has(indexedId)) continue;
+        await ctx.perSession.withCommitLock(indexedId, async () => {
+          await ctx.storage.deleteSession(indexedId);
+          cache.delete(indexedId);
+          ctx.sessionFingerprints.delete(indexedId);
+          ctx.needsRepairSessions.delete(indexedId);
+          ctx.perSession.bumpEpoch(indexedId);
+        });
+        deleted += 1;
+      }
+    }
+
+    for (const session of locals) {
+      if (ctx.isClosed()) break;
+      if (
+        !ctx.needsRepairSessions.has(session.id) &&
+        isIndexedTimestampCurrent(cache.get(session.id), session.updatedAt)
+      ) {
+        skipped += 1;
+        continue;
+      }
+      const outcome = await ctx.indexSession(session.id, session.updatedAt, { bypassCache: true });
+      if (outcome === 'indexed') {
+        indexed += 1;
+        if (indexed % ctx.passiveCheckpointInterval === 0 && !ctx.isClosed()) {
+          await ctx.storage.checkpoint?.('passive');
+        }
+      } else if (outcome === 'skipped') {
+        skipped += 1;
+      } else {
+        failed += 1;
+      }
+      if (!ctx.isClosed()) await ctx.sleepUnref(ctx.yieldMs);
+    }
+    return { indexed, skipped, failed, deleted };
+  } catch (error) {
+    if (!ctx.isClosed()) {
+      ctx.log?.warn(
+        { error: error instanceof Error ? error.message : String(error) },
+        'pier.search.backfill_failed',
+      );
+    }
+    return { indexed, skipped, failed, deleted };
+  }
+}
+
+export async function commitObservedSearchDetail(ctx: {
+  sessionId: string;
+  updatedAt: string;
+  isWindowed: boolean;
+  local: boolean;
+  rows: readonly import('./session-search-text.ts').SearchableMessageRow[];
+  headUserCount: number;
+  isClosed: () => boolean;
+  ensureIndexedCache: () => Promise<Map<string, string>>;
+  needsRepairSessions: Set<string>;
+  storage: Pick<SessionSearchStorage, 'upsertSession'>;
+  perSession: PerSessionCoordinator;
+  upsertExtracted: (
+    sessionId: string,
+    updatedAt: string,
+    rows: readonly import('./session-search-text.ts').SearchableMessageRow[],
+    isWindowed: boolean,
+  ) => Promise<boolean>;
+  notifySessionActivity: (sessionId: string) => void;
+  log?: { debug(fields: Record<string, unknown>, msg: string): void };
+}): Promise<void> {
+  try {
+    if (ctx.isClosed()) return;
+    const cache = await ctx.ensureIndexedCache();
+    if (ctx.isClosed()) return;
+    if (ctx.isWindowed && ctx.local) {
+      if (
+        isIndexedTimestampCurrent(cache.get(ctx.sessionId), ctx.updatedAt) &&
+        !ctx.needsRepairSessions.has(ctx.sessionId)
+      ) {
+        return;
+      }
+      const hadCached = cache.has(ctx.sessionId);
+      if (!hadCached && ctx.rows.length > 0) {
+        const changed = await ctx.storage.upsertSession(ctx.sessionId, '', ctx.rows, {
+          preserveHeadUserCount: ctx.headUserCount,
+          coverage: 'tail',
+        });
+        if (changed) {
+          cache.set(ctx.sessionId, '');
+          ctx.perSession.bumpEpoch(ctx.sessionId);
+        }
+      }
+      if (
+        !ctx.isClosed() &&
+        (!hadCached || (ctx.updatedAt && cache.get(ctx.sessionId) !== ctx.updatedAt))
+      ) {
+        ctx.notifySessionActivity(ctx.sessionId);
+      }
+      return;
+    }
+    if (await ctx.upsertExtracted(ctx.sessionId, ctx.updatedAt, ctx.rows, false)) {
+      ctx.perSession.bumpEpoch(ctx.sessionId);
+    }
+  } catch (error) {
+    if (!ctx.isClosed()) {
+      ctx.log?.debug(
+        { sessionId: ctx.sessionId, error: error instanceof Error ? error.message : String(error) },
+        'pier.search.observe_detail_failed',
+      );
+    }
+  }
 }

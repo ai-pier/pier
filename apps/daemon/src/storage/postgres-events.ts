@@ -7,12 +7,9 @@ import type {
   Session,
   SessionList,
 } from '@ai-pier/core';
-import {
-  buildPluginEventBody,
-  classifyDeviceCatalogSessionEvent,
-  EVENT_PAGE_LIMIT,
-  formatStoredEventRow,
-} from './event-logic.ts';
+import { MARK_MAINTENANCE_INTERVAL_MS, type MarkPruneResult } from '../mark-baseline-cache.ts';
+import type { CatalogChangeReadOptions } from './catalog-change-log.ts';
+import { buildPluginEventBody, EVENT_PAGE_LIMIT, formatStoredEventRow } from './event-logic.ts';
 import type {
   CatalogMetaSnapshot,
   CatalogWorkState,
@@ -26,17 +23,28 @@ import type {
   PublishedCatalogSnapshot,
   StoredEventRow,
 } from './event-types.ts';
-import type { PendingCatalogChange } from './catalog-change-log.ts';
+import type {
+  LiveRetentionOptions,
+  LiveRetentionSweepResult,
+} from './observation/live-retention.ts';
+import {
+  appendPostgresDeviceEventsInTx,
+  publishPostgresNativeInTx,
+  reconcilePostgresDeviceCatalogInTx,
+  removePostgresDeviceInTx,
+} from './observation/postgres-device-events.ts';
+import { sweepPostgresLiveMessages } from './observation/postgres-live-retention.ts';
+import { ensurePostgresWave8EventSchema } from './observation/postgres-source-health.ts';
+import { migratePostgresSummaryFormat } from './observation/postgres-summary-migration.ts';
+import type { SummaryMigrationStats } from './observation/summary-format.ts';
 import {
   advancePostgresCatalogLogFloorInTx,
   readPostgresCatalogChangesSince,
-  recordPostgresCatalogChangesInTx,
 } from './postgres-catalog-changelog.ts';
-import { PostgresEventObserverStorage } from './postgres-events-observe.ts';
 import { prunePostgresMarks } from './postgres-events-maintenance.ts';
+import { PostgresEventObserverStorage } from './postgres-events-observe.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import { advisoryLockKey } from './postgres-schema.ts';
-import { MARK_MAINTENANCE_INTERVAL_MS, type MarkPruneResult } from '../mark-baseline-cache.ts';
 import type { PgRunner } from './postgres.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -51,6 +59,7 @@ type EventRow = {
 
 export class PostgresEventStorage extends PostgresEventObserverStorage implements EventStorage {
   private _epoch?: string;
+  private _summaryMigrationStats?: SummaryMigrationStats;
   private collectorRunning = false;
   private markInitialPruneTimer?: ReturnType<typeof setTimeout>;
   private markMaintenanceTimer?: ReturnType<typeof setInterval>;
@@ -66,7 +75,13 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     return this._epoch;
   }
 
+  get summaryMigrationStats(): SummaryMigrationStats | undefined {
+    return this._summaryMigrationStats;
+  }
+
   async init(): Promise<void> {
+    await ensurePostgresWave8EventSchema(this.runner, this.tables);
+    this._summaryMigrationStats = await migratePostgresSummaryFormat(this.runner, this.tables);
     await this.runner.query(
       `INSERT INTO ${this.tables.settings} (key, value) VALUES ('epoch', $1)
        ON CONFLICT (key) DO NOTHING`,
@@ -89,8 +104,8 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
   }
 
   /**
-   * Bounded retention sweep for the reconstructible marks baseline. Best-effort
-   * background maintenance; never throws into the timer caller.
+   * Bounded retention sweep for reconstructible marks and `live_messages` baselines.
+   * Best-effort background maintenance; never throws into the timer caller.
    */
   async maintainMarks(): Promise<MarkPruneResult | undefined> {
     if (this.closed) return undefined;
@@ -107,10 +122,31 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
           }),
         );
       }
+      if (!this.closed) {
+        await this.maintainLiveMessages();
+      }
       return result;
     } catch (error) {
       console.warn(
         'pier.marks.prune.failed',
+        JSON.stringify({
+          backend: 'postgres',
+          error: error instanceof Error ? error.name : 'unknown',
+        }),
+      );
+      return undefined;
+    }
+  }
+
+  async maintainLiveMessages(
+    options?: LiveRetentionOptions,
+  ): Promise<LiveRetentionSweepResult | undefined> {
+    if (this.closed) return undefined;
+    try {
+      return await sweepPostgresLiveMessages(this.runner, this.tables, options);
+    } catch (error) {
+      console.warn(
+        'pier.live_messages.sweep.failed',
         JSON.stringify({
           backend: 'postgres',
           error: error instanceof Error ? error.name : 'unknown',
@@ -134,70 +170,25 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     };
   }
 
-  private async deviceCursorInTx(tx: SqlExecutor, device: string, epoch: string): Promise<number> {
-    const res = await tx.query<{ cursor: number | string }>(
-      `SELECT cursor FROM ${this.tables.remoteCursors} WHERE device = $1 AND epoch = $2`,
-      [device, epoch],
-    );
-    return Number(res.rows[0]?.cursor ?? 0);
-  }
-
-  private async saveDeviceCursorInTx(
-    tx: SqlExecutor,
-    device: string,
-    epoch: string,
-    cursor: number,
-  ): Promise<void> {
-    await tx.query(
-      `INSERT INTO ${this.tables.remoteCursors} (device, epoch, cursor) VALUES ($1, $2, $3)
-       ON CONFLICT (device, epoch) DO UPDATE SET cursor = EXCLUDED.cursor`,
-      [device, epoch, cursor],
-    );
-  }
-
   async appendDeviceEvents(
     device: string,
     epoch: string,
     rows: { cwd: string; event: PierEvent }[],
     ownerId?: string,
   ): Promise<number> {
-    return this.txWithNotifications(async (tx, batch) => {
-      await this.lockEventSequenceInTx(tx);
-      let cursor = await this.deviceCursorInTx(tx, device, epoch);
-      let maxInsertedId = 0;
-      for (const { cwd, event } of rows) {
-        if (event.cursor <= cursor) continue;
-        const { cursor: sourceCursor, sessionId, agent, observedAt, ...rest } = event;
-        const resolvedOwnerId = ownerId ?? rest.ownerId;
-        const payload = resolvedOwnerId ? { ...rest, ownerId: resolvedOwnerId } : rest;
-        const fullSessionId = 'device.' + device + '.' + sessionId;
-        const inserted = await tx.query<{ id: number | string }>(
-          `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
-           VALUES ($1, $2, $3, $4, $5::jsonb)
-           ON CONFLICT DO NOTHING
-           RETURNING id`,
-          [fullSessionId, agent, cwd, observedAt, JSON.stringify(payload)],
-        );
-        if (inserted.rows[0]) {
-          const newId = Number(inserted.rows[0].id);
-          if (newId > maxInsertedId) maxInsertedId = newId;
-          batch.rows.push({
-            cwd,
-            event: {
-              ...payload,
-              cursor: newId,
-              sessionId: fullSessionId,
-              agent,
-              observedAt,
-            } as PierEvent,
-          });
-        }
-        cursor = sourceCursor;
-      }
-      if (maxInsertedId > 0) await this.recordLastEventCursor(tx, maxInsertedId);
-      await this.saveDeviceCursorInTx(tx, device, epoch, cursor);
-      return cursor;
-    });
+    return this.txWithNotifications((tx, batch) =>
+      appendPostgresDeviceEventsInTx(
+        tx,
+        this.tables,
+        batch,
+        (exec) => this.lockEventSequenceInTx(exec),
+        (exec, cursor) => this.recordLastEventCursor(exec, cursor),
+        device,
+        epoch,
+        rows,
+        ownerId,
+      ),
+    );
   }
 
   async requestCatalog(): Promise<number> {
@@ -330,8 +321,12 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     });
   }
 
-  async catalogChangesSince(sinceRevision: number, limit?: number) {
-    return readPostgresCatalogChangesSince(this.runner, this.tables, sinceRevision, limit);
+  async catalogChangesSince(
+    sinceRevision: number,
+    limit?: number,
+    options?: CatalogChangeReadOptions,
+  ) {
+    return readPostgresCatalogChangesSince(this.runner, this.tables, sinceRevision, limit, options);
   }
 
   async notifyDirectoryChange(): Promise<number> {
@@ -405,165 +400,48 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     current: Session[],
     sync: DeviceCatalogSync = {},
   ): Promise<void> {
-    await this.txWithNotifications(async (tx, batch) => {
-      const { baseline } = sync;
-      const expiredReplay =
-        !!baseline && baseline.cursor > (await this.deviceCursorInTx(tx, deviceId, baseline.epoch));
-      if (expiredReplay) {
-        await this.saveDeviceCursorInTx(tx, deviceId, baseline.epoch, baseline.cursor);
-      }
-      const force = Boolean(sync.force || expiredReplay);
-      const directoryChanged = Boolean(sync.directoryChanged);
-      const old = new Map(previous.map((session) => [session.id, session]));
-      let changed = force || directoryChanged;
-      const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
-      const pendingChanges: PendingCatalogChange[] = [];
-      for (const session of current) {
-        const prior = old.get(session.id);
-        old.delete(session.id);
-        const eventType = classifyDeviceCatalogSessionEvent(prior, session, {
-          force,
-          directoryChanged,
-        });
-        if (eventType) {
-          changed = true;
-          const { device: _strippedDevice, ...localFields } = session;
-          const remoteSession = { ...localFields, id: `device.${deviceId}.${session.id}` };
-          await this.emitInTx(tx, batch, remoteSession, { type: eventType, ...ownerField });
-          pendingChanges.push({
-            op: 'upsert',
-            sessionId: remoteSession.id,
-            cwd: remoteSession.cwd,
-            session: remoteSession,
-          });
-        }
-      }
-      for (const session of old.values()) {
-        const remoteId = `device.${deviceId}.${session.id}`;
-        await this.emitInTx(
-          tx,
-          batch,
-          { ...session, id: remoteId },
-          { type: 'session.removed', ...ownerField },
-        );
-        pendingChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
-      }
-      if (changed || old.size) {
-        const rev = await this.bumpDirectoryInTx(tx, batch);
-        if (directoryChanged || force) {
-          await advancePostgresCatalogLogFloorInTx(tx, this.tables, rev);
-        } else {
-          await recordPostgresCatalogChangesInTx(tx, this.tables, rev, pendingChanges);
-        }
-      }
-    });
+    await this.txWithNotifications((tx, batch) =>
+      reconcilePostgresDeviceCatalogInTx(
+        tx,
+        this.tables,
+        batch,
+        (exec, b, session, event) => this.emitInTx(exec, b, session, event),
+        (exec, b) => this.bumpDirectoryInTx(exec, b),
+        deviceId,
+        previous,
+        current,
+        sync,
+      ),
+    );
   }
 
   async removeDevice(deviceId: string, sessions: Session[], ownerId?: string): Promise<void> {
-    const prefix = 'device.' + deviceId + '.';
-    const ownerField = ownerId ? { ownerId } : {};
-    await this.txWithNotifications(async (tx, batch) => {
-      // Remote sessions are absent from `observed`; sweep every session-keyed table by
-      // the stable device prefix so no event/live/mark residue survives device removal.
-      for (const table of [
-        this.tables.events,
-        this.tables.marks,
-        this.tables.historyCheckpoints,
-        this.tables.historyWork,
-        this.tables.capabilities,
-        this.tables.liveItems,
-        this.tables.liveMessages,
-        this.tables.streamEnds,
-        this.tables.liveVersions,
-        this.tables.nativeQueue,
-      ]) {
-        await tx.query(`DELETE FROM ${table} WHERE LEFT(session, $1) = $2`, [
-          prefix.length,
-          prefix,
-        ]);
-      }
-      await tx.query(`DELETE FROM ${this.tables.observed} WHERE LEFT(id, $1) = $2`, [
-        prefix.length,
-        prefix,
-      ]);
-      await tx.query(`DELETE FROM ${this.tables.localCatalog} WHERE LEFT(id, $1) = $2`, [
-        prefix.length,
-        prefix,
-      ]);
-      await tx.query(`DELETE FROM ${this.tables.remoteCursors} WHERE device = $1`, [deviceId]);
-      const removedChanges: PendingCatalogChange[] = [];
-      for (const session of sessions) {
-        const remoteId = prefix + session.id;
-        await this.emitInTx(
-          tx,
-          batch,
-          { ...session, id: remoteId },
-          { type: 'session.removed', ...ownerField },
-        );
-        removedChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
-      }
-      const rev = await this.bumpDirectoryInTx(tx, batch);
-      await recordPostgresCatalogChangesInTx(tx, this.tables, rev, removedChanges);
-    });
+    await this.txWithNotifications((tx, batch) =>
+      removePostgresDeviceInTx(
+        tx,
+        this.tables,
+        batch,
+        (exec, b, session, event) => this.emitInTx(exec, b, session, event),
+        (exec, b) => this.bumpDirectoryInTx(exec, b),
+        deviceId,
+        sessions,
+        ownerId,
+      ),
+    );
   }
 
   async publishNative(): Promise<void> {
-    await this.txWithNotifications(async (tx, batch) => {
-      const oneHourAgo = new Date(Date.now() - 3_600_000).toISOString();
-      // Lock candidate observed rows (in deterministic id order, before acquiring the event
-      // sequence lock to match detail()'s lock ordering) so READ COMMITTED concurrent cwd
-      // updates cannot drift between visibility inspection and atomic dequeue+insert.
-      const candidates = await tx.query<{ session: string; cwd: string }>(
-        `SELECT s.id AS session, s.cwd
-           FROM ${this.tables.observed} s
-          WHERE EXISTS (
-            SELECT 1 FROM ${this.tables.nativeQueue} q WHERE q.session = s.id
-          )
-          ORDER BY s.id ASC
-          FOR SHARE OF s`,
-      );
-      await this.lockEventSequenceInTx(tx);
-      const visibleIds: string[] = [];
-      const visibleCwds: string[] = [];
-      for (const candidate of candidates.rows) {
-        if (this.isSessionVisible(candidate.session, candidate.cwd)) {
-          visibleIds.push(candidate.session);
-          visibleCwds.push(candidate.cwd);
-        }
-      }
-      // Dequeue only visible queue entries whose observed (id, cwd) still matches the locked
-      // snapshot; unverified cold-start rows stay queued until reconcile verifies or purges them,
-      // while expired entries (> 1h) are always reaped.
-      const inserted = await tx.query<EventRow>(
-        `WITH expired AS (
-           DELETE FROM ${this.tables.nativeQueue} q
-            WHERE q.at < $1
-         ),
-         dequeued AS (
-           DELETE FROM ${this.tables.nativeQueue} q
-            USING ${this.tables.observed} s,
-                  unnest($2::text[], $3::text[]) AS allowed(id, cwd)
-            WHERE q.session = s.id
-              AND allowed.id = s.id
-              AND allowed.cwd = s.cwd
-           RETURNING q.seq, q.session, s.agent, s.cwd, q.at, q.payload
-         )
-         INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
-         SELECT q.session, q.agent, q.cwd, q.at, q.payload::jsonb
-           FROM dequeued q
-          ORDER BY q.seq ASC
-         ON CONFLICT DO NOTHING
-         RETURNING id, session, agent, cwd, at, payload`,
-        [oneHourAgo, visibleIds, visibleCwds],
-      );
-      let maxId = 0;
-      for (const row of inserted.rows) {
-        const formatted = formatStoredEventRow(row);
-        if (formatted.event.cursor > maxId) maxId = formatted.event.cursor;
-        batch.rows.push(formatted);
-      }
-      if (maxId > 0) await this.recordLastEventCursor(tx, maxId);
-    });
+    await this.txWithNotifications((tx, batch) =>
+      publishPostgresNativeInTx(
+        tx,
+        this.tables,
+        batch,
+        (id, cwd) => this.isSessionVisible(id, cwd),
+        (exec) => this.lockEventSequenceInTx(exec),
+        (exec, cursor) => this.recordLastEventCursor(exec, cursor),
+        formatStoredEventRow,
+      ),
+    );
   }
 
   private async boundsWith(executor: SqlExecutor): Promise<EventBounds> {
@@ -650,8 +528,6 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
     if (this.collectorRunning || this.closed) return { acquired: false };
     this.collectorRunning = true;
     try {
-      // Cross-instance mutex: the session-level advisory lock is held on a dedicated
-      // connection for the whole collection pass, mirroring the SQLite observer lock file.
       const lockKey = advisoryLockKey('ai-pier:event-collector', this.tables.schema);
       return await this.runner.withAdvisoryLock(lockKey, fn);
     } finally {

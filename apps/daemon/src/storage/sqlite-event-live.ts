@@ -190,10 +190,35 @@ export class SqliteEventLive {
       .prepare('SELECT turn,item,at FROM live_items WHERE session=?')
       .all(session) as unknown as LiveItemKey[];
     const retired = retiredLiveItems(detail, items);
-    if (!retired.length) return;
+    const submissions = this.db
+      .prepare(
+        'SELECT request,message,source,text,at,interrupted FROM live_messages WHERE session=? ORDER BY rowid',
+      )
+      .all(session) as unknown as StoredLiveSubmission[];
+    const retiredSubmissions = submissions.length
+      ? reconciledLiveRows(detail, buildLiveRows([], submissions))
+      : [];
+    if (!retired.length && !retiredSubmissions.length) return;
     this.context.transaction(() => {
       this.context.assertPublication(session);
-      if (this.deleteLiveItems(session, retired)) this.advanceLive(session);
+      let removed = this.deleteLiveItems(session, retired);
+      if (retiredSubmissions.length) {
+        const removeSubmission = this.db.prepare(
+          'DELETE FROM live_messages WHERE session=? AND request=? AND message=? AND at=?',
+        );
+        const recordEnd = this.db.prepare(
+          "INSERT INTO stream_ends(session,request,slot,outcome) VALUES(?,?,?,'completed') ON CONFLICT(session,request,slot) DO NOTHING",
+        );
+        for (const row of retiredSubmissions) {
+          if (row.anchor !== 'submission') continue;
+          const result = removeSubmission.run(session, row.turnId, row.item, row.at);
+          if (result.changes) {
+            recordEnd.run(session, row.turnId, messageSlot(row.item));
+          }
+          removed += Number(result.changes);
+        }
+      }
+      if (removed) this.advanceLive(session);
     });
   }
 

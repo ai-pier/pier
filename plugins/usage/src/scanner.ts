@@ -1,16 +1,26 @@
 import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
-import { readdir, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { ProviderProfile } from '@ai-pier/core';
 import type { PluginRuntimeRoot } from '@ai-pier/core/plugin';
 import { ProjectKeyResolver } from './attribution.ts';
+import {
+  collectJsonlFiles,
+  discoverAgyFiles,
+  processUsageFileIncremental as processFileIncremental,
+} from './inventory/file-discovery.ts';
+import {
+  rootInventoryKey,
+  type DiscoveredUsageFile,
+  type UsageScanMetrics,
+  type UsageScanMode,
+} from './inventory/scan-inventory.ts';
 import type { UsageRescanResult } from './model.ts';
 import { parseAgyFileIncremental, readAgyConversationMetadata } from './parsers/agy.ts';
-import { parseClaudeFileIncremental, type ParsedFileResult } from './parsers/claude.ts';
+import { parseClaudeFileIncremental } from './parsers/claude.ts';
 import { parseCodexFileIncremental } from './parsers/codex.ts';
-import type { ScanWatermark, UsageStoreLike } from './store-types.ts';
+import type { UsageStoreLike } from './store-types.ts';
 
 export type RuntimeFamily = 'claude' | 'codex' | 'agy';
 
@@ -44,7 +54,11 @@ function canonicalStateKey(stateDir: string): string {
       current = parent;
     }
     return join(realpathSync(current), ...missingSegments);
-  } catch {
+  } catch (error) {
+    console.warn(
+      'pier.usage.canonical_state_key_fallback',
+      error instanceof Error ? error.name : 'unknown',
+    );
     return abs;
   }
 }
@@ -55,8 +69,11 @@ function notifyBridgeListeners(key: string, ctx: LocalServerBridgeContext | unde
   for (const listener of [...listeners]) {
     try {
       listener(ctx);
-    } catch {
-      /* isolate bridge listener errors so server registration never fails */
+    } catch (error) {
+      console.warn(
+        'pier.usage.bridge_listener_failed',
+        error instanceof Error ? error.name : 'unknown',
+      );
     }
   }
 }
@@ -109,7 +126,11 @@ export function computeDeterministicSourcePrefix(
     ? (() => {
         try {
           return realpathSync(rootDir);
-        } catch {
+        } catch (error) {
+          console.warn(
+            'pier.usage.realpath_fallback',
+            error instanceof Error ? error.name : 'unknown',
+          );
           return resolve(rootDir);
         }
       })()
@@ -208,148 +229,6 @@ export function classifyRuntimeFamily(root: PluginRuntimeRoot): RuntimeFamily | 
   return undefined;
 }
 
-async function collectJsonlFiles(dir: string, maxDepth: number, out: string[], depth = 0) {
-  if (depth > maxDepth || !existsSync(dir)) return;
-  let entries;
-  try {
-    entries = await readdir(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const full = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      await collectJsonlFiles(full, maxDepth, out, depth + 1);
-    } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-      out.push(full);
-    }
-  }
-}
-
-async function discoverAgyFiles(
-  rootDir: string,
-): Promise<Array<{ convId: string; filePath: string }>> {
-  const brainDir = join(rootDir, 'brain');
-  if (!existsSync(brainDir)) return [];
-  let entries;
-  try {
-    entries = await readdir(brainDir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const files: Array<{ convId: string; filePath: string }> = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const logsDir = join(brainDir, entry.name, '.system_generated', 'logs');
-    const compact = join(logsDir, 'transcript.jsonl');
-    if (existsSync(compact)) {
-      files.push({ convId: entry.name, filePath: compact });
-      continue;
-    }
-    const full = join(logsDir, 'transcript_full.jsonl');
-    if (existsSync(full)) {
-      files.push({ convId: entry.name, filePath: full });
-    }
-  }
-  return files;
-}
-
-async function processFileIncremental(input: {
-  store: UsageStoreLike;
-  filePath: string;
-  root: PluginRuntimeRoot;
-  full?: boolean;
-  parse: (
-    watermark: ScanWatermark | undefined,
-    forceFromStart: boolean,
-  ) => Promise<ParsedFileResult>;
-  isAborted?: () => boolean;
-  onError?: (err: unknown) => void;
-}): Promise<{ updated: boolean; callsUpserted: number; failed: boolean }> {
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
-  let st;
-  try {
-    st = await stat(input.filePath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      return { updated: false, callsUpserted: 0, failed: false };
-    }
-    input.onError?.(err);
-    return { updated: false, callsUpserted: 0, failed: true };
-  }
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
-  const wm = await input.store.getWatermark(input.filePath);
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
-  if (
-    !input.full &&
-    wm &&
-    wm.inode === String(st.ino) &&
-    wm.byteOffset === st.size &&
-    wm.mtimeMs === Math.floor(st.mtimeMs)
-  ) {
-    return { updated: false, callsUpserted: 0, failed: false };
-  }
-
-  let result: ParsedFileResult;
-  try {
-    result = await input.parse(wm, Boolean(input.full));
-  } catch (err) {
-    input.onError?.(err);
-    return { updated: false, callsUpserted: 0, failed: true };
-  }
-  if (input.isAborted?.()) return { updated: false, callsUpserted: 0, failed: false };
-
-  if ((result.parseErrors ?? 0) > 0) {
-    // Non-trailing corrupt JSONL detected: never enter destructive replace/delete or advance the
-    // watermark past corrupt data; preserve existing history and surface the failure explicitly.
-    input.onError?.(
-      new Error(`Corrupt JSONL record(s) detected (${result.parseErrors}) in ${input.filePath}`),
-    );
-    return { updated: false, callsUpserted: 0, failed: true };
-  }
-
-  const watermark: ScanWatermark = {
-    filePath: input.filePath,
-    runtime: input.root.agent,
-    rootDir: input.root.rootDir,
-    ...result.nextWatermark,
-    updatedAt: new Date().toISOString(),
-  };
-  const replaceAllForFile = Boolean(input.full || result.truncated);
-  if (replaceAllForFile && (result.skippedOversizedLines ?? 0) > 0) {
-    // Skipped oversized lines mean full-file completeness cannot be proven: never enter
-    // destructive `replaceAllForFile`; preserve existing calls & watermark and surface failure.
-    input.onError?.(
-      new Error(
-        `Oversized JSONL line(s) skipped (${result.skippedOversizedLines}) during full replace of ${input.filePath}`,
-      ),
-    );
-    return { updated: false, callsUpserted: 0, failed: true };
-  }
-
-  if (input.store.commitFileScan) {
-    const committed = await input.store.commitFileScan({
-      filePath: input.filePath,
-      watermark,
-      calls: result.calls,
-      replaceAllForFile,
-      purgeSourceKind: result.purgeSourceKind,
-    });
-    return { updated: true, callsUpserted: committed.callsUpserted, failed: false };
-  }
-
-  if (replaceAllForFile) {
-    await input.store.deleteCallsBySourceFile(input.filePath);
-  } else if (result.purgeSourceKind) {
-    await input.store.deleteCallsBySourceFile(input.filePath, result.purgeSourceKind);
-  }
-
-  const callsUpserted = await input.store.upsertCalls(result.calls);
-  await input.store.saveWatermark(watermark);
-  return { updated: true, callsUpserted, failed: false };
-}
-
 export interface ScanRootsInput {
   store: UsageStoreLike;
   roots: readonly PluginRuntimeRoot[];
@@ -358,6 +237,10 @@ export interface ScanRootsInput {
   sessionProviderById: ReadonlyMap<string, string>;
   projectResolver: ProjectKeyResolver;
   full?: boolean;
+  scanMode?: UsageScanMode;
+  targetFilesByRoot?: ReadonlyMap<string, readonly DiscoveredUsageFile[]>;
+  onDiscoveredFiles?: (rootKey: string, files: readonly DiscoveredUsageFile[]) => void;
+  onMetrics?: (metrics: UsageScanMetrics) => void;
   isAborted?: () => boolean;
   log?: (
     level: 'debug' | 'info' | 'warn' | 'error',
@@ -391,16 +274,28 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
   let updatedFiles = 0;
   let callsUpserted = 0;
   let failedFiles = 0;
+  let statCount = 0;
+  let parsedBytes = 0;
+  const walkCounter = { dirWalkCount: 0 };
 
   for (const root of input.roots) {
     if (input.isAborted?.()) break;
     const family = classifyRuntimeFamily(root);
     if (!family) continue;
+    const rootKey = rootInventoryKey(root);
+    const targeted = input.targetFilesByRoot?.get(rootKey);
 
     if (family === 'claude') {
-      const files: string[] = [];
-      await collectJsonlFiles(join(root.rootDir, 'projects'), 4, files);
-      for (const filePath of files) {
+      let files: readonly DiscoveredUsageFile[];
+      if (targeted) {
+        files = targeted;
+      } else {
+        const paths: string[] = [];
+        await collectJsonlFiles(join(root.rootDir, 'projects'), 4, paths, walkCounter);
+        files = paths.map((filePath) => ({ filePath }));
+        input.onDiscoveredFiles?.(rootKey, files);
+      }
+      for (const { filePath } of files) {
         if (input.isAborted?.()) break;
         scannedFiles++;
         const changed = await processFileIncremental({
@@ -428,15 +323,24 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
             });
           },
         });
+        statCount += changed.statCount;
+        parsedBytes += changed.parsedBytes;
         if (changed.updated) updatedFiles++;
         if (changed.failed) failedFiles++;
         callsUpserted += changed.callsUpserted;
       }
     } else if (family === 'codex') {
-      const files: string[] = [];
-      await collectJsonlFiles(join(root.rootDir, 'sessions'), 6, files);
-      await collectJsonlFiles(join(root.rootDir, 'archived_sessions'), 6, files);
-      for (const filePath of files) {
+      let files: readonly DiscoveredUsageFile[];
+      if (targeted) {
+        files = targeted;
+      } else {
+        const paths: string[] = [];
+        await collectJsonlFiles(join(root.rootDir, 'sessions'), 6, paths, walkCounter);
+        await collectJsonlFiles(join(root.rootDir, 'archived_sessions'), 6, paths, walkCounter);
+        files = paths.map((filePath) => ({ filePath }));
+        input.onDiscoveredFiles?.(rootKey, files);
+      }
+      for (const { filePath } of files) {
         if (input.isAborted?.()) break;
         scannedFiles++;
         const changed = await processFileIncremental({
@@ -464,15 +368,24 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
             });
           },
         });
+        statCount += changed.statCount;
+        parsedBytes += changed.parsedBytes;
         if (changed.updated) updatedFiles++;
         if (changed.failed) failedFiles++;
         callsUpserted += changed.callsUpserted;
       }
     } else if (family === 'agy') {
       const metaByConv = readAgyConversationMetadata(root.rootDir);
-      const files = await discoverAgyFiles(root.rootDir);
+      let files: readonly DiscoveredUsageFile[];
+      if (targeted) {
+        files = targeted;
+      } else {
+        files = await discoverAgyFiles(root.rootDir, walkCounter);
+        input.onDiscoveredFiles?.(rootKey, files);
+      }
       for (const { convId, filePath } of files) {
         if (input.isAborted?.()) break;
+        const resolvedConvId = convId ?? basename(dirname(dirname(dirname(filePath))));
         scannedFiles++;
         const changed = await processFileIncremental({
           store: input.store,
@@ -483,13 +396,13 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
           parse: (wm, forceFromStart) =>
             parseAgyFileIncremental({
               filePath,
-              conversationId: convId,
+              conversationId: resolvedConvId,
               runtime: root.agent,
               sourcePrefix: root.sourcePrefix || undefined,
               deviceId: input.deviceId,
               watermark: wm,
               forceFromStart,
-              meta: metaByConv.get(convId),
+              meta: metaByConv.get(resolvedConvId),
               providersById: input.providersById,
               sessionProviderById: input.sessionProviderById,
               projectResolver: input.projectResolver,
@@ -501,6 +414,8 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
             });
           },
         });
+        statCount += changed.statCount;
+        parsedBytes += changed.parsedBytes;
         if (changed.updated) updatedFiles++;
         if (changed.failed) failedFiles++;
         callsUpserted += changed.callsUpserted;
@@ -513,6 +428,18 @@ export async function scanRuntimeRootsIntoStore(input: ScanRootsInput): Promise<
     await input.store.setMeta('last_scan_at', lastScanAt);
   }
   const durationMs = Number((performance.now() - started).toFixed(2));
+  const metrics: UsageScanMetrics = {
+    mode:
+      input.scanMode ?? (input.full ? 'full' : input.targetFilesByRoot ? 'targeted' : 'discovery'),
+    statCount,
+    dirWalkCount: walkCounter.dirWalkCount,
+    parsedBytes,
+    scannedFiles,
+    updatedFiles,
+    effectiveChangeRatio: scannedFiles > 0 ? Number((updatedFiles / scannedFiles).toFixed(4)) : 0,
+  };
+  input.onMetrics?.(metrics);
+  input.log?.('debug', 'pier.usage.scan_metrics', { ...metrics, durationMs });
   return {
     scannedFiles,
     updatedFiles,

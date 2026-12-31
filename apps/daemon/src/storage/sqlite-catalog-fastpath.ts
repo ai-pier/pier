@@ -43,6 +43,7 @@ export function buildIncomingCatalogInputKey(s: Session): string {
     s.effort ?? '',
     s.serviceTier ?? '',
     s.lastCompletedAt ?? '',
+    s.archived === undefined ? '' : s.archived ? '1' : '0',
     s.lastFailure ? failureSignature(s.lastFailure) : '',
     s.nativeGroups?.length ? JSON.stringify(s.nativeGroups) : '',
   ].join('\x1f');

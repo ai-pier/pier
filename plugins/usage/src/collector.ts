@@ -2,6 +2,7 @@ import { isAbsolute } from 'node:path';
 import type { ProviderProfile } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginRuntimeRoot } from '@ai-pier/core/plugin';
 import { ProjectKeyResolver } from './attribution.ts';
+import { UsageScanInventory, type UsageScanMetrics } from './inventory/scan-inventory.ts';
 import { usageLimits, type UsagePluginOptions, type UsageRescanResult } from './model.ts';
 import {
   normalizeRuntimeRoot,
@@ -24,6 +25,7 @@ export class UsageCollector {
   private readonly store: UsageStoreLike;
   private readonly options: UsagePluginOptions;
   private readonly projectResolver = new ProjectKeyResolver();
+  private readonly inventory = new UsageScanInventory();
   private resolvedDeviceId?: string;
   private resolvedDeviceName?: string;
   private readonly debounceMs: number;
@@ -74,8 +76,10 @@ export class UsageCollector {
         this.resolvedDeviceName = local.name;
         return { id: local.id, name: local.name };
       }
-    } catch {
-      /* fallback when host has no device registry */
+    } catch (err) {
+      this.host.log('debug', 'pier.usage.list_devices_fallback', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     this.resolvedDeviceId = 'local';
     this.resolvedDeviceName = 'Local';
@@ -93,7 +97,10 @@ export class UsageCollector {
       listProviders: () => {
         try {
           return this.host.listProviders();
-        } catch {
+        } catch (err) {
+          this.host.log('debug', 'pier.usage.list_providers_fallback', {
+            error: err instanceof Error ? err.message : String(err),
+          });
           return [];
         }
       },
@@ -106,6 +113,7 @@ export class UsageCollector {
     this.unsubscribeEvent = this.host.onEvent((event) => {
       if (this.closed) return;
       if (TRIGGER_EVENTS.has(event.type)) {
+        this.inventory.recordEvent(event);
         this.scheduleDebouncedScan();
       }
     });
@@ -229,10 +237,16 @@ export class UsageCollector {
       for (const p of this.host.listProviders()) {
         map.set(p.id.toLowerCase(), p);
       }
-    } catch {
-      /* graceful */
+    } catch (err) {
+      this.host.log('debug', 'pier.usage.list_providers_fallback', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     return map;
+  }
+
+  getLastScanMetrics(): UsageScanMetrics | undefined {
+    return this.inventory.getLastMetrics();
   }
 
   private async buildSessionProviderMap(): Promise<Map<string, string>> {
@@ -245,8 +259,10 @@ export class UsageCollector {
           if (s.nativeId) map.set(s.nativeId, s.provider);
         }
       }
-    } catch {
-      /* graceful */
+    } catch (err) {
+      this.host.log('debug', 'pier.usage.list_sessions_fallback', {
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
     return map;
   }
@@ -320,18 +336,28 @@ export class UsageCollector {
 
     const providersById =
       roots.length > 0 ? this.getProvidersMap() : new Map<string, ProviderProfile>();
-    const sessionProviderById =
-      roots.length > 0 ? await this.buildSessionProviderMap() : new Map<string, string>();
+    const sessionProviderById = await this.inventory.getSessionProviderMap(
+      roots,
+      { full: opts.full },
+      () => this.buildSessionProviderMap(),
+    );
+    if (this.closed) return this.emptyScanResult();
+
+    const plan = await this.inventory.planScan(roots, this.store, { full: opts.full });
     if (this.closed) return this.emptyScanResult();
 
     const result = await scanRuntimeRootsIntoStore({
       store: this.store,
-      roots,
+      roots: plan.roots,
       deviceId: localDevice.id,
       providersById,
       sessionProviderById,
       projectResolver: this.projectResolver,
       full: opts.full,
+      scanMode: plan.mode,
+      targetFilesByRoot: plan.targetFilesByRoot,
+      onDiscoveredFiles: (rootKey, files) => this.inventory.recordDiscoveredFiles(rootKey, files),
+      onMetrics: (metrics) => this.inventory.recordMetrics(metrics),
       isAborted: () => this.closed,
       log: (level, msg, fields) => this.host.log(level, msg, fields),
     });
@@ -348,6 +374,8 @@ export class UsageCollector {
     }
 
     const runtimesScanned = [...new Set(roots.map((r) => r.agent))].sort();
+    const filesTracked =
+      roots.length === 0 ? 0 : Math.max(result.scannedFiles, this.inventory.totalKnownFiles(roots));
     await this.store.upsertDeviceSyncState({
       deviceId: localDevice.id,
       deviceName: localDevice.name,
@@ -362,7 +390,7 @@ export class UsageCollector {
       lastSeenAt: result.lastScanAt,
       lastSyncDurationMs: result.durationMs,
       callsSyncedTotal: (prev?.callsSyncedTotal ?? 0) + result.callsUpserted,
-      filesTracked: result.scannedFiles,
+      filesTracked,
       runtimesScanned,
       lastError:
         result.failedFiles && result.failedFiles > 0

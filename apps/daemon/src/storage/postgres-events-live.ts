@@ -20,6 +20,7 @@ import {
   type StoredLiveSubmission,
 } from './event-logic.ts';
 import type { EventSessionScope, EventStoreListener, StoredEventRow } from './event-types.ts';
+import { ListenerErrorTracker } from '../observation-budget/event-dispatcher.ts';
 import { advisoryLockKey } from './postgres-schema.ts';
 import type { PendingCatalogChange } from './catalog-change-log.ts';
 import { recordPostgresCatalogChangesInTx } from './postgres-catalog-changelog.ts';
@@ -82,6 +83,10 @@ export abstract class PostgresEventLiveStorage {
   protected readonly tables: PostgresEventTableNames;
   protected readonly listeners = new Set<EventStoreListener>();
   protected readonly directoryListeners = new Set<(revision: number) => void>();
+  protected readonly listenerErrors = new ListenerErrorTracker('postgres-event-store');
+  protected readonly directoryListenerErrors = new ListenerErrorTracker(
+    'postgres-directory-listener',
+  );
 
   constructor(runner: PgRunner, tables: PostgresEventTableNames) {
     this.runner = runner;
@@ -96,8 +101,8 @@ export abstract class PostgresEventLiveStorage {
       for (const listener of [...this.listeners]) {
         try {
           listener(row);
-        } catch {
-          /* Isolate listener failures from durable event persistence. */
+        } catch (error) {
+          this.listenerErrors.record(error, { eventType: row.event.type });
         }
       }
     }
@@ -108,8 +113,8 @@ export abstract class PostgresEventLiveStorage {
     for (const listener of [...this.directoryListeners]) {
       try {
         listener(revision);
-      } catch {
-        /* Isolate listener failures from durable directory updates. */
+      } catch (error) {
+        this.directoryListenerErrors.record(error, { revision });
       }
     }
   }
@@ -426,14 +431,44 @@ export abstract class PostgresEventLiveStorage {
   protected async reconcileObservedItems(detail: Detail) {
     if (detail.session.device) return;
     const session = detail.session.id;
-    const { rows } = await this.runner.query<LiveItemKey>(
-      `SELECT turn, item, at FROM ${this.tables.liveItems} WHERE session = $1 ORDER BY seq`,
-      [session],
-    );
-    const retired = retiredLiveItems(detail, rows);
-    if (!retired.length) return;
+    const [{ rows: itemRows }, { rows: subRows }] = await Promise.all([
+      this.runner.query<LiveItemKey>(
+        `SELECT turn, item, at FROM ${this.tables.liveItems} WHERE session = $1 ORDER BY seq`,
+        [session],
+      ),
+      this.runner.query<StoredLiveSubmission>(
+        `SELECT request, message, source, text, at, interrupted
+           FROM ${this.tables.liveMessages}
+          WHERE session = $1
+          ORDER BY seq`,
+        [session],
+      ),
+    ]);
+    const retired = retiredLiveItems(detail, itemRows);
+    const retiredSubmissions = subRows.length
+      ? reconciledLiveRows(detail, buildLiveRows([], subRows))
+      : [];
+    if (!retired.length && !retiredSubmissions.length) return;
     await this.runner.transaction(async (tx) => {
-      if (await this.deleteLiveItems(tx, session, retired)) await this.advanceLiveInTx(tx, session);
+      let removed = await this.deleteLiveItems(tx, session, retired);
+      for (const row of retiredSubmissions) {
+        if (row.anchor !== 'submission') continue;
+        const res = await tx.query(
+          `DELETE FROM ${this.tables.liveMessages}
+            WHERE session = $1 AND request = $2 AND message = $3 AND at = $4`,
+          [session, row.turnId, row.item, row.at],
+        );
+        if (res.rowCount) {
+          await tx.query(
+            `INSERT INTO ${this.tables.streamEnds}(session,request,slot,outcome)
+             VALUES($1,$2,$3,'completed')
+             ON CONFLICT(session,request,slot) DO NOTHING`,
+            [session, row.turnId, messageSlot(row.item)],
+          );
+        }
+        removed += res.rowCount ?? 0;
+      }
+      if (removed) await this.advanceLiveInTx(tx, session);
     });
   }
 

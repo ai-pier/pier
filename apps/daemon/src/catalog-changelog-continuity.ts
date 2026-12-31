@@ -4,7 +4,12 @@ import {
   type CatalogChangeEntry,
   type SourceIssue,
 } from '@ai-pier/core';
-import { collapseCatalogChanges, type CatalogChangeLogPage } from './storage/catalog-change-log.ts';
+import {
+  collapseCatalogChanges,
+  type CatalogChangeLogPage,
+  type CatalogSourceStatusChange,
+} from './storage/catalog-change-log.ts';
+import type { SourceStatusChangePayload } from './storage/observation/source-health.ts';
 
 /**
  * Check whether serialized `catalog_issues` JSON contains an error-severity issue for `agent`.
@@ -36,10 +41,11 @@ export function hasUnavailableCatalogIssueForAgent(
 
 export interface RawCatalogLogRow {
   revision: number;
-  op: 'upsert' | 'remove';
+  op: 'upsert' | 'remove' | 'source.status';
   sessionId: string;
   cwd: string;
   session?: import('@ai-pier/core').Session;
+  sourceStatus?: SourceStatusChangePayload;
   recordedAt: string;
 }
 
@@ -49,7 +55,8 @@ export interface RawCatalogLogRow {
  *
  * Guarantees that every integer revision in `[sinceRevision + 1, currentRevision]`
  * is contiguously represented with zero gaps before emitting a `fullSyncRequired: false`
- * delta page. Any floor violation, row-limit overflow, missing head/tail revision, or
+ * delta page. Any floor violation, row-limit overflow, missing head/tail revision,
+ * unsupported op for v1 clients (`source.status` without `includeSourceStatus`), or
  * interior revision gap forces `fullSyncRequired: true`.
  */
 export function buildValidatedCatalogChangeLogPage(params: {
@@ -58,10 +65,12 @@ export function buildValidatedCatalogChangeLogPage(params: {
   floor: number;
   limit: number;
   rows: readonly RawCatalogLogRow[];
+  includeSourceStatus?: boolean;
 }): CatalogChangeLogPage {
   const safeSince = Math.max(0, Math.trunc(params.sinceRevision));
   const currentRevision = Math.max(0, Math.trunc(params.currentRevision));
   const floor = Math.max(0, Math.trunc(params.floor));
+  const includeSourceStatus = params.includeSourceStatus === true;
 
   if (safeSince > currentRevision) {
     return {
@@ -104,6 +113,7 @@ export function buildValidatedCatalogChangeLogPage(params: {
   let expectedRevision = safeSince + 1;
   let lastSeenRevision = safeSince;
   const entries: CatalogChangeEntry[] = [];
+  const sourceStatuses: CatalogSourceStatusChange[] = [];
 
   for (const row of params.rows) {
     const rev = Math.trunc(row.revision);
@@ -129,7 +139,7 @@ export function buildValidatedCatalogChangeLogPage(params: {
         ...(row.cwd ? { cwd: row.cwd } : {}),
         recordedAt: row.recordedAt,
       });
-    } else if (row.session) {
+    } else if (row.op === 'upsert' && row.session) {
       entries.push({
         revision: rev,
         op: 'upsert',
@@ -138,8 +148,27 @@ export function buildValidatedCatalogChangeLogPage(params: {
         session: row.session,
         recordedAt: row.recordedAt,
       });
+    } else if (row.op === 'source.status') {
+      // Never let v1 parsers silently swallow a `source.status` entry and advance their cursor
+      // past a source health transition without syncing authoritative issues.
+      if (!includeSourceStatus || !row.sourceStatus) {
+        return {
+          baseRevision: safeSince,
+          revision: currentRevision,
+          changes: [],
+          fullSyncRequired: true,
+          reason: 'cursor_expired',
+        };
+      }
+      sourceStatuses.push({
+        revision: rev,
+        op: 'source.status',
+        sourceKey: row.sourceStatus.sourceKey,
+        status: row.sourceStatus,
+        recordedAt: row.recordedAt,
+      });
     } else {
-      // Corrupt or incomplete upsert row cannot safely advance client revision.
+      // Corrupt or incomplete row cannot safely advance client revision.
       return {
         baseRevision: safeSince,
         revision: currentRevision,
@@ -164,6 +193,7 @@ export function buildValidatedCatalogChangeLogPage(params: {
     baseRevision: safeSince,
     revision: currentRevision,
     changes: collapseCatalogChanges(entries),
+    ...(sourceStatuses.length > 0 && { sourceStatuses }),
     fullSyncRequired: false,
   };
 }
