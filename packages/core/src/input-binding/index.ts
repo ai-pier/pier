@@ -29,3 +29,8 @@ export {
   projectInputBindingsOntoMessages,
   syncObservedNativeBindings,
 } from './projection.ts';
+export {
+  countProvisionalOnlyTurns,
+  reconcileProjectedDetailMetadata,
+} from './provisional-detail.ts';
+export { reconcileStaleProvisionalUserMessages } from './provisional-reconcile.ts';
