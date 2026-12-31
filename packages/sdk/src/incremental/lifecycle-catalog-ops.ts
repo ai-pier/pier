@@ -132,6 +132,7 @@ export async function runCatalogQueryRead<Catalog>(params: {
     sinceRevision: number,
     options: { signal?: AbortSignal },
   ) => Promise<CatalogDeltaResponse | CatalogFullSyncResponse>;
+  preferDelta?: boolean;
   cache: QueryClient;
   keys: ReturnType<typeof pierQueryKeys>;
   signal: AbortSignal;
@@ -143,6 +144,7 @@ export async function runCatalogQueryRead<Catalog>(params: {
   const {
     list,
     listDelta,
+    preferDelta = true,
     cache,
     keys,
     signal,
@@ -169,6 +171,7 @@ export async function runCatalogQueryRead<Catalog>(params: {
     listDelta: wrappedListDelta,
     currentCached: previous,
     awaitingReset: catalogReset.isAwaitingBaseline(),
+    preferDelta,
     signal,
     activityTracker,
   });

@@ -32,6 +32,7 @@ import {
   collectSessionDrainTargets,
 } from './lifecycle-invalidation.ts';
 import {
+  collectActiveDeviceSessionIds,
   createLifecycleQueryOption,
   isPierAccessDenied,
   pierQueryKeys,
@@ -112,6 +113,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
 
   let catalogFetchToken = 0;
   let completedCatalogStartToken = 0;
+  let revalidateViaList = false;
   const catalogReset = new CatalogResetGuard();
   const activityTracker = new CatalogActivityTracker();
   let lastCatalogCompletedAt = 0;
@@ -120,10 +122,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
     const list = source.list?.bind(source);
     if (!list) throw new Error('This pier source has no catalog');
     const listDelta = source.listDelta?.bind(source);
-    return readQuery(keys.catalog, 'catalog', undefined, (signal) =>
-      runCatalogQueryRead({
+    return readQuery(keys.catalog, 'catalog', undefined, (signal) => {
+      const preferDelta = !revalidateViaList;
+      revalidateViaList = false;
+      return runCatalogQueryRead({
         list,
         listDelta,
+        preferDelta,
         cache,
         keys,
         signal,
@@ -134,8 +139,8 @@ export function createPierLifecycle<Snapshot, Catalog>(
           completedCatalogStartToken = Math.max(completedCatalogStartToken, startedToken);
           lastCatalogCompletedAt = Date.now();
         },
-      }),
-    );
+      });
+    });
   }
 
   function detailOptions(id: string, options?: number | DetailReadOptions) {
@@ -273,17 +278,25 @@ export function createPierLifecycle<Snapshot, Catalog>(
       if (refreshing.has('catalog') && !catalogImmediate) return;
       const currentCatalog = cache.getQueryData(keys.catalog);
       catalogReset.reconcilePostResetDirty(currentCatalog, catalogFetchToken, catalogDirty);
+      const hasPendingSessionDirt = patchCoverage.hasPendingSessionDirt();
+      const dirtyUnsatisfied = !catalogDirty.isSatisfiedBy(
+        currentCatalog,
+        completedCatalogStartToken,
+      );
       const satisfied =
         !catalogImmediate &&
         !catalogReset.isAwaitingBaseline() &&
-        !patchCoverage.hasPendingSessionDirt() &&
-        catalogDirty.isSatisfiedBy(currentCatalog, completedCatalogStartToken);
+        !hasPendingSessionDirt &&
+        !dirtyUnsatisfied;
       catalog = false;
       catalogImmediate = false;
       catalogStructural = false;
       catalogDirty.clear();
       patchCoverage.clearPending();
       if (satisfied) return;
+      if (hasPendingSessionDirt && !dirtyUnsatisfied && !catalogReset.isAwaitingBaseline()) {
+        revalidateViaList = true;
+      }
       dirty.set('catalog', keys.catalog);
       if (!refreshing.has('catalog'))
         void refreshIndependently('catalog', keys.catalog).catch(() => {});
@@ -465,6 +478,21 @@ export function createPierLifecycle<Snapshot, Catalog>(
           } else if (outcome === 'schedule') {
             catalog = true;
             scheduleCatalog();
+          }
+        },
+        onDeviceStatus: ({ deviceId, online }) => {
+          if (disposed) return;
+          if (source.list) {
+            revalidateViaList = true;
+            catalogDirty.markUnversioned(catalogFetchToken);
+            catalog = true;
+            scheduleCatalog(true);
+          }
+          if (online) {
+            for (const sid of collectActiveDeviceSessionIds(cache, keys, deviceId)) {
+              sessions.add(sid);
+            }
+            if (sessions.size > 0) schedule();
           }
         },
         onLivePatch: (patch) => {

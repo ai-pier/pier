@@ -100,23 +100,39 @@ function extractCatalogDeviceStates(catalog: unknown): Map<string, string> | und
   return out;
 }
 
+function isDeviceOfflineQueryError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown };
+  return candidate.code === 'device_offline';
+}
+
 /**
  * Identify currently mounted/active sessions whose remote device connectivity
- * or maintenance state flipped between two catalog snapshots, so open remote
- * transcripts and pending operation reconcilers refresh promptly without the
- * daemon flooding hundreds of idle sessions with `session.updated` events.
+ * or maintenance state flipped between two catalog snapshots (or whose remote
+ * device is now online while an active query still holds a `device_offline`
+ * error from an intermediate disconnect), so open remote transcripts and
+ * pending operation reconcilers refresh promptly without the daemon flooding
+ * hundreds of idle sessions with `session.updated` events.
  */
 export function findActiveSessionsWithDeviceStateChange(
   previousCatalog: unknown,
   nextCatalog: unknown,
-  activeQueries: readonly { readonly queryKey: readonly unknown[] }[],
+  activeQueries: readonly {
+    readonly queryKey: readonly unknown[];
+    readonly state?: { readonly error?: unknown };
+  }[],
   sessionKeyIndex: number,
 ): string[] {
   if (activeQueries.length === 0) return [];
   const activeSessionIds = new Set<string>();
+  const offlineErrorSessions = new Set<string>();
   for (const query of activeQueries) {
     const sid = query.queryKey[sessionKeyIndex];
-    if (typeof sid === 'string') activeSessionIds.add(sid);
+    if (typeof sid !== 'string') continue;
+    activeSessionIds.add(sid);
+    if (isDeviceOfflineQueryError(query.state?.error)) {
+      offlineErrorSessions.add(sid);
+    }
   }
   if (activeSessionIds.size === 0) return [];
   const prevStates = extractCatalogDeviceStates(previousCatalog);
@@ -124,7 +140,11 @@ export function findActiveSessionsWithDeviceStateChange(
   if (!prevStates || !nextStates) return [];
   const changed: string[] = [];
   for (const id of activeSessionIds) {
-    if (prevStates.get(id) !== nextStates.get(id)) {
+    const nextState = nextStates.get(id);
+    if (
+      prevStates.get(id) !== nextState ||
+      (offlineErrorSessions.has(id) && nextState?.startsWith('1:'))
+    ) {
       changed.push(id);
     }
   }
@@ -151,6 +171,22 @@ export function resolveLifecycleIntervals(options: { batchMs?: number; catalogBa
     throw new TypeError('Invalid pier refresh interval');
   }
   return { batchMs, catalogBatchMs, detailCooldownMs };
+}
+
+export function collectActiveDeviceSessionIds(
+  cache: QueryClient,
+  keys: ReturnType<typeof pierQueryKeys>,
+  deviceId: string,
+): string[] {
+  const prefix = `device.${deviceId}.`;
+  const matched = new Set<string>();
+  for (const query of cache.getQueryCache().findAll({ queryKey: keys.sessions, type: 'active' })) {
+    const sid = query.queryKey[keys.sessions.length];
+    if (typeof sid === 'string' && sid.startsWith(prefix)) {
+      matched.add(sid);
+    }
+  }
+  return [...matched];
 }
 
 export function invalidateActiveDeviceStateChanges(

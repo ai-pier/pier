@@ -173,10 +173,7 @@ export class NativeObserver {
         if (transition && alreadyPersisted) {
           this.nativePending = true;
         }
-        // Raw file-watcher session hints never spoof `session.updated` before real diff runs.
-        if (scope === 'messages') {
-          this.liveHints.enqueue(id, scope);
-        }
+        this.liveHints.enqueue(id, scope);
         this.schedule(transition ? 0 : 150);
         if (writes.length) {
           void Promise.allSettled(writes);

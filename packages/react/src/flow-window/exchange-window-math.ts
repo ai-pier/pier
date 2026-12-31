@@ -4,7 +4,21 @@ export const EXCHANGE_VIRTUALIZE_THRESHOLD = 24;
 export const DEFAULT_FLOW_VIEWPORT_HEIGHT_PX = 900;
 export const DEFAULT_FLOW_OVERSCAN_PX = 900;
 export const MAX_MOUNTED_EXCHANGES = 28;
+export const MIN_LEADING_EXCHANGES = 10;
+export const MIN_TRAILING_EXCHANGES = 6;
 export const EXCHANGE_MARGIN_BOTTOM_PX = 44;
+
+/** Return how many earlier exchanges were prepended ahead of `prevFirstId`, or 0 if not a prepend. */
+export function findPrependedExchangeCount(
+  prevFirstId: string | undefined,
+  exchanges: readonly ExchangeData[],
+): number {
+  if (!prevFirstId || exchanges.length === 0 || exchanges[0]?.id === prevFirstId) return 0;
+  for (let i = 1; i < exchanges.length; i += 1) {
+    if (exchanges[i]?.id === prevFirstId) return i;
+  }
+  return 0;
+}
 
 export interface ExchangeLayoutIndex {
   readonly offsets: readonly number[];
@@ -156,21 +170,26 @@ export function computeExchangeWindowRange(params: {
       startIndex = endIndex - MAX_MOUNTED_EXCHANGES;
     }
   } else {
-    const firstVisible = findExchangeIndexAtOffset(
+    const visibleFirst = findExchangeIndexAtOffset(layout.offsets, safeScrollTop);
+    const visibleLast = findExchangeIndexAtOffset(layout.offsets, safeScrollTop + safeViewport);
+    const pixelFirst = findExchangeIndexAtOffset(
       layout.offsets,
       Math.max(0, safeScrollTop - overscan),
     );
-    const lastVisible = findExchangeIndexAtOffset(
+    const pixelLast = findExchangeIndexAtOffset(
       layout.offsets,
       safeScrollTop + safeViewport + overscan,
     );
-    startIndex = firstVisible;
-    endIndex = Math.min(count, lastVisible + 1);
+    startIndex = Math.min(pixelFirst, Math.max(0, visibleFirst - MIN_LEADING_EXCHANGES));
+    endIndex = Math.min(count, Math.max(pixelLast + 1, visibleLast + 1 + MIN_TRAILING_EXCHANGES));
     if (endIndex - startIndex > MAX_MOUNTED_EXCHANGES) {
       const center = findExchangeIndexAtOffset(layout.offsets, safeScrollTop + safeViewport / 2);
       const half = Math.floor(MAX_MOUNTED_EXCHANGES / 2);
       startIndex = Math.max(0, center - half);
       endIndex = Math.min(count, startIndex + MAX_MOUNTED_EXCHANGES);
+      if (endIndex - startIndex < MAX_MOUNTED_EXCHANGES) {
+        startIndex = Math.max(0, endIndex - MAX_MOUNTED_EXCHANGES);
+      }
     }
   }
 

@@ -104,6 +104,7 @@ function enrichMessageWithBinding(
   if (
     nextPresentation?.kind === 'attachment' &&
     !nextPresentation.assetId &&
+    !nextPresentation.imageKey &&
     binding.assets &&
     attachmentOrdinal >= 0 &&
     attachmentOrdinal < binding.assets.length
@@ -113,7 +114,7 @@ function enrichMessageWithBinding(
       nextPresentation = {
         ...nextPresentation,
         assetId: matchedAsset.assetId,
-        imageKey: nextPresentation.imageKey ?? matchedAsset.assetId,
+        imageKey: matchedAsset.assetId,
       };
     }
   }

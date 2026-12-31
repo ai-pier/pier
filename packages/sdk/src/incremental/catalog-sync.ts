@@ -177,13 +177,22 @@ export async function fetchCatalogIncremental<Catalog>(params: {
   ) => Promise<CatalogDeltaResponse | CatalogFullSyncResponse>;
   currentCached: Catalog | undefined;
   awaitingReset: boolean;
+  preferDelta?: boolean;
   signal: AbortSignal;
   activityTracker: CatalogActivityTracker;
 }): Promise<IncrementalCatalogFetchResult<Catalog>> {
-  const { list, listDelta, currentCached, awaitingReset, signal, activityTracker } = params;
+  const {
+    list,
+    listDelta,
+    currentCached,
+    awaitingReset,
+    preferDelta = true,
+    signal,
+    activityTracker,
+  } = params;
   const startRevision = !awaitingReset ? readCatalogRevision(currentCached) : undefined;
 
-  if (!listDelta || currentCached === undefined || startRevision === undefined) {
+  if (!preferDelta || !listDelta || currentCached === undefined || startRevision === undefined) {
     return { data: await list({ signal }), viaDelta: false };
   }
 

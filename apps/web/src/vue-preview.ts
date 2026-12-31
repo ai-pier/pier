@@ -23,16 +23,26 @@ import { applyLiveConversation } from '@ai-pier/core/live';
 import { pierCacheScope } from './pier-cache.ts';
 import {
   agentName,
+  appBase,
+  clearAccessToken,
   isDeviceOffline,
   onNavigate,
   problem,
   readToken,
   sessionInUrl,
+  storeToken,
 } from './environment.ts';
+import {
+  authApiBaseUrl,
+  createTokenRefreshHandler,
+  refreshWebSession,
+  subscribeAuthChannel,
+} from './auth-session.ts';
 import { createTranscriptAutoLoadGuard, nearTranscriptEnd } from './transcript-viewport.ts';
 
 function header(title: string, sessionId?: string, source?: string) {
-  const href = sessionId ? '/#' + new URLSearchParams({ session: sessionId }) : '/';
+  const base = appBase();
+  const href = sessionId ? base + '#' + new URLSearchParams({ session: sessionId }) : base;
   return h('header', { class: 'vue-preview-header' }, [
     h('div', [
       h('small', { class: 'vue-preview-source' }, source ? source + ' · Vue' : 'Pier · Vue'),
@@ -368,35 +378,141 @@ const Session = defineComponent({
   },
 });
 
+type VueAuthPhase = 'restoring' | 'authenticated' | 'unauthenticated' | 'error';
+
 const selected = shallowRef('');
+const authPhase = shallowRef<VueAuthPhase>('restoring');
+const authError = shallowRef('');
+const apiClient = shallowRef<PierClient | undefined>(undefined);
 let token: string | undefined;
 let app: ReturnType<typeof createApp> | undefined;
 let cache: QueryClient | undefined;
-function openLocation() {
-  const credential = readToken();
-  selected.value = sessionInUrl();
-  if (app && credential === token) return;
-  app?.unmount();
-  cache?.clear();
-  token = credential;
-  const api = credential ? new PierClient({ token: credential }) : undefined;
+let refreshController: AbortController | undefined;
+
+function ensureMounted() {
+  if (app) return;
   cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 1500 } } });
   app = createApp(
     defineComponent({
-      setup: () => () =>
-        api && selected.value
-          ? h(Session, { key: selected.value, api, id: selected.value })
-          : h('main', { class: 'vue-preview' }, [
-              header('会话详情'),
-              notice(
-                api
-                  ? '在工作区选择一段会话，查看历史和最新进展。'
-                  : '请通过服务提供的访问链接打开完整工作区。',
-              ),
-            ]),
+      setup: () => () => {
+        const api = apiClient.value;
+        if (authPhase.value === 'authenticated' && api) {
+          return selected.value
+            ? h(Session, { key: selected.value, api, id: selected.value })
+            : h('main', { class: 'vue-preview' }, [
+                header('会话详情'),
+                notice('在工作区选择一段会话，查看历史和最新进展。'),
+              ]);
+        }
+        if (authPhase.value === 'restoring') {
+          return h('main', { class: 'vue-preview' }, [header('会话详情'), notice('正在读取会话…')]);
+        }
+        if (authPhase.value === 'error') {
+          return h('main', { class: 'vue-preview' }, [
+            header('会话详情'),
+            notice(authError.value || '服务暂时不可用，请稍后重试。', 'alert'),
+          ]);
+        }
+        return h('main', { class: 'vue-preview' }, [
+          header('会话详情'),
+          notice('请通过服务提供的访问链接打开完整工作区。'),
+        ]);
+      },
     }),
   );
   app.use(VueQueryPlugin, { queryClient: cache }).mount('#root');
 }
+
+function transitionUnauthenticated() {
+  refreshController?.abort();
+  refreshController = undefined;
+  token = undefined;
+  apiClient.value = undefined;
+  authError.value = '';
+  authPhase.value = 'unauthenticated';
+  cache?.clear();
+}
+
+function activateAuthenticatedToken(nextToken: string) {
+  refreshController?.abort();
+  refreshController = undefined;
+  storeToken(nextToken);
+  if (apiClient.value && authPhase.value === 'authenticated') {
+    token = nextToken;
+    apiClient.value.setToken(nextToken);
+    return;
+  }
+  token = nextToken;
+  authError.value = '';
+  cache?.clear();
+  const onTokenExpired = createTokenRefreshHandler(() => {
+    clearAccessToken();
+    transitionUnauthenticated();
+  });
+  apiClient.value = new PierClient({
+    baseUrl: authApiBaseUrl(),
+    token: nextToken,
+    onTokenExpired,
+  });
+  authPhase.value = 'authenticated';
+}
+
+function restoreSessionFromCookie() {
+  refreshController?.abort();
+  const controller = new AbortController();
+  refreshController = controller;
+  authPhase.value = 'restoring';
+  authError.value = '';
+  void refreshWebSession({ allowLegacyMigration: true, signal: controller.signal })
+    .then((result) => {
+      if (controller.signal.aborted) return;
+      refreshController = undefined;
+      if (result.status === 'ok') {
+        activateAuthenticatedToken(result.token);
+        return;
+      }
+      if (result.status === 'unauthorized') {
+        transitionUnauthenticated();
+        return;
+      }
+      token = undefined;
+      apiClient.value = undefined;
+      authError.value = result.message;
+      authPhase.value = 'error';
+    })
+    .catch((error: unknown) => {
+      if (controller.signal.aborted) return;
+      refreshController = undefined;
+      token = undefined;
+      apiClient.value = undefined;
+      authError.value = problem(error);
+      authPhase.value = 'error';
+    });
+}
+
+function openLocation() {
+  ensureMounted();
+  const credential = readToken();
+  selected.value = sessionInUrl();
+  if (credential) {
+    if (credential !== token || authPhase.value !== 'authenticated') {
+      activateAuthenticatedToken(credential);
+    }
+    return;
+  }
+  if (authPhase.value !== 'authenticated' && !refreshController) {
+    restoreSessionFromCookie();
+  }
+}
+
+subscribeAuthChannel({
+  onToken(nextToken) {
+    activateAuthenticatedToken(nextToken);
+  },
+  onLogout() {
+    clearAccessToken();
+    transitionUnauthenticated();
+  },
+});
 openLocation();
 onNavigate(openLocation);
