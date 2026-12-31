@@ -14,7 +14,7 @@ import {
 } from './ComposerAuxBanners.tsx';
 import { ComposerForm } from './ComposerForm.tsx';
 import { SessionEscapeActions, shouldShowComposerEscapeStrip } from './SessionEscapeStrip.tsx';
-import { readOnlyReason } from './composer-access.ts';
+import { readOnlyReason, resolveComposerReadOnlyNotice } from './composer-access.ts';
 import { RunningBar } from './RunningBar.tsx';
 import type { SessionQueueSendNowMode } from './SessionQueueBar.tsx';
 import { SettingsConflictRecovery } from './SettingsConflictRecovery.tsx';
@@ -140,10 +140,16 @@ export function Composer(props: ComposerProps) {
   const showFailedSendBanner =
     showSendInProgressBanner ||
     (!showConflict && !showRecoveryAlert && !delivered && !!activeFailedSend);
-  const nonBlockingReadOnlyHint =
-    !readOnly && !occupied && !forkContinueOnError && access.mode === 'read-only'
-      ? escapeReasonText
-      : undefined;
+  const { bannerNotice: accessNoticeBanner, inlineStatusHint: nonBlockingReadOnlyStatusHint } =
+    resolveComposerReadOnlyNotice({
+      access,
+      readOnly,
+      occupied,
+      forkContinueOnError,
+      showConflict: Boolean(showConflict),
+      questionsExpanded: questions.expanded,
+      isEn,
+    });
   const connectionStatusText = deriveComposerStatusText({
     busy,
     connectionDisconnected,
@@ -154,7 +160,7 @@ export function Composer(props: ComposerProps) {
     livePermissionPending: livePermission.isPending,
     occupied: occupiedBlocked,
     forkContinueOnError,
-    readOnlyHint: nonBlockingReadOnlyHint,
+    readOnlyHint: nonBlockingReadOnlyStatusHint,
     settingsPending,
     canConfigureReply: detail.canConfigureReply,
     isRunning: detail.session.activity.state === 'running',
@@ -338,13 +344,13 @@ export function Composer(props: ComposerProps) {
                 : '原审批请求所在连接已失效，无法继续答复；请重新发送消息以发起新的审批。'}
             </p>
           )}
-          {nonBlockingReadOnlyHint && !showConflict && !questions.expanded && (
+          {accessNoticeBanner && (
             <p
               role="status"
               className="composer-access-notice"
               data-testid="composer-access-notice"
             >
-              <span>{nonBlockingReadOnlyHint}</span>
+              <span>{accessNoticeBanner}</span>
             </p>
           )}
           {readOnly ? (

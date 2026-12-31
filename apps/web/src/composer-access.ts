@@ -86,3 +86,36 @@ export function resolveActiveForkPlan(input: {
     permissionMode: input.draftSettings?.permissionMode ?? input.replySelection?.permissionMode,
   };
 }
+
+/**
+ * Project non-blocking read-only explanation to a single UI surface so the
+ * same reason is never duplicated across both the above-composer notice banner
+ * and the inline composer toolbar status slot.
+ */
+export function resolveComposerReadOnlyNotice(input: {
+  access: Access;
+  readOnly: boolean;
+  occupied: boolean;
+  forkContinueOnError: boolean;
+  showConflict: boolean;
+  questionsExpanded: boolean;
+  isEn: boolean;
+}): {
+  bannerNotice?: string;
+  inlineStatusHint?: string;
+} {
+  if (
+    input.readOnly ||
+    input.occupied ||
+    input.forkContinueOnError ||
+    input.access.mode !== 'read-only'
+  ) {
+    return {};
+  }
+  const reason = readOnlyReason(input.access, input.isEn);
+  if (!reason) return {};
+  if (!input.showConflict && !input.questionsExpanded) {
+    return { bannerNotice: reason };
+  }
+  return { inlineStatusHint: reason };
+}
