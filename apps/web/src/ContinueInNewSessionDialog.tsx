@@ -29,7 +29,7 @@ import {
 } from './escape-continuation.ts';
 import { sessionToMention } from './mention-text.ts';
 import { useCreationProxyModel } from './useCreationProxyModel.ts';
-import { navigate, problem } from './environment.ts';
+import { navigate, problem, sessionInUrl } from './environment.ts';
 import { isPathWithinBoundCwd } from './bound-cwd.ts';
 import { newForkRequestId, shouldRotateForkRequestId } from './fork-request-id.ts';
 import { useLocale } from './i18n.tsx';
@@ -171,6 +171,7 @@ export function ContinueInNewSessionDialog({
 
   const createMutation = useMutation({
     mutationFn: async () => {
+      const originSessionId = sessionInUrl();
       if (!selectedChannel) {
         throw new Error(isEn ? 'No available target channel' : '当前没有可用的目标通道');
       }
@@ -227,31 +228,31 @@ export function ContinueInNewSessionDialog({
         ...(validated.effort && { effort: validated.effort }),
         ...(validated.serviceTier && { serviceTier: validated.serviceTier }),
       };
-      if (deviceId) {
-        return client.createWorkspaceSession({
-          deviceId,
-          agent: selectedChannel.agent,
-          cwd: effectiveCwd,
-          text: promptText,
-          requestId,
-          settings,
-          mentions,
-          ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
-          sourceSessionId: detail.session.id,
-          lineageKind: 'switch-runtime',
-        });
-      }
-      return client.create(selectedChannel.agent, effectiveCwd, promptText, requestId, {
-        settings,
-        mentions,
-        ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
-        sourceSessionId: detail.session.id,
-        lineageKind: 'switch-runtime',
-      });
+      const receipt = deviceId
+        ? await client.createWorkspaceSession({
+            deviceId,
+            agent: selectedChannel.agent,
+            cwd: effectiveCwd,
+            text: promptText,
+            requestId,
+            settings,
+            mentions,
+            ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+            sourceSessionId: detail.session.id,
+            lineageKind: 'switch-runtime',
+          })
+        : await client.create(selectedChannel.agent, effectiveCwd, promptText, requestId, {
+            settings,
+            mentions,
+            ...(canInheritPierMcp && detail.session.pierMcp && { pierMcp: detail.session.pierMcp }),
+            sourceSessionId: detail.session.id,
+            lineageKind: 'switch-runtime',
+          });
+      return { receipt, originSessionId };
     },
-    onSuccess: (receipt) => {
+    onSuccess: ({ receipt, originSessionId }) => {
       void cache.invalidateQueries({ queryKey: pierKeys.catalog });
-      if (receipt.sessionId) navigate(receipt.sessionId);
+      if (receipt.sessionId && sessionInUrl() === originSessionId) navigate(receipt.sessionId);
       close();
     },
     onError: (cause) => {

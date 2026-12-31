@@ -112,7 +112,10 @@ html[data-retro-plugin='active'] .entry-assistant[data-has-plugin-pills='true'] 
 }
 
 html[data-retro-plugin='active'] .entry-assistant > .flow-msg-actions {
-  position: static;
+  position: relative;
+  bottom: auto;
+  height: auto;
+  margin-bottom: 0;
   transform: none;
   opacity: 1;
   pointer-events: auto;

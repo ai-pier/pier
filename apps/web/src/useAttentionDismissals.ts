@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import type { PierClient, PrincipalStateStore } from '@ai-pier/sdk';
 import type { Session } from '@ai-pier/core';
 import {
@@ -9,12 +9,14 @@ import {
 } from './orchestration.ts';
 import { problem } from './environment.ts';
 
-interface OptionalRevisionDismissalsSnapshot {
+export const ATTENTION_DISMISSALS_QUERY_KEY = ['attention-dismissals', 'snapshot'] as const;
+
+export interface OptionalRevisionDismissalsSnapshot {
   dismissals: Record<string, string>;
   revision?: number;
 }
 
-async function fetchDismissalsSnapshot(
+export async function fetchAttentionDismissalsSnapshot(
   api: PierClient,
   signal?: AbortSignal,
 ): Promise<OptionalRevisionDismissalsSnapshot> {
@@ -55,7 +57,6 @@ export function useAttentionDismissals(
   demo: boolean,
   principalStateStore?: PrincipalStateStore,
 ) {
-  const cache = useQueryClient();
   const [localDismissals, setLocalDismissals] = useState<Record<string, string>>(() =>
     demo ? {} : loadAttentionDismissals(),
   );
@@ -63,6 +64,7 @@ export function useAttentionDismissals(
   const confirmedDismissalsRef = useRef<Record<string, string>>(localDismissals);
   const confirmedRevisionRef = useRef<number>(0);
   const confirmedPrincipalRef = useRef<string | undefined>(undefined);
+  const lastAppliedQueryDataRef = useRef<OptionalRevisionDismissalsSnapshot | undefined>(undefined);
   const pendingDismissRef = useRef<Map<string, string>>(new Map());
   const pendingRestoreRef = useRef<{ all: boolean; ids: Set<string> }>({
     all: false,
@@ -80,10 +82,9 @@ export function useAttentionDismissals(
 
   const syncDismissals = useCallback(() => {
     const next = applyPendingDismissals(confirmedDismissalsRef.current);
-    cache.setQueryData(['attention-dismissals', 'snapshot'], next);
     setLocalDismissals(next);
     if (!demo) saveAttentionDismissals(next);
-  }, [applyPendingDismissals, cache, demo]);
+  }, [applyPendingDismissals, demo]);
 
   const applyConfirmedSnapshot = useCallback(
     (saved: Readonly<Record<string, string>>, revision?: number, principalId?: string) => {
@@ -125,21 +126,22 @@ export function useAttentionDismissals(
     return principalStateStore.subscribe(applyFromStore);
   }, [principalStateStore, demo, applyConfirmedSnapshot, syncDismissals]);
 
-  useQuery({
-    queryKey: ['attention-dismissals', 'snapshot'],
-    queryFn: async ({ signal }) => {
-      const snapshot = await fetchDismissalsSnapshot(api, signal);
-      const accepted = applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
-      if (accepted) {
-        principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
-      }
-      const merged = applyPendingDismissals(confirmedDismissalsRef.current);
-      setLocalDismissals(merged);
-      if (!demo) saveAttentionDismissals(merged);
-      return merged;
-    },
+  const dismissalsQuery = useQuery({
+    queryKey: ATTENTION_DISMISSALS_QUERY_KEY,
+    queryFn: ({ signal }) => fetchAttentionDismissalsSnapshot(api, signal),
     retry: false,
   });
+
+  useEffect(() => {
+    const snapshot = dismissalsQuery.data;
+    if (!snapshot || snapshot === lastAppliedQueryDataRef.current) return;
+    lastAppliedQueryDataRef.current = snapshot;
+    const accepted = applyConfirmedSnapshot(snapshot.dismissals, snapshot.revision);
+    if (accepted) {
+      principalStateStore?.applyAttentionDismissals(snapshot.dismissals, snapshot.revision);
+    }
+    syncDismissals();
+  }, [dismissalsQuery.data, applyConfirmedSnapshot, principalStateStore, syncDismissals]);
 
   const dismissals = localDismissals;
 
