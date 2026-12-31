@@ -1,4 +1,4 @@
-import { parsePromptEnvelopes, type Message } from '@ai-pier/core';
+import type { Message, TurnSummary } from '@ai-pier/core';
 import type { LocalImagePreview } from '@ai-pier/react';
 import {
   collectActiveTurnIds,
@@ -9,16 +9,15 @@ import {
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
   findEarliestMessageTimestamp,
-  isAutomatedOrForwardedUserMessage,
-  normalizeSubmissionText,
-  parseMessageTimestamp,
-  TEXT_MATCH_AFTER_MS,
-  TEXT_MATCH_BEFORE_MS,
 } from '../submission-reconcile.ts';
 import { advanceMonotonicStage, submissionScopeKey } from './baseline.ts';
+import {
+  findSettledRepliedUserMessageMatch,
+  hasUnprovenPostBaselineNativeArrival,
+  TEXT_MATCH_AFTER_MS,
+} from './text-match.ts';
 import type {
   IndexedTranscriptInputs,
-  SubmissionBaseline,
   SubmissionInputEntry,
   SubmissionLifecycleStage,
   SubmissionPreviewItem,
@@ -80,77 +79,6 @@ function indexTranscriptInputs(messages: readonly Message[]): IndexedTranscriptI
   return { committedByOpOrSourceId, provisionalByOpOrSourceId, committedUserMessages };
 }
 
-function matchesOutgoingText(message: Message, normalizedTarget: string): boolean {
-  if (!normalizedTarget) return false;
-  if (normalizeSubmissionText(message.text) === normalizedTarget) return true;
-  const parsed = parsePromptEnvelopes(message.text).text;
-  return parsed !== message.text && normalizeSubmissionText(parsed) === normalizedTarget;
-}
-
-/**
- * Detect a committed native user input that arrived strictly AFTER this operation's
- * baseline without causal identity proof (e.g. external same-text input or an adapter
- * unable to echo `operationId`/`sourceMessageId`).
- *
- * Returns `true` ONLY when an unowned post-baseline native input matches our outgoing
- * text (or an unowned native user image attachment arrived for a pure-image send).
- * Never claims messages already owned by another local request.
- */
-function hasUnprovenPostBaselineNativeArrival(params: {
-  send: SubmissionInputEntry;
-  committedUserMessages: readonly Message[];
-  baseline?: SubmissionBaseline;
-  otherLocalRequestIds: ReadonlySet<string>;
-  claimedMessageIds: ReadonlySet<string>;
-}): boolean {
-  const { send, committedUserMessages, baseline, otherLocalRequestIds, claimedMessageIds } = params;
-  const normalizedTarget = normalizeSubmissionText(send.outgoing.text);
-  const imageCount = send.outgoing.images?.length ?? 0;
-  const isPureImage = normalizedTarget.length === 0 && imageCount > 0;
-  if (!normalizedTarget && !isPureImage) return false;
-
-  const submittedAt = isValidEvidenceTimestamp(send.at) ? send.at : undefined;
-  const acceptedAt = isValidEvidenceTimestamp(send.acceptedAt) ? send.acceptedAt : undefined;
-  const anchorAt = submittedAt ?? acceptedAt;
-  const candidateIsAutomated = isAutomatedOrForwardedUserMessage(send.outgoing.text);
-
-  for (const message of committedUserMessages) {
-    if (claimedMessageIds.has(message.id)) continue;
-    if (message.operationId && otherLocalRequestIds.has(message.operationId)) continue;
-    if (message.sourceMessageId && otherLocalRequestIds.has(message.sourceMessageId)) continue;
-    if (message.operationId === send.outgoing.requestId) continue;
-    if (message.sourceMessageId === send.outgoing.requestId) continue;
-
-    // Strictly post-baseline check: if we captured a baseline snapshot before send,
-    // any message present in the baseline cannot be a post-baseline arrival.
-    if (baseline) {
-      if (baseline.committedUserMessageIds.has(message.id)) continue;
-    } else if (anchorAt !== undefined) {
-      const msgAt = parseMessageTimestamp(message.at);
-      if (msgAt === undefined || msgAt < anchorAt - TEXT_MATCH_BEFORE_MS) continue;
-    } else {
-      continue;
-    }
-
-    if (isPureImage) {
-      if (
-        message.presentation?.kind === 'attachment' &&
-        (message.presentation.assetId || message.presentation.imageKey)
-      ) {
-        return true;
-      }
-      continue;
-    }
-
-    if (message.presentation?.kind === 'attachment') continue;
-    if (!candidateIsAutomated && isAutomatedOrForwardedUserMessage(message.text)) continue;
-    if (matchesOutgoingText(message, normalizedTarget)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
  * Single-projection deterministic reducer for all active/persisted session submissions.
  *
@@ -188,8 +116,12 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
     onRemoveCopy,
   } = input;
 
-  const { messages, session, queuedMessages = [] } = detail;
+  const { messages, session, queuedMessages = [], turns = [] } = detail;
   const activeTurnIds = collectActiveTurnIds(detail);
+  const turnStatusById = new Map<string, TurnSummary['status']>();
+  for (const turn of turns) {
+    if (turn.id.trim()) turnStatusById.set(turn.id.trim(), turn.status);
+  }
   const indexed = indexTranscriptInputs(messages);
 
   const queuedClientIds = new Set<string>();
@@ -421,19 +353,46 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
     }
     const baseline = baselines.get(requestId);
 
-    // Strict boundary for legacy pre-Wave8 cold-restart stored drafts (>2min old, no live mutation,
-    // no `acceptedAt`, no baseline). All live/accepted sends prohibit same-text auto-claiming.
-    const isLegacyColdRestartDraft = Boolean(
+    // Rule 4b: Replied & completed native exchange match for acknowledged sends whose runtime
+    // did not echo `operationId`/`sourceMessageId` (e.g. after daemon restart or steer opening
+    // a new turn). Requires unclaimed matching text in window, all uploaded images landed with
+    // native keys, a committed non-reasoning assistant reply, and terminal turn or idle session.
+    if (!isQueuedSend && status === 'success') {
+      const settledMatchId = findSettledRepliedUserMessageMatch({
+        send,
+        messages,
+        turnStatusById,
+        activeTurnIds,
+        sessionActivityState: session.activity.state,
+        baseline,
+        otherLocalRequestIds,
+        claimedMessageIds,
+      });
+      if (settledMatchId) {
+        claimedMessageIds.add(settledMatchId);
+        nextStages.set(scopeKey, 'nativeReady');
+        settledRequestIds.push(requestId);
+        continue;
+      }
+    }
+
+    // Strict boundary for cold-restored stored drafts (>2min old, no live mutation, no baseline)
+    // across reloads or daemon restarts (with or without persisted `acceptedAt`).
+    const storedAnchorAt = isValidEvidenceTimestamp(send.acceptedAt)
+      ? send.acceptedAt
+      : isValidEvidenceTimestamp(send.at)
+        ? send.at
+        : undefined;
+    const isColdRestartStoredDraft = Boolean(
       status === 'success' &&
       send.stored &&
       !send.hasLiveMutation &&
-      send.acceptedAt === undefined &&
       !baseline &&
-      send.at !== undefined &&
-      now - send.at > TEXT_MATCH_AFTER_MS,
+      storedAnchorAt !== undefined &&
+      now - storedAnchorAt > TEXT_MATCH_AFTER_MS,
     );
 
-    if (isLegacyColdRestartDraft) {
+    if (isColdRestartStoredDraft) {
       const legacyEval = evaluateUnlinkedSubmission({
         candidate: {
           requestId,

@@ -1,4 +1,4 @@
-import { parsePromptEnvelopes, type Activity, type Message } from '@ai-pier/core';
+import type { Activity, Message } from '@ai-pier/core';
 import {
   evaluateSubmissionEvidence,
   isValidEvidenceTimestamp,
@@ -7,24 +7,37 @@ import {
   SYNC_UNLINKED_GRACE_MS,
   type SubmissionReconcilePhase,
 } from './submission-evidence.ts';
+import {
+  countLandedAttachmentsForUserMessage,
+  isAutomatedOrForwardedUserMessage,
+  isMessageEarlierThanTurn,
+  matchesOutgoingText,
+  normalizeSubmissionText,
+  parseMessageTimestamp,
+  stripStructuredPromptEnvelopes,
+  TEXT_MATCH_AFTER_MS,
+  TEXT_MATCH_BEFORE_MS,
+} from './submission/text-match.ts';
 
 export { buildRestoredComposerDraft } from './submission/draft-restore.ts';
 
 export {
+  isAutomatedOrForwardedUserMessage,
   isValidEvidenceTimestamp as isValidTimestamp,
+  normalizeSubmissionText,
+  parseMessageTimestamp,
+  stripStructuredPromptEnvelopes,
   SYNC_ACTION_GRACE_MS,
   SYNC_NEEDS_REVIEW_MS,
   SYNC_UNLINKED_GRACE_MS,
+  TEXT_MATCH_AFTER_MS,
+  TEXT_MATCH_BEFORE_MS,
   type SubmissionReconcilePhase,
 };
 /** Authoritative history whose earliest timestamp is strictly past `submittedAt + 60s` has passed this send. */
 export const HISTORY_WINDOW_PASSED_MS = 60_000;
 /** A strictly newer user message after `submittedAt + 5s` proves conversation moved on. */
 export const NEWER_USER_TURN_GRACE_MS = 5_000;
-/** Lower bound offset for restart/lost-mapping strict same-text same-window match. */
-export const TEXT_MATCH_BEFORE_MS = 5_000;
-/** Upper bound offset for restart/lost-mapping strict same-text same-window match. */
-export const TEXT_MATCH_AFTER_MS = 120_000;
 
 export interface ReconcileCandidate {
   requestId: string;
@@ -73,16 +86,6 @@ export function canCancelPendingSubmission(input: {
     return false;
   }
   return input.hasInflightEntry || input.mutationStatus === 'pending';
-}
-
-export function parseMessageTimestamp(at?: string): number | undefined {
-  if (!at) return undefined;
-  const parsed = Date.parse(at);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-export function normalizeSubmissionText(text: string): string {
-  return text.replace(/\r\n?/g, '\n').trim();
 }
 
 export interface SubmissionMessageIndex {
@@ -170,71 +173,6 @@ export function matchSubmissionFromIndex(
     index.provisionalSourceIds.has(requestId) ||
     (normalizedText.length > 0 && index.provisionalNormalizedTexts.has(normalizedText));
   return { input, linked: false, provisionalVisible };
-}
-
-const AUTOMATED_USER_ENVELOPE =
-  /^\s*<pier-(?:[a-z0-9-]+-events|peer-message|(?:system|cron|automation|callback|notification)(?:-[a-z0-9-]+)?)(?:\s[^>]*)?>\r?\n/i;
-
-/**
- * Identify structured automated callback / peer-forwarded messages stored under `role === 'user'`.
- * Used to prevent automatic callbacks or cross-session deliveries from evicting an unlinked human send.
- */
-export function isAutomatedOrForwardedUserMessage(text: string): boolean {
-  if (!text) return false;
-  if (parsePromptEnvelopes(text).peer) return true;
-  return AUTOMATED_USER_ENVELOPE.test(text);
-}
-
-function matchesOutgoingText(message: Message, normalizedTarget: string): boolean {
-  if (!normalizedTarget) return false;
-  if (normalizeSubmissionText(message.text) === normalizedTarget) return true;
-  const parsed = parsePromptEnvelopes(message.text).text;
-  return parsed !== message.text && normalizeSubmissionText(parsed) === normalizedTarget;
-}
-
-function countLandedAttachmentsForUserMessage(messages: readonly Message[], index: number): number {
-  const target = messages[index];
-  if (target.sourceMessageId) {
-    let count = 0;
-    for (const message of messages) {
-      if (
-        !message.provisional &&
-        message.role === 'user' &&
-        message.sourceMessageId === target.sourceMessageId &&
-        message.presentation?.kind === 'attachment' &&
-        Boolean(message.presentation.imageKey)
-      ) {
-        count += 1;
-      }
-    }
-    if (count > 0) return count;
-  }
-
-  let count = 0;
-  // Scan contiguous user attachment messages immediately before/after the prompt within the same turn.
-  for (let i = index - 1; i >= 0; i -= 1) {
-    const candidate = messages[i];
-    if (
-      candidate.provisional ||
-      candidate.role !== 'user' ||
-      candidate.presentation?.kind !== 'attachment'
-    )
-      break;
-    if (target.turnId !== undefined && candidate.turnId !== target.turnId) break;
-    if (candidate.presentation.imageKey) count += 1;
-  }
-  for (let i = index + 1; i < messages.length; i += 1) {
-    const candidate = messages[i];
-    if (
-      candidate.provisional ||
-      candidate.role !== 'user' ||
-      candidate.presentation?.kind !== 'attachment'
-    )
-      break;
-    if (target.turnId !== undefined && candidate.turnId !== target.turnId) break;
-    if (candidate.presentation.imageKey) count += 1;
-  }
-  return count;
 }
 
 export function findEarliestMessageTimestamp(messages: readonly Message[]): number | undefined {
@@ -361,7 +299,9 @@ export function evaluateUnlinkedSubmission(input: {
           isStrongSteer &&
           candidate.receiptTurnId &&
           message.turnId &&
-          message.turnId !== candidate.receiptTurnId
+          message.turnId !== candidate.receiptTurnId &&
+          (activeTurnIds?.has(candidate.receiptTurnId) ||
+            isMessageEarlierThanTurn(messages, i, candidate.receiptTurnId))
         ) {
           continue;
         }

@@ -82,8 +82,9 @@ export function settleDraft(
       : typeof acceptedAt === 'number' && Number.isFinite(acceptedAt) && acceptedAt > 0
         ? acceptedAt
         : Date.now();
-  const receiptTurnId =
-    receipt?.turnId?.trim() || current.requestDelivery?.turnId || existingSent.receiptTurnId;
+  // Only record server-authoritative `receipt.turnId` (never fabricate it from the client's
+  // requested `delivery.turnId` hint, because runtimes may open a fresh turn for a steer).
+  const receiptTurnId = receipt?.turnId?.trim() || existingSent.receiptTurnId;
   const deliveryMode: 'steer' | 'queue' | undefined = isQueued
     ? 'queue'
     : current.requestDelivery?.mode === 'steer'
