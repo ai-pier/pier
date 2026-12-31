@@ -154,6 +154,8 @@ export interface Receipt {
   nativeId: string;
   /** True when the message was persisted into a queue instead of starting a turn immediately. */
   queued?: boolean;
+  /** The queue returned an existing delivery receipt for a repeated request ID. */
+  replayedFromQueue?: boolean;
   queuedId?: string;
   /** 1-based FIFO position in the session queue at enqueue time. */
   queuePosition?: number;

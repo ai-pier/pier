@@ -230,24 +230,25 @@ export class SessionQueueManager {
     const nativeId = extractNativeIdFromSessionId(input.sessionId);
 
     if (result.row.status === 'delivered') {
+      const replay = { clientMessageId: input.requestId, replayedFromQueue: true };
       if (result.row.payload.receipt) {
         return {
           result,
-          receipt: { ...result.row.payload.receipt, clientMessageId: input.requestId },
+          receipt: { ...result.row.payload.receipt, ...replay },
         };
       }
       const attemptOpId = effectiveQueueOperationId(result.row);
       try {
         const op = await this.readAuthoritativeOperation(input.sessionId, attemptOpId);
         if (op?.state === 'completed' && op.receipt) {
-          return { result, receipt: { ...op.receipt, clientMessageId: input.requestId } };
+          return { result, receipt: { ...op.receipt, ...replay } };
         }
       } catch {
         // Fall back to deterministic receipt only when operation record was pruned.
       }
       return {
         result,
-        receipt: { nativeId, sessionId: input.sessionId, clientMessageId: input.requestId },
+        receipt: { nativeId, sessionId: input.sessionId, ...replay },
       };
     }
 

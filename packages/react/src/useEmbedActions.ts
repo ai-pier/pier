@@ -89,17 +89,20 @@ export function useEmbedActions(
     setMentionRange(null);
     setMentionManualOpen(false);
     setMentionIndex(0);
-    setImages([]);
-    pendingFiles.current = null;
-    setReadingImages(false);
-    setComposerError('');
-    setDraggingFiles(false);
     setControlsOpen(false);
     setReplySettings({});
     setReplyCatalog(undefined);
     setPermissionModes([]);
     setDeliveryMode('steer');
   }, [sessionId]);
+
+  useEffect(() => {
+    setImages([]);
+    pendingFiles.current = null;
+    setReadingImages(false);
+    setComposerError('');
+    setDraggingFiles(false);
+  }, [sessionId, enableImages]);
 
   const detailAgent = detail?.session.agent;
   const detailDeviceId = detail?.session.device?.id;

@@ -232,8 +232,10 @@ export class CaptainInstanceService {
       },
     });
 
-    // The active turn still owns routing until the queued input reaches native history.
+    // Only native history can advance routing for queued messages. Replaying a
+    // delivered request must not make its old turn the newest one.
     if (receipt.queued) return { requestId, receipt };
+    if (receipt.replayedFromQueue) return { requestId, receipt, turnId: receipt.turnId };
     const sourceTurnId = receipt.turnId ?? `turn-${requestId}`;
     await this.store.createTurn({
       id: randomUUID(),

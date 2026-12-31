@@ -16,7 +16,7 @@ The Web conversation follows the workspace Markdown preference. On desktop, pres
 
 For sessions that support images, paste, drop or select PNG, JPEG, WebP or GIF files. Preview or remove individual images before sending. A message can include up to four images, 4 MiB each and 8 MiB total, with or without text.
 
-`CaptainClient.sendMessage` and `POST /api/plugins/captain/captains/:id/messages` accept `{ text?, images?, requestId? }`. Supply nonblank text or at least one image. Each image uses the session format `{ mediaType, data }` with a MIME type and raw base64 data. A queued receipt has a request ID and no turn ID until the native session starts the turn.
+`CaptainClient.sendMessage` and `POST /api/plugins/captain/captains/:id/messages` accept `{ text?, images?, requestId? }`. Supply nonblank text or at least one image. Each image uses the session format `{ mediaType, data }` with a MIME type and raw base64 data. A queued receipt has a request ID and no turn ID until the native session starts the turn. Replaying a delivered queue request returns `receipt.replayedFromQueue` and leaves the current turn unchanged.
 
 ## Installation
 

@@ -37,6 +37,10 @@ import {
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
 const TEST_SOURCE = 'codex.aaaaaaaaaaaaaaaaaaaaaaaa';
+const photo: ReplyImage = {
+  mediaType: 'image/png',
+  data: 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGMQa3KGIwbiOABhUw2xXNfuuQAAAABJRU5ErkJggg==',
+};
 
 interface FakeSessionRecord {
   id: string;
@@ -500,6 +504,29 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
       ]);
     }
 
+    // A delivered queue receipt can be replayed after a newer turn starts.
+    const baseUrl = await hub.app.listen({ host: '127.0.0.1', port: 0 });
+    const api = new PierClient({ baseUrl, token: hub.journal.token });
+    const client = new CaptainClient({ request: api.requestJson.bind(api) });
+    const session = adapter.sessions.get(capNativeId)!;
+    adapter.supportsImageInput = true;
+    session.activityState = 'running';
+    const hold = await api.send(capSessionId, 'hold', randomUUID(), {
+      delivery: { mode: 'queue' },
+    });
+    const input = { images: [photo], requestId: randomUUID() };
+    const pending = await client.sendMessage('cap-main', input);
+    assert.equal(pending.receipt.queued, true);
+    await api.cancelQueuedMessage(capSessionId, hold.queuedId!);
+    session.activityState = 'idle';
+    const dispatched = await api.sendQueuedMessageNow(capSessionId, pending.receipt.queuedId!);
+    assert.deepEqual(session.messages.at(-1)?.images, [photo]);
+    const current = await client.sendMessage('cap-main', { text: 'current B' });
+    const replay = await client.sendMessage('cap-main', input);
+    assert.equal(replay.receipt.replayedFromQueue, true);
+    assert.equal(replay.turnId, dispatched.receipt?.turnId);
+    assert.equal(session.turns.at(-1)?.id, current.turnId);
+
     // 8. One sentence split into two independent tasks (dispatch_existing + create_matter with git worktree)
     const routeExisting = await hub.app.inject({
       method: 'POST',
@@ -514,6 +541,8 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
     });
     assert.equal(routeExisting.statusCode, 200, routeExisting.body);
     assert.equal((routeExisting.json() as { state: string }).state, 'delivered');
+    const { routes } = await client.listRoutes({ captainId: 'cap-main' });
+    assert.equal(routes.find((r) => r.itemKey === 'task-room')?.sourceTurnId, current.turnId);
     const lead1Dispatched = adapter.sentForNative(lead1.id);
     assert.equal(lead1Dispatched.length, 1);
     assert.ok(lead1Dispatched[0]!.startsWith('查询今天下午可用会议室 MARKER_A_7K'));
@@ -780,10 +809,6 @@ test('Captain HTTP messages preserve image-only and mixed turns, ACL, receipts a
   const id = 'cap-images';
   const started = await client.startCaptain({ id, agent: 'codex', cwd: dir });
   const session = adapter.sessions.get(started.receipt!.nativeId)!;
-  const photo: ReplyImage = {
-    mediaType: 'image/png',
-    data: 'iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGMQa3KGIwbiOABhUw2xXNfuuQAAAABJRU5ErkJggg==',
-  };
   const requestId = randomUUID();
   const pure = await client.sendMessage(id, { images: [photo], requestId });
   assert.equal(pure.requestId, requestId);
