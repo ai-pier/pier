@@ -57,6 +57,7 @@ import {
   sessionSchema,
   type sendPolicySchema,
   toolBodySchema,
+  wireTurnFailureSchema,
 } from './device-wire.ts';
 import { asJournalStorage } from './storage/sqlite.ts';
 import type { JournalStorage, JournalStoreInput } from './storage/types.ts';
@@ -68,6 +69,7 @@ export { sessionArtifactSchema };
 const detailSchema = z
   .object({
     session: sessionSchema,
+    lastFailure: wireTurnFailureSchema.optional(),
     latestPlan: latestPlanSchema.optional(),
     access: z.object({ mode: z.enum(['reply', 'read-only']) }).passthrough(),
     messages: z.array(z.unknown()).max(200000),
