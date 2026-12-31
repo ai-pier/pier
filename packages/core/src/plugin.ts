@@ -90,6 +90,10 @@ export type * from './plugin-web.ts';
 export * from './plugin-cli-error.ts';
 export * from './plugin-tools.ts';
 import type { AgentToolCallEvent, PluginAgentToolDefinition } from './plugin-tools.ts';
+import type { PierScopedShareHost } from './scoped-share.ts';
+export type * from './scoped-share.ts';
+export type * from './scoped-projection.ts';
+export type * from './scoped-runtime.ts';
 export const pluginProtocolVersion = 1;
 export const pluginIdPattern = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const pluginToolNamePattern = /^[a-z][a-z0-9_]{1,63}$/;
@@ -582,6 +586,8 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
     /** Supervising coordinator session for delegated children. */
     supervisorSessionId?: string;
   }): Promise<Receipt>;
+  /** Optional generic host port for registering scoped share providers. */
+  readonly scopedShare?: PierScopedShareHost;
   log(
     level: 'debug' | 'info' | 'warn' | 'error',
     msg: string,

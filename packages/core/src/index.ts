@@ -530,6 +530,9 @@ export interface Operation {
 }
 
 export * from './session-share.ts';
+export * from './scoped-share.ts';
+export * from './scoped-projection.ts';
+export * from './scoped-runtime.ts';
 export * from './catalog-delta.ts';
 
 export { sessionWaitTargets, type SessionWaitUntil } from './mcp-contracts.ts';

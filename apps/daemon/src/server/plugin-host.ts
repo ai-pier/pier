@@ -16,6 +16,11 @@ import {
   createSessionSuccessionRegistry,
   prependSessionRedirectNotice,
 } from '../session-target-redirect.ts';
+import { ScopedShareRegistry } from '../scoped-share/registry.ts';
+import {
+  attachScopedShareProviderHost,
+  createScopedShareProviderHost,
+} from '../scoped-share/provider-host.ts';
 
 export function createPluginHost(context: RoutingContext) {
   const {
@@ -57,6 +62,18 @@ export function createPluginHost(context: RoutingContext) {
   }> = [];
   const successionRegistry = createSessionSuccessionRegistry((fields, message) => {
     app.log.warn(fields, message);
+  });
+  const scopedShareLog = (
+    level: 'debug' | 'info' | 'warn' | 'error',
+    fields: Record<string, unknown>,
+    message: string,
+  ) => {
+    app.log[level](fields, message);
+  };
+  const scopedShareRegistry = new ScopedShareRegistry({ log: scopedShareLog });
+  const scopedShareHost = createScopedShareProviderHost({
+    registry: scopedShareRegistry,
+    log: scopedShareLog,
   });
   const extensionHost: PluginServerHost = {
     stateDir: journal.directory,
@@ -240,6 +257,7 @@ export function createPluginHost(context: RoutingContext) {
       else app.log[level](msg);
     },
   };
+  attachScopedShareProviderHost(extensionHost, scopedShareHost);
 
   return {
     attentionProviders,
@@ -247,6 +265,8 @@ export function createPluginHost(context: RoutingContext) {
     sessionTopologyProviders,
     sessionProtectionProviders,
     successionRegistry,
+    scopedShareRegistry,
+    scopedShareHost,
     extensionHost,
     requestAsRoutes: requests.requestAsRoutes,
     syncWorkspaceInfo: subscriptions.syncWorkspaceInfo,

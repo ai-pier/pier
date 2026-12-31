@@ -25,6 +25,9 @@
     "./plugin": "./src/plugin.ts",
     "./routing": "./src/routing.ts",
     "./routing-quota": "./src/routing-quota.ts",
-    "./reply-settings-projection": "./src/reply-settings-projection.ts"
+    "./reply-settings-projection": "./src/reply-settings-projection.ts",
+    "./scoped-share": "./src/scoped-share.ts",
+    "./scoped-projection": "./src/scoped-projection.ts",
+    "./scoped-runtime": "./src/scoped-runtime.ts"
   }
 }

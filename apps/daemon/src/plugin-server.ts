@@ -41,6 +41,10 @@ import {
   type PluginServerOptions,
 } from './plugin-server-types.ts';
 import { registerPluginToolRoutes, type RegisteredPluginTool } from './plugin-tool-routes.ts';
+import {
+  getAttachedScopedShareProviderHost,
+  type ScopedShareProviderHost,
+} from './scoped-share/provider-host.ts';
 
 export { authorizedAsset, normalizePublicBasePath, type PluginAssetScope };
 export type { PluginHostBindings, PluginServerHost, PluginServerOptions };
@@ -80,6 +84,7 @@ export function pluginServer(
   const userEnabledPlugins = new Set<string>();
   const tools = new Map<string, RegisteredPluginTool>();
   const calls = agentToolCalls();
+  const scopedShareHosts = new Set<ScopedShareProviderHost>();
   const closers: Array<{ id: string; unsubscribe(): void; close(): void | Promise<void> }> = [];
   return {
     async register(
@@ -89,6 +94,8 @@ export function pluginServer(
       requireAdmin: (req: object) => void,
       core: (input: unknown, req: FastifyRequest) => Promise<object>,
     ) {
+      const scopedShareHost = getAttachedScopedShareProviderHost(host);
+      if (scopedShareHost) scopedShareHosts.add(scopedShareHost);
       // Embedded hosts can supply plugins directly, bypassing the manifest loader.
       const active: PierPlugin[] = [];
       for (const plugin of plugins) {
@@ -127,6 +134,9 @@ export function pluginServer(
           };
           const handle = await plugin.server?.({
             ...host,
+            ...(scopedShareHost && {
+              scopedShare: scopedShareHost.forPlugin(id, (off) => subscriptions.track(off)),
+            }),
             onPluginEvent(listener) {
               return subscriptions.track(
                 host.onPluginEvent(subscriptions.isolate('onPluginEvent', listener)),
@@ -393,6 +403,7 @@ export function pluginServer(
           closers.push({ id, unsubscribe: subscriptions.close, close: () => handle?.close?.() });
         } catch (error) {
           subscriptions.close();
+          if (registeredId) scopedShareHost?.unregisterPlugin(registeredId);
           rollbackHost?.();
           for (const toolName of addedTools) {
             tools.delete(toolName);
@@ -500,6 +511,9 @@ export function pluginServer(
       const idx = summaries.findIndex((s) => s.id === pluginId);
       if (idx >= 0) summaries.splice(idx, 1);
       closers.find((entry) => entry.id === pluginId)?.unsubscribe();
+      for (const scopedHost of scopedShareHosts) {
+        scopedHost.unregisterPlugin(pluginId);
+      }
     },
     async close(api: FastifyInstance) {
       for (const handle of closers) handle.unsubscribe();
@@ -508,6 +522,17 @@ export function pluginServer(
           await handle.close();
         } catch {
           api.log.warn({ plugin: handle.id }, 'pier.plugin.close_failed');
+        }
+      }
+      for (const scopedHost of [...scopedShareHosts]) {
+        scopedShareHosts.delete(scopedHost);
+        try {
+          await scopedHost.close();
+        } catch (error) {
+          api.log.warn(
+            { error: error instanceof Error ? error.message : String(error) },
+            'pier.scoped_share.close_failed',
+          );
         }
       }
     },
