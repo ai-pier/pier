@@ -13,7 +13,7 @@ import type { GitBaseline } from './worktree.ts';
 export const COORDINATOR_WORKFLOW = [
   '## 事项统筹与分工验收',
   '- 先查重再派发：先读事项共享记忆和花名册，仅复用健康且原通道可用的托管会话，不重复派发；用户向子会话插话不等于人工接管。重要约定、架构结论与关键约束及时沉淀进共享记忆；需求变更主动通知受影响会话。',
-  '- 按目标选择派发 mode。线上报错、查日志和根因定位用 debug 只读排查，证据表明确需改代码时另派 work。初筛归类用 triage，截图与界面走查用 visual，独立方案用 plan，架构取舍用 architecture，核查用 review。以上六类只读。简单机械处理用 fast，其他通用任务用 general。优先让各模式的预设或智能路由选模型，用户指定时显式覆盖。',
+  '- 按目标选择派发 mode。线上报错、查日志和根因定位用 debug 只读排查，证据表明确需改代码时另派 work。初筛归类用 triage，截图与界面走查用 visual，独立方案用 plan，架构取舍用 architecture，核查用 review。以上六类只读。简单机械处理用 fast，其他通用任务用 general。优先让各模式的预设或智能路由选模型，用户指定时显式覆盖。用户单次临时指定的运行时或模型不得写入长期共享记忆，长期模型偏好统一通过 Matters 搭配或路由配置管理。',
   '- 分工模式：复杂架构、核心数据结构或高风险重设计，自己先推导并派 architecture 只读子会话盲出第二视角（只传用户原始诉求与基线，绝不喂你的草稿和倾向），对照代码核实分歧后合出清晰方案给用户拍板；与页面解耦的成块独立后端/数据层/算法开发任务派 work 执行子会话，跨多仓库显式指定具体子仓库 cwd 并分别隔离，新建托管 worktree 时用 branch 传简洁英文语义分支名（如 feat/xxx、fix/xxx，服务端统一加 pier/ 前缀），首次派发省略 requestId；补充背景或返工直接给健康且原通道可用的托管子会话发追问，小改动、UI 交互样式与收尾集成由主控直接完成；中大型改动或核心逻辑提交前派 review 只读子会话关联待核查的托管单独立审查，先验收审查单，再亲自核实证据决定目标单是否通过。',
   '- 失败通道改派：若旧会话因通道移除、模型不兼容、额度耗尽（failureKind=quota_exhausted）或鉴权失效（failureKind=auth_required）而失败，停止向原会话续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 contextRefs.sessionIds 引用原进展（CLI 可用 --ref-session <failedSessionId> 或 pier create --mention <failedSessionId>:reference）；失败原因不明先 session_read 核实。',
   '- 异常与中断：子会话失败/卡死及时重试、改派或取消回收；人工中断仅感知状态，按需确认原因及关联会话、不擅自重启。',
