@@ -9,6 +9,7 @@ import { chromium, type Page } from 'playwright';
 import type {
   Activity,
   Adapter,
+  Detail,
   Message,
   NativeChange,
   NativeSession,
@@ -17,6 +18,7 @@ import type {
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { projectSubmissions, type SubmissionInputEntry } from '../apps/web/src/submission/index.ts';
 
 const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -60,14 +62,21 @@ test(
   async (t) => {
     const state = await mkdtemp(join(tmpdir(), 'pier-mobile-pwa-reply-'));
     const nativeId = 'mobile-pwa-watchdog-session';
-    const baseAt = Date.now() - 240_000;
+    // Keep all seeded turns within < 120s of Date.now() so settlement is proven via Rule 2b
+    // (findSettledRepliedUserMessageMatch) rather than cold-restart legacy fallback (> 120s).
+    const baseAt = Date.now() - 75_000;
+    const batch27At = baseAt - 20_000;
+    const batch29At = baseAt - 15_000;
+    const batch30At = baseAt - 10_000;
+    const batchReplyAt = baseAt - 5_000;
     const peerAt = baseAt;
     const peerPendingAt = baseAt + 200;
-    const askAt = baseAt + 120_000;
+    const askAt = baseAt + 30_000;
     const askPendingAt = askAt + 900;
     const askReplyAt = askAt + 14_000;
-    const wakeAt = askAt + 90_000;
+    const wakeAt = askAt + 25_000;
     const wakeReplyAt = wakeAt + 12_000;
+    const batch27RequestId = 'efcaa010-d49a-49a7-bc60-e7531cdf3a13';
     const firstAskRequestId = 'ace331ec-d49a-49a7-bc60-e7531cdf3a13';
 
     const watchdogWaiting: NonNullable<Activity['waiting']> = [
@@ -87,6 +96,39 @@ test(
     };
     let steerableTurnId: string | undefined = 'pending-74bef5f6';
     let messages: Message[] = [
+      // Boundary 3: consecutive user-only turns drained together sharing turn-23930's reply.
+      {
+        id: 'turn-23927/step-23927',
+        turnId: 'turn-23927',
+        sourceMessageId: 'step-23927',
+        role: 'user',
+        text: '有进展了吗',
+        at: iso(batch27At),
+      },
+      {
+        id: 'turn-23929/step-23929',
+        turnId: 'turn-23929',
+        sourceMessageId: 'step-23929',
+        role: 'user',
+        text: '顺便同步状态',
+        at: iso(batch29At),
+      },
+      {
+        id: 'turn-23930/step-23930',
+        turnId: 'turn-23930',
+        sourceMessageId: 'step-23930',
+        role: 'user',
+        text: '一起汇总下',
+        at: iso(batch30At),
+      },
+      {
+        id: 'turn-23930/step-23948',
+        turnId: 'turn-23930',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '已合并答复前面全部排队输入。',
+        at: iso(batchReplyAt),
+      },
       {
         id: 'turn-23949/step-23949',
         turnId: 'turn-23949',
@@ -154,6 +196,14 @@ test(
       },
     ];
     let turns: TurnSummary[] = [
+      { id: 'turn-23927', status: 'completed', startedAt: iso(batch27At) },
+      { id: 'turn-23929', status: 'completed', startedAt: iso(batch29At) },
+      {
+        id: 'turn-23930',
+        status: 'completed',
+        startedAt: iso(batch30At),
+        completedAt: iso(batchReplyAt),
+      },
       {
         id: 'turn-23949',
         status: 'completed',
@@ -303,13 +353,24 @@ test(
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    // Seed auth token, the replied steer draft matching `目前你恢复执行了吗`,
-    // and an active unsent composer draft to prove unsent drafts are never clobbered.
+    // Seed auth token, the replied steer drafts matching both the Boundary 3 batch turn (`有进展了吗`)
+    // and `目前你恢复执行了吗`, plus an active unsent composer draft to prove unsent drafts are never clobbered.
     await page.addInitScript(
-      ({ token, sid, reqId, sentAt }) => {
+      ({ token, sid, batchReqId, batchSentAt, reqId, sentAt }) => {
         sessionStorage.setItem('ai-pier.token', token);
         if (!sessionStorage.getItem('__pier_mobile_seeded')) {
           sessionStorage.setItem('__pier_mobile_seeded', '1');
+          localStorage.setItem(
+            `ai-pier.draft.sent:${sid}:${batchReqId}`,
+            JSON.stringify({
+              requestId: batchReqId,
+              text: '有进展了吗',
+              receiptClientId: batchReqId,
+              deliveryMode: 'steer',
+              submittedAt: batchSentAt,
+              acceptedAt: batchSentAt + 200,
+            }),
+          );
           localStorage.setItem(
             `ai-pier.draft.sent:${sid}:${reqId}`,
             JSON.stringify({
@@ -327,7 +388,14 @@ test(
           );
         }
       },
-      { token: journal.token, sid: sessionId, reqId: firstAskRequestId, sentAt: askAt },
+      {
+        token: journal.token,
+        sid: sessionId,
+        batchReqId: batch27RequestId,
+        batchSentAt: batch27At,
+        reqId: firstAskRequestId,
+        sentAt: askAt,
+      },
     );
 
     // 1. 390px Light & Dark verification of the exact 22:26 incident + watchdog coexistence.
@@ -617,3 +685,340 @@ test(
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
   },
 );
+
+test('Web Boundary 3: consecutive user-only turns sharing a trailing batch reply settle cleanly while failing closed on running commentary, failed turns, and system wakeups', () => {
+  const sid = 'agy-app.e2e.boundary3';
+  const base = Date.UTC(2026, 11, 31, 13, 59, 33, 0);
+  const t27 = base;
+  const t28 = base + 582_000;
+  const t29 = t28 + 13_000;
+  const t30 = base + 982_000;
+  const replyAt = t30 + 159_000;
+
+  const req27 = 'efcaa010-1111-4111-8111-111111111111';
+  const req29 = 'efcaa010-2222-4222-8222-222222222222';
+  const sends = new Map<string, SubmissionInputEntry>([
+    [
+      req27,
+      {
+        outgoing: { requestId: req27, text: '有进展了吗' },
+        status: 'success',
+        at: t27,
+        acceptedAt: t27 + 200,
+        clientId: req27,
+        deliveryMode: 'steer',
+        stored: false,
+        hasLiveMutation: true,
+      },
+    ],
+    [
+      req29,
+      {
+        outgoing: { requestId: req29, text: '顺便看下日志' },
+        status: 'success',
+        at: t29,
+        acceptedAt: t29 + 180,
+        clientId: req29,
+        deliveryMode: 'steer',
+        stored: false,
+        hasLiveMutation: true,
+      },
+    ],
+  ]);
+
+  const makeDetail = (
+    messages: Message[],
+    turns: TurnSummary[],
+    activity: Activity = {
+      state: 'running',
+      since: iso(t30),
+      waiting: [{ kind: 'task', count: 1, label: 'Watchdog tick', since: iso(t27) }],
+    },
+  ): Detail => ({
+    session: {
+      id: sid,
+      nativeId: 'boundary3',
+      agent: 'agy-app',
+      title: 'Boundary 3',
+      cwd: '/tmp/workspace',
+      updatedAt: iso(replyAt),
+      activity,
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    messages,
+    turns,
+  });
+
+  const project = (detail: Detail, sendMap = sends, now = replyAt + 5_000) =>
+    projectSubmissions({
+      sessionId: sid,
+      scopeEpoch: 1,
+      detail,
+      detailUpdatedAt: now,
+      sends: sendMap,
+      localImages: new Map(),
+      decodedKeys: new Set(),
+      baselines: new Map(),
+      monotonicStages: new Map(),
+      canCompose: true,
+      now,
+      resolvePreviewUrl: () => '',
+      onNativeImageReady: () => {},
+      onCancelPending: () => {},
+      onRestoreCopy: () => {},
+      onRemoveCopy: () => {},
+    });
+
+  const batchUsers: Message[] = [
+    {
+      id: 'turn-23927/step-23927',
+      turnId: 'turn-23927',
+      sourceMessageId: 'step-23927',
+      role: 'user',
+      text: '有进展了吗',
+      at: iso(t27),
+    },
+    {
+      id: 'turn-23928/step-23928',
+      turnId: 'turn-23928',
+      sourceMessageId: 'step-23928',
+      role: 'user',
+      text: '<pier-peer-message replyMode="none">\n跨会话通知\n</pier-peer-message>\n\n分片汇报',
+      at: iso(t28),
+    },
+    {
+      id: 'turn-23929/step-23929',
+      turnId: 'turn-23929',
+      sourceMessageId: 'step-23929',
+      role: 'user',
+      text: '顺便看下日志',
+      at: iso(t29),
+    },
+    {
+      id: 'turn-23930/step-23930',
+      turnId: 'turn-23930',
+      sourceMessageId: 'step-23930',
+      role: 'user',
+      text: '汇总一下',
+      at: iso(t30),
+    },
+  ];
+
+  // 1. Fail-closed while trailing turn-23930 is still running with ONLY commentary (no final_answer yet),
+  //    even though turn-23927/28/29 have turn.status = 'completed'.
+  const commentaryOnly = project(
+    makeDetail(
+      [
+        ...batchUsers,
+        {
+          id: 'turn-23930/step-23931',
+          turnId: 'turn-23930',
+          role: 'assistant',
+          phase: 'commentary',
+          text: '正在汇总前面几条消息...',
+          at: iso(t30 + 5_000),
+        },
+      ],
+      [
+        { id: 'turn-23927', status: 'completed', startedAt: iso(t27) },
+        { id: 'turn-23928', status: 'completed', startedAt: iso(t28) },
+        { id: 'turn-23929', status: 'completed', startedAt: iso(t29) },
+        { id: 'turn-23930', status: 'running', startedAt: iso(t30) },
+      ],
+    ),
+  );
+  assert.deepEqual(commentaryOnly.settledRequestIds, []);
+
+  // 2. Positive: once turn-23930 emits final_answer, BOTH turn-23927 and turn-23929 strong-steer drafts
+  //    settle cleanly even while Watchdog keeps session.activity.state === 'running'.
+  const settledBatch = project(
+    makeDetail(
+      [
+        ...batchUsers,
+        {
+          id: 'turn-23930/step-23948',
+          turnId: 'turn-23930',
+          role: 'assistant',
+          phase: 'final_answer',
+          text: '已完整回复全部四条排队消息。',
+          at: iso(replyAt),
+        },
+      ],
+      [
+        { id: 'turn-23927', status: 'completed', startedAt: iso(t27) },
+        { id: 'turn-23928', status: 'completed', startedAt: iso(t28) },
+        { id: 'turn-23929', status: 'completed', startedAt: iso(t29) },
+        { id: 'turn-23930', status: 'running', startedAt: iso(t30) },
+      ],
+    ),
+  );
+  assert.deepEqual(settledBatch.settledRequestIds, [req27, req29]);
+  assert.equal(settledBatch.unconfirmed.length, 0);
+  assert.equal(settledBatch.copies.length, 0);
+  assert.equal(settledBatch.pending.length, 0);
+
+  // 3. Fail-closed when turn-23927 itself failed/interrupted -> must NOT cross into turn-23930.
+  const failedFirstTurn = project(
+    makeDetail(
+      [
+        ...batchUsers,
+        {
+          id: 'turn-23930/step-23948',
+          turnId: 'turn-23930',
+          role: 'assistant',
+          phase: 'final_answer',
+          text: '已回复后续轮次。',
+          at: iso(replyAt),
+        },
+      ],
+      [
+        { id: 'turn-23927', status: 'failed', startedAt: iso(t27) },
+        { id: 'turn-23928', status: 'completed', startedAt: iso(t28) },
+        { id: 'turn-23929', status: 'completed', startedAt: iso(t29) },
+        {
+          id: 'turn-23930',
+          status: 'completed',
+          startedAt: iso(t30),
+          completedAt: iso(replyAt),
+        },
+      ],
+      { state: 'idle' },
+    ),
+  );
+  assert.deepEqual(
+    failedFirstTurn.settledRequestIds,
+    [req29],
+    'Failed turn-23927 must not cross to turn-23930 while healthy turn-23929 still settles',
+  );
+
+  // 4. Fail-closed when a systemWakeup notice intervenes between user-only turn and later reply.
+  const reqWake = 'efcaa010-3333-4333-8333-333333333333';
+  const wakeBlocked = project(
+    makeDetail(
+      [
+        { id: 'turn-10/u', turnId: 'turn-10', role: 'user', text: '先记一下', at: iso(t30) },
+        {
+          id: 'turn-11/wake',
+          turnId: 'turn-11',
+          role: 'system',
+          presentation: { kind: 'notice', title: '后台任务唤醒' },
+          text: '后台任务唤醒',
+          at: iso(t30 + 2_000),
+        },
+        {
+          id: 'turn-11/a',
+          turnId: 'turn-11',
+          role: 'assistant',
+          phase: 'final_answer',
+          text: '后台任务回报',
+          at: iso(t30 + 5_000),
+        },
+      ],
+      [
+        { id: 'turn-10', status: 'completed', startedAt: iso(t30) },
+        {
+          id: 'turn-11',
+          status: 'completed',
+          startedAt: iso(t30 + 2_000),
+          completedAt: iso(t30 + 5_000),
+        },
+      ],
+      { state: 'idle' },
+    ),
+    new Map([
+      [
+        reqWake,
+        {
+          outgoing: { requestId: reqWake, text: '先记一下' },
+          status: 'success',
+          at: t30,
+          acceptedAt: t30 + 100,
+          clientId: reqWake,
+          deliveryMode: 'steer',
+          stored: false,
+          hasLiveMutation: true,
+        },
+      ],
+    ]),
+    t30 + 6_000,
+  );
+  assert.deepEqual(wakeBlocked.settledRequestIds, []);
+  assert.equal(wakeBlocked.unconfirmed.length, 1);
+
+  // 5. Same-text batch protection: two identical prompts in a batch settle 1-to-1 once replied,
+  //    while a 3rd identical prompt sent AFTER the reply stays unsettled!
+  const dup1 = 'dddddddd-1111-4111-8111-111111111111';
+  const dup2 = 'dddddddd-2222-4222-8222-222222222222';
+  const dup3 = 'dddddddd-3333-4333-8333-333333333333';
+  const sameTextBatch = project(
+    makeDetail(
+      [
+        { id: 'turn-50/u', turnId: 'turn-50', role: 'user', text: '继续', at: iso(t30) },
+        { id: 'turn-51/u', turnId: 'turn-51', role: 'user', text: '继续', at: iso(t30 + 1_000) },
+        {
+          id: 'turn-51/a',
+          turnId: 'turn-51',
+          role: 'assistant',
+          phase: 'final_answer',
+          text: '已合并继续推进',
+          at: iso(t30 + 3_000),
+        },
+      ],
+      [
+        { id: 'turn-50', status: 'completed', startedAt: iso(t30) },
+        {
+          id: 'turn-51',
+          status: 'completed',
+          startedAt: iso(t30 + 1_000),
+          completedAt: iso(t30 + 3_000),
+        },
+      ],
+      { state: 'idle' },
+    ),
+    new Map([
+      [
+        dup1,
+        {
+          outgoing: { requestId: dup1, text: '继续' },
+          status: 'success',
+          at: t30,
+          acceptedAt: t30 + 50,
+          clientId: dup1,
+          deliveryMode: 'steer',
+          stored: false,
+          hasLiveMutation: true,
+        },
+      ],
+      [
+        dup2,
+        {
+          outgoing: { requestId: dup2, text: '继续' },
+          status: 'success',
+          at: t30 + 1_000,
+          acceptedAt: t30 + 1_050,
+          clientId: dup2,
+          deliveryMode: 'steer',
+          stored: false,
+          hasLiveMutation: true,
+        },
+      ],
+      [
+        dup3,
+        {
+          outgoing: { requestId: dup3, text: '继续' },
+          status: 'success',
+          at: t30 + 4_500,
+          acceptedAt: t30 + 4_550,
+          clientId: dup3,
+          deliveryMode: 'steer',
+          stored: false,
+          hasLiveMutation: true,
+        },
+      ],
+    ]),
+    t30 + 5_000,
+  );
+  assert.deepEqual(sameTextBatch.settledRequestIds, [dup1, dup2]);
+  assert.equal(sameTextBatch.settledRequestIds.includes(dup3), false);
+});

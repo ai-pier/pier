@@ -156,14 +156,33 @@ function inspectCommittedReply(
   groupEndIdx: number,
   turnId: string | undefined,
 ): { hasCommittedReply: boolean; latestReplyAt?: ParsedTime } {
+  // Phase 1: Cross contiguous committed user-only turns drained in a single batch
+  // (e.g. multiple queued USER_INPUT turns sharing the trailing turn's reply).
+  let scanStart = groupEndIdx;
+  let batchTurnId = turnId;
+  while (scanStart < messages.length) {
+    const candidate = messages[scanStart]!;
+    if (candidate.provisional) {
+      scanStart += 1;
+      continue;
+    }
+    if (isUserInputMessage(candidate)) {
+      if (candidate.turnId !== undefined) batchTurnId = candidate.turnId;
+      scanStart += 1;
+      continue;
+    }
+    break;
+  }
+
+  // Phase 2: Inspect committed assistant replies strictly inside the batch's trailing turn.
   let hasCommittedReply = false;
   let latestReplyAt: ParsedTime | undefined;
 
-  for (let i = groupEndIdx; i < messages.length; i += 1) {
+  for (let i = scanStart; i < messages.length; i += 1) {
     const next = messages[i]!;
     if (next.provisional) continue;
-    if (turnId !== undefined) {
-      if (next.turnId !== undefined && next.turnId !== turnId) break;
+    if (batchTurnId !== undefined) {
+      if (next.turnId !== undefined && next.turnId !== batchTurnId) break;
     } else if (next.role === 'user' && !isUserAttachment(next)) {
       break;
     }

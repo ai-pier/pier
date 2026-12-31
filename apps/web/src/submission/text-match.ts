@@ -175,28 +175,66 @@ export function isMessageEarlierThanTurn(
 interface CommittedReplyInspection {
   readonly hasReply: boolean;
   readonly hasFinalAnswer: boolean;
+  readonly replyTurnId?: string;
   readonly latestReplyAt?: number;
   readonly latestReplyWholeSecond: boolean;
 }
 
-/** Inspect committed non-reasoning assistant replies belonging to the user message at `userIndex`. */
+function isCommittedUserInputRow(message: Message): boolean {
+  return (
+    !message.provisional &&
+    message.role === 'user' &&
+    (!message.presentation || message.presentation.kind === 'attachment')
+  );
+}
+
+/**
+ * Inspect committed non-reasoning assistant replies belonging to the user message at `userIndex`.
+ *
+ * When a runtime drains multiple consecutive `USER_INPUT` turns in a single batch (e.g.
+ * `turn-23927/28/29` containing only user inputs followed by `turn-23930` holding the shared
+ * reply), Phase 1 walks across contiguous committed user-only turns (skipping no non-user
+ * notices/tools/errors) and Phase 2 inspects only the batch's trailing turn (`replyTurnId`).
+ */
 function inspectCommittedAssistantReplyForUserMessage(
   messages: readonly Message[],
   userIndex: number,
+  turnStatusById?: ReadonlyMap<string, TurnSummary['status']>,
 ): CommittedReplyInspection {
   const userMsg = messages[userIndex];
-  if (!userMsg || userMsg.provisional || userMsg.role !== 'user') {
+  if (!userMsg || !isCommittedUserInputRow(userMsg)) {
     return { hasReply: false, hasFinalAnswer: false, latestReplyWholeSecond: false };
   }
+
+  let scanStart = userIndex + 1;
+  let batchTurnId = userMsg.turnId;
+  while (scanStart < messages.length) {
+    const candidate = messages[scanStart]!;
+    if (candidate.provisional) {
+      scanStart += 1;
+      continue;
+    }
+    if (isCommittedUserInputRow(candidate)) {
+      if (candidate.turnId !== undefined && candidate.turnId !== batchTurnId) {
+        const prevStatus = batchTurnId ? turnStatusById?.get(batchTurnId) : undefined;
+        if (prevStatus === 'failed' || prevStatus === 'interrupted') break;
+        batchTurnId = candidate.turnId;
+      }
+      scanStart += 1;
+      continue;
+    }
+    break;
+  }
+
   let hasReply = false;
   let hasFinalAnswer = false;
   let latestReplyAt: number | undefined;
   let latestReplyWholeSecond = false;
-  for (let j = userIndex + 1; j < messages.length; j += 1) {
+  for (let j = scanStart; j < messages.length; j += 1) {
     const next = messages[j]!;
     if (next.provisional) continue;
-    if (userMsg.turnId !== undefined) {
-      if (next.turnId !== undefined && next.turnId !== userMsg.turnId) break;
+    if (batchTurnId !== undefined) {
+      if (next.turnId !== undefined && next.turnId !== batchTurnId) break;
     } else if (next.role === 'user' && next.presentation?.kind !== 'attachment') {
       break;
     }
@@ -212,7 +250,13 @@ function inspectCommittedAssistantReplyForUserMessage(
       }
     }
   }
-  return { hasReply, hasFinalAnswer, latestReplyAt, latestReplyWholeSecond };
+  return {
+    hasReply,
+    hasFinalAnswer,
+    ...(hasReply && batchTurnId !== undefined && { replyTurnId: batchTurnId }),
+    latestReplyAt,
+    latestReplyWholeSecond,
+  };
 }
 
 /** Return true when the committed user message at `userIndex` already has a committed assistant reply. */
@@ -311,10 +355,11 @@ export function findSettledRepliedUserMessageMatch(params: {
       continue;
     }
 
-    const reply = inspectCommittedAssistantReplyForUserMessage(messages, i);
+    const reply = inspectCommittedAssistantReplyForUserMessage(messages, i, turnStatusById);
     if (!reply.hasReply) continue;
+    const replyTurnId = reply.replyTurnId ?? message.turnId;
     const turnTerminal =
-      message.turnId !== undefined && isTerminalTurnStatus(turnStatusById.get(message.turnId));
+      replyTurnId !== undefined && isTerminalTurnStatus(turnStatusById.get(replyTurnId));
     // While background tasks or watchdogs keep the session active (or delay turn.completed),
     // a committed `final_answer` reply still proves this prompt landed and was answered.
     if (!sessionInactive && !turnTerminal && !reply.hasFinalAnswer) continue;

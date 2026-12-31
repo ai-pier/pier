@@ -448,3 +448,180 @@ test('image-bearing provisional turn never retires against a text-only committed
     ['turn-1', 'turn-2'],
   );
 });
+
+test('drained multi-user batch sharing a trailing turn reply retires stale provisional turns and fails closed on non-user boundaries or unreplied batches', () => {
+  const t27 = T0 - 20 * 60_000; // 21:59:33
+  const t28 = T0 - 10 * 60_000; // 22:09:15
+  const t29 = t28 + 13_000; // 22:09:28
+  const t30 = T0 - 3 * 60_000; // 22:15:55
+  const replyAt = T0 - 47_000; // 22:18:34
+
+  // Positive: turn-23927/28/29 pure user inputs drained together into turn-23930's shared reply.
+  const drainedBatch: Message[] = [
+    {
+      id: 'turn-23927/step-23927',
+      turnId: 'turn-23927',
+      sourceMessageId: 'step-23927',
+      role: 'user',
+      text: '有进展了吗',
+      at: iso(t27),
+    },
+    {
+      id: 'turn-23928/step-23928',
+      turnId: 'turn-23928',
+      sourceMessageId: 'step-23928',
+      role: 'user',
+      text: '<pier-peer-message replyMode="none">\n跨会话通知\n</pier-peer-message>\n\n分片 1 已回报。',
+      at: iso(t28),
+    },
+    {
+      id: 'turn-23929/step-23929',
+      turnId: 'turn-23929',
+      sourceMessageId: 'step-23929',
+      role: 'user',
+      text: '顺便看下日志',
+      at: iso(t29),
+    },
+    {
+      id: 'turn-23930/step-23930',
+      turnId: 'turn-23930',
+      sourceMessageId: 'step-23930',
+      role: 'user',
+      text: '最后汇总一下',
+      at: iso(t30),
+    },
+    {
+      id: 'turn-23930/step-23931',
+      turnId: 'turn-23930',
+      role: 'assistant',
+      presentation: { kind: 'reasoning' },
+      text: '检查四条排队输入',
+      at: iso(replyAt - 10_000),
+    },
+    {
+      id: 'turn-23930/step-23948',
+      turnId: 'turn-23930',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '已汇总回复前面全部四条输入。',
+      at: iso(replyAt),
+    },
+    {
+      id: 'pending-23927/user',
+      turnId: 'pending-23927',
+      sourceMessageId: 'efcaa010-1111-4111-8111-111111111111',
+      role: 'user',
+      text: '有进展了吗',
+      at: iso(t27 + 400),
+      provisional: true,
+    },
+    {
+      id: 'pending-23929/user',
+      turnId: 'pending-23929',
+      sourceMessageId: 'efcaa010-2222-4222-8222-222222222222',
+      role: 'user',
+      text: '顺便看下日志',
+      at: iso(t29 + 300),
+      provisional: true,
+    },
+  ];
+  const projectedBatch = deduplicateProjectedUserInputs(drainedBatch);
+  assert.deepEqual(
+    projectedBatch.map((m) => m.id),
+    [
+      'turn-23927/step-23927',
+      'turn-23928/step-23928',
+      'turn-23929/step-23929',
+      'turn-23930/step-23930',
+      'turn-23930/step-23931',
+      'turn-23930/step-23948',
+    ],
+  );
+
+  // Negative 1: unreplied consecutive user turns -> neither provisional retires.
+  const unrepliedBatch: Message[] = [
+    { id: 'turn-1/u', turnId: 'turn-1', role: 'user', text: '排队一', at: iso(T0) },
+    { id: 'turn-2/u', turnId: 'turn-2', role: 'user', text: '排队二', at: iso(T0 + 2_000) },
+    {
+      id: 'pending-1/user',
+      turnId: 'pending-1',
+      sourceMessageId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      role: 'user',
+      text: '排队一',
+      at: iso(T0 + 200),
+      provisional: true,
+    },
+    {
+      id: 'pending-2/user',
+      turnId: 'pending-2',
+      sourceMessageId: 'aaaaaaaa-2222-4222-8222-222222222222',
+      role: 'user',
+      text: '排队二',
+      at: iso(T0 + 2_200),
+      provisional: true,
+    },
+  ];
+  assert.equal(deduplicateProjectedUserInputs(unrepliedBatch).length, 4);
+
+  // Negative 2: system wakeup intervening between user-only turn and later assistant reply -> fail-closed.
+  const systemIntervened: Message[] = [
+    { id: 'turn-10/u', turnId: 'turn-10', role: 'user', text: '先记一下', at: iso(T0) },
+    {
+      id: 'turn-11/wake',
+      turnId: 'turn-11',
+      role: 'system',
+      presentation: { kind: 'notice', title: '后台任务唤醒' },
+      text: '后台任务唤醒',
+      at: iso(T0 + 3_000),
+    },
+    {
+      id: 'turn-11/a',
+      turnId: 'turn-11',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '后台任务回报',
+      at: iso(T0 + 5_000),
+    },
+    {
+      id: 'pending-10/user',
+      turnId: 'pending-10',
+      sourceMessageId: 'bbbbbbbb-1111-4111-8111-111111111111',
+      role: 'user',
+      text: '先记一下',
+      at: iso(T0 + 200),
+      provisional: true,
+    },
+  ];
+  const projectedIntervened = deduplicateProjectedUserInputs(systemIntervened);
+  assert.ok(
+    projectedIntervened.some((m) => m.id === 'pending-10/user'),
+    'Must not cross a system wakeup notice to retire an earlier user-only turn',
+  );
+
+  // Negative 3: new identical prompt sent AFTER a drained batch's shared reply must NEVER be retired.
+  const postBatchSameText: Message[] = [
+    { id: 'turn-1/u', turnId: 'turn-1', role: 'user', text: '继续', at: iso(T0) },
+    { id: 'turn-2/u', turnId: 'turn-2', role: 'user', text: '附带检查', at: iso(T0 + 1_000) },
+    {
+      id: 'turn-2/a',
+      turnId: 'turn-2',
+      role: 'assistant',
+      phase: 'final_answer',
+      text: '已合并处理',
+      at: iso(T0 + 3_000),
+    },
+    {
+      id: 'pending-new/user',
+      turnId: 'pending-new',
+      sourceMessageId: 'cccccccc-1111-4111-8111-111111111111',
+      role: 'user',
+      text: '继续',
+      at: iso(T0 + 4_500),
+      provisional: true,
+    },
+  ];
+  assert.deepEqual(
+    deduplicateProjectedUserInputs(postBatchSameText).map((m) => m.id),
+    ['turn-1/u', 'turn-2/u', 'turn-2/a', 'pending-new/user'],
+  );
+});
