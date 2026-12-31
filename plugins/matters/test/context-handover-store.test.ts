@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
+import { fingerprint } from '../src/preset-store.ts';
 import { MattersStore, mattersDatabase } from '../src/store.ts';
 import { PostgresMattersStore } from '../src/store-postgres.ts';
 import type { MattersStoreLike } from '../src/store-types.ts';
@@ -52,6 +53,25 @@ async function runSymmetricStoreContract(
 ) {
   const { store, close } = await create();
   try {
+    const expected = fingerprint(
+      await store.getExperimentalSettings(),
+      await store.getPresetLibrary(),
+    );
+    const library = {
+      custom: [{ id: 'example', name: 'Example', profiles: { work: { agent: 'codex' } } }],
+    };
+    const settings = await store.updateExperimentalSettings(
+      { dispatchProfiles: { coordinator: { agent: 'codex' } } },
+      { expected, library },
+    );
+    await assert.rejects(
+      async () =>
+        store.updateExperimentalSettings({ enabled: true }, { expected, library: { custom: [] } }),
+      { code: 'preset_changed' },
+    );
+    assert.deepEqual(await store.getPresetLibrary(), library);
+    assert.deepEqual(await store.getExperimentalSettings(), settings);
+
     // 1. Create matter with callbackBatchWindowMs & contextPacks
     const created = await store.createMatter({
       title: `Symmetric (${label})`,

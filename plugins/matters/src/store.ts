@@ -1,3 +1,4 @@
+import { assertPresetVersion, parseLibrary, type PresetWrite } from './preset-store.ts';
 import type { ProgressCommit, ProgressCheckpoint } from './store-types.ts';
 import {
   loadSettlementInputsSqlite,
@@ -1252,10 +1253,29 @@ export class MattersStore {
     saveEventCursorSqlite(this.db, cursor);
   }
 
-  updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {
+  private presetLibraryRow() {
+    return this.db.prepare("SELECT value FROM matter_settings WHERE key='dispatch_presets'").get()
+      ?.value as string | undefined;
+  }
+
+  getPresetLibrary() {
+    return parseLibrary(this.presetLibraryRow());
+  }
+
+  updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>, write?: PresetWrite) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      const settings = mergeExperimentalSettings(this.getExperimentalSettings(), patch);
+      const current = this.getExperimentalSettings();
+      if (write) {
+        assertPresetVersion(current, this.presetLibraryRow(), write);
+        this.db
+          .prepare(
+            `INSERT INTO matter_settings(key,value) VALUES ('dispatch_presets',?)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+          )
+          .run(JSON.stringify(write.library));
+      }
+      const settings = mergeExperimentalSettings(current, patch);
       this.db
         .prepare(
           `INSERT INTO matter_settings(key, value) VALUES ('experimental_settings', ?)

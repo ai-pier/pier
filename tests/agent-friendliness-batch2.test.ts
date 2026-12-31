@@ -22,6 +22,7 @@ import { configuration } from '../apps/daemon/src/config.ts';
 import type { BrokerStatus } from '../apps/daemon/src/runtime-broker-protocol.ts';
 import { buildReloadRequiredError } from '../apps/daemon/src/runtime-broker-status.ts';
 import { registerCli as registerCronCli } from '../plugins/cron/src/cli.ts';
+import { matterTools } from '../plugins/matters/src/tools.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 
 type CommanderCommand = ReturnType<typeof createCoreCliProgram>;
@@ -682,7 +683,7 @@ test('B2-3: plugin-matters CLI (update --title/--status, show/get alias, list --
   assert.ok(unassigned.cancelledDelegationIds.includes(liveDel.id));
 });
 
-test('B2-4: open-source Skills stay synchronized with Core CLI, Matters 33 tools, and read-only plugin boundaries', async () => {
+test('B2-4: open-source Skills stay synchronized with Core CLI, Matters tools, and read-only plugin boundaries', async () => {
   const aiPierSkill = await readFile(resolve('skills/ai-pier/SKILL.md'), 'utf8');
   assert.doesNotMatch(aiPierSkill, /8 built-in official plugin aliases/);
   assert.match(aiPierSkill, /10 built-in official plugin aliases/);
@@ -723,7 +724,9 @@ test('B2-4: open-source Skills stay synchronized with Core CLI, Matters 33 tools
     resolve('plugins/matters/skills/pier-matters/SKILL.md'),
     'utf8',
   );
-  assert.match(mattersSkill, /adds 33 tools/);
+  for (const tool of matterTools) {
+    assert.ok(mattersSkill.includes('`' + tool.name + '`'), 'Missing Matters tool ' + tool.name);
+  }
   for (const snippet of [
     'matter_update',
     'matter_unassign',

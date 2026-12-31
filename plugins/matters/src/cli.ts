@@ -341,7 +341,7 @@ export function registerCli(ctx: PierPluginCliContext) {
   matterCommand
     .command('dispatch <matterId>')
     .description('按分工派发事项子会话，支持分工预设、智能路由、约束包和只读引用')
-    .option('--agent <agent>', '目标运行时，无主控时必填')
+    .option('--agent <agent>', '覆盖预设运行时，无可用预设和主控时必填')
     .requiredOption('--goal <text>', '子任务目标')
     .option('--cwd <dir>', '工作目录，无主控时默认当前目录')
     .addOption(new Option('--text <text>', '首条指令，默认使用目标').conflicts('stdin'))
@@ -376,11 +376,13 @@ export function registerCli(ctx: PierPluginCliContext) {
     .option('--base-branch <branch>', '新建工作副本的起点分支')
     .option('--no-delegate', '仅派发事项成员会话，不自动建立托管回调')
     .addOption(
-      new Option('--role <role>', '子会话角色').choices([...matterSessionRoles]).default('member'),
+      new Option('--role <role>', '下级主控优先用主控预设，未配置时按 --mode 选择')
+        .choices([...matterSessionRoles])
+        .default('member'),
     )
     .option(
       '--route-role <role>',
-      '仅覆盖路由及上下文角色，默认跟随 --mode。分工预设和权限由 --mode 决定',
+      '仅覆盖路由及上下文角色，默认跟随 --mode。权限由 --mode 决定',
       parseRouteRole,
     )
     .addOption(new Option('--risk <level>', '任务风险等级').choices([...routingRiskLevels]))

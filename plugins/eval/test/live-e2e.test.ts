@@ -1,3 +1,4 @@
+import { buildEvalReport } from '../src/report.ts';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -258,12 +259,22 @@ test('Live mode executes real multi-round tool calling (Anthropic & OpenAI), cat
     assert.equal(sawAnthropicVersion, true);
     assert.equal(sawAnthropicKey, true);
 
+    const running = buildEvalReport({ ...coordRun, status: 'running' }, coordUnits);
+    for (const tier of Object.values(running.recommendations)) assert.deepEqual(tier.profiles, {});
     const coordReport = engine.getReport(coordRun.id)!;
     assert.equal(coordReport.isSyntheticDryRun, false);
     assert.equal(
       coordReport.recommendations.costEfficient.profiles.work?.model,
       'claude-good-coord',
     );
+    for (const tier of Object.values(coordReport.recommendations)) {
+      assert.deepEqual(tier.profiles.coordinator, {
+        agent: 'claude',
+        provider: 'loopback-anthropic',
+        model: 'claude-good-coord',
+        effort: 'high',
+      });
+    }
 
     // 2. Live W4 worker run: R1 fails -> Leader feedback -> R2 real file edit converges
     const workerRun = engine.startRun('admin', {
@@ -289,6 +300,8 @@ test('Live mode executes real multi-round tool calling (Anthropic & OpenAI), cat
     assert.equal(w4Unit.firstPassPassed, false);
     assert.equal(w4Unit.reworkConverged, true);
     assert.deepEqual(w4Unit.regressedChecks, []);
+    const workerReport = engine.getReport(workerRun.id)!;
+    assert.equal(workerReport.recommendations.highPerformance.profiles.coordinator, undefined);
 
     // 3. Live 429 halt & ranking excludes 0-passed blocked models
     const haltRun = engine.startRun('admin', {
@@ -314,6 +327,19 @@ test('Live mode executes real multi-round tool calling (Anthropic & OpenAI), cat
     const haltReport = engine.getReport(haltRun.id)!;
     assert.deepEqual(haltReport.recommendations.costEfficient.profiles, {});
     assert.deepEqual(haltReport.recommendations.highPerformance.profiles, {});
+    const empty = await engine.applyRecommendedProfile({
+      ownerId: 'admin',
+      runId: haltRun.id,
+      tier: 'cost_efficient',
+      confirm: true,
+      preserveExisting: true,
+      dispatchTarget: {
+        preview: async () => assert.fail('No candidates to preview'),
+        apply: async () => assert.fail('No candidates to apply'),
+      },
+    });
+    assert.equal(empty.applyMode, 'unchanged');
+    assert.deepEqual(store.listAppliedProfiles(), []);
   } finally {
     await engine.close();
     store.close();

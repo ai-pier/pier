@@ -46,6 +46,8 @@ import {
   type DispatchMatterInput,
   type DispatchFacts,
   type MatterDelegation,
+  type MatterExperimentalSettings,
+  type MatterSessionRole,
 } from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import type { MatterRouteContext } from './context.ts';
@@ -59,6 +61,27 @@ import { applyDispatchContextPreamble } from './dispatch-context.ts';
 type SupervisorConfiguration = Awaited<
   ReturnType<PierPluginServerHost['readSessionConfiguration']>
 >;
+
+export function resolveDispatchProfile(
+  { enabled, dispatchProfiles }: MatterExperimentalSettings,
+  { agent, settings }: Pick<DispatchMatterInput, 'agent' | 'settings'>,
+  role: MatterSessionRole,
+  mode?: DispatchMode,
+) {
+  const profiles = enabled ? dispatchProfiles : undefined;
+  const coordinator = role === 'coordinator' ? profiles?.coordinator : undefined;
+  const { agent: presetAgent, ...preset } = coordinator ?? (mode && profiles?.[mode]) ?? {};
+  if (agent && presetAgent && agent !== presetAgent) {
+    return { agent, settings: { ...settings } };
+  }
+  if (settings?.provider && settings.provider !== preset.provider) {
+    delete preset.model;
+    delete preset.effort;
+  } else if (settings?.model && settings.model !== preset.model) {
+    delete preset.effort;
+  }
+  return { agent: agent ?? presetAgent, settings: { ...preset, ...settings } };
+}
 
 // Provider profiles belong to one device and runtime. Effort belongs to a model.
 // Permission mode is resolved by the daemon's shared creation chain from the
@@ -361,20 +384,12 @@ export function registerDispatchRoute(
       }
       if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
         await checkConfirmation(effectiveSupervisorId);
-      const { agent: presetAgent, ...preset } =
-        (experimental.enabled && experimental.dispatchProfiles[mode]) || {};
-      const agent = req.body.agent ?? presetAgent;
-      const overrides = req.body.settings;
-      if (req.body.agent && presetAgent && req.body.agent !== presetAgent) {
-        delete preset.provider;
-        delete preset.model;
-        delete preset.effort;
-      } else if (overrides?.provider && overrides.provider !== preset.provider) {
-        delete preset.model;
-        delete preset.effort;
-      } else if (overrides?.model && overrides.model !== preset.model) {
-        delete preset.effort;
-      }
+      const { agent, settings: explicitSettings } = resolveDispatchProfile(
+        experimental,
+        req.body,
+        childRole,
+        mode,
+      );
       if (!effectiveSupervisorId && req.body.worktree === 'create')
         throw new PierError('invalid_request', '创建托管工作副本需要关联主控托管单。', 400);
       let review: MatterDelegation | undefined;
@@ -416,7 +431,6 @@ export function registerDispatchRoute(
       const targetDeviceId =
         req.body.deviceId ?? (review ? review.deviceId : lead?.session.device?.id);
       const targetCwd = req.body.cwd ?? review?.cwd ?? lead?.session.cwd;
-      const explicitSettings = { ...preset, ...overrides };
       const ancestors = await store.ancestorChain(matterId);
       const ancestorScopeIds = [...ancestors].reverse().map((ancestor) => ancestor.id);
 
@@ -436,8 +450,9 @@ export function registerDispatchRoute(
         };
         const leadProvider =
           lead.provider ?? lead.session.provider ?? lead.replySelection?.provider;
-        const sameDeviceHint = targetDeviceId === lead.session.device?.id;
-        const inheritedHint = sameDeviceHint
+        const canInherit =
+          targetDeviceId === lead.session.device?.id && (!agent || agent === lead.session.agent);
+        const inheritedHint = canInherit
           ? {
               agent: lead.session.agent,
               ...(leadProvider && { provider: leadProvider }),

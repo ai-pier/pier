@@ -70,6 +70,60 @@ export function registerMatterOpsCli(
       output(await client().routeIntake(id, intakeRouteSchema.parse(routeOpts)));
     });
 
+  const presets = matterCommand
+    .command('preset')
+    .description('查看和切换工作区协作模型搭配（管理员）');
+  presets
+    .command('list')
+    .option('--device <id>', '校验目标设备')
+    .action(async ({ device }) => output(await client().listDispatchPresets(device)));
+  for (const op of ['preview', 'apply']) {
+    const cmd = presets
+      .command(op + ' [id]')
+      .description('指定搭配 ID 或 undo 撤销。通过 --profiles 预览或应用评测推荐。')
+      .option('--device <id>', '校验目标设备')
+      .option('--profiles <json>', '角色配置')
+      .option('--preserve-existing', '保留已配置的角色');
+    if (op === 'apply')
+      cmd
+        .requiredOption('--token <token>', '预览返回的 token')
+        .requiredOption('--confirm', '确认切换和启用实验增强，已核实登录状态');
+    cmd.action(async (id, opts) => {
+      const input = {
+        id,
+        deviceId: opts.device,
+        profiles: opts.profiles ? JSON.parse(opts.profiles) : undefined,
+        preserveExisting: opts.preserveExisting,
+      };
+      output(
+        op === 'preview'
+          ? await client().previewDispatchPreset(input)
+          : await client().applyDispatchPreset({
+              ...input,
+              token: opts.token,
+              confirm: opts.confirm,
+            }),
+      );
+    });
+  }
+  for (const action of ['save', 'rename', 'delete'] as const) {
+    const cmd = presets
+      .command(
+        action + (action === 'save' ? ' <name>' : action === 'rename' ? ' <id> <name>' : ' <id>'),
+      )
+      .requiredOption('--version <version>', 'list 返回的配置版本');
+    cmd.action(async (...args) => {
+      const [first, second] = args;
+      output(
+        await client().editDispatchPreset({
+          action,
+          version: cmd.opts().version,
+          id: action === 'save' ? undefined : first,
+          name: action === 'delete' ? undefined : action === 'save' ? first : second,
+        }),
+      );
+    });
+  }
   matterCommand
     .command('settings')
     .description('读取或更新事项实验设置（仅管理员）')

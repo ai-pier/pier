@@ -12,6 +12,7 @@ import { transformMatterBubble } from './bubble-transformer.ts';
 import { MattersClient } from '../client.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
+import { PresetDialog } from './DispatchPresets.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import {
   getDelegationForBinding,
@@ -73,6 +74,19 @@ export function register(host: PierWebPluginHost) {
   let importGroupsOpen = false;
   let directoryOpen = false;
   let globalMemoryOpen = false;
+  let lastSlotIsEn: boolean | undefined;
+  let presetsOpen = false;
+  const unregisterPresets = host.registerCommand?.({
+    id: 'dispatch-presets',
+    title: resolveIsEn() ? 'Switch collaboration models' : '切换协作模型搭配',
+    subtitle: 'Matters · Runtime & Model',
+    group: 'Matters',
+    when: () => host.getState().principalRole !== 'user',
+    run: () => {
+      presetsOpen = true;
+      host.invalidate();
+    },
+  });
   let error: MatterErrorState | null = null;
   let errorClosing = false;
   let errorSeq = 0;
@@ -83,7 +97,7 @@ export function register(host: PierWebPluginHost) {
   let lastHandledErrorUpdateCount = 0;
   let queryErrorDismissed = false;
   let pendingHiddenQueryRefresh = false;
-  let lastSlotIsEn: boolean | undefined;
+
   let disposed = false;
 
   function resolveIsEn(): boolean {
@@ -481,6 +495,7 @@ export function register(host: PierWebPluginHost) {
     lastSlotIsEn = ctx.isEn;
     return (
       <SettingsPanel
+        devices={host.getState().devices}
         client={client}
         context={ctx}
         refreshWorkspaceNow={refreshWorkspaceNow}
@@ -568,48 +583,62 @@ export function register(host: PierWebPluginHost) {
     );
   });
   mount('overlay', () => (
-    <MatterOverlayHost
-      host={host}
-      client={client}
-      workspace={workspace}
-      isEn={resolveIsEn()}
-      error={error}
-      errorClosing={errorClosing}
-      isConnectionOffline={isConnectionOffline()}
-      quickPromoteToast={quickPromoteCtrl.getToast()}
-      savedMemoryToast={saveMemoryCtrl.getToast()}
-      saveMemoryDraft={saveMemoryCtrl.getDraft()}
-      active={active}
-      activeInitialTab={activeInitialTab}
-      parent={parent}
-      promoteTarget={promoteTarget}
-      importGroupsOpen={importGroupsOpen}
-      directoryOpen={directoryOpen && host.getState().principalRole !== 'user'}
-      globalMemoryOpen={globalMemoryOpen}
-      dismissError={dismissError}
-      dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
-      dismissSavedMemoryToast={saveMemoryCtrl.dismissToast}
-      undoQuickPromote={() => void quickPromoteCtrl.undoQuickPromote()}
-      clearActionError={clearActionError}
-      showActionError={showActionError}
-      open={open}
-      openImportGroups={openImportGroups}
-      closeImportGroups={closeImportGroups}
-      closeDirectory={closeDirectory}
-      closeGlobalMemory={closeGlobalMemory}
-      closePromoteModal={closePromoteModal}
-      closeSaveMemoryModal={saveMemoryCtrl.closeModal}
-      onMemorySaved={async (saved) => {
-        saveMemoryCtrl.notifySaved(saved);
-        await refreshWorkspaceNow();
-      }}
-      createSession={createSession}
-      focusBootstrappedMatter={focusBootstrappedMatter}
-      refreshWorkspaceNow={refreshWorkspaceNow}
-      resolvePreferredCoordinator={() =>
-        scope.resolveActiveCoordinator({ targetScope: 'any-online' })
-      }
-    />
+    <>
+      {presetsOpen && (
+        <PresetDialog
+          client={client}
+          devices={host.getState().devices}
+          isEn={resolveIsEn()}
+          onApplied={() => void refreshWorkspaceNow()}
+          close={() => {
+            presetsOpen = false;
+            host.invalidate();
+          }}
+        />
+      )}
+      <MatterOverlayHost
+        host={host}
+        client={client}
+        workspace={workspace}
+        isEn={resolveIsEn()}
+        error={error}
+        errorClosing={errorClosing}
+        isConnectionOffline={isConnectionOffline()}
+        quickPromoteToast={quickPromoteCtrl.getToast()}
+        savedMemoryToast={saveMemoryCtrl.getToast()}
+        saveMemoryDraft={saveMemoryCtrl.getDraft()}
+        active={active}
+        activeInitialTab={activeInitialTab}
+        parent={parent}
+        promoteTarget={promoteTarget}
+        importGroupsOpen={importGroupsOpen}
+        directoryOpen={directoryOpen && host.getState().principalRole !== 'user'}
+        globalMemoryOpen={globalMemoryOpen}
+        dismissError={dismissError}
+        dismissQuickPromoteToast={quickPromoteCtrl.dismissToast}
+        dismissSavedMemoryToast={saveMemoryCtrl.dismissToast}
+        undoQuickPromote={() => void quickPromoteCtrl.undoQuickPromote()}
+        clearActionError={clearActionError}
+        showActionError={showActionError}
+        open={open}
+        openImportGroups={openImportGroups}
+        closeImportGroups={closeImportGroups}
+        closeDirectory={closeDirectory}
+        closeGlobalMemory={closeGlobalMemory}
+        closePromoteModal={closePromoteModal}
+        closeSaveMemoryModal={saveMemoryCtrl.closeModal}
+        onMemorySaved={async (saved) => {
+          saveMemoryCtrl.notifySaved(saved);
+          await refreshWorkspaceNow();
+        }}
+        createSession={createSession}
+        focusBootstrappedMatter={focusBootstrappedMatter}
+        refreshWorkspaceNow={refreshWorkspaceNow}
+        resolvePreferredCoordinator={() =>
+          scope.resolveActiveCoordinator({ targetScope: 'any-online' })
+        }
+      />
+    </>
   ));
 
   const onVisibilityChange = () => {
@@ -711,6 +740,7 @@ export function register(host: PierWebPluginHost) {
 
   return () => {
     disposed = true;
+    unregisterPresets?.();
     saveMemoryCtrl.dispose();
     quickPromoteCtrl.dispose();
     clearErrorTimers();

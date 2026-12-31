@@ -2,7 +2,7 @@
 
 **English** · [简体中文](./api.md) · [Quick Start](../examples/README.md) · [Plugins](./plugins.en.md) · [Architecture](./architecture.md)
 
-**One unified protocol across terminal CLI, Agent MCP tools, and HTTP/SSE.** Core loads zero plugins by default (7 read / 16 read-write MCP tools); installing official plugins such as `matters` (33 registered tools: 12 read + 21 read-write) and running `pier connect --restart` extends it automatically (19 read / 49 read-write with Matters; see [PierPlugin v1](./plugins.en.md)).
+**One unified protocol across terminal CLI, Agent MCP tools, and HTTP/SSE.** Core loads zero plugins by default (full MCP list of 9 read / 21 read-write tools); installing official plugins such as `matters` (37 registered tools: 14 read + 23 read-write) and running `pier connect --restart` extends it automatically (full list of 23 read / 58 read-write with Matters; see [PierPlugin v1](./plugins.en.md)).
 
 | Surface              | Best For                                                                  | Entry Point                                                          |
 | -------------------- | ------------------------------------------------------------------------- | -------------------------------------------------------------------- |
@@ -184,13 +184,20 @@ pier skill install [--target agents|claude|codex|all]
 
 `PATCH /api/matters/sessions/:sessionId/index` accepts partial `summary` (500 characters, null or empty clears the watermark), `tags` (8 × 40, [] clears), `workState`, `indexedBy` and `indexedSessionUpdatedAt`. A nonempty summary snapshots the current catalog time unless supplied explicitly. Returns `{ binding, indexStatus, dirty }`. No model calls. The SDK exposes `getMatter(id, filters)` and `updateMatterSessionIndex(id, input)`.
 
-`POST /api/matters/dispatch` accepts `matterId`, `goal`, `text` and optional overrides. Without a supervisor the CLI needs `--agent` and uses the working directory. CLI text defaults to the goal, MCP access to read-write. Changing runtime or device isolates settings, changing provider resets model and effort, changing model resets effort. Admin callers can send `actor: "agent"` to `POST /api/sessions/:id/messages`.
+`POST /api/matters/dispatch` accepts `matterId`, `goal`, `text` and optional overrides. Without a supervisor or a preset runtime the CLI needs `--agent` and uses the working directory. CLI text defaults to the goal, MCP access to read-write. Changing runtime or device isolates settings, changing provider resets model and effort, changing model resets effort. Admin callers can send `actor: "agent"` to `POST /api/sessions/:id/messages`.
 
 Choose the task with `mode`. Implementation (`work`, default), general tasks (`general`) and quick tasks (`fast`) follow granted permissions. Diagnosis (`debug`), triage (`triage`), screenshot inspection (`visual`, requires image support), architecture (`architecture`), planning (`plan`) and review (`review`) are read-only tasks. A review can attach a diff or analysis report via `targetDelegationId` from a non-review task under the same matter and supervisor.
 
 All six analysis modes keep instructions against writes, limit Pier MCP to read access and skip automatic worktree creation. Analysis tasks can inherit the supervisor's full access only on runtimes that support `plan` and lack a native `read-only` sandbox. If the supervisor has no permission mode, the matter default applies. Read-only credentials or an explicitly narrower `settings.permissionMode` block full-access inheritance.
 
-With experiments enabled, configure `dispatchProfiles` and `rolePrompts` per mode. For supervised tasks, explicit choices take priority over the mode preset. Automatic routing fills in unspecified choices. The optional `role` (`--route-role` in the CLI) overrides routing and context selection only and defaults to `mode`.
+Workspace administrators manage collaboration model presets under `/api/matters/dispatch-presets`.
+
+- `GET` returns the current profiles, presets, an optional undo candidate and a `version`. Optional `deviceId` selects the device for validation. Changes apply workspace-wide.
+- `GET /preview?id=…` previews a named preset or `undo`. `POST /preview` also accepts `{profiles, preserveExisting}` for evaluated recommendations. Check `changes`, `issues` and `skippedRoles`. Missing requirements block the entire switch. Verify unknown logins before confirming.
+- `POST /apply` accepts the same input plus the preview `token` and `confirm: true`. Preview again if settings or availability changed. Each declared role replaces its entire profile. An empty object restores automatic selection. Omitted roles keep their settings. Enabling experiments also activates saved Pilot Mode and prompt settings.
+- `POST /custom` accepts `version` and an `action`. Use `save` with `name` for a full snapshot, `rename` with `id` and `name`, or `delete` with `id`. Each workspace can store up to 32 presets.
+
+With experiments enabled, new coordinators and sub-coordinators use `dispatchProfiles.coordinator`. A sub-coordinator without a coordinator preset uses the mode preset. Configure `dispatchProfiles` and `rolePrompts` per mode. For supervised tasks, explicit choices take priority over the mode preset. Automatic routing fills in unspecified choices. The optional `role` (`--route-role` in the CLI) overrides routing and context selection only and defaults to `mode`.
 
 ### Settings and plugin management
 

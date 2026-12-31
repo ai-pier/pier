@@ -235,6 +235,7 @@ export interface DispatchProfileEntry {
 }
 
 export interface MattersCompatibleDispatchProfiles {
+  coordinator?: DispatchProfileEntry;
   work?: DispatchProfileEntry;
   plan?: DispatchProfileEntry;
   review?: DispatchProfileEntry;
@@ -249,7 +250,7 @@ export interface DispatchProfilesRecommendation {
   notes?: Partial<Record<'work' | 'plan' | 'review', string>>;
 }
 
-export type ProfileApplyMode = 'applied_live' | 'exported_only';
+export type ProfileApplyMode = 'applied_live' | 'exported_only' | 'unchanged';
 
 export interface AppliedProfileRecord {
   id: string;
@@ -259,27 +260,39 @@ export interface AppliedProfileRecord {
   applyMode: ProfileApplyMode;
   preserveExisting: boolean;
   appliedProfiles: MattersCompatibleDispatchProfiles;
+  exportedProfiles?: MattersCompatibleDispatchProfiles;
   skippedRoles: string[];
-  cliCommand: string;
   appliedAt: string;
 }
 
+interface DispatchPresetInput {
+  profiles: MattersCompatibleDispatchProfiles;
+  preserveExisting: boolean;
+}
+
+interface DispatchPresetResult {
+  profiles: MattersCompatibleDispatchProfiles;
+  skippedRoles: string[];
+}
+
 export interface DispatchSettingsTarget {
-  readCurrentProfiles(): Promise<{
-    available: boolean;
-    enabled?: boolean;
-    dispatchProfiles?: MattersCompatibleDispatchProfiles;
-  }>;
-  patchDispatchProfiles(
-    dispatchProfiles: MattersCompatibleDispatchProfiles,
-  ): Promise<{ applied: boolean }>;
+  preview(input: DispatchPresetInput): Promise<
+    DispatchPresetResult & {
+      token: string;
+      status: 'ready' | 'partial' | 'unavailable';
+      issues: { message: string }[];
+      changes?: string[];
+    }
+  >;
+  apply(
+    input: DispatchPresetInput & { token: string; confirm: true },
+  ): Promise<DispatchPresetResult & { applied: boolean }>;
 }
 
 export interface EvalPluginOptions {
   dataDir?: string;
   now?: () => Date;
   providersFile?: string;
-  dispatchTarget?: DispatchSettingsTarget;
 }
 
 export const defaultSafetyLimits: SafetyLimits = {

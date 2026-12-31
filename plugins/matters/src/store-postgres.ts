@@ -1,3 +1,4 @@
+import { assertPresetVersion, parseLibrary, type PresetWrite } from './preset-store.ts';
 import { loadSettlementInputsPostgres } from './store-delegation-settlement.ts';
 import { readTopologySnapshotPostgres, type MatterTopologySnapshot } from './store-topology.ts';
 import {
@@ -624,7 +625,18 @@ export class PostgresMattersStore
     await saveEventCursorPostgres(this.db, this.tables, cursor);
   }
 
-  async updateExperimentalSettings(patch: Partial<MatterExperimentalSettings>) {
+  async getPresetLibrary() {
+    this.ensureOpen();
+    const { rows } = await this.db.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.settings} WHERE key='dispatch_presets'`,
+    );
+    return parseLibrary(rows[0]?.value);
+  }
+
+  async updateExperimentalSettings(
+    patch: Partial<MatterExperimentalSettings>,
+    write?: PresetWrite,
+  ) {
     this.ensureOpen();
     const settings = await this.db.transaction(async (tx) => {
       await tx.query(
@@ -635,7 +647,20 @@ export class PostgresMattersStore
       const { rows } = await tx.query<{ value: string }>(
         `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings' FOR UPDATE`,
       );
-      const merged = mergeExperimentalSettings(parseExperimentalSettings(rows[0].value), patch);
+      const current = parseExperimentalSettings(rows[0].value);
+      // All changes, including library-only edits, lock the settings row first.
+      if (write) {
+        const library = await tx.query<{ value: string }>(
+          `SELECT value FROM ${this.tables.settings} WHERE key='dispatch_presets'`,
+        );
+        assertPresetVersion(current, library.rows[0]?.value, write);
+        await tx.query(
+          `INSERT INTO ${this.tables.settings}(key,value) VALUES ('dispatch_presets',$1)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+          [JSON.stringify(write.library)],
+        );
+      }
+      const merged = mergeExperimentalSettings(current, patch);
       await tx.query(
         `UPDATE ${this.tables.settings} SET value=$1 WHERE key='experimental_settings'`,
         [JSON.stringify(merged)],

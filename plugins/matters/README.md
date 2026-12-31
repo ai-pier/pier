@@ -4,6 +4,12 @@ Official **PierPlugin v1** reference capability plugin for [AI Pier](https://git
 
 Zero core pollution: all Matters state lives strictly in `<stateDir>/matters.sqlite`, native sessions remain untouched, and standalone / `organize` sessions receive zero prompt injection.
 
+## Collaboration model presets
+
+Administrators can use the [preset workflow](../../docs/matters.en.md#collaboration-models) or the [HTTP API](../../docs/api.en.md). New coordinators and the nine delegation modes share the same workspace settings. A single explicit choice takes precedence.
+
+An optional extension can call `host.registerContribution?.('matters.dispatchPresets', definitions)` during server registration. Supply an array of objects with `id`, `name`, `profiles` and optional `tier` (`flagship`, `balanced`, `value`, `single`), `description`, HTTPS `referenceUrl` and ISO `referenceDate`. Each role declares `agent`, `provider`, `model` and optional `effort`. For account-prefixed IDs, use `modelSuffix` in place of `model`. The selected catalog must contain exactly one exact or slash-delimited suffix match. An empty profile clears the role. Omitted roles are preserved. Contributions are namespaced by the registering plugin, checked on demand and removed on unload.
+
 ## Continue work after a fork or runtime switch
 
 Use `pier fork <session>` for a native fork. To change runtimes, run `pier fork <session> --agent <id>` with a different target. The HTTP agent tool `session_fork` accepts the same target in `agent`. The stdio MCP tool only exposes the native fork. A switch starts a session with the source ID, title and a short excerpt from the latest assistant reply. Add essential instructions with `--text`.
@@ -30,7 +36,7 @@ pier skill install --target all
 Once enabled:
 
 - **CLI**: `pier matter start | list | create | update | show | context-pack | assign | unassign | note | dispatch | memory | delegate | delegations | delegation | escalate | handover`
-- **MCP (`pier mcp`)**: dynamically registers 19 Matters tools (`matters_list`, `matter_context`, `matter_context_pack_get`, `matter_context_pack_set`, `matter_create`, `matter_bootstrap`, `matter_session_note`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_intake_candidates`, `matter_route`, `matter_native_groups_list`, `matter_import_groups`, `matter_learn_habits`) alongside Pier's core tools
+- **MCP (`pier mcp`)**: dynamically registers Matters tools (`matters_list`, `matter_context`, `matter_context_pack_get`, `matter_context_pack_set`, `matter_create`, `matter_bootstrap`, `matter_session_note`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_intake_candidates`, `matter_route`, `matter_native_groups_list`, `matter_import_groups`, `matter_learn_habits`, `matter_preset_list`, `matter_preset_preview`, `matter_preset_apply`, `matter_preset_custom`) alongside Pier's core tools
 - **Web UI**: dynamically mounts the Matters tree, one-step Create & Launch Lead drawer, 1-click standalone session promotion (`Start Matter as Coordinator`), `MatterDrawer` (overview, inherited memory, searchable session roster with inline note editing, delegations), thread header actions, NewSession selector, `@mention` priority ranker, and `<pier-matter>` bubble cleaner
 
 ## Embed in `@ai-pier/hub`

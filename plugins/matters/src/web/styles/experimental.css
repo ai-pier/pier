@@ -472,3 +472,101 @@
   flex: 1;
   min-width: 0;
 }
+
+.matter-preset-dialog {
+  box-sizing: border-box;
+  width: min(580px, calc(100vw - 24px));
+  max-height: 88dvh;
+  padding: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  color: var(--ink-primary);
+  border-radius: 18px;
+}
+.matter-preset-dialog::backdrop {
+  background: rgb(0 0 0 / 38%);
+}
+.matter-preset-dialog .matter-settings-footer {
+  margin-top: 10px;
+  justify-content: flex-end;
+}
+.matter-presets,
+.matter-presets * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.matter-preset-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.matter-preset-bar small,
+.matter-preset-bar strong {
+  margin-right: auto;
+}
+.matter-presets :is(input, select) {
+  flex: 1 1 160px;
+  color: var(--ink-primary);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font: inherit;
+  max-width: 100%;
+}
+.matter-presets .btn.primary:not(:disabled) {
+  color: var(--ink-inverse);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.matter-presets .btn.primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+.matter-presets .matter-preset-picker {
+  width: 100%;
+  font-size: 14px;
+  flex: none;
+}
+.matter-preset-preview {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  font-size: 13px;
+  line-height: 1.5;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+}
+.matter-preset-preview [data-state] {
+  color: var(--tone-danger);
+  font-size: 12px;
+}
+.matter-preset-preview [data-state='ready'] {
+  padding: 2px 8px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
+}
+.matter-preset-preview summary {
+  cursor: pointer;
+}
+.matter-preset-preview ul {
+  margin: 0;
+  padding-inline-start: 18px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+.matter-preset-row {
+  display: grid;
+  grid-template-columns: minmax(68px, 22%) 1fr;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
+.matter-preset-row del {
+  color: var(--ink-muted);
+}

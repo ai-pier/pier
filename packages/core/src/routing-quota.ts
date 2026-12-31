@@ -134,7 +134,7 @@ function quotaViewMatchesOwner(
  * if multiple views share `(deviceId, owner)` without a disambiguating `sourceBindingId`,
  * returns `'ambiguous'` rather than blindly picking the first view.
  */
-function resolveQuotaViewForChannel(
+export function resolveQuotaViewForChannel(
   views: readonly QuotaView[],
   channel: { deviceId: string; sourceBindingId?: string; agent: string; provider: string },
 ): { kind: 'matched'; view: QuotaView } | { kind: 'none' } | { kind: 'ambiguous' } {

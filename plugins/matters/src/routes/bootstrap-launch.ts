@@ -4,6 +4,7 @@ import type {
   BootstrapMatterResult,
   Matter,
   MatterMemoryEntry,
+  MatterExperimentalSettings,
   WorktreePolicy,
 } from '../model.ts';
 import { buildCoordinatorColdStartPrompt } from '../cold-start.ts';
@@ -18,10 +19,11 @@ export interface BootstrapLaunchTarget {
   deviceId?: string;
   pierMcp?: PierMcpAccess;
   settings?: ReplySettings;
+  experimental: MatterExperimentalSettings;
 }
 
 export async function launchBootstrapCoordinator(opts: {
-  ctx: Pick<MatterRouteContext, 'host' | 'store'> & { worktreeBase?: string };
+  ctx: Pick<MatterRouteContext, 'host' | 'store' | 'dispatchPrompts'> & { worktreeBase?: string };
   req: object;
   matter: Matter;
   requestId: string;
@@ -38,7 +40,7 @@ export async function launchBootstrapCoordinator(opts: {
   memoryFields: { memory?: MatterMemoryEntry; memories?: MatterMemoryEntry[] };
 }): Promise<BootstrapMatterResult> {
   const {
-    ctx: { host, store, worktreeBase },
+    ctx: { host, store, worktreeBase, dispatchPrompts },
     req,
     matter,
     requestId,
@@ -90,6 +92,15 @@ export async function launchBootstrapCoordinator(opts: {
           cwd: effectiveCwd,
           locale,
         });
+  const pluginData = {
+    matters: {
+      matterId: matter.id,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+      ...(hintAddon && { coordinatorHintAddon: hintAddon }),
+    },
+  };
+  dispatchPrompts.set(pluginData, { experimental: launchTarget.experimental });
   const receipt = await host.createSession({
     agent: launchTarget.agent,
     cwd: effectiveCwd,
@@ -99,14 +110,7 @@ export async function launchBootstrapCoordinator(opts: {
     request: req,
     ...(launchTarget.pierMcp && { pierMcp: launchTarget.pierMcp }),
     ...(launchTarget.settings && { settings: launchTarget.settings }),
-    pluginData: {
-      matters: {
-        matterId: matter.id,
-        role: 'coordinator',
-        contextMode: 'collaborate',
-        ...(hintAddon && { coordinatorHintAddon: hintAddon }),
-      },
-    },
+    pluginData,
   });
   const createdSessionId = receipt.sessionId;
   const binding = createdSessionId

@@ -525,6 +525,8 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         {
           allowUserPrincipals: true,
           allowRequestAs: [
+            { method: 'POST', path: '/matters/dispatch-presets/preview' },
+            { method: 'POST', path: '/matters/dispatch-presets/apply' },
             { method: 'GET', path: '/matters' },
             { method: 'GET', path: '/matters/routing-evidence' },
             { method: 'GET', path: '/matters/:matterId' },

@@ -69,6 +69,11 @@ const ROUTE_TO_CLI_COMMAND: Readonly<Record<string, string>> = {
   'PUT /matters/:matterId/context-packs/:role': 'matter context-pack',
   'DELETE /matters/:matterId/context-packs/:role': 'matter context-pack',
   'POST /matters/bootstrap': 'matter start',
+  'GET /matters/dispatch-presets': 'matter preset list',
+  'GET /matters/dispatch-presets/preview': 'matter preset preview',
+  'POST /matters/dispatch-presets/preview': 'matter preset preview',
+  'POST /matters/dispatch-presets/apply': 'matter preset apply',
+  'POST /matters/dispatch-presets/custom': 'matter preset save',
   'GET /matters/settings': 'matter settings',
   'PATCH /matters/settings': 'matter settings',
   'PATCH /matters/sessions/:sessionId/index': 'matter note',
@@ -266,6 +271,22 @@ async function createCliServerFixture(t: TestContext) {
 
   const adapter: Adapter = {
     agent: 'codex',
+    async create() {
+      throw new Error('Preset checks must not launch a model');
+    },
+    async createModels() {
+      return {
+        models: [
+          {
+            id: 'local',
+            name: 'Local',
+            acceptsImages: true,
+            isDefault: true,
+            efforts: ['low', 'medium', 'high', 'xhigh'].map((id) => ({ id, description: id })),
+          },
+        ],
+      };
+    },
     async list() {
       return [...sessions.values()];
     },
@@ -300,7 +321,28 @@ async function createCliServerFixture(t: TestContext) {
   const server = buildServer({
     service,
     journal,
-    plugins: [createMattersPlugin({ coalesceMs: 60_000 })],
+    plugins: [
+      createMattersPlugin({ coalesceMs: 60_000 }),
+      {
+        id: 'recipe',
+        name: 'Recipe',
+        version: '1.0.0',
+        protocolVersion: 1,
+        server(host) {
+          host.registerContribution!('matters.dispatchPresets', [
+            { name: 'bad' },
+            {
+              id: 'team',
+              name: 'Team',
+              profiles: {
+                work: { agent: 'codex', provider: 'native', modelSuffix: 'local' },
+                review: {},
+              },
+            },
+          ]);
+        },
+      },
+    ],
   });
   const base = await server.listen({ host: '127.0.0.1', port: 0 });
   const sdkClient = new PierClient({ baseUrl: base, token: journal.token });
@@ -333,8 +375,88 @@ async function createCliServerFixture(t: TestContext) {
     return captured;
   }
 
-  return { runCli, leadId, childId, soloId, sentMessages };
+  return { runCli, leadId, childId, soloId, sentMessages, server, token: journal.token };
 }
+
+test('workspace preset switching verifies the device, preserves other roles and detects stale writes', async (t) => {
+  const { runCli, server, token } = await createCliServerFixture(t);
+  const preset = (...args: string[]) => runCli(['matter', 'preset', ...args]);
+  const list = async () =>
+    (await preset('list')) as import('../src/dispatch-presets.ts').PresetList;
+  const apply = (p: import('../src/dispatch-presets.ts').PresetPreview) =>
+    preset('apply', p.id, '--token', p.token, '--confirm');
+  const initial = await list();
+  assert.equal(initial.presets.filter((x) => x.source === 'official').length, 4);
+  const single = initial.presets.find((p) => p.id === 'official:single')!;
+  assert.equal(single.status, 'ready');
+  const tool = async (name: string, payload: object) =>
+    server.inject({
+      url: '/api/agent/tools/matter_preset_' + name + '?access=read',
+      method: 'POST',
+      payload,
+      headers: { authorization: 'Bearer ' + token },
+    });
+  const check = await tool('preview', { id: single.id });
+  assert.equal(check.statusCode, 200, check.body);
+  assert.equal(check.json().token, single.token);
+  assert.equal(
+    (await tool('apply', { id: single.id, token: single.token, confirm: true })).statusCode,
+    403,
+  );
+  assert.ok(single.issues.length, 'native login cannot be inferred');
+  const partial = initial.presets.find((p) => p.id === 'official:balanced')!;
+  assert.equal(partial.status, 'partial');
+  await assert.rejects(apply(partial), /claude/i);
+  assert.equal((await list()).enabled, false);
+  await runCli([
+    'matter',
+    'settings',
+    '--set',
+    JSON.stringify({
+      dispatchProfiles: {
+        review: { agent: 'codex' },
+        plan: { agent: 'codex', provider: 'native', model: 'local' },
+      },
+      rolePrompts: { work: 'keep' },
+    }),
+  ]);
+  await assert.rejects(apply(single), /重新预览/);
+  const before = await list();
+  const { id } = (await preset('save', 'Mine', '--version', before.version)) as { id: string };
+  const saved = await list();
+  await assert.rejects(preset('delete', id, '--version', before.version), /重新预览/);
+  await apply(saved.presets.find((p) => p.id === 'extension:recipe:team')!);
+  const changed = await list();
+  assert.equal(changed.enabled, true);
+  assert.equal(changed.current.work?.model, 'local');
+  assert.equal(changed.current.review, undefined);
+  assert.deepEqual(changed.current.plan, before.current.plan);
+  await apply(changed.undo!);
+  const restored = await list();
+  assert.equal(restored.enabled, false);
+  assert.deepEqual(restored.current, before.current);
+  assert.equal(restored.undo, undefined);
+  await apply(restored.presets.find((p) => p.id === single.id)!);
+  const active = await list();
+  assert.equal(active.current.coordinator?.effort, 'high');
+  assert.equal(active.current.fast?.effort, 'low');
+  const same = active.presets.find((p) => p.id === single.id)!;
+  assert.deepEqual(same.changes, []);
+  assert.equal(((await apply(same)) as { applied: boolean }).applied, false);
+  assert.deepEqual((await list()).undo, active.undo);
+  await apply(active.presets.find((p) => p.id === id)!);
+  const reset = await list();
+  assert.deepEqual(reset.current, before.current, 'empty roles must reset to automatic routing');
+  assert.deepEqual(
+    ((await runCli(['matter', 'settings'])) as { rolePrompts: unknown }).rolePrompts,
+    { work: 'keep' },
+  );
+  await preset('rename', id, 'New', '--version', reset.version);
+  const renamed = await list();
+  assert.equal(renamed.presets.find((x) => x.id === id)?.name, 'New');
+  await preset('delete', id, '--version', renamed.version);
+  assert.ok(!(await list()).presets.some((x) => x.id === id));
+});
 
 test('new P0 Matters CLI commands execute end-to-end against live daemon routes', async (t) => {
   const { runCli, leadId, childId, soloId, sentMessages } = await createCliServerFixture(t);

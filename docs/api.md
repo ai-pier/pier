@@ -2,7 +2,7 @@
 
 [English](./api.en.md) · **简体中文** · [1 分钟开箱](../examples/README.zh-CN.md) · [插件标准](./plugins.md) · [架构与嵌入](./integration.md)
 
-**一套统一协议覆盖终端命令行、Agent MCP 工具与 HTTP/SSE 接口。** 核心默认 0 插件（MCP 只读 7 个 / 读写 16 个）；安装 `matters`（注册 33 个事项工具：12 读 + 21 读写）等官方插件并 `pier connect --restart` 后自动扩展（启用 Matters 后为只读 19 / 读写 49 个，详见 [PierPlugin v1](./plugins.md)）。
+**一套统一协议覆盖终端命令行、Agent MCP 工具与 HTTP/SSE 接口。** 核心默认 0 插件（完整 MCP 列表只读 9 个 / 读写 21 个）；安装 `matters`（注册 37 个事项工具：14 读 + 23 读写）等官方插件并 `pier connect --restart` 后自动扩展（启用 Matters 后为完整列表只读 23 / 读写 58 个，详见 [PierPlugin v1](./plugins.md)）。
 
 | 接入形态              | 适用场景                                                       | 推荐入口                                                    |
 | --------------------- | -------------------------------------------------------------- | ----------------------------------------------------------- |
@@ -174,13 +174,20 @@ pier fork "$CLAUDE_SESSION_ID" --provider anthropic-proxy --text "继续在代�
 
 `PATCH /api/matters/sessions/:sessionId/index` 可部分更新 `summary`（500 字，null 或空串清除水位）、`tags`（8 个，每个 40 字，[] 清空）、`workState`、`indexedBy` 和 `indexedSessionUpdatedAt`。非空摘要默认快照目录更新时间，返回 `{ binding, indexStatus, dirty }`，无需调用模型。SDK 提供 `getMatter(id, filters)` 和 `updateMatterSessionIndex(id, input)`。
 
-`POST /api/matters/dispatch` 接收 `matterId`、`goal`、`text` 及可选覆盖参数。无主控时 CLI 必须传 `--agent`，目录默认当前目录。首条指令默认用目标，MCP 默认 read-write。更换运行时或设备时隔离配置，切换通道时重选模型和深度，切换模型时重选深度。管理员可向 `POST /api/sessions/:id/messages` 传 `actor: "agent"`。
+`POST /api/matters/dispatch` 接收 `matterId`、`goal`、`text` 及可选覆盖参数。无主控且预设未指定运行时时，CLI 需传 `--agent`，目录默认当前目录。首条指令默认用目标，MCP 默认 read-write。更换运行时或设备时隔离配置，切换通道时重选模型和深度，切换模型时重选深度。管理员可向 `POST /api/sessions/:id/messages` 传 `actor: "agent"`。
 
 `mode` 选择分工。开发（`work`，默认）、通用（`general`）、快速处理（`fast`）按授权执行。故障排查（`debug`）、分诊（`triage`）、视觉检查（`visual`，自动要求图片能力）、架构设计（`architecture`）、独立方案（`plan`）、审查（`review`）均按只读任务派发。审查可通过 `targetDelegationId` 关联同事项同主控的非审查任务，附上改动或分析报告。
 
 六种分析模式均保留禁写提示，Pier MCP 最多可读，且不自动创建工作副本。仅当运行时支持 `plan` 且没有原生 `read-only` 沙箱时，分析任务才可继承主控已获的全权档位。主控未设置权限时，按事项默认权限判断。只读凭据或显式收紧的 `settings.permissionMode` 会阻止全权继承。
 
-启用实验功能后，每种分工可单独设置 `dispatchProfiles` 和 `rolePrompts`。主控托管派发时优先使用明确指定的选项，其次使用该分工的预设，留空的选项由智能路由选择。`role`（CLI 的 `--route-role`）仅覆盖路由和上下文选择，默认跟随 `mode`。
+协作模型搭配由工作区管理员管理。以下路径相对于 `/api/matters/dispatch-presets`。
+
+- `GET` 接受可选的 `deviceId`，返回当前角色配置、搭配列表、单步撤销候选和 `version`。设备只用于校验，修改对整个工作区生效。
+- `GET /preview?id=…` 预览指定搭配，撤销使用 `id=undo`。`POST /preview` 也接受 `{profiles, preserveExisting}`，供评测报告按需推荐。预览返回 `changes`、`issues`、`skippedRoles` 和 `token`。明确不可用会阻止整套应用，登录状态未知时需人工核实。
+- `POST /apply` 沿用预览输入，增加 `token` 与 `confirm: true`。配置或可用性变化后需要重新预览。应用时按角色整体替换，空对象恢复自动选择，未声明的角色保留。开启实验增强也会激活已保存的领航和提示词设置。
+- `POST /custom` 接受 `version` 与 `action`。`save` 加 `name` 保存当前所有角色，`rename` 加 `id` 和 `name`，`delete` 加 `id`。工作区最多保存 32 套。
+
+启用实验功能后，新建事项主控和下级主控优先读取 `dispatchProfiles.coordinator`，未配置时下级主控沿用分工预设。每种分工可单独设置 `dispatchProfiles` 和 `rolePrompts`。主控托管派发时优先使用明确指定的选项，其次使用该分工的预设，留空的选项由智能路由选择。`role`（CLI 的 `--route-role`）仅覆盖路由和上下文选择，默认跟随 `mode`。
 
 ### 设置页与插件管理
 

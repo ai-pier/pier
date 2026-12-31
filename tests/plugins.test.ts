@@ -183,7 +183,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
   const before = (await api.list()).catalog!.revision;
   await new MattersClient(api).createMatter({ title: 'Revision check' });
   assert.ok((await api.list()).catalog!.revision > before);
-  assert.equal(summary.capabilities.mcpTools, 33);
+  assert.equal(summary.capabilities.mcpTools, 37);
   assert.equal(summary.web?.entryUrl, '/api/plugins/matters/web/entry.js');
   const pluginsRes = await fetch(baseUrl + '/api/plugins', {
     headers: { authorization: 'Bearer ' + hub.masterToken },
@@ -232,7 +232,7 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
     ['matter_context', 'matter_delegations', 'matters_list'],
   );
   const tools = await discover('read', 'full');
-  assert.equal(tools.length, 21);
+  assert.equal(tools.length, 23);
   assert.deepEqual(
     tools
       .map((t) => t.name)
@@ -248,6 +248,8 @@ test('installed plugin assets, restricted guest scope and read MCP discovery', a
       'matter_global_memory_list',
       'matter_intake_candidates',
       'matter_native_groups_list',
+      'matter_preset_list',
+      'matter_preset_preview',
       'matter_progress',
       'matter_templates',
       'matters_list',

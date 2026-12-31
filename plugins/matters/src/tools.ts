@@ -13,6 +13,7 @@ import { matterNativeGroupTools } from './tools-native-groups.ts';
 import { matterDirectoryTools } from './tools-directory.ts';
 import { matterManagementTools } from './tools-management.ts';
 import { matterGlobalMemoryTools } from './tools-global-memory.ts';
+import { listQuery, namedPreview, applyInput, customInput } from './dispatch-presets.ts';
 import { matterTemplatesTool } from './tools-templates.ts';
 import { maxBootstrapInitialMemories } from './starter-templates.ts';
 import {
@@ -152,7 +153,7 @@ const inputs = {
       .string()
       .regex(agentIdPattern)
       .optional()
-      .describe('模式 B 可选目标运行时（省略时自动选取默认可用运行时）。'),
+      .describe('模式 B 可选目标运行时，省略时优先使用已启用的主控预设，再自动选择运行时。'),
     cwd: z
       .string()
       .min(1)
@@ -622,6 +623,57 @@ export const matterTools: PluginAgentToolDefinition[] = [
   matterHandoverTool,
   ...matterProgressTools,
   matterTemplatesTool,
+  ...(
+    [
+      ['list', listQuery, '列出工作区协作搭配、设备可用性、预览令牌及自定义搭配版本。'],
+      ['preview', namedPreview, '预览指定搭配 id（undo 撤销）覆盖的角色和风险。'],
+      [
+        'apply',
+        applyInput,
+        '管理员确认预览后原样传回 id 或 profiles、设备及 token。会启用实验增强，请先核实登录状态。',
+      ],
+      [
+        'custom',
+        customInput,
+        '用 list 返回的 version 将当前设置保存为自定义搭配，或重命名、删除自定义搭配。',
+      ],
+    ] as const
+  ).map<PluginAgentToolDefinition>(([action, schema, description]) => {
+    const read = action === 'list' || action === 'preview';
+    return {
+      name: 'matter_preset_' + action,
+      title: description,
+      description,
+      access: read ? 'read' : 'read-write',
+      annotations: {
+        readOnlyHint: read,
+        destructiveHint: !read,
+        idempotentHint: read,
+        openWorldHint: false,
+      },
+      inputSchema: z.toJSONSchema(schema, { target: 'draft-7', io: 'input' }),
+      handler(args, ctx) {
+        const parsed = schema.safeParse(args);
+        if (!parsed.success) throw new PierError('invalid_request', '搭配参数无效。', 400);
+        const base = '/api/matters/dispatch-presets';
+        if (action === 'list') {
+          const { deviceId } = listQuery.parse(parsed.data);
+          return ctx.request({
+            method: 'GET',
+            url: base + (deviceId ? '?deviceId=' + encodeURIComponent(deviceId) : ''),
+          });
+        }
+        if (action === 'preview') {
+          const { deviceId, id, preserveExisting } = namedPreview.parse(parsed.data);
+          const query = new URLSearchParams({ id });
+          if (deviceId) query.set('deviceId', deviceId);
+          if (preserveExisting) query.set('preserveExisting', 'true');
+          return ctx.request({ method: 'GET', url: base + '/preview?' + query });
+        }
+        return ctx.request({ method: 'POST', url: base + '/' + action, payload: parsed.data });
+      },
+    };
+  }),
   ...matterContextPackTools,
   ...matterNativeGroupTools,
   ...matterDirectoryTools,

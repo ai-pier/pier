@@ -1,3 +1,4 @@
+import type { PresetWrite, PresetLibrary } from './preset-store.ts';
 import type { ChildRound } from './child-round.ts';
 import type { MatterEventCursor } from './store-event-cursor.ts';
 import type { DelegationStallWatchdogState } from './stall-watchdog.ts';
@@ -367,8 +368,10 @@ export interface MattersStoreLike {
   init?(): MaybePromise<void>;
   close(): MaybePromise<void>;
   getExperimentalSettings(): MaybePromise<MatterExperimentalSettings>;
+  getPresetLibrary(): MaybePromise<PresetLibrary>;
   updateExperimentalSettings(
     patch: Partial<MatterExperimentalSettings>,
+    write?: PresetWrite,
   ): MaybePromise<MatterExperimentalSettings>;
   getEventCursor?(): MaybePromise<MatterEventCursor | undefined>;
   saveEventCursor?(cursor: MatterEventCursor): MaybePromise<void>;

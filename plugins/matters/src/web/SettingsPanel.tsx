@@ -8,6 +8,8 @@ import type {
 import type { DispatchMode, MatterExperimentalSettings } from '../model.ts';
 import type { MattersClient } from '../client.ts';
 import { DEFAULT_PILOT_BEHAVIOR } from '../intake.ts';
+import { roles as ROLE_PROMPT_ITEMS } from './dispatch-roles.ts';
+import { DispatchPresets } from './DispatchPresets.tsx';
 import { Icon } from './Icon.tsx';
 import {
   readParallelTreeEnabled,
@@ -30,79 +32,6 @@ function defaultExperimentalSettings(): MatterExperimentalSettings {
 type SettingsResponse = MatterExperimentalSettings & {
   defaultRolePrompts?: Partial<Record<MatterRolePromptKey, string>>;
 };
-
-const modeLabels = {
-  work: {
-    zh: '开发',
-    en: 'Implementation',
-    descZh: '修改代码并验证结果',
-    descEn: 'Implement and verify changes',
-  },
-  debug: {
-    zh: '故障排查',
-    en: 'Diagnosis',
-    descZh: '只读分析日志与代码，定位根因并提出修复建议',
-    descEn: 'Trace failures and recommend fixes without making changes',
-  },
-  plan: {
-    zh: '独立方案',
-    en: 'Planning',
-    descZh: '只读分析原始需求，独立提出方案',
-    descEn: 'Propose an independent plan from the original request, read-only',
-  },
-  architecture: {
-    zh: '架构设计',
-    en: 'Architecture',
-    descZh: '只读评估依赖、方案取舍和迁移风险',
-    descEn: 'Assess dependencies, trade-offs and migration risks, read-only',
-  },
-  review: {
-    zh: '审查核实',
-    en: 'Review',
-    descZh: '只读审查改动、方案或分析报告',
-    descEn: 'Review changes, proposals or reports, read-only',
-  },
-  triage: {
-    zh: '问题分诊',
-    en: 'Triage',
-    descZh: '只读收集事实，判断范围和优先级',
-    descEn: 'Collect facts and prioritize issues, read-only',
-  },
-  visual: {
-    zh: '视觉分析',
-    en: 'Visual analysis',
-    descZh: '只读检查截图和界面，需要支持图片的模型',
-    descEn: 'Inspect screenshots with an image-capable model, read-only',
-  },
-  fast: {
-    zh: '快速处理',
-    en: 'Quick tasks',
-    descZh: '范围明确的简单操作，按授权执行',
-    descEn: 'Run small, well-defined tasks within granted permissions',
-  },
-  general: {
-    zh: '通用任务',
-    en: 'General tasks',
-    descZh: '按授权处理其他任务',
-    descEn: 'Handle other tasks within granted permissions',
-  },
-} satisfies Record<DispatchMode, { zh: string; en: string; descZh: string; descEn: string }>;
-
-const DISPATCH_MODES = (Object.keys(modeLabels) as DispatchMode[]).map((key) => ({
-  key,
-  ...modeLabels[key],
-}));
-const ROLE_PROMPT_ITEMS = [
-  {
-    key: 'coordinator' as const,
-    zh: '主控',
-    en: 'Coordinator',
-    descZh: '沟通习惯、决策原则与验收要求。领航主控从首轮起遵循，协作细则按需读取。',
-    descEn:
-      'Communication, decisions and acceptance. Pilot leads get these from the first turn and read the workflow on demand.',
-  },
-  ...DISPATCH_MODES,
-];
 
 function MountedExecutionPicker({
   mountExecutionPicker,
@@ -223,17 +152,21 @@ export function SettingsPanel({
   context,
   refreshWorkspaceNow,
   onPreferenceChange,
+  devices,
 }: {
+  devices?: import('@ai-pier/core/plugin').PierWebState['devices'];
   client: MattersClient;
   context: PierWebSlotContexts['settings.plugin'];
   refreshWorkspaceNow(): Promise<void>;
   onPreferenceChange?: () => void;
 }) {
   const { isEn, mountExecutionPicker } = context;
+  const [savedState, setSavedState] = useState<MatterExperimentalSettings>();
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState(false);
   const [forbidden, setForbidden] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [manualRevision, setManualRevision] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
@@ -256,12 +189,14 @@ export function SettingsPanel({
       .then((res) => {
         if (!active) return;
         const data = res as SettingsResponse;
-        setDraft({
+        const initial = {
           enabled: Boolean(data.enabled),
           autoGroupEnabled: data.autoGroupEnabled === true,
           dispatchProfiles: { ...(data.dispatchProfiles ?? {}) },
           rolePrompts: { ...(data.rolePrompts ?? {}) },
-        });
+        };
+        setSavedState(initial);
+        setDraft(initial);
         if (data.defaultRolePrompts) {
           setDefaultRolePrompts(data.defaultRolePrompts);
         }
@@ -297,21 +232,19 @@ export function SettingsPanel({
     setNotice('');
     try {
       const saved = await client.updateExperimentalSettings({
+        expectedSettings: savedState,
         enabled: next.enabled,
         autoGroupEnabled: next.autoGroupEnabled,
         dispatchProfiles: Object.fromEntries(
-          DISPATCH_MODES.map(({ key }) => [key, cleanProfile(next.dispatchProfiles[key]) ?? {}]),
+          ROLE_PROMPT_ITEMS.map(({ key }) => [key, cleanProfile(next.dispatchProfiles[key]) ?? {}]),
         ),
         rolePrompts: Object.fromEntries(
           ROLE_PROMPT_ITEMS.map(({ key }) => [key, next.rolePrompts[key]?.trim() ?? '']),
         ),
       });
-      setDraft({
-        enabled: Boolean(saved.enabled),
-        autoGroupEnabled: saved.autoGroupEnabled === true,
-        dispatchProfiles: { ...(saved.dispatchProfiles ?? {}) },
-        rolePrompts: { ...(saved.rolePrompts ?? {}) },
-      });
+      setManualRevision((n) => n + 1);
+      setSavedState(saved);
+      setDraft(saved);
       setNotice(isEn ? 'Settings saved.' : '设置已保存。');
       await refreshWorkspaceNow();
     } catch (err) {
@@ -378,6 +311,20 @@ export function SettingsPanel({
   return (
     <div className="matter-settings" data-testid="matters-settings-panel">
       <SidebarDisplaySettingsCard isEn={isEn} onPreferenceChange={onPreferenceChange} />
+      <DispatchPresets
+        key={manualRevision}
+        client={client}
+        devices={devices}
+        isEn={isEn}
+        dirty={JSON.stringify(draft) !== JSON.stringify(savedState)}
+        disabled={saving}
+        onApplied={(settings) => {
+          setSavedState(settings);
+          setDraft(settings);
+          setNotice('');
+          void refreshWorkspaceNow();
+        }}
+      />
       <section className="matter-settings-card">
         <div className="matter-settings-switch-row">
           <div className="matter-settings-copy">
@@ -385,7 +332,7 @@ export function SettingsPanel({
             <p>
               {isEn
                 ? 'Off by default. Enable to configure Pilot Mode, dispatch presets and role prompts.'
-                : '默认关闭。开启后可分别配置领航模式、子会话派发预设和角色提示词。'}
+                : '默认关闭。开启后可分别配置领航模式、协作模型搭配和角色提示词。'}
             </p>
           </div>
           <button
@@ -449,18 +396,16 @@ export function SettingsPanel({
 
           <section className="matter-settings-card">
             <div className="matter-settings-copy">
-              <strong>
-                {isEn ? 'Dispatch runtime & model presets' : '子会话分工模式默认模型（可选）'}
-              </strong>
+              <strong>{isEn ? 'Customize each role' : '按角色微调模型'}</strong>
               <p>
                 {isEn
                   ? 'Choose a runtime, provider, model and effort per mode. Leave a mode blank for automatic routing on delegated tasks. Explicit selections take priority.'
-                  : '按分工设置运行时、通道、模型和思考强度。留空时主控托管任务走智能路由，派发时指定的选项优先。'}
+                  : '单次指定优先。主控留空时新事项沿用默认运行时，下级主控按分工选择。其他角色留空时由系统自动选择。'}
               </p>
             </div>
 
             <div className="matter-settings-modes">
-              {DISPATCH_MODES.map((item) => {
+              {ROLE_PROMPT_ITEMS.map((item) => {
                 const current = draft.dispatchProfiles[item.key];
                 return (
                   <div
@@ -472,7 +417,15 @@ export function SettingsPanel({
                       <strong>
                         {isEn ? item.en : item.zh} ({item.key})
                       </strong>
-                      <small>{isEn ? item.descEn : item.descZh}</small>
+                      <small>
+                        {item.key === 'coordinator'
+                          ? isEn
+                            ? 'New coordinators and sub-coordinators'
+                            : '新建事项主控和下级主控'
+                          : isEn
+                            ? item.descEn
+                            : item.descZh}
+                      </small>
                     </div>
                     {mountExecutionPicker ? (
                       <MountedExecutionPicker
@@ -641,6 +594,16 @@ export function SettingsPanel({
           >
             {notice}
           </span>
+        )}
+        {error && (
+          <button
+            type="button"
+            className="btn"
+            disabled={saving}
+            onClick={() => setReloadNonce((n) => n + 1)}
+          >
+            {isEn ? 'Reload saved settings' : '重新加载已保存设置'}
+          </button>
         )}
         {error && (
           <span className="matter-intake-error" role="alert" data-testid="matters-settings-error">

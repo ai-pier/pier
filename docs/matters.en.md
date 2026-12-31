@@ -452,9 +452,30 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP Tools (19) & HTTP Endpoints
+### Collaboration models
 
-With `@ai-pier/plugin-matters` installed, the MCP server registers 19 tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
+Administrators can open Settings → Plugins → Matters → Configure, or use “Switch collaboration models” in the command palette. Choose High performance, Balanced, Economical, Single runtime, or an extension preset. Check the device, login, model, effort and role changes. When the native runtime provides no default model, official presets show the first catalog entry for confirmation.
+
+Changes apply to future coordinators and delegated sessions. Existing sessions, promotions and ordinary chats stay unchanged. Save manual adjustments before taking a custom snapshot. Deleting a preset keeps the active configuration. Undo is available for one switch until the next manual adjustment.
+
+Use the latest list `version` to edit custom presets and the matching preview `token` to switch. Read again after each write.
+
+```sh
+pier matter preset list
+pier matter preset preview official:balanced
+pier matter preset apply official:balanced --token <token> --confirm
+pier matter preset save "Team" --version <version>
+pier matter preset rename <id> "Team A" --version <version>
+pier matter preset delete <id> --version <version>
+pier matter preset preview undo
+pier matter preset apply undo --token <token> --confirm
+```
+
+MCP offers `matter_preset_list` and `matter_preset_preview` for reads, plus `matter_preset_apply` and `matter_preset_custom` for writes.
+
+### MCP Tools & HTTP Endpoints
+
+With `@ai-pier/plugin-matters` installed, the MCP server registers Matters tools on top of Pier's core toolset (see [CLI, MCP & HTTP Reference](./api.en.md)):
 
 - **Read (`read` / `read-write`)**: `matters_list`, `matter_context`, `matter_intake_candidates`, `matter_context_pack_get`, `matter_native_groups_list`
 - **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`

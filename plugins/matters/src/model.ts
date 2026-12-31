@@ -60,6 +60,8 @@ export function isExecutionMode(mode: DispatchMode) {
   return mode === 'work' || mode === 'general' || mode === 'fast';
 }
 
+export const profileRoles = ['coordinator', ...dispatchModes] as const;
+export type ProfileRole = (typeof profileRoles)[number];
 const profile = z
   .strictObject({
     agent: z.string().optional(),
@@ -72,8 +74,8 @@ const prompt = z.string().max(4000).optional();
 export const experimentalSettingsSchema = z.strictObject({
   enabled: z.boolean(),
   autoGroupEnabled: z.boolean(),
-  dispatchProfiles: z.partialRecord(z.enum(dispatchModes), profile),
-  rolePrompts: z.partialRecord(z.enum(['coordinator', ...dispatchModes]), prompt),
+  dispatchProfiles: z.partialRecord(z.enum(profileRoles), profile),
+  rolePrompts: z.partialRecord(z.enum(profileRoles), prompt),
 });
 export type MatterExperimentalSettings = z.infer<typeof experimentalSettingsSchema>;
 export const experimentalSettingsPatch = experimentalSettingsSchema.partial();
@@ -683,6 +685,8 @@ export interface BootstrapMatterInput extends CreateMatterInput {
   /** Language locale for generated cold-start coordinator prompt. */
   locale?: ColdStartLocale;
   agent?: Agent;
+  /** Inferred by the create form. Used only when neither the caller nor the coordinator preset selects a runtime. */
+  fallbackAgent?: Agent;
   cwd?: string;
   deviceId?: string;
   permissionMode?: string;

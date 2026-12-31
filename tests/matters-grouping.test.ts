@@ -50,7 +50,8 @@ async function fixture(t: TestContext, pg?: PGlite) {
             {
               id: agent + '-review',
               name: agent + ' Review',
-              efforts: [{ id: 'high', description: '' }],
+              acceptsImages: true,
+              efforts: ['high', 'medium', 'low'].map((id) => ({ id, description: '' })),
             },
           ],
         };
@@ -1487,6 +1488,56 @@ test('Web unbound Pilot stays visible after skip_task and links without losing t
   await badge.getByText('主控').waitFor();
 });
 
+test('Web presets apply, snapshot and undo from settings and the mobile command palette', async (t) => {
+  const { client, base, journal } = await fixture(t);
+  const page = await browserPage(t);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.goto(`${base}/?view=plugins#token=${encodeURIComponent(journal.token)}`);
+  await page.getByTestId('plugin-matters').getByRole('button', { name: '配置' }).click();
+  const panel = page.getByTestId('matter-presets');
+  const picker = panel.getByRole('combobox', { name: '选择模型搭配' });
+  await picker.selectOption('official:balanced');
+  const apply = panel.getByRole('button', { name: '应用搭配' });
+  assert.equal(await apply.isDisabled(), true);
+  const { defaultRolePrompts: _, ...before } = await client.getExperimentalSettings();
+  await picker.selectOption('official:single');
+  await apply.click();
+  assert.equal((await client.getExperimentalSettings()).enabled, false);
+  await panel.getByRole('button', { name: '确认切换' }).click();
+  await panel.getByText('已应用，后续新会话生效。').waitFor();
+  await page.getByTestId('matters-profile-coordinator').waitFor();
+  assert.equal(
+    (await client.getExperimentalSettings()).dispatchProfiles.coordinator?.effort,
+    'high',
+  );
+  await assert.rejects(
+    client.updateExperimentalSettings({ enabled: false, expectedSettings: before }),
+    { code: 'preset_changed' },
+  );
+  await panel.getByRole('button', { name: '保存当前为自定义' }).click();
+  await panel.getByRole('textbox').fill('Focus');
+  await panel.getByRole('button', { name: '保存', exact: true }).click();
+  await panel.getByText('自定义搭配已保存。').waitFor();
+  assert.ok((await client.listDispatchPresets()).presets.some((p) => p.name === 'Focus'));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(() => localStorage.setItem('ai-pier.theme', 'dark'));
+  await page.goto(base + '/');
+  await page.reload();
+  await page.getByTestId('command-palette-trigger').first().click();
+  await page.getByTestId('command-palette-search').fill('协作模型');
+  await page.getByText('切换协作模型搭配', { exact: true }).click();
+  const dialog = page.locator('.matter-preset-dialog');
+  await dialog.getByRole('button', { name: '撤销上次切换' }).click();
+  assert.equal(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1), true);
+  await dialog.getByRole('button', { name: '确认切换' }).click();
+  await dialog.getByText('已撤销切换。').waitFor();
+  const restored = await client.getExperimentalSettings();
+  assert.equal(restored.enabled, false);
+  assert.deepEqual(restored.dispatchProfiles, {});
+  assert.deepEqual(errors, []);
+});
+
 test('Web experiments start disabled and persist grouping, native model and role prompt settings', async (t) => {
   const { client, base, journal } = await fixture(t);
   const page = await browserPage(t);
@@ -1503,7 +1554,7 @@ test('Web experiments start disabled and persist grouping, native model and role
   await autoGroup.check();
   await autoGroup.uncheck();
   assert.equal(await page.getByTestId('matters-exp-worktree').count(), 0);
-  assert.equal(await page.locator('.matter-settings-mode-row').count(), 9);
+  assert.equal(await page.locator('.matter-settings-mode-row').count(), 10);
   await picker.click();
   await page.getByTestId('matters-profile-picker-debug-clear').waitFor();
   await picker.click();

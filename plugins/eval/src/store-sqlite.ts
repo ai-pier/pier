@@ -141,8 +141,7 @@ function rowToUnit(row: UnitRow): EvalUnitRecord {
 }
 
 interface StoredAppliedPayload {
-  applyMode?: 'applied_live' | 'exported_only';
-  cliCommand?: string;
+  applyMode?: AppliedProfileRecord['applyMode'];
   profiles?: AppliedProfileRecord['appliedProfiles'];
 }
 
@@ -150,23 +149,22 @@ function rowToApplied(row: AppliedRow): AppliedProfileRecord {
   const raw = parseJson<StoredAppliedPayload & AppliedProfileRecord['appliedProfiles']>(
     row.applied_profiles_json,
   );
-  const appliedProfiles = raw.profiles ?? {
+  const profiles = raw.profiles ?? {
     ...(raw.work ? { work: raw.work } : {}),
     ...(raw.plan ? { plan: raw.plan } : {}),
     ...(raw.review ? { review: raw.review } : {}),
   };
+  const applyMode = Object.keys(profiles).length ? (raw.applyMode ?? 'exported_only') : 'unchanged';
   return {
     id: row.id,
     ownerId: row.owner_id,
     runId: row.run_id,
     tier: row.tier as 'cost_efficient' | 'high_performance',
-    applyMode: raw.applyMode ?? 'exported_only',
+    applyMode,
     preserveExisting: row.preserve_existing === 1,
-    appliedProfiles,
+    appliedProfiles: applyMode === 'applied_live' ? profiles : {},
+    ...(applyMode === 'exported_only' && { exportedProfiles: profiles }),
     skippedRoles: parseJson<string[]>(row.skipped_roles_json),
-    cliCommand:
-      raw.cliCommand ??
-      `pier matter settings --set '${JSON.stringify({ enabled: true, dispatchProfiles: appliedProfiles })}'`,
     appliedAt: row.applied_at,
   };
 }
@@ -508,8 +506,7 @@ export class EvalStore {
         record.preserveExisting ? 1 : 0,
         JSON.stringify({
           applyMode: record.applyMode,
-          cliCommand: record.cliCommand,
-          profiles: record.appliedProfiles,
+          profiles: record.exportedProfiles ?? record.appliedProfiles,
         }),
         JSON.stringify(record.skippedRoles),
         record.appliedAt,

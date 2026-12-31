@@ -46,6 +46,7 @@ import type {
 } from './native-groups.ts';
 import type { MatterStarterTemplate } from './starter-templates.ts';
 import type { AtomicUndoDeleteGuard } from './store-undo-delete.ts';
+import type { PresetList, PresetPreview, CustomInput, PreviewInput } from './dispatch-presets.ts';
 interface JsonClient {
   readonly baseUrl?: string;
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
@@ -154,13 +155,39 @@ export class MattersClient {
       { signal },
     );
   }
+  listDispatchPresets(deviceId?: string, options: { signal?: AbortSignal } = {}) {
+    return this.api.requestJson<PresetList>(
+      '/api/matters/dispatch-presets' +
+        (deviceId ? '?deviceId=' + encodeURIComponent(deviceId) : ''),
+      options,
+    );
+  }
+  previewDispatchPreset(input: PreviewInput) {
+    return this.json<
+      PresetPreview & {
+        current: PresetList['current'];
+        currentEnabled: boolean;
+        pilotEnabled: boolean;
+      }
+    >('POST', '/api/matters/dispatch-presets/preview', input);
+  }
+  applyDispatchPreset(input: PreviewInput & { token: string; confirm: true }) {
+    return this.json<{ applied: boolean; settings: MatterExperimentalSettings }>(
+      'POST',
+      '/api/matters/dispatch-presets/apply',
+      input,
+    );
+  }
+  editDispatchPreset(input: CustomInput) {
+    return this.json<{ id: string }>('POST', '/api/matters/dispatch-presets/custom', input);
+  }
   getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<
       MatterExperimentalSettings & { readonly defaultRolePrompts: typeof DEFAULT_ROLE_PROMPTS }
     >('/api/matters/settings', options);
   }
   updateExperimentalSettings(
-    patch: Partial<MatterExperimentalSettings>,
+    patch: Partial<MatterExperimentalSettings> & { expectedSettings?: MatterExperimentalSettings },
     options: { signal?: AbortSignal } = {},
   ) {
     return this.json<MatterExperimentalSettings>('PATCH', '/api/matters/settings', patch, options);

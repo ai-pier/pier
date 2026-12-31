@@ -444,9 +444,30 @@ pier matter handover "$MATTER_ID" \
   --ask-brief
 ```
 
-### MCP 工具（19 个）与 HTTP 端点
+### 协作模型搭配
 
-安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册 19 个标准工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
+管理员可在「设置 → 插件 → Matters → 配置」或命令面板的「切换协作模型搭配」中选择强推理旗舰、均衡主力、省额度、单运行时极简，也可选择扩展提供的搭配。先检查设备、账号、模型和思考强度，再查看各角色的变化。原生通道没有声明默认模型时，官方搭配会显示目录首项供确认。
+
+只影响后续新建的主控和派发的子会话。已有会话、原地升格、普通聊天保持原样。手动微调后先保存设置，即可另存为自定义搭配。删除搭配保留生效配置。切换后可撤销一步，后续手调会让旧撤销失效。
+
+命令行使用最近一次列表中的 `version` 修改自定义搭配，使用对应预览的 `token` 切换。每次写入后重新读取。
+
+```sh
+pier matter preset list
+pier matter preset preview official:balanced
+pier matter preset apply official:balanced --token <token> --confirm
+pier matter preset save "Team" --version <version>
+pier matter preset rename <id> "Team A" --version <version>
+pier matter preset delete <id> --version <version>
+pier matter preset preview undo
+pier matter preset apply undo --token <token> --confirm
+```
+
+MCP 使用 `matter_preset_list`、`matter_preset_preview` 查看，`matter_preset_apply`、`matter_preset_custom` 写入。
+
+### MCP 工具与 HTTP 端点
+
+安装 `@ai-pier/plugin-matters` 后，MCP 服务在原有核心工具基础上额外注册事项工具（完整参数契约见 [CLI、MCP 与 HTTP 参考](./api.md)）：
 
 - **只读（`read` / `read-write`）**：`matters_list`、`matter_context`、`matter_intake_candidates`、`matter_context_pack_get`、`matter_native_groups_list`
 - **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`、`matter_route`、`matter_context_pack_set`、`matter_import_groups`、`matter_learn_habits`
@@ -455,7 +476,7 @@ pier matter handover "$MATTER_ID" \
 
 新配置默认关闭。在 Matters 设置里同时启用「实验性增强」和「领航模式」，或执行 `pier matter settings --experimental on --auto-group on`。关闭领航模式时，手动绑定、原有角色提示、派发和托管回调照常工作。已有事项和原生历史会保留。
 
-- 网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。未挂载 MCP 时，主控通过本机 Pier CLI 协作。子会话派发预设和角色提示词可单独配置。
+- 网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。未挂载 MCP 时，主控通过本机 Pier CLI 协作。协作模型搭配和角色提示词可单独配置。
 - 领航主控派发本机可写的 `work` 任务时，默认使用 `worktree=auto`。在 Git 主工作区，Pier 从已提交的代码创建独立工作树，不带入未提交的改动。如果当前目录已在独立工作树中，Pier 会复用它。普通主控或关闭领航模式时默认使用 `none`。单次派发可用 `--worktree none|auto|create` 覆盖默认值。
 - 开启后，本机管理员通过 Pier 新建的普通对话默认担任主控。已有独立会话和原生客户端创建的独立会话在续聊时保持独立，仍可手动指定为事项主控。明确独立、仅整理、只读、受派发和代理消息不触发自动接入。
 - 主控先回答问题。确认独立交付目标后，通过 `matter_intake_candidates` 或 `pier matter intake candidates --current` 查询候选。CLI 的 `--current` 读取 `PIER_SESSION_ID`，也可以传入指引中的入口 ID。使用**候选返回的本次 intakeId** 调用 `matter_route`。同一条消息里有多个独立需求时，用不同的 `itemKey` 或 `--item-key`。

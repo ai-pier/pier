@@ -24,6 +24,8 @@ function createRequestAsRoutes() {
     templates.set(method + ':' + path, { method, pattern: compilePluginRoutePattern(path) });
   }
   allow('GET', '/api/workspace/devices');
+  allow('GET', '/api/create/catalog');
+  allow('GET', '/api/sources/:agent/create-models');
   allow('GET', '/api/sessions');
   allow('GET', '/api/sessions/:id');
   allow('GET', '/api/sessions/:id/quota-attribution');

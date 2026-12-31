@@ -257,9 +257,13 @@ export function registerCli(ctx: PierPluginCliContext): void {
 
   root
     .command('apply <runId>')
-    .description('Apply recommended dispatchProfiles with explicit confirmation')
+    .description('Preview and apply recommendations through Matters, or export JSON without it')
     .option('--tier <tier>', 'cost_efficient | high_performance', 'cost_efficient')
-    .option('--confirm', 'Explicitly confirm applying dispatchProfiles', false)
+    .option(
+      '--confirm',
+      'Approve applying profiles, enabling experiments if needed and proceeding with unverified logins',
+      false,
+    )
     .option(
       '--overwrite',
       'Allow overwriting existing custom roles (default preserves existing)',
@@ -280,9 +284,23 @@ export function registerCli(ctx: PierPluginCliContext): void {
           confirm: opts.confirm,
           preserveExisting: !opts.overwrite,
         });
-        console.log(
-          `Applied ${applied.tier} profile (${applied.id}) · roles=${Object.keys(applied.appliedProfiles).join(', ') || 'none'}`,
-        );
+        if (applied.applyMode === 'exported_only') {
+          console.error('Matters is disabled or missing. Exported JSON only. No settings changed.');
+          console.log(
+            JSON.stringify(
+              { profiles: applied.exportedProfiles, preserveExisting: applied.preserveExisting },
+              null,
+              2,
+            ),
+          );
+          return;
+        }
+        const result =
+          applied.applyMode === 'applied_live'
+            ? `Applied ${applied.tier} profile (${applied.id}) · roles=${Object.keys(applied.appliedProfiles).join(', ')}`
+            : 'No settings changed.';
+        const skipped = applied.skippedRoles.join(', ');
+        console.log(skipped ? `${result} · skipped=${skipped}` : result);
       } catch (err) {
         mapCliError(err);
       }
