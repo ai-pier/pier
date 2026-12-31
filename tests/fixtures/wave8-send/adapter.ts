@@ -9,6 +9,7 @@ import {
   type NativeChange,
   type NativeSession,
   type ReplyImage,
+  type TurnDelivery,
 } from '../../../packages/core/src/index.ts';
 
 export interface Deferred<T = void> {
@@ -35,6 +36,7 @@ export interface RecordedSendCall {
   assets: readonly ControlledAssetRef[];
   turnId: string;
   nativeGroupId?: string;
+  delivery?: TurnDelivery;
 }
 
 export interface Wave8AdapterOptions {
@@ -109,7 +111,6 @@ export function createWave8SendAdapter(options: Wave8AdapterOptions) {
   const nativeImages = new Map<string, Uint8Array>();
   let nextPlan: SendBehaviorPlan = {};
   let pendingControl: PendingSendControl | undefined;
-  let onSendEntered: ((control: PendingSendControl) => void) | undefined;
 
   const emit = (scope: 'session' | 'messages' = 'messages') => {
     for (const listener of listeners) listener({ nativeId, scope });
@@ -187,6 +188,7 @@ export function createWave8SendAdapter(options: Wave8AdapterOptions) {
   const adapter: Adapter = {
     agent: 'codex',
     supportsImageInput: true,
+    supportsTurnDelivery: true,
     inputIdentityCapability: capability,
     async list() {
       return [buildSession()];
@@ -222,6 +224,7 @@ export function createWave8SendAdapter(options: Wave8AdapterOptions) {
         text,
         requestId,
         images: images ?? [],
+        delivery: context?.delivery,
         assets: context?.assets ?? [],
         turnId,
         nativeGroupId,
@@ -269,7 +272,6 @@ export function createWave8SendAdapter(options: Wave8AdapterOptions) {
       if (plan.commitBeforeAck) {
         control.emitNative();
       }
-      onSendEntered?.(control);
 
       if (ackBarrier) {
         await ackBarrier.promise;
@@ -326,9 +328,6 @@ export function createWave8SendAdapter(options: Wave8AdapterOptions) {
     nativeImages,
     setNextPlan(plan: SendBehaviorPlan) {
       nextPlan = plan;
-    },
-    setOnSendEntered(cb: ((control: PendingSendControl) => void) | undefined) {
-      onSendEntered = cb;
     },
     getPendingControl() {
       return pendingControl;

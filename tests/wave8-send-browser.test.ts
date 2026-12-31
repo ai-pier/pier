@@ -258,6 +258,7 @@ test('W8-B1: Real Chromium 4-quadrant (1440/390 x light/dark) zero-duplicate bub
   });
 
   t.after(async () => {
+    fixture.getPendingControl()?.releaseAck();
     await browser.close();
     await server.close();
     await rm(stateDir, { recursive: true, force: true });
@@ -351,15 +352,7 @@ test('W8-B1: Real Chromium 4-quadrant (1440/390 x light/dark) zero-duplicate bub
     await page.getByTestId('reply-input').fill(marker);
     await installFrameAndUrlAuditor(page, marker);
 
-    const sendEntered = new Promise<void>((resolve) => {
-      fixture.setOnSendEntered(() => {
-        fixture.setOnSendEntered(undefined);
-        resolve();
-      });
-    });
-
     await page.getByTestId('send').click();
-    await sendEntered;
 
     // Wait until the adapter provisional overlay actually arrives via SSE while HTTP ACK is STILL HELD:
     // MUST have <=1 text bubble and 0 duplicate submission preview!
@@ -448,20 +441,18 @@ test('W8-B1: Real Chromium 4-quadrant (1440/390 x light/dark) zero-duplicate bub
   await page.getByTestId('reply-input').fill(multiMarker);
   await installFrameAndUrlAuditor(page, multiMarker);
 
-  const steerEntered = new Promise<void>((resolve) => {
-    fixture.setOnSendEntered(() => {
-      fixture.setOnSendEntered(undefined);
-      resolve();
-    });
-  });
+  // Wait for the browser to observe the active turn before submitting the draft.
+  await page.locator('[data-testid="composer-delivery-direct"][aria-pressed="true"]').waitFor();
   await page.getByTestId('send').click();
-  await steerEntered;
 
   // Native arrived BEFORE ACK: wait until all 3 native images render, then release ACK!
   for (const f of multiFiles) {
     await transcript.locator(`img[data-image-source="native"][alt="${f.name}"]`).waitFor();
   }
-  fixture.getPendingControl()!.releaseAck();
+  const multi = fixture.getPendingControl()!;
+  assert.equal(multi.call.delivery?.mode, 'steer');
+  assert.equal(multi.call.delivery.turnId, 'turn-live-steer');
+  multi.releaseAck();
   await page.waitForFunction(
     (sid) =>
       Object.keys(localStorage).filter((k) => k.startsWith(`ai-pier.draft.sent:${sid}:`)).length ===
