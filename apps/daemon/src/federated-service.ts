@@ -385,13 +385,19 @@ export class FederatedService extends PierService {
     return (await this.hub.call<{ html: string }>(ref.device, 'html', { id: ref.session, key }))
       .html;
   }
-  override async readImage(id: string, key: string) {
-    if (!parseRemote(id)) return super.readImage(id, key);
+  override async readImage(id: string, key: string, options?: { signal?: AbortSignal }) {
+    if (!parseRemote(id)) return super.readImage(id, key, options);
     const ref = await this.device(id);
-    const result = await this.hub.call<{ data: string }>(ref.device, 'image', {
-      id: ref.session,
-      key,
-    });
+    const result = await this.hub.call<{ data: string }>(
+      ref.device,
+      'image',
+      {
+        id: ref.session,
+        key,
+      },
+      undefined,
+      { timeoutMs: 30_000, ...(options?.signal && { signal: options.signal }) },
+    );
     if (typeof result.data !== 'string' || result.data.length > 34_000_000)
       throw new PierError('image_too_large', '远程图片超过大小限制。', 413);
     return new Uint8Array(Buffer.from(result.data, 'base64'));

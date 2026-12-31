@@ -33,10 +33,12 @@ import {
   classifyFileLinkIcon,
   findBareFileUriMatches,
   formatLineSuffix,
+  isSensitiveArtifactPath,
   parseFileLink,
   type FileLinkIconKind,
   type FileLinkRef,
 } from '@ai-pier/core';
+import { ArtifactImagePreviewContext, InlineArtifactImage } from './InlineArtifactImage.tsx';
 
 export const FileLinkHandler = createContext<((ref: FileLinkRef) => void) | undefined>(undefined);
 
@@ -235,6 +237,8 @@ function FileLinkChip({
 function MarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const onOpenFile = useContext(FileLinkHandler);
   const onPreviewSession = useContext(SessionLinkHandler);
+  const artifactPreview = useContext(ArtifactImagePreviewContext);
+  const growing = useContext(pending);
   const sessionId = parseWorkspaceSessionLink(href);
   if (sessionId && onPreviewSession) {
     return (
@@ -253,6 +257,29 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
   }
   const fileRef = parseFileLink(href);
   if (fileRef && onOpenFile) {
+    const rawWithoutAnchor = fileRef.rawHref.split(/[?#]/, 1)[0];
+    const kind = classifyFileLinkIcon(
+      rawWithoutAnchor.endsWith('/') || rawWithoutAnchor.endsWith('\\')
+        ? `${fileRef.name}/`
+        : fileRef.name,
+    );
+    const showInlineImage =
+      kind === 'image' &&
+      Boolean(artifactPreview) &&
+      !growing &&
+      !isSensitiveArtifactPath(fileRef.path);
+    if (showInlineImage) {
+      return (
+        <>
+          <FileLinkChip file={fileRef} label={children} onOpen={onOpenFile} />
+          <InlineArtifactImage
+            file={fileRef}
+            label={extractNodeText(children).trim() || fileRef.name}
+            onOpenFile={onOpenFile}
+          />
+        </>
+      );
+    }
     return <FileLinkChip file={fileRef} label={children} onOpen={onOpenFile} />;
   }
   return <span>{children}</span>;
@@ -260,6 +287,8 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
 
 function MarkdownImage({ alt, src }: { alt?: string; src?: string }) {
   const onOpenFile = useContext(FileLinkHandler);
+  const artifactPreview = useContext(ArtifactImagePreviewContext);
+  const growing = useContext(pending);
   const external = webLink(src);
   if (external) {
     return (
@@ -272,6 +301,24 @@ function MarkdownImage({ alt, src }: { alt?: string; src?: string }) {
   }
   const fileRef = parseFileLink(src);
   if (fileRef && onOpenFile) {
+    const kind = classifyFileLinkIcon(fileRef.name);
+    const showInlineImage =
+      kind === 'image' &&
+      Boolean(artifactPreview) &&
+      !growing &&
+      !isSensitiveArtifactPath(fileRef.path);
+    if (showInlineImage) {
+      return (
+        <>
+          <FileLinkChip file={fileRef} label={alt} onOpen={onOpenFile} />
+          <InlineArtifactImage
+            file={fileRef}
+            label={alt?.trim() || fileRef.name}
+            onOpenFile={onOpenFile}
+          />
+        </>
+      );
+    }
     return <FileLinkChip file={fileRef} label={alt} onOpen={onOpenFile} />;
   }
   return <span className="flow-recorded-image">{'［图片' + (alt ? ' · ' + alt : '') + '］'}</span>;

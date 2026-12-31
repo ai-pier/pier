@@ -59,7 +59,11 @@ import {
   resolveAdapterPermissionModes,
 } from './index.ts';
 import { selectLatestPlan } from './timeline.ts';
-import { extractSessionArtifactReferences, readSessionArtifactFile } from './artifact.ts';
+import {
+  extractSessionArtifactReferences,
+  normalizeArtifactPathInput,
+  readSessionArtifactFile,
+} from './artifact.ts';
 import { ServiceOwnership } from './session-ownership-service.ts';
 import { ObserveScopeCache, type ObservedScope } from './observe-scope-cache.ts';
 import { collectLocalSessionCatalog } from './session-catalog.ts';
@@ -938,7 +942,7 @@ export class PierService {
     return adapter.readHtml(nativeId, key);
   }
 
-  async readImage(id: string, key: string) {
+  async readImage(id: string, key: string, _options?: { signal?: AbortSignal }) {
     const { adapter, nativeId } = await this.authorize(id);
     if (!/^[a-f0-9]{64}$/.test(key))
       throw new PierError('image_unavailable', '这段会话中没有该图片。', 404);
@@ -952,11 +956,18 @@ export class PierService {
 
   async readArtifact(id: string, filePath: string): Promise<SessionArtifact> {
     const { adapter, nativeId } = await this.authorize(id);
+    const normalizedRequested = normalizeArtifactPathInput(filePath);
     const detail = await mcpScope.run({ nativeId, sessionId: id }, () => adapter.read(nativeId));
     if (detail.session.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(detail.session)) return notFound();
     const messages = [...detail.messages];
+    const headRefs = extractSessionArtifactReferences(messages);
+    // Fast-path: when the requested artifact is already directly referenced in the
+    // recent head window, avoid scanning up to 25 historical transcript pages.
+    if (headRefs.includes(normalizedRequested)) {
+      return readSessionArtifactFile(filePath, headRefs);
+    }
     let before = detail.history?.before;
     const maxPages = 25;
     let pages = 0;

@@ -10,6 +10,7 @@ import type { Binding } from '@ai-pier/core/service';
 import {
   BROKER_ATTACH_TIMEOUT_MS,
   BROKER_CONTROL_TIMEOUT_MS,
+  BROKER_READ_IMAGE_TIMEOUT_MS,
   BrokerDetachedError,
   BrokerPeer,
   brokerOperationScope,
@@ -561,7 +562,7 @@ export class RuntimeBrokerClient {
           this.request<BrokerCallResult>(
             { method: 'broker.call', call: nextCall },
             false,
-            undefined,
+            method === 'readImage' ? BROKER_READ_IMAGE_TIMEOUT_MS : undefined,
             abortSignal,
           ),
       });

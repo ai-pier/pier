@@ -3,6 +3,7 @@ import type { Agent, ParsedSessionMention } from '@ai-pier/core';
 import type { PierImageLoader, LocalImagePreview } from '../image-loader.ts';
 import type { PierToolBodyLoader } from '../tool-body-loader.ts';
 import type { PierHtmlLoader } from './Visualization.tsx';
+import type { PierArtifactImageLoader } from './InlineArtifactImage.tsx';
 import type { FileLinkRef } from './file-link.ts';
 import type { MessageExcerpt } from './message-excerpt.ts';
 import type { MessageActionsResolver } from './TextSelectionActionPopover.tsx';
@@ -13,7 +14,7 @@ export interface FlowHostScope {
   agent?: Agent;
   hideClock?: boolean;
   isEn: boolean;
-  client?: PierImageLoader & Partial<PierHtmlLoader>;
+  client?: PierImageLoader & Partial<PierHtmlLoader> & Partial<PierArtifactImageLoader>;
   toolBodyLoader?: PierToolBodyLoader;
   renderers?: MessageRenderers;
   imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
@@ -33,7 +34,7 @@ export interface FlowHostScope {
 export interface StableFlowHostInput {
   sessionId: string;
   agent?: Agent;
-  client?: PierImageLoader & Partial<PierHtmlLoader>;
+  client?: PierImageLoader & Partial<PierHtmlLoader> & Partial<PierArtifactImageLoader>;
   toolBodyLoader?: PierToolBodyLoader;
   renderers?: MessageRenderers;
   hideClock: boolean;

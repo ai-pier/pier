@@ -1,5 +1,6 @@
 import type { Message } from '@ai-pier/core';
 import type { LocalImagePreview, PierImageLoader, TurnImage } from '../image-loader.ts';
+import type { PierLocale } from '../primitives/shared.ts';
 import { TurnImages } from '../TurnImages.tsx';
 import { resolveAttachmentPreview } from '../attachment-handoff/handoff-state.ts';
 import { parseFileLink, type FileLinkRef } from './file-link.ts';
@@ -47,12 +48,14 @@ export function FlowAttachments({
   items,
   client,
   sessionId,
+  locale = 'zh',
   imagePreviews,
   onOpenFile,
 }: {
   items: readonly Message[];
   client?: PierImageLoader;
   sessionId: string;
+  locale?: PierLocale;
   imagePreviews?: ReadonlyMap<string, LocalImagePreview>;
   onOpenFile?: (ref: FileLinkRef) => void;
 }) {
@@ -74,7 +77,12 @@ export function FlowAttachments({
   return (
     <>
       {client && media.size > 0 && (
-        <TurnImages client={client} sessionId={sessionId} images={[...media.values()]} />
+        <TurnImages
+          client={client}
+          sessionId={sessionId}
+          images={[...media.values()]}
+          locale={locale}
+        />
       )}
       {files.map((m) => (
         <Attachment key={m.id} message={m} onOpenFile={onOpenFile} />
