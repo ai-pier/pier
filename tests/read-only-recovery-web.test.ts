@@ -242,6 +242,11 @@ test(
         const notice = page.getByTestId('composer-access-notice');
         await notice.waitFor();
         assert.equal((await notice.innerText()).split(SYSTEM_ERROR_REASON).length - 1, 1);
+        assert.equal((await page.locator('.compose-status').textContent())?.trim() ?? '', '');
+        assert.equal(
+          (await page.locator('.composer').innerText()).split(SYSTEM_ERROR_REASON).length - 1,
+          1,
+        );
 
         const continueBtn = page.getByTestId('composer-escape-continue-new-chat');
         await continueBtn.waitFor();
