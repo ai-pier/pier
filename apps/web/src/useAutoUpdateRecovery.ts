@@ -7,6 +7,7 @@ import {
   type PierClient,
 } from '@ai-pier/sdk';
 import { useLocale } from './i18n.tsx';
+import { getSharedRecoveryController } from './maintenance/index.ts';
 import { isTransientOutage } from './restart-banner-utils.ts';
 
 export type { AutoUpdateExtensionKind, AutoUpdateMode };
@@ -59,8 +60,6 @@ export type AutoUpdateApplyPhase = 'idle' | 'submitting' | 'waiting' | 'recovere
 
 export const AUTO_UPDATE_QUERY_KEY = ['system', 'auto-update'] as const;
 
-const FIRST_POLL_DELAY_MS = 1500;
-const MAX_POLL_DELAY_MS = 6000;
 const WAIT_DEADLINE_MS = 180_000;
 const ACTIVE_SYNC_INTERVAL_MS = 5000;
 
@@ -134,13 +133,13 @@ export function useAutoUpdateRecovery(
   const [recoveredVersion, setRecoveredVersion] = useState<string | null>(null);
   const [confirmForceReason, setConfirmForceReason] = useState<string | null>(null);
   const runIdRef = useRef(0);
-  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    const timers = timersRef.current;
     return () => {
       runIdRef.current += 1;
-      timers.forEach((id) => clearTimeout(id));
+      abortRef.current?.abort();
+      abortRef.current = null;
     };
   }, []);
 
@@ -158,13 +157,6 @@ export function useAutoUpdateRecovery(
     },
   });
 
-  function schedule(delayMs: number): Promise<void> {
-    return new Promise((resolve) => {
-      const id = setTimeout(resolve, delayMs);
-      timersRef.current.push(id);
-    });
-  }
-
   async function waitForRecovery(
     runId: number,
     before: {
@@ -173,80 +165,118 @@ export function useAutoUpdateRecovery(
       lastUpgradedAt: string | null;
     },
   ) {
-    const startedAt = Date.now();
-    let delayMs = FIRST_POLL_DELAY_MS;
-    let observedOutage = false;
-    while (runId === runIdRef.current) {
-      if (Date.now() - startedAt > WAIT_DEADLINE_MS) {
-        setApplyPhase('error');
-        setApplyError(
-          pick(
-            '等待服务恢复超时，请刷新页面或运行 pier status 查看更新结果。',
-            'Timed out waiting for the service to come back. Refresh or run `pier status`.',
-          ),
-        );
-        return;
-      }
-      await schedule(delayMs);
-      if (runId !== runIdRef.current) return;
-      try {
-        const snapshot = await api.requestJson<AutoUpdateStatusInfo>('/api/system/auto-update');
-        if (runId !== runIdRef.current) return;
-        const addedSkip = snapshot.skippedVersions.some((v) => !before.skipped.has(v));
-        if (snapshot.phase === 'failed' || addedSkip) {
-          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setApplyPhase('error');
-          setApplyError(
-            snapshot.lastError ||
-              pick(
-                '更新失败并已自动回滚至原版本，已加入跳过列表以避免循环重启。',
-                'Update failed and rolled back automatically; the failing version was skipped.',
-              ),
-          );
-          return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    type DomainOutcome =
+      | { kind: 'completed'; snapshot: AutoUpdateStatusInfo }
+      | { kind: 'failed'; snapshot: AutoUpdateStatusInfo; message: string }
+      | { kind: 'unconfirmed'; snapshot: AutoUpdateStatusInfo; message: string }
+      | { kind: 'unknown' };
+
+    const result = await getSharedRecoveryController().waitForReady<DomainOutcome>({
+      reason: 'upgrading',
+      deadlineMs: WAIT_DEADLINE_MS,
+      signal: controller.signal,
+      verifyDomain: async (_ready, { observedOutage }) => {
+        if (runId !== runIdRef.current) {
+          return { done: true, value: { kind: 'unknown' } };
         }
-        const upgradeCompleted =
-          snapshot.phase === 'idle' &&
-          !snapshot.lastError &&
-          snapshot.lastUpgradedAt !== null &&
-          snapshot.lastUpgradedAt !== before.lastUpgradedAt &&
-          (!before.targetVersion || snapshot.lastUpgradedVersion === before.targetVersion);
-        if (upgradeCompleted) {
-          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setRecoveredVersion(snapshot.lastUpgradedVersion ?? snapshot.currentVersion);
-          setApplyPhase('recovered');
-          return;
+        try {
+          const snapshot = await api.requestJson<AutoUpdateStatusInfo>('/api/system/auto-update');
+          if (runId !== runIdRef.current) {
+            return { done: true, value: { kind: 'unknown' } };
+          }
+          const addedSkip = snapshot.skippedVersions.some((v) => !before.skipped.has(v));
+          if (snapshot.phase === 'failed' || addedSkip) {
+            return {
+              done: true,
+              value: {
+                kind: 'failed',
+                snapshot,
+                message:
+                  snapshot.lastError ||
+                  pick(
+                    '更新失败并已自动回滚至原版本，已加入跳过列表以避免循环重启。',
+                    'Update failed and rolled back automatically; the failing version was skipped.',
+                  ),
+              },
+            };
+          }
+          const upgradeCompleted =
+            snapshot.phase === 'idle' &&
+            !snapshot.lastError &&
+            snapshot.lastUpgradedAt !== null &&
+            snapshot.lastUpgradedAt !== before.lastUpgradedAt &&
+            (!before.targetVersion || snapshot.lastUpgradedVersion === before.targetVersion);
+          if (upgradeCompleted) {
+            return { done: true, value: { kind: 'completed', snapshot } };
+          }
+          if (observedOutage && snapshot.phase !== 'updating') {
+            return {
+              done: true,
+              value: {
+                kind: 'unconfirmed',
+                snapshot,
+                message:
+                  snapshot.lastError ||
+                  pick(
+                    '服务已恢复，但未确认升级完成，请检查更新日志或稍后重试。',
+                    'Service recovered without confirmed completion. Check logs or retry later.',
+                  ),
+              },
+            };
+          }
+          return { done: false };
+        } catch (error) {
+          if (isTransientOutage(error)) {
+            return { done: false, transientOutage: true };
+          }
+          return { done: true, value: { kind: 'unknown' } };
         }
-        if (observedOutage && snapshot.phase !== 'updating') {
-          cache.setQueryData(AUTO_UPDATE_QUERY_KEY, snapshot);
-          setApplyPhase('error');
-          setApplyError(
-            snapshot.lastError ||
-              pick(
-                '服务已恢复，但未确认升级完成，请检查更新日志或稍后重试。',
-                'Service recovered without confirmed completion. Check logs or retry later.',
-              ),
-          );
-          return;
-        }
-        delayMs = Math.min(delayMs * 2, MAX_POLL_DELAY_MS);
-      } catch (error) {
-        if (runId !== runIdRef.current) return;
-        if (isTransientOutage(error)) {
-          observedOutage = true;
-          delayMs = Math.min(delayMs * 2, MAX_POLL_DELAY_MS);
-          continue;
-        }
-        setApplyPhase('error');
-        setApplyError(
-          pick(
-            '更新重启状态未知，请刷新页面确认。',
-            'Update restart status unknown; please refresh.',
-          ),
-        );
-        return;
-      }
+      },
+    });
+
+    if (runId !== runIdRef.current) return;
+    if (result.status === 'aborted') return;
+    if (result.status === 'timeout') {
+      setApplyPhase('error');
+      setApplyError(
+        pick(
+          '等待服务恢复超时，请刷新页面或运行 pier status 查看更新结果。',
+          'Timed out waiting for the service to come back. Refresh or run `pier status`.',
+        ),
+      );
+      return;
     }
+    if (result.status === 'unauthorized') {
+      setApplyPhase('error');
+      setApplyError(
+        pick(
+          '更新重启状态未知，请刷新页面确认。',
+          'Update restart status unknown; please refresh.',
+        ),
+      );
+      return;
+    }
+    const outcome = result.value;
+    if (outcome.kind === 'completed') {
+      cache.setQueryData(AUTO_UPDATE_QUERY_KEY, outcome.snapshot);
+      setRecoveredVersion(outcome.snapshot.lastUpgradedVersion ?? outcome.snapshot.currentVersion);
+      setApplyPhase('recovered');
+      return;
+    }
+    if (outcome.kind === 'failed' || outcome.kind === 'unconfirmed') {
+      cache.setQueryData(AUTO_UPDATE_QUERY_KEY, outcome.snapshot);
+      setApplyPhase('error');
+      setApplyError(outcome.message);
+      return;
+    }
+    setApplyPhase('error');
+    setApplyError(
+      pick('更新重启状态未知，请刷新页面确认。', 'Update restart status unknown; please refresh.'),
+    );
   }
 
   async function applyNow(force = false) {

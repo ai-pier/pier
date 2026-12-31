@@ -3,6 +3,20 @@ import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join, relative, sep } from 'node:path';
 
 const SW_CACHE_NAME_DEV = "const CACHE_NAME = 'pier-static-dev';";
+const SW_MAINTENANCE_HASH_DEV = "const MAINTENANCE_SCRIPT_SHA256 = 'dev';";
+const SW_MAINTENANCE_SCRIPT_RE = /const MAINTENANCE_INLINE_SCRIPT = ("(?:[^"\\]|\\.)*");/;
+
+function computeMaintenanceScriptSha256(swTemplate) {
+  const match = SW_MAINTENANCE_SCRIPT_RE.exec(swTemplate);
+  if (!match || !match[1]) {
+    throw new Error('Service worker source is missing MAINTENANCE_INLINE_SCRIPT.');
+  }
+  const scriptSource = JSON.parse(match[1]);
+  if (typeof scriptSource !== 'string' || scriptSource.length === 0) {
+    throw new Error('Service worker MAINTENANCE_INLINE_SCRIPT must be a non-empty string.');
+  }
+  return createHash('sha256').update(scriptSource, 'utf8').digest('base64');
+}
 
 async function collectFingerprintFiles(rootDir, currentDir, out) {
   let entries;
@@ -56,10 +70,15 @@ export async function buildPwaAssets(webDir, staging, { installable, basePrefix 
     if (!swTemplate.includes(SW_CACHE_NAME_DEV)) {
       throw new Error('Service worker source is missing the CACHE_NAME placeholder.');
     }
-    const swBuilt = swTemplate.replace(
-      SW_CACHE_NAME_DEV,
-      `const CACHE_NAME = 'pier-static-${fingerprint}';`,
-    );
+    if (!swTemplate.includes(SW_MAINTENANCE_HASH_DEV)) {
+      throw new Error(
+        'Service worker source is missing the MAINTENANCE_SCRIPT_SHA256 placeholder.',
+      );
+    }
+    const maintenanceHash = computeMaintenanceScriptSha256(swTemplate);
+    const swBuilt = swTemplate
+      .replace(SW_CACHE_NAME_DEV, `const CACHE_NAME = 'pier-static-${fingerprint}';`)
+      .replace(SW_MAINTENANCE_HASH_DEV, `const MAINTENANCE_SCRIPT_SHA256 = '${maintenanceHash}';`);
     await writeFile(join(staging, 'sw.js'), swBuilt);
   }
   return [

@@ -73,8 +73,11 @@ export async function runServeCommand({
   let ownership: SqliteSessionOwnershipStore | undefined;
   let brokerClient: RuntimeBrokerClient | undefined;
   let lanTls: LanTlsManager | undefined;
+  let quotaStore: QuotaStore | undefined;
   let startupSkillSync: StartupSkillSyncHandle | undefined;
   let upgradeSnapshotPruner: UpgradeSnapshotPrunerHandle | undefined;
+  let app: ReturnType<typeof buildServer> | undefined;
+  let appCloseOnce: (() => Promise<void>) | undefined;
   try {
     const journal = storage.journal;
     const devices = storage.devices;
@@ -111,7 +114,8 @@ export async function runServeCommand({
         args: [entryScript],
         env: { PIER_PORT: String(config.port), PIER_STATE_DIR: config.state },
       });
-    const quotaStore = new QuotaStore(config.state);
+    const quotaStoreRef = new QuotaStore(config.state);
+    quotaStore = quotaStoreRef;
     const resolvedRuntimes = await resolveRuntimeEntriesResilient(config.state, process.env);
     const { broker, inProcess } = splitRuntimeEntries(resolvedRuntimes.entries);
     let service: FederatedService | undefined;
@@ -161,8 +165,8 @@ export async function runServeCommand({
       process.env,
       (identity) => journal.sessionMcp(identity, servers),
       (identity) => providers.forSource(journal.sessionProviders(identity)),
-      (identity, accountIdentity) => quotaStore.scope(identity, accountIdentity),
-      (identity, accountIdentity) => quotaStore.peekVerifiedScope(identity, accountIdentity),
+      (identity, accountIdentity) => quotaStoreRef.scope(identity, accountIdentity),
+      (identity, accountIdentity) => quotaStoreRef.peekVerifiedScope(identity, accountIdentity),
     );
     inProcessBindings = loadedInProcess.bindings;
     const runtimeBindings = [...loadedInProcess.bindings];
@@ -198,7 +202,7 @@ export async function runServeCommand({
     const quota = new DeviceQuotaService({
       deviceId: devices.id,
       service,
-      store: quotaStore,
+      store: quotaStoreRef,
       providers: providers.quotaReader(),
       diagnostic(fields) {
         if (quotaDiagnosticLog) quotaDiagnosticLog(fields);
@@ -246,8 +250,18 @@ export async function runServeCommand({
       webhookSecret: config.webhooks.webhookSecret,
     });
     let shuttingDown = false;
-    const shutdownPhases = new ShutdownPhases();
-    const app = buildServer({
+    let shutdownLogger: { warn(fields: Record<string, unknown>, msg: string): void } | undefined;
+    const shutdownPhases = new ShutdownPhases({
+      onError({ phase, name, error }) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (shutdownLogger) {
+          shutdownLogger.warn({ phase, hook: name, error: message }, 'pier.shutdown.hook_failed');
+        } else {
+          console.warn('pier.shutdown.hook_failed', phase, name, message);
+        }
+      },
+    });
+    const builtApp = buildServer({
       quota,
       plugins,
       pluginFailures: pluginLoadFailures,
@@ -287,16 +301,18 @@ export async function runServeCommand({
       ...(onEvent && { onEvent }),
       webRoot,
     });
-    lanTlsLog = app.log;
+    app = builtApp;
+    shutdownLogger = builtApp.log;
+    lanTlsLog = builtApp.log;
     runtimeLog = (level, msg, fields) => {
-      if (fields) app.log[level](fields, msg);
-      else app.log[level](msg);
+      if (fields) builtApp.log[level](fields, msg);
+      else builtApp.log[level](msg);
     };
     nodeLog = (level, msg, fields) => {
-      if (fields) app.log[level](fields, msg);
-      else app.log[level](msg);
+      if (fields) builtApp.log[level](fields, msg);
+      else builtApp.log[level](msg);
     };
-    quotaDiagnosticLog = (fields) => app.log.warn(fields, 'pier.quota.read_failed');
+    quotaDiagnosticLog = (fields) => builtApp.log.warn(fields, 'pier.quota.read_failed');
     shutdownPhases.register(
       'afterTransport',
       'cli-ownership',
@@ -309,20 +325,40 @@ export async function runServeCommand({
       'afterTransport',
       'cli-quota-store',
       () => {
-        quotaStore.close();
+        quotaStoreRef.close();
       },
       120,
     );
     let control: Awaited<ReturnType<typeof listenForWindowsShutdown>> | undefined;
+    let shutdownPromise: Promise<void> | undefined;
+    const runUnifiedClose = (reason: string): Promise<void> => {
+      if (!shutdownPromise) {
+        shuttingDown = true;
+        startupSkillSync?.cancel();
+        upgradeSnapshotPruner?.cancel();
+        shutdownPhases.runBegin();
+        control?.close();
+        builtApp.log.info(
+          { reason, instanceId: shutdownPhases.instanceId, pid: process.pid, phase: 'draining' },
+          'pier.lifecycle.phase',
+        );
+        shutdownPromise = Promise.resolve(builtApp.close()).then(() => {
+          builtApp.log.info(
+            { reason, instanceId: shutdownPhases.instanceId, pid: process.pid, phase: 'drained' },
+            'pier.lifecycle.phase',
+          );
+        });
+      }
+      return shutdownPromise;
+    };
+    appCloseOnce = () => runUnifiedClose('startup_failed');
     const gracefulShutdown = (signal: NodeJS.Signals | 'shutdown') => {
       if (shuttingDown) return;
-      shuttingDown = true;
-      startupSkillSync?.cancel();
-      upgradeSnapshotPruner?.cancel();
-      shutdownPhases.runBegin();
-      control?.close();
       const timeout = setTimeout(() => {
-        app.log.error({ signal }, 'pier.shutdown.timeout');
+        builtApp.log.error(
+          { signal, instanceId: shutdownPhases.instanceId },
+          'pier.shutdown.timeout',
+        );
         process.exit(1);
       }, 7000);
       const finish = (code: number) => {
@@ -333,18 +369,28 @@ export async function runServeCommand({
               process.exit(code);
             }),
           );
-        if ('flush' in app.log && typeof app.log.flush === 'function') app.log.flush(drain);
-        else drain();
+        if ('flush' in builtApp.log && typeof builtApp.log.flush === 'function') {
+          builtApp.log.flush(drain);
+        } else {
+          drain();
+        }
       };
-      app.log.info({ signal }, 'pier.shutdown.start');
-      void app.close().then(
+      builtApp.log.info({ signal, instanceId: shutdownPhases.instanceId }, 'pier.shutdown.start');
+      void runUnifiedClose(signal).then(
         () => {
-          app.log.info({ signal }, 'pier.shutdown.complete');
+          builtApp.log.info(
+            { signal, instanceId: shutdownPhases.instanceId },
+            'pier.shutdown.complete',
+          );
           finish(0);
         },
         (error) => {
-          app.log.error(
-            { signal, error: error instanceof Error ? error.message : String(error) },
+          builtApp.log.error(
+            {
+              signal,
+              instanceId: shutdownPhases.instanceId,
+              error: error instanceof Error ? error.message : String(error),
+            },
             'pier.shutdown.failed',
           );
           finish(1);
@@ -353,8 +399,12 @@ export async function runServeCommand({
     };
     for (const signal of ['SIGINT', 'SIGTERM'] as const)
       process.once(signal, () => gracefulShutdown(signal));
-    await app.listen({ host: config.host, port: config.port });
-    const serverAddr = app.server.address();
+    builtApp.log.info(
+      { instanceId: shutdownPhases.instanceId, pid: process.pid, phase: 'starting' },
+      'pier.lifecycle.phase',
+    );
+    await builtApp.listen({ host: config.host, port: config.port });
+    const serverAddr = builtApp.server.address();
     if (serverAddr && typeof serverAddr === 'object') {
       resolvedListenPort = serverAddr.port;
     }
@@ -364,10 +414,15 @@ export async function runServeCommand({
     await node.start();
     if (process.platform === 'win32' && process.send)
       control = await listenForWindowsShutdown(() => gracefulShutdown('shutdown'));
+    builtApp.log.info(
+      { instanceId: shutdownPhases.instanceId, pid: process.pid, phase: 'serving' },
+      'pier.lifecycle.phase',
+    );
     process.send?.({
       ...(control && { shutdownKey: control.shutdownKey }),
       type: 'pier.ready',
       version: cliVersion,
+      instanceId: shutdownPhases.instanceId,
       pluginIssues: pluginLoadFailures.length,
       canJoin: !(await devices.joined()) && (await devices.list()).length === 0,
     });
@@ -381,32 +436,56 @@ export async function runServeCommand({
       pluginLoadFailureCount: pluginLoadFailures.length,
       env: process.env,
       isShuttingDown: () => shuttingDown,
-      log: app.log,
+      log: builtApp.log,
     });
     upgradeSnapshotPruner = startUpgradeSnapshotPruner({
       stateDir: config.state,
       currentVersion: cliVersion,
       isShuttingDown: () => shuttingDown,
-      log: app.log,
+      log: builtApp.log,
     });
-    app.log.info(
+    builtApp.log.info(
       { storage: storage.driver },
       '用 open 命令打开会话列表，用 doctor 命令查看来源状态',
     );
     if (runtimeBindings.length === 0) {
-      app.log.info(
+      builtApp.log.info(
         '尚未启用本机运行时扩展；如需接管本机会话，可执行: pier runtime add codex claude agy-app',
       );
     }
   } catch (error) {
-    try {
-      startupSkillSync?.cancel();
-      upgradeSnapshotPruner?.cancel();
-      await lanTls?.close().catch(() => {});
-      await brokerClient?.detachForShutdown();
-      await ownership?.close();
-    } finally {
-      await storage.close().catch(() => {});
+    if (app && appCloseOnce) {
+      try {
+        await appCloseOnce();
+      } catch (closeError) {
+        console.error(
+          '[pier] 启动失败收尾关闭异常：',
+          closeError instanceof Error ? closeError.message : String(closeError),
+        );
+      }
+    } else {
+      try {
+        startupSkillSync?.cancel();
+        upgradeSnapshotPruner?.cancel();
+        if (lanTls) {
+          await lanTls.close().catch((closeErr: unknown) => {
+            console.error(
+              '[pier] 启动失败关闭 LAN TLS 异常：',
+              closeErr instanceof Error ? closeErr.message : String(closeErr),
+            );
+          });
+        }
+        await brokerClient?.detachForShutdown();
+        await ownership?.close();
+        quotaStore?.close();
+      } finally {
+        await storage.close().catch((closeErr: unknown) => {
+          console.error(
+            '[pier] 启动失败关闭存储异常：',
+            closeErr instanceof Error ? closeErr.message : String(closeErr),
+          );
+        });
+      }
     }
     throw error;
   }

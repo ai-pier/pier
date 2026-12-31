@@ -16,6 +16,7 @@ import type { DeviceNode } from '../device-node.ts';
 import type { LocalBrowserApproval } from '../local-browser-approval.ts';
 import type { HubAuthPolicy, HubEventListener } from '../hub-policy.ts';
 import type { ShutdownPhases } from '../shutdown-phases.ts';
+import type { ReadinessCheck, ShutdownBarrier } from '../lifecycle/index.ts';
 import type { RuntimeLoadFailure } from '../runtime-load.ts';
 import type { LanTlsManager } from '../lan-tls.ts';
 import type { LegacyOrResolvedOriginSuggester } from '../hub-origin-suggest.ts';
@@ -80,9 +81,21 @@ export interface ServerDependencies {
   version?: string;
   /** Optional predicate returning true while the host process is draining for graceful shutdown. */
   isShuttingDown?: () => boolean;
+  /**
+   * Post-drain teardown hook (e.g. runtime broker detach). Executed strictly after HTTP
+   * transport close and active work-lease draining so in-flight requests never lose dependencies.
+   */
   onPreClose?: () => Promise<void> | void;
   /** Optional three-phase shutdown orchestrator shared with the host process. */
   shutdownPhases?: ShutdownPhases;
+  /** Optional explicit in-process admission/drain barrier (defaults to `shutdownPhases.barrier`). */
+  shutdownBarrier?: ShutdownBarrier;
+  /** Optional readiness checks evaluated by `GET /readyz` alongside storage ping. */
+  readinessChecks?: readonly ReadinessCheck[];
+  /** Optional finite-work drain budget in milliseconds before cooperative cancellation. */
+  drainTimeoutMs?: number;
+  /** Optional post-drain cleanup callback invoked after plugin disposal and before service close. */
+  onAfterDrain?: () => Promise<void> | void;
   /** Optional public base path prefix when deployed behind a subpath reverse proxy (e.g. `'/pier-hub'`). */
   publicBasePath?: string;
   /** Whether to trust `X-Forwarded-Prefix` and `X-Forwarded-Proto` from a reverse proxy (default `false`). */

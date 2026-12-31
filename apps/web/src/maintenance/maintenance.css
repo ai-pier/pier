@@ -1,0 +1,69 @@
+.pier-maintenance-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, rgba(17, 24, 39, 0.1));
+  background: var(--surface-subtle, #f7f7f8);
+  color: var(--text-primary, #111827);
+  font-size: 13px;
+  line-height: 1.45;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 100%;
+}
+
+[data-theme='dark'] .pier-maintenance-banner {
+  background: var(--surface-subtle, #1c212c);
+  color: var(--text-primary, #f3f4f6);
+  border-bottom-color: var(--border, rgba(255, 255, 255, 0.12));
+}
+
+.pier-maintenance-banner__row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pier-maintenance-banner__icon {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.pier-maintenance-banner__text {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pier-maintenance-banner__btn {
+  appearance: none;
+  border: 1px solid var(--border, rgba(17, 24, 39, 0.15));
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.pier-maintenance-banner__btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.pier-maintenance-banner__diag {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted, #6b7280);
+  overflow-wrap: anywhere;
+}
+
+[data-theme='dark'] .pier-maintenance-banner__diag {
+  color: var(--text-muted, #9ca3af);
+}

@@ -19,7 +19,9 @@ import {
 } from './schemas.ts';
 import { passwordHash, verifyPasswordHash } from './access-helpers.ts';
 import { resolveRequestVerifiedEndpoint } from './request-origin.ts';
+import { registerHttpShutdownAdmission } from '../lifecycle/index.ts';
 import type { ServerContext } from '../server.ts';
+
 export function registerPublicRoutes({
   storage,
   hub,
@@ -27,6 +29,7 @@ export function registerPublicRoutes({
   localBrowserApproval,
   policy,
   isDraining,
+  shutdownPhases,
   journal,
   serverVersion,
   getWebBuildId,
@@ -57,56 +60,37 @@ export function registerPublicRoutes({
       "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'",
     ],
   ]);
-  app.addHook('onRequest', async (req, reply) => {
-    authenticateSessionMcp(req);
-    reply
-      .header('X-Request-Id', req.id)
-      .header('Cache-Control', 'no-store')
-      .header('Referrer-Policy', 'no-referrer')
-      .header('X-Content-Type-Options', 'nosniff')
-      .header(
-        'Content-Security-Policy',
-        previewPolicies.get(req.url.split('?', 1)[0]) ?? appPolicy,
-      );
-    const originCheck = checkRequestOrigin(req, allowedOrigins);
-    if (originCheck.corsOrigin) {
+  const barrier = shutdownPhases.barrier;
+  const readiness = shutdownPhases.readiness;
+  const baseScopePath = publicBasePath ? `${publicBasePath}/` : '/';
+
+  registerHttpShutdownAdmission({
+    app,
+    barrier,
+    isDraining,
+    baseScopePath,
+    authenticateRequest: authenticateSessionMcp,
+    applyHeaders(req, reply) {
+      const pathname = req.url.split('?', 1)[0] ?? '/';
       reply
-        .header('Access-Control-Allow-Origin', originCheck.corsOrigin)
-        .header('Access-Control-Allow-Credentials', 'true')
-        .header(
-          'Access-Control-Expose-Headers',
-          'ETag, X-Request-Id, Content-Disposition, X-Pier-CA-Fingerprint, X-Pier-CA-Expires-At, X-Pier-Web-Build',
-        )
-        .header('Vary', 'Origin');
-    }
-    if (req.method === 'OPTIONS' && req.url.startsWith('/api/')) {
-      if (!originCheck.allowed) {
-        throw new PierError('origin_denied', '请求来源未在允许列表中。', 403);
+        .header('X-Request-Id', req.id)
+        .header('Cache-Control', 'no-store')
+        .header('Referrer-Policy', 'no-referrer')
+        .header('X-Content-Type-Options', 'nosniff')
+        .header('Content-Security-Policy', previewPolicies.get(pathname) ?? appPolicy);
+      const originCheck = checkRequestOrigin(req, allowedOrigins);
+      if (originCheck.corsOrigin) {
+        reply
+          .header('Access-Control-Allow-Origin', originCheck.corsOrigin)
+          .header('Access-Control-Allow-Credentials', 'true')
+          .header(
+            'Access-Control-Expose-Headers',
+            'ETag, X-Request-Id, Content-Disposition, X-Pier-CA-Fingerprint, X-Pier-CA-Expires-At, X-Pier-Web-Build, X-Pier-Maintenance, X-Pier-Lifecycle-State, X-Pier-Instance-Id, Retry-After',
+          )
+          .header('Vary', 'Origin');
       }
-      if (
-        originCheck.corsOrigin &&
-        req.headers['access-control-request-private-network'] === 'true'
-      ) {
-        reply.header('Access-Control-Allow-Private-Network', 'true');
-      }
-      reply
-        .header('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS')
-        .header(
-          'Access-Control-Allow-Headers',
-          'Authorization, Content-Type, If-Match, If-None-Match, Last-Event-ID, X-Request-Id',
-        )
-        .header('Access-Control-Max-Age', '600');
-      return reply.code(204).send();
-    }
-    if (
-      isDraining() &&
-      (req.method === 'POST' ||
-        req.method === 'PUT' ||
-        req.method === 'PATCH' ||
-        req.method === 'DELETE')
-    ) {
-      throw new PierError('server_shutting_down', '服务正在关闭，暂不接受新的写入请求。', 503);
-    }
+      return originCheck;
+    },
   });
   app.setErrorHandler((error, req, reply) => {
     const native = error instanceof PierError;
@@ -153,17 +137,56 @@ export function registerPublicRoutes({
       ...(webBuildId && { webBuildId }),
     };
   });
-  app.get('/readyz', async (_req, reply) => {
-    if (isDraining()) {
-      return reply.code(503).send({ ok: false, status: 'shutting_down' });
+  app.get('/readyz', async (req, reply) => {
+    const drainingNow = isDraining() || !barrier.isAdmitting();
+    const evaluation = await readiness.evaluate({
+      draining: drainingNow,
+      storagePing: async () =>
+        storage
+          ? await storage.ping()
+          : (await journal.ping()) &&
+            (hub ? await hub.store.ping() : true) &&
+            (await events.ping()),
+    });
+    const webBuildId = evaluation.ok ? await getWebBuildId() : undefined;
+    reply
+      .header('X-Pier-Ready', evaluation.ok ? '1' : '0')
+      .header('X-Pier-Lifecycle-State', drainingNow ? 'draining' : evaluation.status)
+      .header('X-Pier-Instance-Id', barrier.instanceId)
+      .header('X-Pier-Server-Version', serverVersion);
+    if (webBuildId) {
+      reply.header('X-Pier-Web-Build', webBuildId);
     }
-    const storageReady = storage
-      ? await storage.ping()
-      : (await journal.ping()) && (hub ? await hub.store.ping() : true) && (await events.ping());
-    if (!storageReady) {
-      return reply.code(503).send({ ok: false, status: 'not_ready' });
+    if (drainingNow) {
+      reply
+        .header('X-Pier-Maintenance', '1')
+        .header('Retry-After', String(barrier.getRetryAfterSeconds()));
     }
-    return { ok: true, status: 'ready' };
+    const wantDetail = (req.query as Record<string, unknown> | undefined)?.detail === '1';
+    if (!evaluation.ok) {
+      const payload = wantDetail
+        ? {
+            ok: false,
+            status: evaluation.status,
+            instanceId: barrier.instanceId,
+            version: serverVersion,
+            checks: evaluation.checks,
+            activeLeases: barrier.activeCount(),
+          }
+        : { ok: false, status: evaluation.status };
+      return reply.code(503).send(payload);
+    }
+    return wantDetail
+      ? {
+          ok: true,
+          status: 'ready',
+          instanceId: barrier.instanceId,
+          version: serverVersion,
+          ...(webBuildId && { webBuildId }),
+          checks: evaluation.checks,
+          activeLeases: barrier.activeCount(),
+        }
+      : { ok: true, status: 'ready' };
   });
   if (hub) {
     app.post<{ Body: { code: string; deviceId: string; name: string; token: string } }>(

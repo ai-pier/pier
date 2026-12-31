@@ -47,6 +47,51 @@ export function parseStoredMaintenance(raw: string): DeviceMaintenance | undefin
   }
 }
 
+export const upgradeLifecycleStageSchema = z.enum([
+  'preparing',
+  'draining',
+  'drained',
+  'starting',
+  'serving',
+  'verified',
+  'rolling_back',
+  'rolled_back',
+  'failed',
+]);
+
+export const upgradeStageEntrySchema = z.strictObject({
+  stage: upgradeLifecycleStageSchema,
+  startedAt: z.iso.datetime(),
+  completedAt: z.iso.datetime().optional(),
+  durationMs: z.number().int().min(0).optional(),
+  oldPid: z.number().int().positive().nullable().optional(),
+  newPid: z.number().int().positive().nullable().optional(),
+  epoch: z.string().min(1).max(64).optional(),
+  error: z.string().max(512).optional(),
+});
+
+export const upgradeVerificationSchema = z.strictObject({
+  pidStable: z.boolean(),
+  readyzOk: z.boolean(),
+  catalogReadable: z.boolean(),
+  pluginsOk: z.boolean(),
+  stableWindowMs: z.number().int().min(0),
+  samples: z.number().int().min(0),
+  oomDetected: z.boolean(),
+  epoch: z.string().min(1).max(64).optional(),
+  brokerPendingUpgrade: z.boolean().optional(),
+  failureReason: z.string().max(512).optional(),
+});
+
+export const upgradeCircuitBreakerSchema = z.strictObject({
+  consecutiveFailures: z.number().int().min(0).max(100),
+  tripped: z.boolean(),
+  trippedAt: z.iso.datetime().nullable().optional(),
+  lastFailureAt: z.iso.datetime().nullable().optional(),
+  lastFailureTarget: z.string().max(128).nullable().optional(),
+  lastFailureReason: z.string().max(512).nullable().optional(),
+});
+
 export const upgradeSchema = z.strictObject({
   ...versions,
   phase: z.enum([
@@ -65,6 +110,14 @@ export const upgradeSchema = z.strictObject({
   lastError: z.string().max(512).nullable(),
   rollbackVersion: versionSchema.nullable(),
   activePid: z.number().int().positive().nullable(),
+  operationId: z.string().min(1).max(64).optional(),
+  lifecycleStage: upgradeLifecycleStageSchema.optional(),
+  previousPid: z.number().int().positive().nullable().optional(),
+  epoch: z.string().min(1).max(64).optional(),
+  failedStage: z.string().max(64).nullable().optional(),
+  stageHistory: z.array(upgradeStageEntrySchema).max(32).optional(),
+  verification: upgradeVerificationSchema.optional(),
+  circuitBreaker: upgradeCircuitBreakerSchema.optional(),
 });
 export type UpgradeState = z.infer<typeof upgradeSchema>;
 

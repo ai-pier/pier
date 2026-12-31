@@ -1,3 +1,5 @@
+import { ReadinessRegistry, ShutdownBarrier, type ReadinessCheck } from './lifecycle/index.ts';
+
 export type ShutdownPhase = 'begin' | 'beforeTransport' | 'afterTransport';
 export type ShutdownHook = () => void | Promise<void>;
 
@@ -9,6 +11,18 @@ export interface ShutdownPhaseError {
 
 export interface ShutdownPhasesOptions {
   onError?: (failure: ShutdownPhaseError) => void;
+  /** Optional shared shutdown barrier (defaults to a fresh in-process ShutdownBarrier). */
+  barrier?: ShutdownBarrier;
+  /** Optional shared readiness check registry (defaults to a fresh ReadinessRegistry). */
+  readiness?: ReadinessRegistry;
+  /** Default finite-request drain budget in milliseconds (default 3500ms). */
+  drainTimeoutMs?: number;
+  /** Grace window after cooperative drain cancellation in milliseconds (default 500ms). */
+  cancelGraceMs?: number;
+  /** Default Retry-After hint in seconds for 503 maintenance responses (default 2s). */
+  retryAfterSec?: number;
+  /** Optional explicit instance generation ID. */
+  instanceId?: string;
 }
 
 interface RegisteredHook {
@@ -28,11 +42,14 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
 
 /**
  * Three-phase daemon shutdown orchestrator (`begin` -> `beforeTransport` -> `afterTransport`).
- * `begin` executes synchronously before the first await and marks `draining = true`.
+ * `begin` executes synchronously before the first await, closes external intake via
+ * `barrier.stopIntake()`, and marks `draining = true`.
  * Per-hook errors are isolated so every remaining step runs; `run()` is idempotent
  * and rethrows the first encountered error after all phases complete.
  */
 export class ShutdownPhases {
+  readonly barrier: ShutdownBarrier;
+  readonly readiness: ReadinessRegistry;
   private readonly hooks: Record<ShutdownPhase, RegisteredHook[]> = {
     begin: [],
     beforeTransport: [],
@@ -51,10 +68,27 @@ export class ShutdownPhases {
 
   constructor(options: ShutdownPhasesOptions = {}) {
     this.onError = options.onError;
+    this.barrier =
+      options.barrier ??
+      new ShutdownBarrier({
+        drainTimeoutMs: options.drainTimeoutMs,
+        cancelGraceMs: options.cancelGraceMs,
+        retryAfterSec: options.retryAfterSec,
+        instanceId: options.instanceId,
+      });
+    this.readiness = options.readiness ?? new ReadinessRegistry();
+  }
+
+  get instanceId(): string {
+    return this.barrier.instanceId;
   }
 
   get draining(): boolean {
-    return this.isDraining;
+    return this.isDraining || !this.barrier.isAdmitting();
+  }
+
+  registerReadinessCheck(check: ReadinessCheck): () => void {
+    return this.readiness.register(check);
   }
 
   errors(): readonly ShutdownPhaseError[] {
@@ -101,6 +135,7 @@ export class ShutdownPhases {
     if (this.beginDone) return;
     this.isDraining = true;
     this.beginDone = true;
+    this.barrier.stopIntake('shutdown');
     for (const hook of this.sorted('begin')) {
       try {
         const result = hook.fn();
