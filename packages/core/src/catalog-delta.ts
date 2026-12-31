@@ -1,3 +1,4 @@
+import { normalizeActivityTransientNotice } from './activity-transient-notice.ts';
 import type { Session, SessionList, SourceIssue } from './index.ts';
 export * from './stream-delta/contracts.ts';
 
@@ -107,6 +108,7 @@ export function projectCompactSession(session: Session): Session {
     : undefined;
   const compactWaiting =
     activity.waiting && activity.waiting.length > 0 ? activity.waiting : undefined;
+  const compactTransientNotice = normalizeActivityTransientNotice(activity);
   const compactActivity: Session['activity'] = {
     state: activity.state,
     ...(activity.since ? { since: activity.since } : {}),
@@ -116,6 +118,7 @@ export function projectCompactSession(session: Session): Session {
       : {}),
     ...(compactFocus && compactFocus.text ? { focus: compactFocus } : {}),
     ...(compactWaiting ? { waiting: compactWaiting } : {}),
+    ...(compactTransientNotice ? { transientNotice: compactTransientNotice } : {}),
   };
 
   const compactFailure = session.lastFailure

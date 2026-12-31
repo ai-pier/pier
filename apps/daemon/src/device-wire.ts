@@ -1,5 +1,7 @@
 import {
+  activityTransientNoticeKinds,
   agentIdPattern,
+  applyActivityTransientNotice,
   localSessionIdPattern,
   MAX_TURN_FAILURE_LINKS,
   sourceIdPattern,
@@ -16,11 +18,15 @@ import {
   sanitizeTurnFailure,
   sessionNativeGroupKinds,
   sessionVisibilities,
+  TRANSIENT_NOTICE_MAX_ATTEMPT,
+  TRANSIENT_NOTICE_MAX_MESSAGE_CHARS,
   turnFailureKinds,
   turnFailureLinkSchema,
   WAIT_ITEMS_MAX,
   WAIT_LABEL_MAX_LENGTH,
   normalizeWaiting,
+  type Activity,
+  type ActivityTransientNotice,
   type ActivityWaitItem,
   type SessionNativeGroup,
   type SessionTurnFailure,
@@ -156,7 +162,13 @@ const waitItemSchema = z.object({
   since: z.string().max(100).optional(),
   id: z.string().max(256).optional(),
 });
-const activitySchema = z.object({
+const transientNoticeSchema = z.object({
+  kind: z.enum(activityTransientNoticeKinds),
+  message: z.string().min(1).max(TRANSIENT_NOTICE_MAX_MESSAGE_CHARS),
+  attempt: z.number().int().positive().max(TRANSIENT_NOTICE_MAX_ATTEMPT).optional(),
+  at: z.string().max(100).optional(),
+});
+const activityBaseSchema = z.object({
   state: z.enum([
     'running',
     'waiting-approval',
@@ -170,7 +182,9 @@ const activitySchema = z.object({
   focus: focusSchema.optional(),
   activeTool: z.string().max(64).optional(),
   waiting: z.array(waitItemSchema).max(WAIT_ITEMS_MAX).optional(),
+  transientNotice: transientNoticeSchema.optional(),
 });
+const activitySchema = activityBaseSchema.transform((value) => applyActivityTransientNotice(value));
 export const historyPageSchema = z.object({
   latestPlan: latestPlanSchema.optional(),
   sessionId: localSessionId,
@@ -227,7 +241,9 @@ export const sessionSchema = z
     visibility: z.enum(sessionVisibilities).optional(),
     ephemeral: z.boolean().optional(),
     lastFailure: wireTurnFailureSchema.optional(),
-    activity: activitySchema.passthrough(),
+    activity: activityBaseSchema
+      .passthrough()
+      .transform((value) => applyActivityTransientNotice(value)),
   })
   .passthrough();
 export const listSchema = z
@@ -381,17 +397,26 @@ export const eventBatchSchema = z
   .strict();
 
 /**
- * Project an activity fact through the core waiting normalizer before it crosses
- * the device wire. This is the producer-side enforcement of `waitItemSchema`:
- * native labels and array length are clamped so one oversized wait label cannot
- * make the hub reject a whole list/event batch and close the link with 1008.
- * Every other activity field is preserved untouched.
+ * Project an activity fact through the core waiting & transient-notice normalizers
+ * before it crosses the device wire. This is the producer-side enforcement of
+ * `waitItemSchema` and `transientNoticeSchema`: oversized labels/messages are clamped,
+ * secrets are redacted, and non-running transient notices are stripped so one invalid
+ * field cannot make the hub reject a whole list/event batch and close the link with 1008.
  */
 export function normalizeWireActivity<
-  A extends { waiting?: readonly ActivityWaitItem[] | null } | undefined,
+  A extends
+    | {
+        state: Activity['state'];
+        waiting?: readonly ActivityWaitItem[] | null;
+        transientNotice?: ActivityTransientNotice;
+      }
+    | undefined,
 >(activity: A): A {
   if (!activity) return activity;
-  return { ...activity, waiting: normalizeWaiting(activity.waiting) } as A;
+  return applyActivityTransientNotice({
+    ...activity,
+    waiting: normalizeWaiting(activity.waiting),
+  }) as A;
 }
 
 export function normalizeWireNativeGroups(

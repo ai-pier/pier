@@ -1,6 +1,7 @@
 import type { Detail, NativeTransition, PierMcpAccess, Receipt } from './adapter.ts';
 import type { ProviderWireApi } from './providers.ts';
 import type { ActivityWaitItem } from './waiting.ts';
+import type { ActivityTransientNotice } from './activity-transient-notice.ts';
 import type { SessionNativeGroup } from './native-groups.ts';
 import type { SourceIssueSeverity } from './issues.ts';
 import type { SessionTurnFailure, TurnFailureLink } from './turn-failure.ts';
@@ -42,6 +43,7 @@ export * from './succession.ts';
 export * from './topology.ts';
 export * from './capabilities.ts';
 export * from './activity-tool.ts';
+export * from './activity-transient-notice.ts';
 export * from './session-activity.ts';
 export * from './session-metadata.ts';
 export * from './session-read-state.ts';
@@ -125,6 +127,11 @@ export interface Activity {
   waiting?: readonly ActivityWaitItem[];
   /** Number of durable messages currently queued or dispatching for this session (omitted when 0). */
   queuedCount?: number;
+  /**
+   * Non-blocking transient notice observed while `state === 'running'` (e.g. upstream retry).
+   * Always omitted outside `running` state and cleared when normal output resumes.
+   */
+  transientNotice?: ActivityTransientNotice;
 }
 export type StepStatus = 'running' | 'completed' | 'failed' | 'interrupted' | 'unknown';
 export interface FileChange {

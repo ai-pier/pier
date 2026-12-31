@@ -12,6 +12,7 @@ import {
   compactionEvent,
   detailCapabilitiesHash,
   extractStoredSessionFailure,
+  extractStoredTransientNoticeSignature,
   isStaleCatalogUpsert,
   sessionFailedEmission,
   sessionSummaryHash,
@@ -67,6 +68,7 @@ export interface PostgresDetailObserveDeps {
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ) => Promise<void>;
   emitInTx: (
     tx: SqlExecutor,
@@ -125,6 +127,7 @@ export async function observePostgresDetail(
     );
     const priorPayload = priorCat.rows[0]?.payload;
     const priorArchived = extractStoredSessionArchived(priorPayload);
+    const priorNoticeSig = extractStoredTransientNoticeSignature(priorPayload);
     const staleSummary = isStaleCatalogUpsert(session, priorPayload);
     const priorFailure = extractStoredSessionFailure(priorPayload);
     const summarySession = withStoredSessionMetadata(session, priorPayload, observed.state, detail);
@@ -166,6 +169,7 @@ export async function observePostgresDetail(
         signature,
         waitSig,
         priorArchived,
+        priorNoticeSig,
       );
     }
 

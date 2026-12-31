@@ -1,5 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
-import { waitingSignature, type Session } from '@ai-pier/core';
+import {
+  normalizeActivityTransientNotice,
+  transientNoticeSignature,
+  waitingSignature,
+  type Session,
+} from '@ai-pier/core';
 import { failureSignature } from './event-logic.ts';
 
 interface CachedLocalCatalogEntry {
@@ -24,6 +29,7 @@ function readDataVersion(db: DatabaseSync): number {
 export function buildIncomingCatalogInputKey(s: Session): string {
   const act = s.activity;
   const waitSig = waitingSignature(act.waiting);
+  const noticeSig = transientNoticeSignature(normalizeActivityTransientNotice(act));
   return [
     s.agent,
     s.agentLabel ?? '',
@@ -37,6 +43,7 @@ export function buildIncomingCatalogInputKey(s: Session): string {
     act.activeTool ?? '',
     act.queuedCount ?? '',
     waitSig,
+    noticeSig,
     s.pierMcp ?? '',
     s.provider ?? '',
     s.model ?? '',

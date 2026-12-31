@@ -1,5 +1,7 @@
 import {
   compareIsoTimestamps,
+  isSameTransientNotice,
+  normalizeActivityTransientNotice,
   sanitizeActiveToolName,
   type ReplySettings,
   type Session,
@@ -79,8 +81,17 @@ function applySummaryFields(
   const effectiveActiveTool = isRunning ? (sanitizedExistingTool ?? trackedActiveTool) : undefined;
   const currentActiveTool = session.activity.activeTool;
 
+  const effectiveTransientNotice = normalizeActivityTransientNotice(session.activity);
+  const hasRawTransientNotice = Object.hasOwn(session.activity, 'transientNotice');
+  const transientNoticeChanged =
+    effectiveTransientNotice === undefined
+      ? hasRawTransientNotice
+      : !isSameTransientNotice(session.activity.transientNotice, effectiveTransientNotice);
+
   const activityChanged =
-    currentQueued !== effectiveQueued || currentActiveTool !== effectiveActiveTool;
+    currentQueued !== effectiveQueued ||
+    currentActiveTool !== effectiveActiveTool ||
+    transientNoticeChanged;
   const fieldsChanged =
     effectiveCompleted !== session.lastCompletedAt ||
     effectiveModel !== session.model ||
@@ -91,11 +102,17 @@ function applySummaryFields(
 
   let nextActivity = session.activity;
   if (activityChanged) {
-    const { queuedCount: _omitQ, activeTool: _omitT, ...rest } = session.activity;
+    const {
+      queuedCount: _omitQ,
+      activeTool: _omitT,
+      transientNotice: _omitN,
+      ...rest
+    } = session.activity;
     nextActivity = {
       ...rest,
       ...(effectiveQueued !== undefined && { queuedCount: effectiveQueued }),
       ...(effectiveActiveTool !== undefined && { activeTool: effectiveActiveTool }),
+      ...(effectiveTransientNotice !== undefined && { transientNotice: effectiveTransientNotice }),
     };
   }
 

@@ -10,6 +10,7 @@ import {
 import type { MarkBaselineCache } from '../../mark-baseline-cache.ts';
 import type { PendingCatalogChange } from '../catalog-change-log.ts';
 import {
+  extractStoredTransientNoticeSignature,
   isWorkingActivityState as working,
   sessionSummaryHash as summaryHash,
   withStoredSessionMetadata,
@@ -39,6 +40,7 @@ export interface SqliteCatalogReconcileDeps {
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ) => void;
   purgeInvisibleSession: (id: string) => number;
   bumpCatalog: (changes?: readonly PendingCatalogChange[]) => void;
@@ -174,6 +176,7 @@ export function reconcileSqliteCatalog(
       }
       const priorPayload = getPriorPayload(s.id);
       const priorArchived = extractStoredSessionArchived(priorPayload);
+      const priorNoticeSig = extractStoredTransientNoticeSignature(priorPayload);
       const summarySession = withStoredSessionMetadata(s, priorPayload, old?.state);
       const saved = deps.saveSummary(summarySession);
       changed += saved;
@@ -193,7 +196,7 @@ export function reconcileSqliteCatalog(
       const activity = summarySession.activity;
       const waitSig = waitingSignature(activity.waiting);
       const fresh = !old && known.has(summarySession.agent);
-      deps.announceSummary(summarySession, old, signature, waitSig, priorArchived);
+      deps.announceSummary(summarySession, old, signature, waitSig, priorArchived, priorNoticeSig);
       const changedObserved = Boolean(
         old &&
         (old.summary !== signature ||

@@ -1,0 +1,160 @@
+/* Non-blocking transient runtime notices (upstream retries, rate limits, auth issues)
+   shown below the running bar while `activity.state === 'running'`. */
+:where([data-pier-ui]) .flow-transient-notice {
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0 0 8px;
+  padding: 7px 10px;
+  border-radius: var(--pier-radius-md, 10px);
+  border: 1px solid var(--pier-warning-border, rgba(217, 119, 6, 0.28));
+  background: var(--pier-warning-bg, #fffbeb);
+  color: var(--pier-text, #17171b);
+  font-size: 12.5px;
+  line-height: 1.45;
+  text-align: start;
+}
+
+:where([data-pier-ui]) .flow-transient-notice.is-danger {
+  border-color: var(--pier-danger-border, rgba(220, 38, 38, 0.26));
+  background: var(--pier-danger-bg, #fef2f2);
+}
+
+:where([data-pier-ui]) .flow-transient-notice-glyph {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 18px;
+}
+
+:where([data-pier-ui]) .flow-transient-notice-dot {
+  position: relative;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pier-warning, #b45309);
+  animation: pier-transient-pulse 2s ease-in-out infinite;
+}
+
+:where([data-pier-ui]) .flow-transient-notice.is-danger .flow-transient-notice-dot {
+  background: var(--pier-danger, #dc2626);
+}
+
+:where([data-pier-ui]) .flow-transient-notice-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+:where([data-pier-ui]) .flow-transient-notice-headline {
+  font-weight: 600;
+  color: color-mix(in srgb, var(--pier-warning, #b45309) 92%, var(--pier-text, #17171b));
+  overflow-wrap: anywhere;
+}
+
+:where([data-pier-ui]) .flow-transient-notice.is-danger .flow-transient-notice-headline {
+  color: color-mix(in srgb, var(--pier-danger, #b42318) 85%, var(--pier-text, #17171b));
+}
+
+:where([data-pier-ui]) .flow-transient-notice-detail {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--pier-text, #17171b);
+  opacity: 0.88;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Standalone dark-mode fallback parity when mounted without host design-system.css. */
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .flow-transient-notice {
+  border-color: var(--pier-warning-border, rgba(251, 191, 36, 0.28));
+  background: var(--pier-warning-bg, rgba(245, 158, 11, 0.14));
+  color: var(--pier-text, #f3f4f6);
+}
+
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .flow-transient-notice.is-danger {
+  border-color: var(--pier-danger-border, rgba(248, 113, 113, 0.28));
+  background: var(--pier-danger-bg, rgba(239, 68, 68, 0.14));
+}
+
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .flow-transient-notice-headline {
+  color: var(--pier-warning, #fbbf24);
+}
+
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .flow-transient-notice.is-danger
+  .flow-transient-notice-headline {
+  color: var(--pier-danger, #f87171);
+}
+
+:where(
+    [data-theme='dark'] [data-pier-ui],
+    [data-pier-theme='dark'] [data-pier-ui],
+    [data-theme='dark'][data-pier-ui],
+    [data-pier-theme='dark'][data-pier-ui]
+  )
+  .flow-transient-notice-detail {
+  color: var(--pier-text, #f3f4f6);
+}
+
+@keyframes pier-transient-pulse {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 639px) {
+  :where([data-pier-ui]) .flow-transient-notice {
+    padding: 6px 8px;
+    gap: 6px;
+    font-size: 12px;
+  }
+  :where([data-pier-ui]) .flow-transient-notice-detail {
+    font-size: 11.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :where([data-pier-ui]) .flow-transient-notice-dot {
+    animation: none;
+    opacity: 0.9;
+  }
+}

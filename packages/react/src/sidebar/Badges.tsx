@@ -5,6 +5,7 @@ import {
 } from '@ai-pier/core';
 import type { Activity, PierMcpAccess, Session } from '@ai-pier/core';
 import type { PierLocale } from '../primitives/shared.ts';
+import { transientNoticePresentation } from '../flow/transient-notice-presentation.ts';
 import { waitingPresentation, waitKindLabel } from '../flow/waiting-presentation.ts';
 
 export const activityNames: Record<Activity['state'], string> = {
@@ -48,6 +49,25 @@ export function ActivityBadge({
     : undefined;
   const isHumanBlocking = isBlockingSessionActivity(activity);
   const isTerminal = isTerminalSessionActivity(activity);
+  const transientNotice =
+    !isHumanBlocking && !isTerminal ? transientNoticePresentation(activity, locale) : undefined;
+  if (transientNotice) {
+    const title = waiting
+      ? `${transientNotice.tooltip} · ${waiting.headline}`
+      : transientNotice.tooltip;
+    return (
+      <span
+        className={`activity activity-transient-notice is-${transientNotice.tone}`}
+        data-activity="running"
+        data-transient-notice={transientNotice.kind}
+        data-notice-attempt={transientNotice.attempt}
+        title={title}
+      >
+        <i aria-hidden="true" />
+        {transientNotice.badgeLabel}
+      </span>
+    );
+  }
   if (waiting && !isHumanBlocking && !isTerminal) {
     const primary = waiting.groups[0];
     const noun = waitKindLabel(primary.kind, locale, primary.count);

@@ -2,11 +2,13 @@ import {
   formatWorkDuration,
   runningBarPresentation,
   runningSparklePaths,
+  transientNoticePresentation,
   waitingPresentation,
   waitKindLabel,
   resolveWaitLocale,
   workDisclosureLabel,
   type RunningBarProps as ReactRunningBarProps,
+  type TransientNoticeLineProps as ReactTransientNoticeLineProps,
   type WaitLocale,
   type WorkDisclosureProps as ReactWorkDisclosureProps,
 } from '@ai-pier/react';
@@ -23,6 +25,7 @@ import {
 } from 'vue';
 
 export type RunningBarProps = Omit<ReactRunningBarProps, 'leading' | 'trailing'>;
+export type TransientNoticeLineProps = ReactTransientNoticeLineProps;
 export type WaitingLineProps = {
   waiting: readonly ActivityWaitItem[];
   locale?: WaitLocale;
@@ -139,6 +142,49 @@ export const WaitingLine = defineComponent({
   },
 });
 
+export const TransientNoticeLine = defineComponent({
+  name: 'PierTransientNoticeLine',
+  props: {
+    activity: { type: Object as PropType<TransientNoticeLineProps['activity']>, required: true },
+    locale: { type: String as PropType<WaitLocale>, default: undefined },
+    className: String,
+  },
+  setup(props) {
+    return () => {
+      const locale = resolveWaitLocale(props.locale);
+      const presentation = transientNoticePresentation(props.activity, locale);
+      if (!presentation) return null;
+      return h(
+        'div',
+        {
+          'data-pier-ui': '',
+          'data-transient-notice': '',
+          'data-notice-kind': presentation.kind,
+          'data-notice-tone': presentation.tone,
+          'data-notice-attempt': presentation.attempt,
+          role: 'status',
+          'aria-live': 'polite',
+          title: presentation.tooltip,
+          class: props.className
+            ? `flow-transient-notice is-${presentation.tone} ${props.className}`
+            : `flow-transient-notice is-${presentation.tone}`,
+        },
+        [
+          h('span', { class: 'flow-transient-notice-glyph', 'aria-hidden': 'true' }, [
+            h('span', { class: 'flow-transient-notice-dot' }),
+          ]),
+          h('div', { class: 'flow-transient-notice-body' }, [
+            h('span', { class: 'flow-transient-notice-headline' }, presentation.headline),
+            presentation.detail
+              ? h('span', { class: 'flow-transient-notice-detail' }, presentation.detail)
+              : null,
+          ]),
+        ],
+      );
+    };
+  },
+});
+
 export const RunningBar = defineComponent({
   name: 'PierRunningBar',
   props: {
@@ -160,11 +206,12 @@ export const RunningBar = defineComponent({
         props.awaitingReply,
         locale,
       );
+      const transientNotice = transientNoticePresentation(props.activity, locale);
       const waiting =
         props.activity.waiting && props.activity.waiting.length > 0
           ? props.activity.waiting
           : undefined;
-      if (!presentation && !waiting) return null;
+      if (!presentation && !waiting && !transientNotice) return null;
       const nodes: VNodeChild[] = [];
       if (presentation) {
         nodes.push(
@@ -205,6 +252,9 @@ export const RunningBar = defineComponent({
             ],
           ),
         );
+      }
+      if (transientNotice) {
+        nodes.push(h(TransientNoticeLine, { key: 'notice', activity: props.activity, locale }));
       }
       if (waiting) nodes.push(h(WaitingLine, { key: 'waiting', waiting, locale }));
       return nodes;

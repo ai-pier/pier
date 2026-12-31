@@ -1,13 +1,15 @@
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
-import type {
-  Activity,
-  Agent,
-  Detail,
-  HistoryObservation,
-  NativeTransition,
-  PierEvent,
-  Session,
-  SessionList,
+import {
+  normalizeActivityTransientNotice,
+  transientNoticeSignature,
+  type Activity,
+  type Agent,
+  type Detail,
+  type HistoryObservation,
+  type NativeTransition,
+  type PierEvent,
+  type Session,
+  type SessionList,
 } from '@ai-pier/core';
 import { hasUnavailableCatalogIssueForAgent } from '../catalog-changelog-continuity.ts';
 import {
@@ -338,8 +340,8 @@ export class SqliteEventObservations {
         db: this.db,
         context: this.context,
         saveSummary: (s) => this.saveSummary(s),
-        announceSummary: (s, old, sig, waitSig, priorArchived) =>
-          this.announceSummary(s, old, sig, waitSig, priorArchived),
+        announceSummary: (s, old, sig, waitSig, priorArchived, priorNoticeSig) =>
+          this.announceSummary(s, old, sig, waitSig, priorArchived, priorNoticeSig),
         bumpCatalog: (changes) => {
           const issuesRow = changes?.length
             ? (this.stmt("SELECT value FROM event_settings WHERE key='catalog_issues'").get() as
@@ -371,8 +373,8 @@ export class SqliteEventObservations {
         markBaselines: this.markBaselines,
         catalogFastPath: this.catalogFastPath,
         saveSummary: (s) => this.saveSummary(s),
-        announceSummary: (s, old, sig, waitSig, priorArchived) =>
-          this.announceSummary(s, old, sig, waitSig, priorArchived),
+        announceSummary: (s, old, sig, waitSig, priorArchived, priorNoticeSig) =>
+          this.announceSummary(s, old, sig, waitSig, priorArchived, priorNoticeSig),
         purgeInvisibleSession: (id) => this.purgeInvisibleSession(id),
         bumpCatalog: (changes) => this.bumpCatalog(changes),
       },
@@ -389,6 +391,7 @@ export class SqliteEventObservations {
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ) {
     const activity = s.activity;
     if (!old) {
@@ -396,7 +399,10 @@ export class SqliteEventObservations {
       return;
     }
     const waitChanged = (old.wait_signature ?? '') !== waitSig;
-    if (old.state !== activity.state || waitChanged) {
+    const noticeChanged =
+      priorNoticeSig !== undefined &&
+      priorNoticeSig !== transientNoticeSignature(normalizeActivityTransientNotice(activity));
+    if (old.state !== activity.state || waitChanged || noticeChanged) {
       this.context.emit(s, {
         type: 'session.activity',
         activity,
@@ -473,8 +479,8 @@ export class SqliteEventObservations {
         loadFullMarkBaseline: (sessionId) => this.loadMarkBaseline(sessionId),
         readStoredPayload: (id) => this.readStoredPayload(id),
         saveSummary: (s) => this.saveSummary(s),
-        announceSummary: (s, old, sig, waitSig, priorArchived) =>
-          this.announceSummary(s, old, sig, waitSig, priorArchived),
+        announceSummary: (s, old, sig, waitSig, priorArchived, priorNoticeSig) =>
+          this.announceSummary(s, old, sig, waitSig, priorArchived, priorNoticeSig),
         bumpCatalog: (changes) => this.bumpCatalog(changes),
         clearFastPath: (id) => this.catalogFastPath.delete(id),
         reconcileLiveItems: this.reconcileLiveItems,

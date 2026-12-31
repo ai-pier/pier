@@ -82,6 +82,24 @@
     animation: pier-sidebar-pulse 2.4s ease-in-out infinite;
   }
 
+  .activity-transient-notice.is-warning {
+    color: var(--tone-attention);
+  }
+
+  .activity-transient-notice.is-warning i {
+    background: var(--dot-attention);
+    animation: pier-sidebar-pulse 1.8s ease-in-out infinite;
+  }
+
+  .activity-transient-notice.is-danger {
+    color: var(--tone-danger);
+  }
+
+  .activity-transient-notice.is-danger i {
+    background: var(--dot-danger);
+    animation: pier-sidebar-pulse 1.8s ease-in-out infinite;
+  }
+
   .activity-waiting-approval,
   .activity-waiting-input {
     color: var(--tone-attention);
@@ -104,7 +122,8 @@
 
   @media (prefers-reduced-motion: reduce) {
     .activity-running i,
-    .activity-waiting i {
+    .activity-waiting i,
+    .activity-transient-notice i {
       animation: none;
     }
   }

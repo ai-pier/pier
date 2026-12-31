@@ -2,6 +2,8 @@ import type { ReactNode } from 'react';
 import type { Activity, TurnSummary } from '@ai-pier/core';
 import { LiveClock } from './flow/LiveClock.tsx';
 import { runningBarPresentation, runningSparklePaths } from './flow/run-presentation.ts';
+import { transientNoticePresentation } from './flow/transient-notice-presentation.ts';
+import { TransientNoticeLine } from './TransientNoticeLine.tsx';
 import { WaitingLine } from './WaitingLine.tsx';
 import { resolveWaitLocale, type WaitLocale } from './flow/waiting-presentation.ts';
 
@@ -60,8 +62,9 @@ export function RunningBar({
     awaitingReply,
     language,
   );
+  const transientNotice = transientNoticePresentation(activity, language);
   const waiting = activity.waiting && activity.waiting.length > 0 ? activity.waiting : undefined;
-  if (!presentation && !waiting) return null;
+  if (!presentation && !waiting && !transientNotice) return null;
   return (
     <>
       {presentation && (
@@ -88,6 +91,7 @@ export function RunningBar({
           </div>
         </div>
       )}
+      {transientNotice && <TransientNoticeLine activity={activity} locale={language} />}
       {waiting && <WaitingLine waiting={waiting} locale={language} />}
     </>
   );
