@@ -3,6 +3,30 @@ import { mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import ts from 'typescript';
+
+// tsc rewrites runtime imports, but leaves relative .ts specifiers in emitted
+// declarations. Use its module scanner to avoid editing examples or literal types.
+export async function rewriteCoreDeclarations(types) {
+  for (const entry of await readdir(types, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.d.ts')) continue;
+    const file = join(entry.parentPath, entry.name);
+    const source = await readFile(file, 'utf8');
+    let output = '';
+    let offset = 0;
+    for (const ref of ts.preProcessFile(source, true).importedFiles) {
+      if (!ts.isExternalModuleNameRelative(ref.fileName) || !ref.fileName.endsWith('.ts')) continue;
+      const start = ref.pos + 1;
+      const end = ref.end + 1;
+      if (source.slice(start, end) !== ref.fileName) {
+        throw new Error(`Unexpected module specifier in ${file} at ${ref.pos}`);
+      }
+      output += source.slice(offset, start) + ref.fileName.slice(0, -3) + '.js';
+      offset = end;
+    }
+    if (offset) await writeFile(file, output + source.slice(offset));
+  }
+}
 
 /** Build exactly the manifest's public contracts, shared by standalone and distribution builds. */
 export async function buildCorePackage(root, output, version) {
@@ -56,12 +80,7 @@ export async function buildCorePackage(root, output, version) {
   );
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`Core declarations exited with status ${result.status}`);
-  // The declarations must resolve the emitted JavaScript, not unpublished source files.
-  for (const name of await readdir(types)) {
-    const file = join(types, name);
-    const declaration = await readFile(file, 'utf8');
-    await writeFile(file, declaration.replace(/(from '\.\/[^']+)\.ts'/g, "$1.js'"));
-  }
+  await rewriteCoreDeclarations(types);
   await writeFile(
     join(output, 'package.json'),
     JSON.stringify(
