@@ -9,6 +9,7 @@ import type {
 } from './index.ts';
 import type { PierWebSdkClient } from './plugin-web-sdk.ts';
 export type * from './plugin-web-sdk.ts';
+export type { ScopedShareWorkbenchPresentation } from './scoped-share.ts';
 export interface PierWebState {
   sessions: readonly Session[];
   selectedSessionId?: string;
@@ -389,8 +390,19 @@ export interface PierWebSlotContexts {
     onClearStandalone?(): void;
   };
   'session-escape-actions': SessionEscapeActionsContext;
+  'scoped-share.manage': ScopedShareManagementContext;
   'workbench.sidePane': PierSidePaneContext;
   overlay: Record<string, never>;
+}
+
+/** Generic owner-side context passed when mounting a scoped-share management UI extension. */
+export interface ScopedShareManagementContext {
+  readonly provider: string;
+  readonly scopeId: string;
+  readonly locale: 'zh' | 'en';
+  readonly isEn: boolean;
+  readonly theme: 'light' | 'dark';
+  readonly close: () => void;
 }
 
 /** Generic read-only context for session continuation / escape action plugins. */

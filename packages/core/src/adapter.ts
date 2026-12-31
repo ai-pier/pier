@@ -38,6 +38,7 @@ import type {
   PendingQuestion,
   PermissionMode,
 } from './replies.ts';
+import type { ScopedRuntimeCapability, ScopedSendContext } from './scoped-runtime.ts';
 export const historyLimits = { recentTurns: 4, maxTurns: 20, cursorLength: 512 } as const;
 export interface TranscriptReadOptions {
   toolBodies?: 'on-demand';
@@ -254,6 +255,12 @@ export interface Adapter {
   readonly supportsDisallowedTools?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];
   readonly forkRequiresPrompt?: boolean;
+  /**
+   * Explicit five-flag runtime isolation declaration required before the host
+   * allows scoped collaborative text turns on this adapter. Absent or partial
+   * declarations fail closed.
+   */
+  readonly scopedRuntimeCapability?: ScopedRuntimeCapability;
   pierMcpAccess?(nativeId: string): PierMcpAccess | undefined;
   sessionProvider?(nativeId: string): string | undefined;
   fork?(nativeId: string, options: ForkAdapterOptions): Promise<Receipt>;
@@ -311,6 +318,12 @@ export interface Adapter {
       onStream?: (update: NativeStreamUpdate) => void;
     },
   ): Promise<Receipt>;
+  /**
+   * Optional isolated send entry point for scoped collaborative text turns.
+   * Implementations MUST enforce `context.trustedPolicyStatement`,
+   * `context.origin`, and `context.toolPolicy` independently of untrusted `text`.
+   */
+  sendScoped?(nativeId: string, text: string, context: ScopedSendContext): Promise<Receipt>;
   inspectApprovals?(nativeId: string): Promise<Approval[]>;
   decideApproval?(nativeId: string, key: string, decision: Decision): Promise<void>;
   answerQuestion?(nativeId: string, response: QuestionResponse, requestId: string): Promise<void>;
