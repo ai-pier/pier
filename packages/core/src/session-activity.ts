@@ -1,4 +1,5 @@
 import type { Activity } from './index.ts';
+import { applyActivityTransientNotice } from './activity-transient-notice.ts';
 
 export interface ApprovalLike {
   outcome?: unknown;
@@ -64,16 +65,20 @@ export function isLiveRunningActivity(activity?: Activity): boolean {
  * `waiting-approval` base state is cleared rather than kept indefinitely.
  */
 export function projectSessionActivity(input: ProjectSessionActivityInput): Activity {
-  const base: Activity = input.activity ?? { state: 'unknown' };
+  const base: Activity = applyActivityTransientNotice(input.activity ?? { state: 'unknown' });
   const unresolvedApprovals =
     input.approvals !== undefined
       ? countUnresolvedApprovals(input.approvals)
       : input.approvalsCount;
   if ((unresolvedApprovals ?? 0) > 0) {
-    return base.state === 'waiting-approval' ? base : { ...base, state: 'waiting-approval' };
+    return base.state === 'waiting-approval'
+      ? base
+      : applyActivityTransientNotice({ ...base, state: 'waiting-approval' });
   }
   if ((input.pendingQuestionsCount ?? 0) > 0) {
-    return base.state === 'waiting-input' ? base : { ...base, state: 'waiting-input' };
+    return base.state === 'waiting-input'
+      ? base
+      : applyActivityTransientNotice({ ...base, state: 'waiting-input' });
   }
   if (
     base.state === 'waiting-approval' &&
@@ -81,7 +86,10 @@ export function projectSessionActivity(input: ProjectSessionActivityInput): Acti
     input.approvals.length > 0 &&
     unresolvedApprovals === 0
   ) {
-    return { ...base, state: base.waiting?.length ? 'running' : 'idle' };
+    return applyActivityTransientNotice({
+      ...base,
+      state: base.waiting?.length ? 'running' : 'idle',
+    });
   }
   return base;
 }
@@ -94,10 +102,11 @@ export function mergeProjectedActivity(
   current: Activity | undefined,
   incoming: Activity,
 ): Activity {
-  if (current?.queuedCount !== undefined && incoming.queuedCount === undefined) {
-    return { ...incoming, queuedCount: current.queuedCount };
+  const normalizedIncoming = applyActivityTransientNotice(incoming);
+  if (current?.queuedCount !== undefined && normalizedIncoming.queuedCount === undefined) {
+    return { ...normalizedIncoming, queuedCount: current.queuedCount };
   }
-  return incoming;
+  return normalizedIncoming;
 }
 
 function parseTimestampMs(value: string | undefined): number | undefined {

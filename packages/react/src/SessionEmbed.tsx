@@ -12,6 +12,7 @@ import { PierClient, type PierWebPluginRuntime, type SharedEventStream } from '@
 import { MessageFlow, type MessageRenderers } from './MessageFlow.tsx';
 import type { FileLinkRef } from './flow/file-link.ts';
 import { RunningBar } from './RunningBar.tsx';
+import { transientNoticePresentation } from './flow/transient-notice-presentation.ts';
 import { PlanDock } from './PlanDock.tsx';
 import { PierQuestionCard } from './primitives/QuestionCard.tsx';
 import { type PierLocale, type PierTheme } from './primitives/shared.ts';
@@ -236,6 +237,7 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
     handleInterrupt,
     handleDecision,
   } = actions;
+  const embedTransientNotice = transientNoticePresentation(detail?.session.activity, locale);
   return (
     <div
       data-pier-ui=""
@@ -247,8 +249,16 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
         <header className="dlg-embed-head">
           <div className="dlg-embed-title-wrap">
             <strong className="dlg-embed-title">{detail?.session.title || activeSessionId}</strong>
-            <span className={`dlg-embed-status is-${detail?.session.activity.state ?? 'unknown'}`}>
-              {activityLabel(detail?.session.activity.state, locale)}
+            <span
+              className={`dlg-embed-status is-${detail?.session.activity.state ?? 'unknown'}${
+                embedTransientNotice ? ` is-transient-${embedTransientNotice.tone}` : ''
+              }`}
+              data-transient-notice={embedTransientNotice?.kind}
+              title={embedTransientNotice?.tooltip}
+            >
+              {embedTransientNotice
+                ? embedTransientNotice.badgeLabel
+                : activityLabel(detail?.session.activity.state, locale)}
             </span>
             {!canCompose && pendingQuestions.length === 0 && detail && (
               <span className="dlg-embed-pill">{isEn ? 'Read-only' : '只读'}</span>
@@ -405,7 +415,9 @@ export function PierSessionEmbed(options: PierSessionEmbedProps) {
         />
       )}
 
-      {detail && <RunningBar activity={detail.session.activity} turns={projectedTurns} />}
+      {detail && (
+        <RunningBar activity={detail.session.activity} turns={projectedTurns} locale={locale} />
+      )}
       {mode !== 'read-only' && approvals.length > 0 && (
         <div
           className="dlg-embed-approvals"

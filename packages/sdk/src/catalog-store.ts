@@ -1,5 +1,6 @@
 import {
   compareIsoTimestamps,
+  isSameTransientNotice,
   mergeProjectedActivity,
   reconcileSessionActivitySnapshot,
   type CatalogChangeEntry,
@@ -43,7 +44,8 @@ function reconcileIncomingSession(
     nextActivity.state === incoming.activity.state &&
     nextActivity.since === incoming.activity.since &&
     nextActivity.activeTool === incoming.activity.activeTool &&
-    nextActivity.queuedCount === incoming.activity.queuedCount
+    nextActivity.queuedCount === incoming.activity.queuedCount &&
+    isSameTransientNotice(nextActivity.transientNotice, incoming.activity.transientNotice)
   ) {
     return incoming;
   }

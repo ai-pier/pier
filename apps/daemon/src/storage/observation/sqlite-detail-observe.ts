@@ -16,6 +16,7 @@ import {
   compactionEvent,
   detailCapabilitiesHash,
   extractStoredSessionFailure,
+  extractStoredTransientNoticeSignature,
   isStaleCatalogUpsert,
   sessionFailedEmission,
   sessionSummaryHash as summaryHash,
@@ -56,6 +57,7 @@ export interface SqliteDetailObserveDeps {
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ) => void;
   bumpCatalog: (changes?: readonly PendingCatalogChange[]) => void;
   clearFastPath: (sessionId: string) => void;
@@ -89,6 +91,7 @@ export function observeSqliteDetail(
     const coarseResync = Number(observed.marks_resync ?? 0) === 1;
     const priorPayload = deps.readStoredPayload(session.id);
     const priorArchived = extractStoredSessionArchived(priorPayload);
+    const priorNoticeSig = extractStoredTransientNoticeSignature(priorPayload);
     const staleSummary = isStaleCatalogUpsert(session, priorPayload);
     const priorFailure = extractStoredSessionFailure(priorPayload);
     const summarySession = withStoredSessionMetadata(session, priorPayload, observed.state, detail);
@@ -117,7 +120,14 @@ export function observeSqliteDetail(
               ],
         );
       }
-      deps.announceSummary(summarySession, observed, signature, waitSig, priorArchived);
+      deps.announceSummary(
+        summarySession,
+        observed,
+        signature,
+        waitSig,
+        priorArchived,
+        priorNoticeSig,
+      );
     }
 
     const failedEvent = sessionFailedEmission(detail, priorFailure);

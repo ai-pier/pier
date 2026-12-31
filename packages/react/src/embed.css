@@ -72,9 +72,15 @@
 }
 
 :where([data-pier-embed]) .dlg-embed-status.is-waiting-approval,
-:where([data-pier-embed]) .dlg-embed-status.is-waiting-input {
+:where([data-pier-embed]) .dlg-embed-status.is-waiting-input,
+:where([data-pier-embed]) .dlg-embed-status.is-transient-warning {
   background: var(--pier-warning-bg, #fff4e5);
   color: var(--pier-warning, #b54708);
+}
+
+:where([data-pier-embed]) .dlg-embed-status.is-transient-danger {
+  background: var(--pier-danger-bg, #fef3f2);
+  color: var(--pier-danger, #b42318);
 }
 
 :where([data-pier-embed]) .dlg-embed-actions {

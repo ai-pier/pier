@@ -75,6 +75,7 @@ export { WorkSteps } from './WorkSteps.tsx';
 export type { PierToolBodyLoader } from './tool-body-loader.ts';
 export { WorkDisclosure, type WorkDisclosureProps } from './WorkDisclosure.tsx';
 export { RunningBar, type RunningBarProps } from './RunningBar.tsx';
+export { TransientNoticeLine, type TransientNoticeLineProps } from './TransientNoticeLine.tsx';
 export { WaitingLine, type WaitingLineProps } from './WaitingLine.tsx';
 export { PlanDock, type PlanDockProps } from './PlanDock.tsx';
 
@@ -110,6 +111,11 @@ export {
   runningSparklePaths,
   workDisclosureLabel,
 } from './flow/run-presentation.ts';
+export {
+  transientNoticePresentation,
+  type TransientNoticePresentation,
+  type TransientNoticeTone,
+} from './flow/transient-notice-presentation.ts';
 export {
   waitingPresentation,
   waitKindLabel,

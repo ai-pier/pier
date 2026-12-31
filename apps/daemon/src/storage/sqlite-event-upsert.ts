@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { waitingSignature, type Agent, type Session } from '@ai-pier/core';
 import type { MarkBaselineCache } from '../mark-baseline-cache.ts';
 import {
+  extractStoredTransientNoticeSignature,
   isStaleCatalogUpsert,
   isWorkingActivityState as working,
   sessionSummaryHash as summaryHash,
@@ -95,6 +96,7 @@ export interface SqliteUpsertCatalogDeps {
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ) => void;
   bumpCatalog: (changes?: readonly PendingCatalogChange[]) => void;
 }
@@ -117,6 +119,7 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
       .get(session.id)?.payload;
     if (isStaleCatalogUpsert(session, priorPayload)) return;
     const priorArchived = extractStoredSessionArchived(priorPayload);
+    const priorNoticeSig = extractStoredTransientNoticeSignature(priorPayload);
     const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
     const saved = saveSummary(summarySession);
     const knownSource = Boolean(
@@ -126,7 +129,7 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
     const activity = summarySession.activity;
     const waitSig = waitingSignature(activity.waiting);
     const fresh = !old && knownSource;
-    announceSummary(summarySession, old, signature, waitSig, priorArchived);
+    announceSummary(summarySession, old, signature, waitSig, priorArchived, priorNoticeSig);
     const isWorking = working(activity.state);
     const failedWithoutFailureRecord = activity.state === 'failed' && !summarySession.lastFailure;
     const changedObserved = Boolean(

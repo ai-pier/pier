@@ -46,6 +46,7 @@ import type {
 import {
   agentIdPattern,
   agentName,
+  applyActivityTransientNotice,
   attachScopedDetailFailure,
   PierError,
   historyLimits,
@@ -515,7 +516,7 @@ export class PierService {
       agent: adapter.agent,
       ...(label && { agentLabel: label }),
       id,
-      activity: session.activity ?? { state: 'unknown' },
+      activity: applyActivityTransientNotice(session.activity ?? { state: 'unknown' }),
       ...(pierMcp && { pierMcp }),
       ...(provider && { provider }),
     };

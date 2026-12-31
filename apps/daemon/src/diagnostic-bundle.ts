@@ -1,5 +1,10 @@
 import { arch as osArch, platform as osPlatform } from 'node:os';
-import type { Detail, DeviceConnectionError, Session } from '@ai-pier/core';
+import {
+  normalizeActivityTransientNotice,
+  type Detail,
+  type DeviceConnectionError,
+  type Session,
+} from '@ai-pier/core';
 import {
   clampSingleLine,
   collectFocusedLogSlices,
@@ -89,6 +94,7 @@ export interface DiagnosticSessionFocus {
     since?: string;
     focus?: { text: string; since?: string };
     waiting?: Array<{ kind: string; count?: number; since?: string }>;
+    transientNotice?: { kind: string; message: string; attempt?: number; at?: string };
   };
   access?: {
     mode: string;
@@ -210,6 +216,7 @@ function extractSessionFocus(
     };
   }
   const session = isDetail(found) ? found.session : found;
+  const notice = normalizeActivityTransientNotice(session.activity);
   const activity = session.activity
     ? {
         state: session.activity.state,
@@ -226,6 +233,14 @@ function extractSessionFocus(
             ...(item.count !== undefined && { count: item.count }),
             ...(item.since && { since: item.since }),
           })),
+        }),
+        ...(notice && {
+          transientNotice: {
+            kind: notice.kind,
+            message: clampSingleLine(redactDiagnosticText(notice.message), 200),
+            ...(notice.attempt !== undefined && { attempt: notice.attempt }),
+            ...(notice.at && { at: notice.at }),
+          },
         }),
       }
     : undefined;

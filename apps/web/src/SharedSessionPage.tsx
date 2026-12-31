@@ -463,6 +463,7 @@ function SharedSessionReader({
                         <RunningBar
                           activity={transcript.session.activity}
                           turns={transcript.turns}
+                          locale={isEn ? 'en' : 'zh'}
                         />
                         <div className="readonly" data-testid="read-only">
                           <strong>仅可查看</strong>

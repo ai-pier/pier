@@ -2,6 +2,7 @@ import {
   compareIsoTimestamps,
   isBlockingSessionActivity,
   isLiveRunningActivity,
+  isSameTransientNotice,
   mergeProjectedActivity,
   projectSessionActivity,
   reconcileSessionActivitySnapshot,
@@ -53,7 +54,8 @@ function isSameActivity(a: Activity | undefined | null, b: Activity): boolean {
     a.activeTool !== b.activeTool ||
     a.queuedCount !== b.queuedCount ||
     a.focus?.text !== b.focus?.text ||
-    a.focus?.since !== b.focus?.since
+    a.focus?.since !== b.focus?.since ||
+    !isSameTransientNotice(a.transientNotice, b.transientNotice)
   ) {
     return false;
   }

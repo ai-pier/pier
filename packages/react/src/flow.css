@@ -8,6 +8,7 @@
 @import './flow/message-actions.css';
 @import './flow/message-multiselect.css';
 @import './flow-waiting.css';
+@import './flow-transient-notice.css';
 @import './flow-pending.css';
 @import './primitives/pier-select.css';
 @import './primitives/pier-assist-bar.css';

@@ -1,4 +1,5 @@
 import {
+  applyActivityTransientNotice,
   compareIsoTimestamps,
   resolveReadableSessionWatermark,
   type PierEvent,
@@ -459,7 +460,11 @@ export class SessionHudController extends HudStore<SessionHudSnapshot> {
         return {
           ...row,
           lastCompletedAt: maxIso(row.lastCompletedAt, stamp) ?? stamp,
-          ...(canTransitionIdle ? { activity: { ...row.activity, state: 'idle' as const } } : {}),
+          ...(canTransitionIdle
+            ? {
+                activity: applyActivityTransientNotice({ ...row.activity, state: 'idle' as const }),
+              }
+            : {}),
         };
       });
       if (matched) this.publish(this.getSnapshot().phase, this.getSnapshot().error);

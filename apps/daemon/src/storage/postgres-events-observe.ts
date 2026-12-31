@@ -9,13 +9,16 @@ import type {
 } from '@ai-pier/core';
 import {
   isIncompleteCatalogIssue,
+  normalizeActivityTransientNotice,
   normalizeSourceIssueSeverity,
+  transientNoticeSignature,
   waitingSignature,
 } from '@ai-pier/core';
 import { hasUnavailableCatalogIssueForAgent } from '../catalog-changelog-continuity.ts';
 import type { PendingCatalogChange } from './catalog-change-log.ts';
 import {
   EVENT_RETENTION_LIMIT,
+  extractStoredTransientNoticeSignature,
   isWorkingActivityState,
   sessionSummaryHash,
   withStoredSessionMetadata,
@@ -183,6 +186,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ): Promise<void> {
     const activity = session.activity;
     if (!old) {
@@ -190,7 +194,10 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
       return;
     }
     const waitChanged = (old.waitSignature ?? '') !== waitSig;
-    if (old.state !== activity.state || waitChanged) {
+    const noticeChanged =
+      priorNoticeSig !== undefined &&
+      priorNoticeSig !== transientNoticeSignature(normalizeActivityTransientNotice(activity));
+    if (old.state !== activity.state || waitChanged || noticeChanged) {
       await this.emitInTx(tx, batch, session, {
         type: 'session.activity',
         activity,
@@ -318,6 +325,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         previous.delete(s.id);
         const priorPayload = priorCatalog.get(s.id);
         const priorArchived = extractStoredSessionArchived(priorPayload);
+        const priorNoticeSig = extractStoredTransientNoticeSignature(priorPayload);
         const summarySession = withStoredSessionMetadata(s, priorPayload, old?.state);
         const saved = await this.saveSummaryInTx(tx, summarySession);
         changed += saved;
@@ -345,6 +353,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           signature,
           waitSig,
           priorArchived,
+          priorNoticeSig,
         );
         const changedObserved = Boolean(
           old &&
@@ -499,8 +508,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           tables: this.tables,
           isSessionVisible: (id, cwd) => this.isSessionVisible(id, cwd),
           saveSummaryInTx: (exec, s) => this.saveSummaryInTx(exec, s),
-          announceSummaryInTx: (exec, b, s, old, sig, waitSig, priorArchived) =>
-            this.announceSummaryInTx(exec, b, s, old, sig, waitSig, priorArchived),
+          announceSummaryInTx: this.announceSummaryInTx.bind(this),
           bumpCatalogInTx: async (exec, b, changes) => {
             if (!changes?.length) return this.bumpCatalogInTx(exec, b, changes);
             const [degradedHealth, res] = await Promise.all([
@@ -563,8 +571,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         txWithNotifications: (fn) => this.txWithNotifications(fn),
         saveSummaryInTx: (tx, s) => this.saveSummaryInTx(tx, s),
         bumpCatalogInTx: (tx, batch, changes) => this.bumpCatalogInTx(tx, batch, changes),
-        announceSummaryInTx: (tx, batch, s, old, sig, waitSig, priorArchived) =>
-          this.announceSummaryInTx(tx, batch, s, old, sig, waitSig, priorArchived),
+        announceSummaryInTx: this.announceSummaryInTx.bind(this),
         emitInTx: (tx, batch, scope, ev, source, ignoreDup) =>
           this.emitInTx(tx, batch, scope, ev, source, ignoreDup),
         reconcileObservedItems: (d) => this.reconcileObservedItems(d),

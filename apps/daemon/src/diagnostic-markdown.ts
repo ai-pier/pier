@@ -90,6 +90,11 @@ export function formatDiagnosticMarkdown(
       if (s.activity.since) actParts.push(`since=\`${s.activity.since}\``);
       if (s.activity.focus?.text) actParts.push(`focus=\`${s.activity.focus.text}\``);
       if (s.activity.waiting?.length) actParts.push(`waiting=${s.activity.waiting.length}`);
+      if (s.activity.transientNotice) {
+        const tn = s.activity.transientNotice;
+        const attemptSuffix = tn.attempt ? `(#${tn.attempt})` : '';
+        actParts.push(`transientNotice=\`${tn.kind}${attemptSuffix}: ${tn.message}\``);
+      }
       lines.push(`- **活动态**: ${actParts.join(' · ')}`);
     }
     if (s.access) {

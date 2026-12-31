@@ -1,6 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   compareIsoTimestamps,
+  isSameTransientNotice,
+  normalizeActivityTransientNotice,
+  transientNoticeSignature,
   type Agent,
   type Detail,
   type EventKind,
@@ -135,6 +138,11 @@ export function extractStoredSessionFailure(payload: unknown): SessionTurnFailur
 export function extractStoredSessionRecency(payload: unknown): string | undefined {
   const value = parseStoredCatalogPayload(payload)?.recencyAt;
   return typeof value === 'string' && value ? value : undefined;
+}
+
+export function extractStoredTransientNoticeSignature(payload: unknown): string {
+  const activity = parseStoredCatalogPayload(payload)?.activity;
+  return transientNoticeSignature(normalizeActivityTransientNotice(activity));
 }
 
 /**
@@ -347,6 +355,10 @@ export function remoteSessionSnapshotEqual(a: Session, b: Session): boolean {
     a.activity.since !== b.activity.since ||
     a.activity.activeTool !== b.activity.activeTool ||
     a.activity.queuedCount !== b.activity.queuedCount ||
+    !isSameTransientNotice(
+      normalizeActivityTransientNotice(a.activity),
+      normalizeActivityTransientNotice(b.activity),
+    ) ||
     a.device?.id !== b.device?.id ||
     a.device?.name !== b.device?.name
   ) {

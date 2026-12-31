@@ -1,6 +1,7 @@
 import type { Session } from '@ai-pier/core';
 import { waitingSignature } from '@ai-pier/core';
 import {
+  extractStoredTransientNoticeSignature,
   isStaleCatalogUpsert,
   isWorkingActivityState,
   sessionSummaryHash,
@@ -41,6 +42,7 @@ export interface PostgresUpsertCatalogDeps {
     signature: string,
     waitSig: string,
     priorArchived?: boolean,
+    priorNoticeSig?: string,
   ) => Promise<void>;
   bumpCatalogInTx: (
     tx: SqlExecutor,
@@ -88,6 +90,7 @@ export async function upsertPostgresCatalogSessionInTx(
   const priorPayload = priorCat.rows[0]?.payload;
   if (isStaleCatalogUpsert(session, priorPayload)) return;
   const priorArchived = extractStoredSessionArchived(priorPayload);
+  const priorNoticeSig = extractStoredTransientNoticeSignature(priorPayload);
   const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
   const upsertRes = await tx.query(
     `INSERT INTO ${tables.localCatalog} (id, payload) VALUES ($1, $2::jsonb)
@@ -120,7 +123,16 @@ export async function upsertPostgresCatalogSessionInTx(
   const activity = summarySession.activity;
   const waitSig = waitingSignature(activity.waiting);
   const fresh = !old && sourceRes.rows.length > 0;
-  await announceSummaryInTx(tx, batch, summarySession, old, signature, waitSig, priorArchived);
+  await announceSummaryInTx(
+    tx,
+    batch,
+    summarySession,
+    old,
+    signature,
+    waitSig,
+    priorArchived,
+    priorNoticeSig,
+  );
   const changedObserved = Boolean(
     old &&
     (old.summary !== signature ||
