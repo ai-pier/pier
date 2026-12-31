@@ -9,6 +9,9 @@ import {
 } from './event-logic.ts';
 import type { PendingCatalogChange } from './catalog-change-log.ts';
 import type { SqliteEventContext } from './sqlite-event-context.ts';
+import { classifyPendingReason, mergePendingReasonSql } from './observation/pending-tiers.ts';
+import { assertSqliteSummaryFormatReady } from './observation/sqlite-summary-migration.ts';
+import { extractStoredSessionArchived } from './observation/summary-format.ts';
 
 export type StoredSqliteObservedSession = {
   id: string;
@@ -21,6 +24,10 @@ export type StoredSqliteObservedSession = {
   pending: number;
   fresh: number;
   marks_resync?: number;
+  pending_reason?: string | null;
+  pending_generation?: number;
+  pending_content_revision?: string | null;
+  pending_updated_at?: number;
 };
 
 const SESSION_KEYED_TABLES = [
@@ -87,18 +94,20 @@ export interface SqliteUpsertCatalogDeps {
     old: StoredSqliteObservedSession | undefined,
     signature: string,
     waitSig: string,
+    priorArchived?: boolean,
   ) => void;
   bumpCatalog: (changes?: readonly PendingCatalogChange[]) => void;
 }
 
 /**
  * Atomically upsert a single local session into `local_catalog` + `observed` and
- * advance `catalog_revision` + `directory_revision` without running a full catalog reconcile.
+ * advance `catalog_revision` + `directory_revision` only when the stored summary changed.
  */
 export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, session: Session): void {
   const { db, context, saveSummary, announceSummary, bumpCatalog } = deps;
   context.transaction(() => {
     context.assertPublication(session.id);
+    assertSqliteSummaryFormatReady(db);
     if (!context.visible(session.id, session.cwd)) return;
     const old = db.prepare('SELECT * FROM observed WHERE id=?').get(session.id) as unknown as
       | StoredSqliteObservedSession
@@ -107,8 +116,9 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
       .prepare('SELECT payload FROM local_catalog WHERE id=?')
       .get(session.id)?.payload;
     if (isStaleCatalogUpsert(session, priorPayload)) return;
+    const priorArchived = extractStoredSessionArchived(priorPayload);
     const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
-    saveSummary(summarySession);
+    const saved = saveSummary(summarySession);
     const knownSource = Boolean(
       db.prepare('SELECT 1 FROM sources WHERE agent=?').get(summarySession.agent),
     );
@@ -116,21 +126,42 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
     const activity = summarySession.activity;
     const waitSig = waitingSignature(activity.waiting);
     const fresh = !old && knownSource;
-    announceSummary(summarySession, old, signature, waitSig);
-    const pending = Boolean(
-      fresh ||
-      working(activity.state) ||
-      (activity.state === 'failed' && !summarySession.lastFailure) ||
-      (old &&
-        (old.summary !== signature ||
-          old.state !== activity.state ||
-          (old.wait_signature ?? '') !== waitSig)),
+    announceSummary(summarySession, old, signature, waitSig, priorArchived);
+    const isWorking = working(activity.state);
+    const failedWithoutFailureRecord = activity.state === 'failed' && !summarySession.lastFailure;
+    const changedObserved = Boolean(
+      old &&
+      (old.summary !== signature ||
+        old.state !== activity.state ||
+        (old.wait_signature ?? '') !== waitSig),
+    );
+    const pendingReason = classifyPendingReason({
+      fresh,
+      working: isWorking,
+      failedWithoutFailureRecord,
+      changed: changedObserved,
+    });
+    const pending = pendingReason !== null;
+    const nowMs = Date.now();
+    const mergedReasonSql = mergePendingReasonSql(
+      'observed.pending_reason',
+      'excluded.pending_reason',
     );
     db.prepare(
-      `INSERT INTO observed(id,cwd,agent,summary,state,wait_signature,pending,fresh) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET cwd=excluded.cwd,summary=excluded.summary,state=excluded.state,
-      wait_signature=excluded.wait_signature,
-      pending=max(observed.pending,excluded.pending)
+      `INSERT INTO observed(
+         id,cwd,agent,summary,state,wait_signature,pending,fresh,
+         pending_reason,pending_generation,pending_content_revision,pending_updated_at
+       ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        cwd=excluded.cwd,
+        summary=excluded.summary,
+        state=excluded.state,
+        wait_signature=excluded.wait_signature,
+        pending=max(observed.pending,excluded.pending),
+        pending_reason=CASE WHEN excluded.pending=1 THEN ${mergedReasonSql} ELSE observed.pending_reason END,
+        pending_generation=CASE WHEN excluded.pending=1 THEN observed.pending_generation+1 ELSE observed.pending_generation END,
+        pending_content_revision=CASE WHEN excluded.pending=1 THEN excluded.pending_content_revision ELSE observed.pending_content_revision END,
+        pending_updated_at=CASE WHEN excluded.pending=1 THEN excluded.pending_updated_at ELSE observed.pending_updated_at END
       WHERE observed.cwd IS NOT excluded.cwd
          OR observed.summary IS NOT excluded.summary
          OR observed.state IS NOT excluded.state
@@ -145,19 +176,25 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
       waitSig,
       +pending,
       +fresh,
+      pendingReason,
+      pending ? 1 : 0,
+      pending ? signature : null,
+      pending ? nowMs : 0,
     );
-    db.prepare(
-      `INSERT INTO event_settings VALUES('catalog_observed_at',?)
-       ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-    ).run(new Date().toISOString());
-    bumpCatalog([
-      {
-        op: 'upsert',
-        sessionId: summarySession.id,
-        cwd: summarySession.cwd,
-        session: summarySession,
-      },
-    ]);
+    if (saved > 0) {
+      db.prepare(
+        `INSERT INTO event_settings VALUES('catalog_observed_at',?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      ).run(new Date(nowMs).toISOString());
+      bumpCatalog([
+        {
+          op: 'upsert',
+          sessionId: summarySession.id,
+          cwd: summarySession.cwd,
+          session: summarySession,
+        },
+      ]);
+    }
   });
 }
 
@@ -167,14 +204,53 @@ export function finishSqliteObservedDetail(
   staleSummary: boolean,
   waitSig: string,
   signature: string,
+  expectedPendingGeneration?: number,
 ): void {
   if (staleSummary) {
-    db.prepare('UPDATE observed SET seen=1,pending=0,fresh=0,marks_resync=0 WHERE id=?').run(
+    if (expectedPendingGeneration !== undefined) {
+      db.prepare(
+        `UPDATE observed
+            SET seen=1,
+                pending=CASE WHEN pending_generation=? THEN 0 ELSE pending END,
+                pending_reason=CASE WHEN pending_generation=? THEN NULL ELSE pending_reason END,
+                fresh=0,
+                marks_resync=0
+          WHERE id=?`,
+      ).run(expectedPendingGeneration, expectedPendingGeneration, session.id);
+      return;
+    }
+    db.prepare(
+      'UPDATE observed SET seen=1,pending=0,pending_reason=NULL,fresh=0,marks_resync=0 WHERE id=?',
+    ).run(session.id);
+    return;
+  }
+  if (expectedPendingGeneration !== undefined) {
+    db.prepare(
+      `UPDATE observed
+          SET seen=1,
+              pending=CASE WHEN pending_generation=? THEN 0 ELSE pending END,
+              pending_reason=CASE WHEN pending_generation=? THEN NULL ELSE pending_reason END,
+              fresh=0,
+              state=?,
+              wait_signature=?,
+              cwd=?,
+              summary=?,
+              marks_resync=0
+        WHERE id=?`,
+    ).run(
+      expectedPendingGeneration,
+      expectedPendingGeneration,
+      session.activity.state,
+      waitSig,
+      session.cwd,
+      signature,
       session.id,
     );
     return;
   }
   db.prepare(
-    'UPDATE observed SET seen=1,pending=0,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0 WHERE id=?',
+    `UPDATE observed
+        SET seen=1,pending=0,pending_reason=NULL,fresh=0,state=?,wait_signature=?,cwd=?,summary=?,marks_resync=0
+      WHERE id=?`,
   ).run(session.activity.state, waitSig, session.cwd, signature, session.id);
 }

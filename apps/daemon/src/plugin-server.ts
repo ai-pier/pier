@@ -23,6 +23,7 @@ import {
   type PluginAssetScope,
 } from './plugin-asset-auth.ts';
 import { agentToolCalls, pluginSubscriptions } from './plugin-observers.ts';
+import { createBoundedProtectedEventListener } from './observation-budget/event-dispatcher.ts';
 import {
   enrichPluginSummariesWithAssetMeta,
   sendCompressedPluginAsset,
@@ -148,31 +149,31 @@ export function pluginServer(
               );
             },
             onEvent(listener) {
-              return subscriptions.track(
-                host.onEvent((event, meta) => {
-                  if (!event.sessionId || !bindings.hasOtherSessionProtectionProviders(id)) {
-                    listener(event, meta);
-                    return;
-                  }
-                  void bindings
-                    .readSessionProtection(event.sessionId, { excludePluginId: id })
-                    .then((protection) => {
-                      if (!protection.preventAutomaticCapture) {
-                        listener(event, meta);
-                      }
-                    })
-                    .catch((err) => {
-                      api.log.warn(
-                        {
-                          pluginId: id,
-                          sessionId: event.sessionId,
-                          error: err instanceof Error ? err.message : String(err),
-                        },
-                        'pier.plugin.event_protection_check_failed',
-                      );
-                    });
-                }),
-              );
+              const bridge = createBoundedProtectedEventListener<
+                Parameters<typeof listener>[0],
+                Parameters<typeof listener>[1]
+              >({
+                pluginId: id,
+                hasOtherProtectionProviders: () => bindings.hasOtherSessionProtectionProviders(id),
+                readProtection: (sessionId) =>
+                  bindings.readSessionProtection(sessionId, { excludePluginId: id }),
+                deliver: (event, meta) => listener(event, meta),
+                onError: (sessionId, err) => {
+                  api.log.warn(
+                    {
+                      pluginId: id,
+                      sessionId,
+                      error: err instanceof Error ? err.message : String(err),
+                    },
+                    'pier.plugin.event_protection_check_failed',
+                  );
+                },
+              });
+              const off = host.onEvent((event, meta) => bridge.push(event, meta));
+              return subscriptions.track(() => {
+                bridge.close();
+                off();
+              });
             },
             watchEvents(options, consume) {
               return subscriptions.track(
@@ -520,8 +521,11 @@ export function pluginServer(
       for (const handle of closers.splice(0).reverse()) {
         try {
           await handle.close();
-        } catch {
-          api.log.warn({ plugin: handle.id }, 'pier.plugin.close_failed');
+        } catch (error) {
+          api.log.warn(
+            { plugin: handle.id, error: error instanceof Error ? error.message : String(error) },
+            'pier.plugin.close_failed',
+          );
         }
       }
       for (const scopedHost of [...scopedShareHosts]) {

@@ -5,41 +5,64 @@ import type {
   Activity,
   Agent,
   Detail,
-  EventKind,
   HistoryObservation,
   NativeLiveText,
   NativeStreamUpdate,
   NativeTransition,
-  ObservedTurn,
   PierEvent,
   Session,
   SessionList,
 } from '@ai-pier/core';
+import { MarkBaselineCache } from './mark-baseline-cache.ts';
+import { ListenerErrorTracker } from './observation-budget/event-dispatcher.ts';
 import { SessionOwnershipPublicationGate } from './session-ownership-publication.ts';
-import {
-  buildPluginEventBody,
-  classifyDeviceCatalogSessionEvent,
-  type EventEmission,
-} from './storage/event-logic.ts';
+import type { CatalogChangeReadOptions } from './storage/catalog-change-log.ts';
+import { buildPluginEventBody, type EventEmission } from './storage/event-logic.ts';
 import type {
   CatalogScanOptions,
   DeviceCatalogSync,
   EventSessionScope as Scope,
   EventStoreListener,
   ObservationWork,
+  PendingPageRequest,
+  PendingSessionEntry,
+  PendingTierSummary,
   StoredEventRow,
 } from './storage/event-types.ts';
-import type { SqliteEventContext } from './storage/sqlite-event-context.ts';
-import { SqliteEventLive } from './storage/sqlite-event-live.ts';
+import type {
+  LiveRetentionOptions,
+  LiveRetentionSweepResult,
+} from './storage/observation/live-retention.ts';
+import {
+  mergePendingReasonSql,
+  normalizePendingReason,
+  registerSqliteWave8Bridge,
+  unregisterSqliteWave8Bridge,
+  type EventStoreWave8Bridge,
+} from './storage/observation/pending-tiers.ts';
+import type { SourceHealthRecord } from './storage/observation/source-health.ts';
+import {
+  alignSqliteSourceAgentsInTx,
+  appendSqliteDeviceEventsInTx,
+  publishSqliteHintsInTx,
+  readSqliteCompletedTurnsSince,
+  readSqliteEventBounds,
+  readSqliteEventPage,
+  readSqliteHistoryWork,
+  readSqliteLastCompletedTimestamps,
+  reconcileSqliteDeviceCatalogInTx,
+} from './storage/observation/sqlite-event-helpers.ts';
+import { migrateSqliteSummaryFormat } from './storage/observation/sqlite-summary-migration.ts';
+import type { SummaryMigrationStats } from './storage/observation/summary-format.ts';
 import {
   advanceSqliteCatalogLogFloor,
   recordSqliteCatalogChanges,
 } from './storage/sqlite-catalog-changelog.ts';
-import type { PendingCatalogChange } from './storage/catalog-change-log.ts';
+import type { SqliteEventContext } from './storage/sqlite-event-context.ts';
+import { SqliteEventLive } from './storage/sqlite-event-live.ts';
 import { SqliteEventObservations } from './storage/sqlite-event-observations.ts';
-import { purgeSqliteDeviceData } from './storage/sqlite-event-upsert.ts';
 import { initializeEventSchema } from './storage/sqlite-event-schema.ts';
-import { MarkBaselineCache } from './mark-baseline-cache.ts';
+import { purgeSqliteDeviceData } from './storage/sqlite-event-upsert.ts';
 
 export type {
   DeviceCatalogSync,
@@ -61,9 +84,11 @@ export class EventStore {
   }
   private readonly listeners = new Set<EventStoreListener>();
   private readonly directoryListeners = new Set<(revision: number) => void>();
+  private readonly listenerErrors = new ListenerErrorTracker('sqlite-event-store');
   private readonly markBaselines = new MarkBaselineCache();
   private readonly live: SqliteEventLive;
   private readonly observations: SqliteEventObservations;
+  private readonly wave8Bridge: EventStoreWave8Bridge;
   private pendingNotifications: StoredEventRow[] | null = null;
   private pendingDirectoryRevision: number | undefined;
   private streamsStopped = false;
@@ -73,14 +98,25 @@ export class EventStore {
   private closed = false;
   readonly collectorLock: DatabaseSync;
   readonly epoch: string;
+  readonly summaryMigrationStats: SummaryMigrationStats;
+
   constructor(dir: string) {
     this.db = new DatabaseSync(join(dir, 'events.sqlite'));
     this.collectorLock = new DatabaseSync(join(dir, 'observer-lock.sqlite'));
-    initializeEventSchema(this.db);
-    this.db.prepare('INSERT OR IGNORE INTO event_settings VALUES(?,?)').run('epoch', randomUUID());
-    this.epoch = String(
-      this.db.prepare('SELECT value FROM event_settings WHERE key=?').get('epoch')!.value,
-    );
+    try {
+      initializeEventSchema(this.db);
+      this.summaryMigrationStats = migrateSqliteSummaryFormat(this.db);
+      this.db
+        .prepare('INSERT OR IGNORE INTO event_settings VALUES(?,?)')
+        .run('epoch', randomUUID());
+      this.epoch = String(
+        this.db.prepare('SELECT value FROM event_settings WHERE key=?').get('epoch')!.value,
+      );
+    } catch (error) {
+      this.collectorLock.close();
+      this.db.close();
+      throw error;
+    }
     const context: SqliteEventContext = {
       transaction: (work, write) => this.transaction(work, write),
       assertPublication: (id) => this.publicationGate?.assert(id),
@@ -96,24 +132,23 @@ export class EventStore {
       () => this.bumpDirectory(),
       (detail) => this.live.reconcileObservedItems(detail),
     );
+    this.wave8Bridge = {
+      isOpen: () => !this.closed && this.db.isOpen,
+      pendingPage: async (req) => this.pendingPage(req),
+      pendingSummary: async () => this.pendingSummary(),
+      pendingBackgroundSources: async () => this.pendingBackgroundSources(),
+      sourceHealth: async () => this.sourceHealth(),
+      catalogChangesSince: async (since, limit, opts) =>
+        this.catalogChangesSince(since, limit, opts),
+    };
+    registerSqliteWave8Bridge(this.epoch, this.wave8Bridge);
   }
+
   maintainMarks() {
     return this.observations.maintainMarks();
   }
-  private deviceCursor(device: string, epoch: string) {
-    return Number(
-      this.db
-        .prepare('SELECT cursor FROM remote_cursors WHERE device=? AND epoch=?')
-        .get(device, epoch)?.cursor ?? 0,
-    );
-  }
-  private saveDeviceCursor(device: string, epoch: string, cursor: number) {
-    this.db
-      .prepare(
-        `INSERT INTO remote_cursors VALUES(?,?,?)
-      ON CONFLICT(device,epoch) DO UPDATE SET cursor=excluded.cursor`,
-      )
-      .run(device, epoch, cursor);
+  maintainLiveMessages(options?: LiveRetentionOptions): LiveRetentionSweepResult | undefined {
+    return this.observations.maintainLiveMessages(options);
   }
   subscribe(listener: EventStoreListener): () => void {
     this.listeners.add(listener);
@@ -132,8 +167,8 @@ export class EventStore {
     for (const listener of [...this.directoryListeners]) {
       try {
         listener(revision);
-      } catch {
-        /* Isolate listener failures from durable directory updates. */
+      } catch (error) {
+        this.listenerErrors.record(error, { channel: 'directory', revision });
       }
     }
   }
@@ -143,8 +178,12 @@ export class EventStore {
       for (const listener of [...this.listeners]) {
         try {
           listener(row);
-        } catch {
-          /* Isolate listener failures from durable event persistence. */
+        } catch (error) {
+          this.listenerErrors.record(error, {
+            channel: 'event',
+            eventType: row.event.type,
+            sessionId: row.event.sessionId,
+          });
         }
       }
     }
@@ -159,35 +198,16 @@ export class EventStore {
     rows: { cwd: string; event: PierEvent }[],
     ownerId?: string,
   ) {
-    return this.transaction(() => {
-      let cursor = this.deviceCursor(device, epoch);
-      const insert = this.db.prepare(
-        'INSERT OR IGNORE INTO events(session,agent,cwd,at,payload) VALUES(?,?,?,?,?)',
-      );
-      for (const { cwd, event } of rows) {
-        if (event.cursor <= cursor) continue;
-        const { cursor: sourceCursor, sessionId, agent, observedAt, ...rest } = event;
-        const resolvedOwnerId = ownerId ?? rest.ownerId;
-        const payload = resolvedOwnerId ? { ...rest, ownerId: resolvedOwnerId } : rest;
-        const fullSessionId = 'device.' + device + '.' + sessionId;
-        const result = insert.run(fullSessionId, agent, cwd, observedAt, JSON.stringify(payload));
-        if (Number(result.changes) > 0) {
-          this.enqueueNotification({
-            cwd,
-            event: {
-              ...payload,
-              cursor: Number(result.lastInsertRowid),
-              sessionId: fullSessionId,
-              agent,
-              observedAt,
-            } as PierEvent,
-          });
-        }
-        cursor = sourceCursor;
-      }
-      this.saveDeviceCursor(device, epoch, cursor);
-      return cursor;
-    });
+    return this.transaction(() =>
+      appendSqliteDeviceEventsInTx(
+        this.db,
+        (row) => this.enqueueNotification(row),
+        device,
+        epoch,
+        rows,
+        ownerId,
+      ),
+    );
   }
   brokerCursor(epoch: string) {
     return this.settingNumber('broker_cursor:' + epoch);
@@ -259,8 +279,11 @@ export class EventStore {
   catalogAfter(revision: number) {
     return this.observations.catalogAfter(revision);
   }
-  catalogChangesSince(sinceRevision: number, limit?: number) {
-    return this.observations.catalogChangesSince(sinceRevision, limit);
+  catalogChangesSince(sinceRevision: number, limit?: number, options?: CatalogChangeReadOptions) {
+    return this.observations.catalogChangesSince(sinceRevision, limit, options);
+  }
+  sourceHealth(): SourceHealthRecord[] {
+    return this.observations.sourceHealth();
   }
   notifyDirectoryChange(): number {
     return this.transaction(() => {
@@ -317,8 +340,6 @@ export class EventStore {
         this.pendingNotifications = null;
         this.pendingDirectoryRevision = undefined;
       }
-      // Write-through mark updates may have mutated in-memory baselines; the
-      // rollback undoes their rows, so drop baselines and reload from disk.
       this.markBaselines.clear();
       this.db.exec('ROLLBACK');
       throw err;
@@ -327,21 +348,13 @@ export class EventStore {
     }
   }
   alignSourceAgents(sources: ReadonlyArray<{ prefix: string; agent: Agent }>) {
-    return this.transaction(() => {
-      const catalog = this.db.prepare('UPDATE observed SET agent=? WHERE id GLOB ? AND agent<>?');
-      const replay = this.db.prepare('UPDATE events SET agent=? WHERE session GLOB ? AND agent<>?');
-      const summaries = this.db
-        .prepare(`UPDATE local_catalog SET payload=json_set(payload,'$.agent',?)
-        WHERE id GLOB ? AND json_extract(payload,'$.agent')<>?`);
-      let changed = 0;
-      for (const { prefix, agent } of sources) {
-        const pattern = prefix + '.*';
-        changed += Number(catalog.run(agent, pattern, agent).changes);
-        changed += Number(replay.run(agent, pattern, agent).changes);
-        if (summaries.run(agent, pattern, agent).changes) this.observations.bumpCatalog();
-      }
-      return changed;
-    });
+    return this.transaction(() =>
+      alignSqliteSourceAgentsInTx(
+        this.db,
+        (changes) => this.observations.bumpCatalog(changes),
+        sources,
+      ),
+    );
   }
   publishPluginEvent(
     pluginId: string,
@@ -404,59 +417,38 @@ export class EventStore {
     this.observations.queueNative(id, fact);
   }
   queueHistory(id: string, turnId: string) {
-    this.db
-      .prepare(
-        `INSERT INTO history_work SELECT id,?,1 FROM observed WHERE id=?
-      ON CONFLICT(session,turn_id) DO UPDATE SET revision=revision+1`,
-      )
-      .run(turnId, id);
+    const mergedReasonSql = mergePendingReasonSql('pending_reason', "'explicit_mutation'");
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO history_work SELECT id,?,1 FROM observed WHERE id=?
+           ON CONFLICT(session,turn_id) DO UPDATE SET revision=revision+1`,
+        )
+        .run(turnId, id);
+      this.db
+        .prepare(
+          `UPDATE observed
+              SET pending_reason = ${mergedReasonSql},
+                  pending_generation = pending_generation + 1,
+                  pending_updated_at = ?
+            WHERE id = ?`,
+        )
+        .run(Date.now(), id);
+    });
   }
   historyWork(id: string): ObservationWork {
-    const checkpoint = this.db
-      .prepare('SELECT turns FROM history_checkpoints WHERE session=?')
-      .get(id);
-    const pending = this.db
-      .prepare('SELECT turn_id AS turnId,revision FROM history_work WHERE session=?')
-      .all(id) as ObservationWork['pending'];
-    return {
-      checkpoint: checkpoint ? (JSON.parse(String(checkpoint.turns)) as ObservedTurn[]) : undefined,
-      changedTurns: pending.map(({ turnId }) => turnId).filter(Boolean),
-      rewritten: pending.some(({ turnId }) => !turnId),
-      pending,
-    };
+    return readSqliteHistoryWork(this.db, id, normalizePendingReason);
   }
   /** An observed source change invalidates a snapshot immediately, even during a catalog scan. */
   publishHints(hints: ReadonlyMap<string, 'session' | 'messages'>) {
     this.transaction(() => {
       this.publicationGate?.assert();
-      const find = this.db.prepare('SELECT id,cwd,agent FROM observed WHERE id=?');
-      const insert = this.db.prepare(
-        'INSERT INTO events(session,agent,cwd,at,payload) VALUES(?,?,?,?,?)',
+      publishSqliteHintsInTx(
+        this.db,
+        hints,
+        (id, cwd) => !this.publicationPolicy || this.publicationPolicy(id, cwd),
+        (row) => this.enqueueNotification(row),
       );
-      for (const [id, scope] of hints) {
-        const session = find.get(id);
-        if (
-          !session ||
-          (this.publicationPolicy && !this.publicationPolicy(id, String(session.cwd)))
-        )
-          continue;
-        const at = new Date().toISOString();
-        const payload = {
-          type: (scope === 'session' ? 'session.updated' : 'transcript.changed') as EventKind,
-          source: 'native' as const,
-        };
-        const result = insert.run(id, session.agent, session.cwd, at, JSON.stringify(payload));
-        this.enqueueNotification({
-          cwd: String(session.cwd),
-          event: {
-            ...payload,
-            cursor: Number(result.lastInsertRowid),
-            sessionId: id,
-            agent: session.agent as Agent,
-            observedAt: at,
-          } as PierEvent,
-        });
-      }
     });
   }
   deviceCatalog(
@@ -465,50 +457,17 @@ export class EventStore {
     current: Session[],
     sync: DeviceCatalogSync = {},
   ) {
-    this.transaction(() => {
-      const { baseline } = sync;
-      const expiredReplay =
-        !!baseline && baseline.cursor > this.deviceCursor(deviceId, baseline.epoch);
-      // A gap invalidates open transcripts even when every session summary is identical.
-      // The replay checkpoint and those invalidations must survive together.
-      if (expiredReplay) this.saveDeviceCursor(deviceId, baseline.epoch, baseline.cursor);
-      const force = Boolean(sync.force || expiredReplay);
-      const directoryChanged = Boolean(sync.directoryChanged);
-      const old = new Map(previous.map((session) => [session.id, session]));
-      let changed = force || directoryChanged;
-      const ownerField = sync.ownerId ? { ownerId: sync.ownerId } : {};
-      const pendingChanges: PendingCatalogChange[] = [];
-      for (const session of current) {
-        const prior = old.get(session.id);
-        old.delete(session.id);
-        const eventType = classifyDeviceCatalogSessionEvent(prior, session, {
-          force,
-          directoryChanged,
-        });
-        if (eventType) {
-          changed = true;
-          const { device: _strippedDevice, ...localFields } = session;
-          const remoteSession = { ...localFields, id: `device.${deviceId}.${session.id}` };
-          this.emit(remoteSession, { type: eventType, ...ownerField });
-          pendingChanges.push({
-            op: 'upsert',
-            sessionId: remoteSession.id,
-            cwd: remoteSession.cwd,
-            session: remoteSession,
-          });
-        }
-      }
-      for (const session of old.values()) {
-        const remoteId = `device.${deviceId}.${session.id}`;
-        this.emit({ ...session, id: remoteId }, { type: 'session.removed', ...ownerField });
-        pendingChanges.push({ op: 'remove', sessionId: remoteId, cwd: session.cwd });
-      }
-      if (changed || old.size) {
-        const rev = this.bumpDirectory();
-        if (directoryChanged || force) advanceSqliteCatalogLogFloor(this.db, rev);
-        else recordSqliteCatalogChanges(this.db, rev, pendingChanges);
-      }
-    });
+    this.transaction(() =>
+      reconcileSqliteDeviceCatalogInTx(
+        this.db,
+        (session, event) => this.emit(session, event),
+        () => this.bumpDirectory(),
+        deviceId,
+        previous,
+        current,
+        sync,
+      ),
+    );
   }
   removeDevice(deviceId: string, sessions: Session[], ownerId?: string) {
     this.transaction(() => {
@@ -548,17 +507,20 @@ export class EventStore {
   pending() {
     return this.observations.pending();
   }
+  pendingPage(request: PendingPageRequest): PendingSessionEntry[] {
+    return this.observations.pendingPage(request);
+  }
+  pendingSummary(): PendingTierSummary {
+    return this.observations.pendingSummary();
+  }
+  pendingBackgroundSources(): string[] {
+    return this.observations.pendingBackgroundSources();
+  }
   detail(detail: Detail, history?: HistoryObservation, work?: ObservationWork) {
     this.observations.detail(detail, history, work);
   }
   bounds() {
-    const row = this.db
-      .prepare(
-        "SELECT (SELECT min(id) FROM events) AS first,(SELECT seq FROM sqlite_sequence WHERE name='events') AS last",
-      )
-      .get()!;
-    const last = Number(row.last ?? 0);
-    return { first: Number(row.first ?? (last ? last + 1 : 0)), last };
+    return readSqliteEventBounds(this.db);
   }
   replay(after: number, sessionId?: string) {
     return this.transaction(() => {
@@ -568,55 +530,13 @@ export class EventStore {
     }, false);
   }
   page(after: number, sessionId?: string) {
-    const sql =
-      'SELECT id,session,agent,cwd,at,payload FROM events WHERE id>?' +
-      (sessionId ? ' AND session=?' : '') +
-      ' ORDER BY id LIMIT 128';
-    return this.db
-      .prepare(sql)
-      .all(after, ...(sessionId ? [sessionId] : []))
-      .map((row) => ({
-        cwd: String(row.cwd),
-        event: {
-          ...JSON.parse(String(row.payload)),
-          cursor: Number(row.id),
-          sessionId: String(row.session),
-          agent: row.agent,
-          observedAt: String(row.at),
-        } as PierEvent,
-      }));
+    return readSqliteEventPage(this.db, after, sessionId);
   }
   lastCompletedTimestamps(): Map<string, string> {
-    const rows = this.db
-      .prepare(
-        `SELECT session, MAX(at) AS last_at
-         FROM events
-         WHERE json_extract(payload, '$.type') = 'turn.completed' AND session != ''
-         GROUP BY session`,
-      )
-      .all() as Array<{ session?: string; last_at?: string }>;
-    const map = new Map<string, string>();
-    for (const row of rows) {
-      if (row.session && row.last_at) map.set(String(row.session), String(row.last_at));
-    }
-    return map;
+    return readSqliteLastCompletedTimestamps(this.db);
   }
   completedTurnsSince(sinceIso: string, maxRows = 50_000): Array<{ session: string; at: string }> {
-    const limit = Math.max(1, Math.min(50_000, Math.trunc(maxRows)));
-    const rows = this.db
-      .prepare(
-        `SELECT session, at
-         FROM events
-         WHERE json_extract(payload, '$.type') = 'turn.completed' AND session != '' AND at >= ?
-         ORDER BY id DESC
-         LIMIT ?`,
-      )
-      .all(sinceIso, limit) as Array<{ session?: string; at?: string }>;
-    const result: Array<{ session: string; at: string }> = [];
-    for (const row of rows) {
-      if (row.session && row.at) result.push({ session: String(row.session), at: String(row.at) });
-    }
-    return result;
+    return readSqliteCompletedTurnsSince(this.db, sinceIso, maxRows);
   }
   async withCollectorLock<T>(
     fn: () => Promise<T>,
@@ -640,18 +560,23 @@ export class EventStore {
     if (this.closed) return false;
     try {
       return Boolean(this.db.prepare('SELECT 1 AS ok').get());
-    } catch {
+    } catch (error) {
+      this.listenerErrors.record(error, { channel: 'ping' });
       return false;
     }
   }
   close() {
     if (this.closed) return;
     this.closed = true;
+    unregisterSqliteWave8Bridge(this.epoch, this.wave8Bridge);
     this.observations.close();
     try {
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    } catch {
-      // Best-effort WAL checkpoint during shutdown.
+    } catch (error) {
+      console.warn(
+        'pier.events.wal_checkpoint_failed',
+        error instanceof Error ? error.name : 'unknown',
+      );
     }
     this.collectorLock.close();
     this.db.close();

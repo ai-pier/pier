@@ -8,8 +8,10 @@ import {
   DEFAULT_CATALOG_CHANGE_LOG_LIMITS,
   type CatalogChangeLogLimits,
   type CatalogChangeLogPage,
+  type CatalogChangeReadOptions,
   type PendingCatalogChange,
 } from './catalog-change-log.ts';
+import type { SourceStatusChangePayload } from './observation/source-health.ts';
 
 const SETTING_LOG_FLOOR = 'catalog_log_floor';
 const SETTING_LOG_BYTES = 'catalog_log_bytes';
@@ -61,7 +63,11 @@ export function recordSqliteCatalogChanges(
   for (let i = 0; i < changes.length; i += 1) {
     const change = changes[i]!;
     const payload =
-      change.op === 'upsert' && change.session ? JSON.stringify(change.session) : null;
+      change.op === 'upsert' && change.session
+        ? JSON.stringify(change.session)
+        : change.op === 'source.status' && change.sourceStatus
+          ? JSON.stringify(change.sourceStatus)
+          : null;
     const byteSize = payload
       ? Buffer.byteLength(payload, 'utf8') + 64
       : 64 + change.sessionId.length;
@@ -124,6 +130,7 @@ export function readSqliteCatalogChangesSince(
   db: DatabaseSync,
   sinceRevision: number,
   limit = 1000,
+  options?: CatalogChangeReadOptions,
 ): CatalogChangeLogPage {
   const safeSince = Math.max(0, Math.trunc(sinceRevision));
   const currentRevision = readSettingInt(db, 'directory_revision');
@@ -136,6 +143,7 @@ export function readSqliteCatalogChangesSince(
       floor,
       limit,
       rows: [],
+      includeSourceStatus: options?.includeSourceStatus,
     });
   }
 
@@ -149,7 +157,7 @@ export function readSqliteCatalogChangesSince(
     )
     .all(safeSince, currentRevision, limit + 1) as Array<{
     revision: number;
-    op: 'upsert' | 'remove';
+    op: 'upsert' | 'remove' | 'source.status';
     session_id: string;
     cwd: string;
     payload: string | null;
@@ -162,6 +170,10 @@ export function readSqliteCatalogChangesSince(
     sessionId: row.session_id,
     cwd: row.cwd,
     session: row.op === 'upsert' && row.payload ? (JSON.parse(row.payload) as Session) : undefined,
+    sourceStatus:
+      row.op === 'source.status' && row.payload
+        ? (JSON.parse(row.payload) as SourceStatusChangePayload)
+        : undefined,
     recordedAt: new Date(row.recorded_at).toISOString(),
   }));
 
@@ -171,5 +183,6 @@ export function readSqliteCatalogChangesSince(
     floor,
     limit,
     rows,
+    includeSourceStatus: options?.includeSourceStatus,
   });
 }

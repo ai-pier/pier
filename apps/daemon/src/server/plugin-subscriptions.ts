@@ -130,11 +130,22 @@ export function createPluginSubscriptions({
                 .map((row) => row.event)
                 .filter((event) => matchesType(event.type));
               if (matched.length) {
-                await consume({ epoch, cursor: nextCursor, reset: false, events: matched });
-                if (closed) return;
+                const maxChunk = 64;
+                for (let offset = 0; offset < matched.length; offset += maxChunk) {
+                  if (closed) return;
+                  const chunk = matched.slice(offset, offset + maxChunk);
+                  const isLastChunk = offset + maxChunk >= matched.length;
+                  const chunkCursor = isLastChunk ? nextCursor : chunk.at(-1)!.cursor;
+                  await consume({ epoch, cursor: chunkCursor, reset: false, events: chunk });
+                  if (closed) return;
+                  if (!isLastChunk) {
+                    await new Promise<void>((resolve) => setImmediate(resolve));
+                  }
+                }
               }
               cursor = nextCursor;
               if (page.rows.length < 128) break;
+              await new Promise<void>((resolve) => setImmediate(resolve));
             }
           } while (!closed && dirty);
         } catch (err) {

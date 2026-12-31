@@ -14,7 +14,8 @@ import type {
   SessionList,
 } from '@ai-pier/core';
 import type { MaybePromise } from './types.ts';
-import type { CatalogChangeLogPage } from './catalog-change-log.ts';
+import type { CatalogChangeLogPage, CatalogChangeReadOptions } from './catalog-change-log.ts';
+import type { SourceHealthRecord } from './observation/source-health.ts';
 
 export type EventSessionScope = Pick<Session, 'id' | 'agent' | 'cwd'>;
 
@@ -71,8 +72,46 @@ export interface PublishedCatalogSnapshot {
   list: SessionList;
 }
 
+export type PendingObservationReason =
+  | 'active'
+  | 'explicit_mutation'
+  | 'history_backfill'
+  | 'unknown';
+
+export type PendingObservationTier = 'active' | 'explicit_mutation' | 'background_history';
+
+export interface PendingSessionEntry {
+  id: string;
+  agent: Agent;
+  tier: PendingObservationTier;
+  reason: PendingObservationReason;
+  generation: number;
+  contentRevision?: string;
+  updatedAtMs: number;
+}
+
+export interface PendingPageRequest {
+  tier: PendingObservationTier;
+  afterId?: string;
+  agent?: string;
+  limit: number;
+}
+
+export interface PendingTierSummary {
+  total: number;
+  active: number;
+  explicitMutation: number;
+  backgroundHistory: number;
+  bySource: Record<string, number>;
+}
+
 export type ObservationWork = HistoryObservationRequest & {
   pending: { turnId: string; revision: number }[];
+  /** Monotonic `observed.pending_generation` captured before reading native transcript (CAS token). */
+  observedGeneration?: number;
+  /** Stored `observed.summary` digest captured before reading native transcript. */
+  observedContentRevision?: string;
+  pendingReason?: PendingObservationReason;
 };
 
 export interface PluginEventPublishInput {
@@ -133,7 +172,15 @@ export interface EventStorage {
   directoryRevision(): Promise<number>;
   catalogMeta?(): Promise<CatalogMetaSnapshot | undefined>;
   catalogAfter(revision: number): Promise<PublishedCatalogSnapshot | undefined>;
-  catalogChangesSince?(sinceRevision: number, limit?: number): Promise<CatalogChangeLogPage>;
+  catalogChangesSince?(
+    sinceRevision: number,
+    limit?: number,
+    options?: CatalogChangeReadOptions,
+  ): Promise<CatalogChangeLogPage>;
+  sourceHealth?(): Promise<SourceHealthRecord[]>;
+  pendingPage?(request: PendingPageRequest): Promise<PendingSessionEntry[]>;
+  pendingSummary?(): Promise<PendingTierSummary>;
+  pendingBackgroundSources?(): Promise<string[]>;
   notifyDirectoryChange(): Promise<number>;
   nativeText(session: EventSessionScope, sample: NativeLiveText): Promise<void>;
   readLive(id: string): Promise<LiveConversation>;
@@ -221,7 +268,12 @@ export type EventStoreInput =
       catalogChangesSince?(
         sinceRevision: number,
         limit?: number,
+        options?: CatalogChangeReadOptions,
       ): MaybePromise<CatalogChangeLogPage>;
+      sourceHealth?(): MaybePromise<SourceHealthRecord[]>;
+      pendingPage?(request: PendingPageRequest): MaybePromise<PendingSessionEntry[]>;
+      pendingSummary?(): MaybePromise<PendingTierSummary>;
+      pendingBackgroundSources?(): MaybePromise<string[]>;
       notifyDirectoryChange(): MaybePromise<number | void>;
       nativeText(session: EventSessionScope, sample: NativeLiveText): MaybePromise<void>;
       readLive(id: string): MaybePromise<LiveConversation>;

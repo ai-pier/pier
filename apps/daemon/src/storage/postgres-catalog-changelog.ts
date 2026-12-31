@@ -7,8 +7,10 @@ import {
   DEFAULT_CATALOG_CHANGE_LOG_LIMITS,
   type CatalogChangeLogLimits,
   type CatalogChangeLogPage,
+  type CatalogChangeReadOptions,
   type PendingCatalogChange,
 } from './catalog-change-log.ts';
+import type { SourceStatusChangePayload } from './observation/source-health.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -67,7 +69,11 @@ export async function recordPostgresCatalogChangesInTx(
   for (let i = 0; i < changes.length; i += 1) {
     const change = changes[i]!;
     const payload =
-      change.op === 'upsert' && change.session ? JSON.stringify(change.session) : null;
+      change.op === 'upsert' && change.session
+        ? JSON.stringify(change.session)
+        : change.op === 'source.status' && change.sourceStatus
+          ? JSON.stringify(change.sourceStatus)
+          : null;
     const byteSize = payload
       ? Buffer.byteLength(payload, 'utf8') + 64
       : 64 + change.sessionId.length;
@@ -146,6 +152,7 @@ export async function readPostgresCatalogChangesSince(
   tables: PostgresEventTableNames,
   sinceRevision: number,
   limit = 1000,
+  options?: CatalogChangeReadOptions,
 ): Promise<CatalogChangeLogPage> {
   const safeSince = Math.max(0, Math.trunc(sinceRevision));
 
@@ -155,7 +162,7 @@ export async function readPostgresCatalogChangesSince(
     current_revision: string | number;
     log_floor: string | number;
     revision: string | number | null;
-    op: 'upsert' | 'remove' | null;
+    op: 'upsert' | 'remove' | 'source.status' | null;
     session_id: string | null;
     cwd: string | null;
     payload: unknown;
@@ -210,12 +217,19 @@ export async function readPostgresCatalogChangesSince(
           ? (JSON.parse(row.payload) as Session)
           : (row.payload as Session)
         : undefined;
+    const sourceStatus =
+      row.op === 'source.status' && row.payload != null
+        ? typeof row.payload === 'string'
+          ? (JSON.parse(row.payload) as SourceStatusChangePayload)
+          : (row.payload as SourceStatusChangePayload)
+        : undefined;
     rows.push({
       revision: Number(row.revision),
       op: row.op,
       sessionId: row.session_id,
       cwd: row.cwd ?? '',
       session,
+      sourceStatus,
       recordedAt: new Date(Number(row.recorded_at ?? 0)).toISOString(),
     });
   }
@@ -226,5 +240,6 @@ export async function readPostgresCatalogChangesSince(
     floor,
     limit,
     rows,
+    includeSourceStatus: options?.includeSourceStatus,
   });
 }

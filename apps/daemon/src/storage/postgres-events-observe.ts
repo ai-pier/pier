@@ -12,25 +12,45 @@ import {
   normalizeSourceIssueSeverity,
   waitingSignature,
 } from '@ai-pier/core';
+import { hasUnavailableCatalogIssueForAgent } from '../catalog-changelog-continuity.ts';
+import type { PendingCatalogChange } from './catalog-change-log.ts';
 import {
-  compactionEvent,
-  detailCapabilitiesHash,
   EVENT_RETENTION_LIMIT,
-  extractStoredSessionFailure,
-  isStaleCatalogUpsert,
   isWorkingActivityState,
-  sessionFailedEmission,
   sessionSummaryHash,
-  TOOL_STATUS_EVENTS,
-  validateHistoryCoverage,
   withStoredSessionMetadata,
   type StoredObservedSession,
 } from './event-logic.ts';
-import { digestMessage } from '../mark-baseline-cache.ts';
-import type { CatalogScanOptions, EventSessionScope, ObservationWork } from './event-types.ts';
+import type {
+  CatalogScanOptions,
+  EventSessionScope,
+  ObservationWork,
+  PendingPageRequest,
+  PendingSessionEntry,
+  PendingTierSummary,
+} from './event-types.ts';
+import {
+  classifyPendingReason,
+  listPostgresPendingBackgroundSources,
+  mergePendingReasonSql,
+  normalizePendingReason,
+  queryPostgresPendingPage,
+  queryPostgresPendingSummary,
+} from './observation/pending-tiers.ts';
+import { alignPostgresSourceAgentsInTx } from './observation/postgres-device-events.ts';
+import { observePostgresDetail } from './observation/postgres-detail-observe.ts';
+import {
+  isPostgresSourceDegraded,
+  listPostgresSourceHealth,
+  reconcilePostgresSourceHealthInTx,
+} from './observation/postgres-source-health.ts';
+import type { SourceHealthRecord } from './observation/source-health.ts';
+import { assertPostgresSummaryFormatReadyInTx } from './observation/postgres-summary-migration.ts';
+import {
+  buildSessionUpdatedPayload,
+  extractStoredSessionArchived,
+} from './observation/summary-format.ts';
 import { PostgresEventLiveStorage, type TxNotificationBatch } from './postgres-events-live.ts';
-import { hasUnavailableCatalogIssueForAgent } from '../catalog-changelog-continuity.ts';
-import type { PendingCatalogChange } from './catalog-change-log.ts';
 import { upsertPostgresCatalogSessionInTx } from './postgres-events-upsert.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -44,14 +64,7 @@ type ObservedRow = {
   seen: boolean;
   pending: boolean;
   fresh: boolean;
-  marks_resync: number | string | null;
-};
-
-type MarkRow = {
-  id: string;
-  digest: string;
-  status: string | null;
-  turn_id: string | null;
+  marks_resync?: number | string | null;
 };
 
 function mapObserved(row: ObservedRow): StoredObservedSession {
@@ -69,8 +82,8 @@ function mapObserved(row: ObservedRow): StoredObservedSession {
 }
 
 /**
- * PostgreSQL catalog reconciliation, history checkpoints, and observed session diffing
- * (`catalog`, `detail`, `historyWork`, `alignSourceAgents`, `trackedScope`, `known`, `pending`).
+ * PostgreSQL catalog reconciliation, durable source_health, tiered pending scheduling,
+ * history checkpoints, and observed session diffing.
  */
 export abstract class PostgresEventObserverStorage extends PostgresEventLiveStorage {
   async trackedScope(id: string): Promise<EventSessionScope | undefined> {
@@ -81,53 +94,66 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     return res.rows[0];
   }
 
+  async sourceHealth(): Promise<SourceHealthRecord[]> {
+    return listPostgresSourceHealth(this.runner, this.tables.schema);
+  }
+
   async alignSourceAgents(
     sources: ReadonlyArray<{ prefix: string; agent: Agent }>,
   ): Promise<number> {
-    return this.txWithNotifications(async (tx, batch) => {
-      let changed = 0;
-      for (const { prefix, agent } of sources) {
-        const prefixDot = prefix + '.';
-        const r1 = await tx.query(
-          `UPDATE ${this.tables.observed} SET agent = $1 WHERE LEFT(id, $2) = $3 AND agent <> $1`,
-          [agent, prefixDot.length, prefixDot],
-        );
-        const r2 = await tx.query(
-          `UPDATE ${this.tables.events} SET agent = $1 WHERE LEFT(session, $2) = $3 AND agent <> $1`,
-          [agent, prefixDot.length, prefixDot],
-        );
-        const r3 = await tx.query(
-          `UPDATE ${this.tables.localCatalog}
-              SET payload = jsonb_set(payload, '{agent}', to_jsonb($1::text))
-            WHERE LEFT(id, $2) = $3 AND COALESCE(payload->>'agent', '') <> $1`,
-          [agent, prefixDot.length, prefixDot],
-        );
-        changed += (r1.rowCount ?? 0) + (r2.rowCount ?? 0);
-        if (r3.rowCount) await this.bumpCatalogInTx(tx, batch);
-      }
-      return changed;
-    });
+    return this.txWithNotifications((tx, batch) =>
+      alignPostgresSourceAgentsInTx(
+        tx,
+        this.tables,
+        (changes) => this.bumpCatalogInTx(tx, batch, changes).then(() => undefined),
+        sources,
+      ),
+    );
   }
 
   async queueHistory(id: string, turnId: string): Promise<void> {
-    await this.runner.query(
-      `INSERT INTO ${this.tables.historyWork} (session, turn_id, revision)
-       SELECT id, $1, 1 FROM ${this.tables.observed} WHERE id = $2
-       ON CONFLICT (session, turn_id) DO UPDATE
-         SET revision = ${this.tables.historyWork}.revision + 1`,
-      [turnId, id],
+    const mergedReasonSql = mergePendingReasonSql(
+      `${this.tables.observed}.pending_reason`,
+      "'explicit_mutation'",
     );
+    await this.runner.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO ${this.tables.historyWork} (session, turn_id, revision)
+         SELECT id, $1, 1 FROM ${this.tables.observed} WHERE id = $2
+         ON CONFLICT (session, turn_id) DO UPDATE
+           SET revision = ${this.tables.historyWork}.revision + 1`,
+        [turnId, id],
+      );
+      await tx.query(
+        `UPDATE ${this.tables.observed}
+            SET pending_reason = ${mergedReasonSql},
+                pending_generation = pending_generation + 1,
+                pending_updated_at = $2
+          WHERE id = $1`,
+        [id, Date.now()],
+      );
+    });
   }
 
   async historyWork(id: string): Promise<ObservationWork> {
-    const cpRes = await this.runner.query<{ turns: string }>(
-      `SELECT turns FROM ${this.tables.historyCheckpoints} WHERE session = $1`,
-      [id],
-    );
-    const pendingRes = await this.runner.query<{ turn_id: string; revision: number | string }>(
-      `SELECT turn_id, revision FROM ${this.tables.historyWork} WHERE session = $1`,
-      [id],
-    );
+    const [cpRes, pendingRes, obsRes] = await Promise.all([
+      this.runner.query<{ turns: string }>(
+        `SELECT turns FROM ${this.tables.historyCheckpoints} WHERE session = $1`,
+        [id],
+      ),
+      this.runner.query<{ turn_id: string; revision: number | string }>(
+        `SELECT turn_id, revision FROM ${this.tables.historyWork} WHERE session = $1`,
+        [id],
+      ),
+      this.runner.query<{
+        pending_generation: number | string | null;
+        summary: string;
+        pending_reason: string | null;
+      }>(
+        `SELECT pending_generation, summary, pending_reason FROM ${this.tables.observed} WHERE id = $1`,
+        [id],
+      ),
+    ]);
     const pending = pendingRes.rows.map((r) => ({
       turnId: r.turn_id,
       revision: Number(r.revision),
@@ -135,11 +161,17 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     const checkpoint = cpRes.rows[0]
       ? (JSON.parse(cpRes.rows[0].turns) as ObservedTurn[])
       : undefined;
+    const obsRow = obsRes.rows[0];
     return {
       checkpoint,
       changedTurns: pending.map(({ turnId }) => turnId).filter(Boolean),
       rewritten: pending.some(({ turnId }) => !turnId),
       pending,
+      ...(obsRow && {
+        observedGeneration: Number(obsRow.pending_generation ?? 0),
+        observedContentRevision: obsRow.summary,
+        pendingReason: normalizePendingReason(obsRow.pending_reason),
+      }),
     };
   }
 
@@ -150,6 +182,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     old: StoredObservedSession | undefined,
     signature: string,
     waitSig: string,
+    priorArchived?: boolean,
   ): Promise<void> {
     const activity = session.activity;
     if (!old) {
@@ -169,8 +202,14 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           }),
       });
     }
-    if (old.summary !== signature) {
-      await this.emitInTx(tx, batch, session, { type: 'session.updated' });
+    const nextArchived = typeof session.archived === 'boolean' ? session.archived : undefined;
+    const archivedChanged = priorArchived !== nextArchived;
+    if (old.summary !== signature || archivedChanged) {
+      const payload = buildSessionUpdatedPayload(session);
+      await this.emitInTx(tx, batch, session, {
+        type: 'session.updated',
+        ...(payload && { payload }),
+      });
     }
   }
 
@@ -200,10 +239,19 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     scan?: CatalogScanOptions,
   ): Promise<void> {
     await this.txWithNotifications(async (tx, batch) => {
+      await assertPostgresSummaryFormatReadyInTx(tx, this.tables);
+
       const priorIssuesRes = await tx.query<{ value: string }>(
         `SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_issues'`,
       );
-      const nextIssuesJson = JSON.stringify(list.issues);
+      const health = await reconcilePostgresSourceHealthInTx(tx, this.tables.schema, {
+        agents,
+        issues: list.issues,
+        completeScan: scan?.mode !== 'indexed',
+        scanSeq: scan?.request,
+      });
+      const effectiveIssues = health.effectiveIssues;
+      const nextIssuesJson = JSON.stringify(effectiveIssues);
       const issuesMutated = (priorIssuesRes.rows[0]?.value ?? '[]') !== nextIssuesJson;
       const issuesRes = await tx.query(
         `INSERT INTO ${this.tables.settings} (key, value) VALUES ('catalog_issues', $1)
@@ -212,6 +260,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         [nextIssuesJson],
       );
       let changed = issuesRes.rowCount ?? 0;
+
       const prevRes = await tx.query<ObservedRow>(
         `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
            FROM ${this.tables.observed}
@@ -226,26 +275,32 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
         `SELECT agent FROM ${this.tables.sources}`,
       );
       const known = new Set(sourcesRes.rows.map((r) => r.agent));
-      const healthy = agents.filter(
-        (a) =>
-          !list.issues.some(
-            (i) => i.agent === a && normalizeSourceIssueSeverity(i.code, i.severity) === 'error',
-          ),
-      );
+      const unavailableAgents = new Set<string>(health.degradedSources);
+      for (const issue of list.issues) {
+        if (normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error') {
+          unavailableAgents.add(issue.agent);
+        }
+      }
+      const healthy = agents.filter((a) => !unavailableAgents.has(a));
       const complete = new Set(
         agents.filter(
-          (a) => !list.issues.some((i) => i.agent === a && isIncompleteCatalogIssue(i)),
+          (a) =>
+            !unavailableAgents.has(a) &&
+            !list.issues.some((i) => i.agent === a && isIncompleteCatalogIssue(i)) &&
+            !effectiveIssues.some((i) => i.agent === a && isIncompleteCatalogIssue(i)),
         ),
       );
 
-      const unavailableAgents = new Set(
-        list.issues
-          .filter((i) => normalizeSourceIssueSeverity(i.code, i.severity) === 'error')
-          .map((i) => i.agent),
-      );
       const purged = new Set<string>();
       const pendingChanges: PendingCatalogChange[] = [];
-      let forceFullSync = issuesMutated;
+      let revokedInvisible = false;
+      let hasDegradedUpsert = false;
+      const nowMs = Date.now();
+      const mergedReasonSql = mergePendingReasonSql(
+        `${this.tables.observed}.pending_reason`,
+        'EXCLUDED.pending_reason',
+      );
+
       for (const s of list.sessions) {
         if (
           !visible(s.id, s.cwd) ||
@@ -256,56 +311,86 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(s.id);
           const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
           changed += removed;
-          if (removed > 0) forceFullSync = true;
+          if (removed > 0) revokedInvisible = true;
           continue;
         }
         const old = previous.get(s.id);
         previous.delete(s.id);
-        const summarySession = withStoredSessionMetadata(s, priorCatalog.get(s.id), old?.state);
+        const priorPayload = priorCatalog.get(s.id);
+        const priorArchived = extractStoredSessionArchived(priorPayload);
+        const summarySession = withStoredSessionMetadata(s, priorPayload, old?.state);
         const saved = await this.saveSummaryInTx(tx, summarySession);
         changed += saved;
         if (saved > 0) {
-          if (unavailableAgents.has(summarySession.agent)) forceFullSync = true;
-          else
+          if (unavailableAgents.has(summarySession.agent)) {
+            hasDegradedUpsert = true;
+          } else {
             pendingChanges.push({
               op: 'upsert',
               sessionId: summarySession.id,
               cwd: summarySession.cwd,
               session: summarySession,
             });
+          }
         }
         const signature = sessionSummaryHash(summarySession);
         const activity = summarySession.activity;
         const waitSig = waitingSignature(activity.waiting);
         const fresh = !old && known.has(summarySession.agent);
-        await this.announceSummaryInTx(tx, batch, summarySession, old, signature, waitSig);
-        const pending = Boolean(
-          fresh ||
-          isWorkingActivityState(activity.state) ||
-          (activity.state === 'failed' && !summarySession.lastFailure) ||
-          (old &&
-            (old.summary !== signature ||
-              old.state !== activity.state ||
-              (old.waitSignature ?? '') !== waitSig)),
+        await this.announceSummaryInTx(
+          tx,
+          batch,
+          summarySession,
+          old,
+          signature,
+          waitSig,
+          priorArchived,
         );
+        const changedObserved = Boolean(
+          old &&
+          (old.summary !== signature ||
+            old.state !== activity.state ||
+            (old.waitSignature ?? '') !== waitSig),
+        );
+        const pendingReason = classifyPendingReason({
+          fresh,
+          working: isWorkingActivityState(activity.state),
+          failedWithoutFailureRecord: activity.state === 'failed' && !summarySession.lastFailure,
+          changed: changedObserved,
+        });
+        const pending = pendingReason !== null;
         await tx.query(
           `INSERT INTO ${this.tables.observed}
-             (id, cwd, agent, summary, state, wait_signature, pending, fresh)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             (id, cwd, agent, summary, state, wait_signature, pending, fresh,
+              pending_reason, pending_generation, pending_content_revision, pending_updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
            ON CONFLICT (id) DO UPDATE SET
              cwd = EXCLUDED.cwd,
              summary = EXCLUDED.summary,
              state = EXCLUDED.state,
              wait_signature = EXCLUDED.wait_signature,
-             pending = (${this.tables.observed}.pending OR EXCLUDED.pending)`,
-          [s.id, s.cwd, s.agent, signature, activity.state, waitSig, pending, fresh],
+             pending = (${this.tables.observed}.pending OR EXCLUDED.pending),
+             pending_reason = CASE WHEN EXCLUDED.pending THEN ${mergedReasonSql} ELSE ${this.tables.observed}.pending_reason END,
+             pending_generation = CASE WHEN EXCLUDED.pending THEN ${this.tables.observed}.pending_generation + 1 ELSE ${this.tables.observed}.pending_generation END,
+             pending_content_revision = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_content_revision ELSE ${this.tables.observed}.pending_content_revision END,
+             pending_updated_at = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_updated_at ELSE ${this.tables.observed}.pending_updated_at END`,
+          [
+            s.id,
+            s.cwd,
+            s.agent,
+            signature,
+            activity.state,
+            waitSig,
+            pending,
+            fresh,
+            pendingReason,
+            pending ? 1 : 0,
+            pending ? signature : null,
+            pending ? nowMs : 0,
+          ],
         );
       }
 
-      // Partial indexed scans may omit sessions that are still live in the full store;
-      // only full reconciliation (or callers omitting scan metadata) may emit session.removed.
-      // Proven visibility/ownership revocations are cleaned up immediately, while cold-start
-      // unverified sessions omitted by an indexed scan keep their durable baselines.
       const canRemoveMissing = scan?.mode !== 'indexed';
       for (const s of previous.values()) {
         const canPruneAgent = canRemoveMissing && complete.has(s.agent);
@@ -318,7 +403,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(s.id);
           const removed = await this.purgeInvisibleSessionInTx(tx, s.id);
           changed += removed;
-          if (removed > 0) forceFullSync = true;
+          if (removed > 0) revokedInvisible = true;
           continue;
         }
         if (!canPruneAgent) continue;
@@ -342,7 +427,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           purged.add(id);
           const removed = await this.purgeInvisibleSessionInTx(tx, id);
           changed += removed;
-          if (removed > 0) forceFullSync = true;
+          if (removed > 0) revokedInvisible = true;
         }
       }
 
@@ -370,7 +455,27 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           [String(publishedAt.getTime())],
         );
       }
-      if (changed) await this.bumpCatalogInTx(tx, batch, forceFullSync ? [] : pendingChanges);
+      if (changed) {
+        if (revokedInvisible || hasDegradedUpsert) {
+          await this.bumpCatalogInTx(tx, batch, []);
+        } else if (issuesMutated) {
+          if (health.statusChanges.length > 0) {
+            for (const statusChange of health.statusChanges) {
+              pendingChanges.push({
+                op: 'source.status',
+                sessionId: `source:${statusChange.sourceKey}`,
+                cwd: '',
+                sourceStatus: statusChange,
+              });
+            }
+            await this.bumpCatalogInTx(tx, batch, pendingChanges);
+          } else {
+            await this.bumpCatalogInTx(tx, batch, []);
+          }
+        } else {
+          await this.bumpCatalogInTx(tx, batch, pendingChanges);
+        }
+      }
       await tx.query(
         `DELETE FROM ${this.tables.events}
           WHERE id <= (SELECT MAX(id) - $1 FROM ${this.tables.events})`,
@@ -388,18 +493,20 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           tables: this.tables,
           isSessionVisible: (id, cwd) => this.isSessionVisible(id, cwd),
           saveSummaryInTx: (exec, s) => this.saveSummaryInTx(exec, s),
-          announceSummaryInTx: (exec, b, s, old, sig, waitSig) =>
-            this.announceSummaryInTx(exec, b, s, old, sig, waitSig),
+          announceSummaryInTx: (exec, b, s, old, sig, waitSig, priorArchived) =>
+            this.announceSummaryInTx(exec, b, s, old, sig, waitSig, priorArchived),
           bumpCatalogInTx: async (exec, b, changes) => {
             if (!changes?.length) return this.bumpCatalogInTx(exec, b, changes);
-            const res = await exec.query<{ value: string }>(
-              `SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_issues'`,
-            );
-            return this.bumpCatalogInTx(
-              exec,
-              b,
-              hasUnavailableCatalogIssueForAgent(res.rows[0]?.value, session.agent) ? [] : changes,
-            );
+            const [degradedHealth, res] = await Promise.all([
+              isPostgresSourceDegraded(exec, this.tables.schema, session.agent),
+              exec.query<{ value: string }>(
+                `SELECT value FROM ${this.tables.settings} WHERE key = 'catalog_issues'`,
+              ),
+            ]);
+            const degraded =
+              degradedHealth ||
+              hasUnavailableCatalogIssueForAgent(res.rows[0]?.value, session.agent);
+            return this.bumpCatalogInTx(exec, b, degraded ? [] : changes);
           },
         },
         session,
@@ -427,193 +534,38 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
     return res.rows.map((r) => r.id);
   }
 
+  async pendingPage(request: PendingPageRequest): Promise<PendingSessionEntry[]> {
+    return queryPostgresPendingPage(this.runner, this.tables, request);
+  }
+
+  async pendingSummary(): Promise<PendingTierSummary> {
+    return queryPostgresPendingSummary(this.runner, this.tables);
+  }
+
+  async pendingBackgroundSources(): Promise<string[]> {
+    return listPostgresPendingBackgroundSources(this.runner, this.tables);
+  }
+
   async detail(
     detail: Detail,
     history?: HistoryObservation,
     work?: ObservationWork,
   ): Promise<void> {
-    const { session, messages } = detail;
-    const recorded = await this.txWithNotifications(async (tx, batch) => {
-      const obsRes = await tx.query<ObservedRow>(
-        `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh, marks_resync
-           FROM ${this.tables.observed}
-          WHERE id = $1
-          FOR UPDATE`,
-        [session.id],
-      );
-      if (!obsRes.rows[0]) return false;
-      const observed = mapObserved(obsRes.rows[0]);
-      // A retention sweep dropped this session's baseline while it was idle.
-      // Rebuild silently and emit one coarse reload instead of replaying every
-      // message as synthetic message.added events (mirrors the SQLite store).
-      const coarseResync = Number(obsRes.rows[0].marks_resync ?? 0) === 1;
-      const priorCat = await tx.query<{ payload: unknown }>(
-        `SELECT payload FROM ${this.tables.localCatalog} WHERE id = $1 FOR UPDATE`,
-        [session.id],
-      );
-      const priorPayload = priorCat.rows[0]?.payload;
-      const staleSummary = isStaleCatalogUpsert(session, priorPayload);
-      const priorFailure = extractStoredSessionFailure(priorPayload);
-      const summarySession = withStoredSessionMetadata(
-        session,
-        priorPayload,
-        observed.state,
-        detail,
-      );
-      const activity = summarySession.activity;
-      const signature = sessionSummaryHash(summarySession);
-      const waitSig = waitingSignature(activity.waiting);
-      if (!staleSummary) {
-        if (!summarySession.device && (await this.saveSummaryInTx(tx, summarySession))) {
-          await this.bumpCatalogInTx(tx, batch);
-        }
-        await this.announceSummaryInTx(tx, batch, summarySession, observed, signature, waitSig);
-      }
-      const failedEvent = sessionFailedEmission(detail, priorFailure);
-      if (failedEvent) await this.emitInTx(tx, batch, summarySession, failedEvent);
-
-      const caps = detailCapabilitiesHash(detail);
-      const capRes = await tx.query<{ digest: string }>(
-        `SELECT digest FROM ${this.tables.capabilities} WHERE session = $1`,
-        [session.id],
-      );
-      if (capRes.rows[0]?.digest !== caps) {
-        if (capRes.rows[0] || detail.pendingQuestions?.length)
-          await this.emitInTx(tx, batch, session, { type: 'session.capabilities' });
-        await tx.query(
-          `INSERT INTO ${this.tables.capabilities} (session, digest) VALUES ($1, $2)
-           ON CONFLICT (session) DO UPDATE SET digest = EXCLUDED.digest`,
-          [session.id, caps],
-        );
-      }
-
-      let priorMarks: readonly MarkRow[];
-      if (history) {
-        const ids = validateHistoryCoverage(messages, history, work);
-        const marksRes = await tx.query<MarkRow>(
-          `SELECT id, digest, status, turn_id
-             FROM ${this.tables.marks}
-            WHERE session = $1
-              AND (
-                turn_id IS NULL
-                OR turn_id = ANY($2::text[])
-                OR NOT (turn_id = ANY($3::text[]))
-              )`,
-          [session.id, history.readTurns, ids],
-        );
-        priorMarks = marksRes.rows;
-        await tx.query(
-          `INSERT INTO ${this.tables.historyCheckpoints} (session, turns) VALUES ($1, $2)
-           ON CONFLICT (session) DO UPDATE SET turns = EXCLUDED.turns
-           WHERE ${this.tables.historyCheckpoints}.turns <> EXCLUDED.turns`,
-          [session.id, JSON.stringify(history.turns)],
-        );
-      } else {
-        const marksRes = await tx.query<MarkRow>(
-          `SELECT id, digest, status, turn_id FROM ${this.tables.marks} WHERE session = $1`,
-          [session.id],
-        );
-        priorMarks = marksRes.rows;
-        await tx.query(`DELETE FROM ${this.tables.historyCheckpoints} WHERE session = $1`, [
-          session.id,
-        ]);
-      }
-
-      const old = new Map(priorMarks.map((row) => [row.id, row]));
-      const announce = observed.seen || observed.fresh;
-      for (const m of messages) {
-        const before = old.get(m.id);
-        old.delete(m.id);
-        const digest = digestMessage(m);
-        const tool = m.presentation?.kind === 'tool' ? m.presentation : undefined;
-        const turnId = m.turnId ?? null;
-        if (before?.digest === digest) {
-          if (before.turn_id !== turnId) {
-            await tx.query(
-              `INSERT INTO ${this.tables.marks} (session, id, digest, status, turn_id)
-               VALUES ($1, $2, $3, $4, $5)
-               ON CONFLICT (session, id) DO UPDATE SET
-                 digest = EXCLUDED.digest, status = EXCLUDED.status, turn_id = EXCLUDED.turn_id`,
-              [session.id, m.id, digest, tool?.status ?? null, turnId],
-            );
-          }
-          continue;
-        }
-        if (!coarseResync && (announce || tool?.status === 'running')) {
-          if (observed.seen && !before && !work?.rewritten) {
-            const compacted = compactionEvent(m, detail, history);
-            if (compacted) await this.emitInTx(tx, batch, session, compacted);
-          }
-          const type = tool
-            ? before?.status === tool.status
-              ? 'tool.updated'
-              : (TOOL_STATUS_EVENTS[tool.status] ?? 'tool.updated')
-            : before
-              ? 'message.updated'
-              : 'message.added';
-          await this.emitInTx(tx, batch, session, {
-            type,
-            messageId: m.id,
-            nativeType: m.nativeType,
-            turnId: m.turnId,
-            ...(tool && { tool: { name: tool.name, callId: tool.callId, status: tool.status } }),
-          });
-        }
-        await tx.query(
-          `INSERT INTO ${this.tables.marks} (session, id, digest, status, turn_id)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (session, id) DO UPDATE SET
-             digest = EXCLUDED.digest, status = EXCLUDED.status, turn_id = EXCLUDED.turn_id`,
-          [session.id, m.id, digest, tool?.status ?? null, turnId],
-        );
-      }
-
-      for (const [id, row] of old) {
-        if (!coarseResync) {
-          await this.emitInTx(tx, batch, session, {
-            type: 'message.removed',
-            messageId: id,
-            ...(typeof row.turn_id === 'string' && { turnId: row.turn_id }),
-          });
-        }
-        await tx.query(`DELETE FROM ${this.tables.marks} WHERE session = $1 AND id = $2`, [
-          session.id,
-          id,
-        ]);
-      }
-
-      const orderChanged = history?.turns.some(
-        ({ id }, i) => work?.checkpoint?.[i] && work.checkpoint[i].id !== id,
-      );
-      if (coarseResync || !observed.seen || work?.rewritten || orderChanged) {
-        await this.emitInTx(tx, batch, session, { type: 'transcript.changed' });
-      }
-      for (const { turnId, revision } of work?.pending ?? []) {
-        await tx.query(
-          `DELETE FROM ${this.tables.historyWork} WHERE session = $1 AND turn_id = $2 AND revision = $3`,
-          [session.id, turnId, revision],
-        );
-      }
-      if (staleSummary) {
-        await tx.query(
-          `UPDATE ${this.tables.observed}
-              SET seen = TRUE, pending = FALSE, fresh = FALSE, marks_resync = 0
-            WHERE id = $1`,
-          [session.id],
-        );
-      } else {
-        await tx.query(
-          `UPDATE ${this.tables.observed}
-              SET seen = TRUE, pending = FALSE, fresh = FALSE, state = $1,
-                  wait_signature = $2, cwd = $3, summary = $4, marks_resync = 0
-            WHERE id = $5`,
-          [activity.state, waitSig, session.cwd, signature, session.id],
-        );
-      }
-      return true;
-    });
-    // Native text writes lock the item before the event sequence.
-    // Reconcile after publishing history to keep that lock order.
-    if (recorded) await this.reconcileObservedItems(detail);
+    await observePostgresDetail(
+      {
+        tables: this.tables,
+        txWithNotifications: (fn) => this.txWithNotifications(fn),
+        saveSummaryInTx: (tx, s) => this.saveSummaryInTx(tx, s),
+        bumpCatalogInTx: (tx, batch, changes) => this.bumpCatalogInTx(tx, batch, changes),
+        announceSummaryInTx: (tx, batch, s, old, sig, waitSig, priorArchived) =>
+          this.announceSummaryInTx(tx, batch, s, old, sig, waitSig, priorArchived),
+        emitInTx: (tx, batch, scope, ev, source, ignoreDup) =>
+          this.emitInTx(tx, batch, scope, ev, source, ignoreDup),
+        reconcileObservedItems: (d) => this.reconcileObservedItems(d),
+      },
+      detail,
+      history,
+      work,
+    );
   }
 }

@@ -1,11 +1,12 @@
 import type { FastifyRequest } from 'fastify';
-import { PierError, type ReplySettings } from '@ai-pier/core';
+import { PierError, type PierEvent, type ReplySettings } from '@ai-pier/core';
 import type {
   PluginAttentionFilter,
   PluginAttentionProvider,
   PluginSessionTopologyProvider,
   SessionProtectionProvider,
 } from '@ai-pier/core/plugin';
+import { BoundedEventDispatcher } from '../observation-budget/event-dispatcher.ts';
 import { type PluginServerHost } from '../plugin-server.ts';
 import { FederatedService } from '../federated-service.ts';
 import type { RoutingContext } from '../server.ts';
@@ -75,6 +76,71 @@ export function createPluginHost(context: RoutingContext) {
     registry: scopedShareRegistry,
     log: scopedShareLog,
   });
+  const pluginEventListeners = new Set<(event: PierEvent, meta: { cwd: string }) => void>();
+  const needsArchivedEnrichment = (row: { event: PierEvent }): boolean => {
+    if (row.event.type !== 'session.updated' || !row.event.sessionId) return false;
+    const payload = row.event.payload as { archived?: unknown } | undefined;
+    return typeof payload?.archived !== 'boolean';
+  };
+  const deliverPluginRow = (row: { cwd: string; event: PierEvent }) => {
+    for (const listener of [...pluginEventListeners]) {
+      try {
+        listener(row.event, { cwd: row.cwd });
+      } catch (err) {
+        app.log.warn(
+          { code: err instanceof PierError ? err.code : 'plugin_event_failed' },
+          'pier.plugin.event_failed',
+        );
+      }
+    }
+  };
+  const eventDispatcher = new BoundedEventDispatcher({
+    maxItemsPerSlice: 64,
+    maxSliceMs: 4,
+    prepareSlice: async (slice) => {
+      if (!slice.some(needsArchivedEnrichment)) return slice;
+      let archivedIds: Set<string> | undefined;
+      try {
+        archivedIds = await journal.archivedSessionIds('admin');
+      } catch (err) {
+        app.log.warn(
+          { error: err instanceof Error ? err.message : String(err) },
+          'pier.plugin.event_archived_lookup_failed',
+        );
+        return slice;
+      }
+      return slice.map((row) => {
+        if (!needsArchivedEnrichment(row)) return row;
+        const existingPayload = row.event.payload as Record<string, unknown> | undefined;
+        return {
+          ...row,
+          event: {
+            ...row.event,
+            payload: {
+              ...existingPayload,
+              archived: archivedIds.has(row.event.sessionId),
+            },
+          },
+        };
+      });
+    },
+    deliver: deliverPluginRow,
+  });
+  let syncTickEvents = 0;
+  const unsubscribeHostEvents = events.subscribe((row) => {
+    if (row.event.source === 'plugin' || pluginEventListeners.size === 0) return;
+    if (!eventDispatcher.isBusy() && syncTickEvents < 16 && !needsArchivedEnrichment(row)) {
+      if (syncTickEvents === 0) {
+        queueMicrotask(() => {
+          syncTickEvents = 0;
+        });
+      }
+      syncTickEvents += 1;
+      deliverPluginRow(row);
+      return;
+    }
+    eventDispatcher.enqueue(row);
+  });
   const extensionHost: PluginServerHost = {
     stateDir: journal.directory,
     ...requests.methods,
@@ -117,17 +183,10 @@ export function createPluginHost(context: RoutingContext) {
       });
     },
     onEvent(listener) {
-      return events.subscribe(({ cwd, event }) => {
-        if (event.source === 'plugin') return;
-        try {
-          listener(event, { cwd });
-        } catch (err) {
-          app.log.warn(
-            { code: err instanceof PierError ? err.code : 'plugin_event_failed' },
-            'pier.plugin.event_failed',
-          );
-        }
-      });
+      pluginEventListeners.add(listener);
+      return () => {
+        pluginEventListeners.delete(listener);
+      };
     },
     onHumanSend(listener) {
       humanSendListeners.add(listener);
@@ -271,6 +330,11 @@ export function createPluginHost(context: RoutingContext) {
     requestAsRoutes: requests.requestAsRoutes,
     syncWorkspaceInfo: subscriptions.syncWorkspaceInfo,
     publishWorkspaceInfo: subscriptions.publishWorkspaceInfo,
-    closePluginSubscriptions: subscriptions.closePluginSubscriptions,
+    closePluginSubscriptions: () => {
+      unsubscribeHostEvents();
+      eventDispatcher.close();
+      pluginEventListeners.clear();
+      subscriptions.closePluginSubscriptions();
+    },
   };
 }

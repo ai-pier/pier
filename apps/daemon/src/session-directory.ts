@@ -30,10 +30,51 @@ export interface CachedCatalogSummary {
 
 export type LocalCatalog = PublishedCatalog & { stale?: boolean };
 
+export type ReadDirectoryResult = SessionList & {
+  catalog: {
+    revision: number;
+    observedAt?: string;
+    reconciledAt?: string;
+    refreshState?: 'stale';
+  };
+};
+
 function compareSessionsByRecency(a: Session, b: Session): number {
   const diff = compareIsoTimestamps(sessionRecencyAt(b), sessionRecencyAt(a));
   if (diff !== 0) return diff;
   return a.id.localeCompare(b.id);
+}
+
+function isNewerOrEqualSnapshot(
+  candidate: PublishedCatalog,
+  current: PublishedCatalog | undefined,
+): boolean {
+  if (!current) return true;
+  if (candidate.revision !== current.revision) return candidate.revision > current.revision;
+  if (candidate.directoryRevision !== current.directoryRevision) {
+    return candidate.directoryRevision > current.directoryRevision;
+  }
+  return candidate.completed >= current.completed;
+}
+
+function cloneLocalCatalog(catalog: LocalCatalog): LocalCatalog {
+  return {
+    ...catalog,
+    list: {
+      ...catalog.list,
+      sessions: [...catalog.list.sessions],
+      issues: [...catalog.list.issues],
+    },
+  };
+}
+
+function cloneReadResult(result: ReadDirectoryResult): ReadDirectoryResult {
+  return {
+    ...result,
+    sessions: [...result.sessions],
+    issues: [...result.issues],
+    catalog: { ...result.catalog },
+  };
 }
 
 /** All directory consumers read the observer's published inventory. Native authority stays with session operations. */
@@ -46,11 +87,19 @@ export class SessionDirectory {
   private readonly pollIntervalMs: number;
   /**
    * Authoritative local snapshot cached by monotonic `catalog_revision`.
-   * On reads where `events.catalogAfter(cachedRevision)` returns `undefined`,
-   * the underlying `local_catalog` and `catalog_issues` have not changed,
-   * avoiding full-table JSON deserialization across 1,000+ sessions.
+   * Combined with single-flight `inFlightRawLocal` coalescing, concurrent callers
+   * share at most one DB snapshot load and never overwrite a newer revision with a late older result.
    */
   private cachedRawLocal?: PublishedCatalog;
+  private rawLocalGeneration = 0;
+  private inFlightRawLocal?: {
+    generation: number;
+    promise: Promise<PublishedCatalog | undefined>;
+  };
+  private inFlightInitOwnership?: Promise<void>;
+  private inFlightRefreshOwnership?: Promise<void>;
+  private readonly inFlightLocal = new Map<string, Promise<LocalCatalog>>();
+  private readonly inFlightRead = new Map<string, Promise<ReadDirectoryResult>>();
   /** Monotonic invalidation epoch bumped on federated/external catalog state changes. */
   private summaryEpoch = 0;
   /**
@@ -93,6 +142,7 @@ export class SessionDirectory {
     this.pollIntervalMs = options.pollIntervalMs ?? 50;
 
     const unsubscribe = this.events.subscribeDirectoryChanges?.((revision) => {
+      this.rawLocalGeneration += 1;
       if (this.lastSummary && this.lastSummary.directoryRevision !== revision) {
         this.lastSummary = undefined;
       }
@@ -117,6 +167,7 @@ export class SessionDirectory {
    */
   invalidateSummary(): void {
     this.summaryEpoch += 1;
+    this.rawLocalGeneration += 1;
     this.lastSummary = undefined;
     this.cachedScoped = undefined;
   }
@@ -124,8 +175,6 @@ export class SessionDirectory {
   /**
    * Pure in-memory read-only snapshot summary for high-frequency status probes.
    * Never triggers SQLite/Postgres catalog scans, disk reads, or adapter fan-out.
-   * When `currentDirectoryRevision` is supplied, validates that the summary matches
-   * the authoritative revision and ownership generation, returning `cached: false` if stale.
    */
   cachedSummary(currentDirectoryRevision?: number): CachedCatalogSummary {
     const summary = this.lastSummary;
@@ -164,53 +213,117 @@ export class SessionDirectory {
     return summary;
   }
 
-  private async readLocalSnapshot(): Promise<PublishedCatalog | undefined> {
-    if (!this.cachedRawLocal) {
-      const initial = await this.events.catalogAfter(0);
-      if (initial) this.cachedRawLocal = initial;
-      return initial;
-    }
-    const newer = await this.events.catalogAfter(this.cachedRawLocal.revision);
-    if (newer) {
-      this.cachedRawLocal = newer;
-      return newer;
-    }
-    const [directoryRevision, work] = await Promise.all([
-      this.events.directoryRevision(),
-      this.events.catalogWork(),
-    ]);
-    const reconciledAt =
-      work.reconciledAt > 0
-        ? new Date(work.reconciledAt).toISOString()
-        : this.cachedRawLocal.reconciledAt;
-    if (
-      directoryRevision === this.cachedRawLocal.directoryRevision &&
-      work.completed === this.cachedRawLocal.completed &&
-      reconciledAt === this.cachedRawLocal.reconciledAt
-    ) {
-      return this.cachedRawLocal;
-    }
-    const updated: PublishedCatalog = {
-      ...this.cachedRawLocal,
-      directoryRevision,
-      completed: work.completed,
-      reconciledAt,
-    };
-    this.cachedRawLocal = updated;
-    return updated;
+  private flightIsolationKey(minimumRequest: number): string {
+    const ownershipGeneration = this.service.ownershipGeneration ?? '';
+    const bindingRevision = (this.service as { bindingRevision?: number }).bindingRevision ?? '';
+    return `${minimumRequest}\0${this.summaryEpoch}\0${this.rawLocalGeneration}\0${ownershipGeneration}\0${bindingRevision}`;
   }
 
-  async local(minimumRequest = 0): Promise<LocalCatalog> {
-    await this.service.initializeOwnership();
+  private initializeOwnershipCoalesced(): Promise<void> {
+    if (!this.inFlightInitOwnership) {
+      const p = Promise.resolve(this.service.initializeOwnership()).finally(() => {
+        if (this.inFlightInitOwnership === p) this.inFlightInitOwnership = undefined;
+      });
+      this.inFlightInitOwnership = p;
+    }
+    return this.inFlightInitOwnership;
+  }
+
+  private refreshOwnershipLedgerCoalesced(): Promise<void> {
+    if (!this.inFlightRefreshOwnership) {
+      const p = Promise.resolve(this.service.refreshOwnershipLedger()).finally(() => {
+        if (this.inFlightRefreshOwnership === p) this.inFlightRefreshOwnership = undefined;
+      });
+      this.inFlightRefreshOwnership = p;
+    }
+    return this.inFlightRefreshOwnership;
+  }
+
+  /**
+   * Single-flight raw snapshot loader: registers the shared Promise synchronously
+   * BEFORE awaiting SQLite/PostgreSQL so 12 / 100 / 3,000 concurrent callers coalesce
+   * onto at most one full catalog deserialization, with monotonic non-overwrite protection.
+   */
+  private readLocalSnapshot(): Promise<PublishedCatalog | undefined> {
+    const targetGen = this.rawLocalGeneration;
+    const active = this.inFlightRawLocal;
+    if (active) {
+      if (active.generation >= targetGen) {
+        return active.promise;
+      }
+      return active.promise.then(
+        () => this.readLocalSnapshot(),
+        () => this.readLocalSnapshot(),
+      );
+    }
+
+    const promise = (async (): Promise<PublishedCatalog | undefined> => {
+      const baseRevision = this.cachedRawLocal?.revision ?? 0;
+      const newer = await this.events.catalogAfter(baseRevision);
+      if (newer) {
+        if (isNewerOrEqualSnapshot(newer, this.cachedRawLocal)) {
+          this.cachedRawLocal = newer;
+          return newer;
+        }
+        return this.cachedRawLocal ?? newer;
+      }
+      if (!this.cachedRawLocal) {
+        return undefined;
+      }
+      const snapshotBase = this.cachedRawLocal;
+      const [directoryRevision, work] = await Promise.all([
+        this.events.directoryRevision(),
+        this.events.catalogWork(),
+      ]);
+      const currentCached = this.cachedRawLocal;
+      if (currentCached && currentCached.revision > snapshotBase.revision) {
+        return currentCached;
+      }
+      const reconciledAt =
+        work.reconciledAt > 0
+          ? new Date(work.reconciledAt).toISOString()
+          : snapshotBase.reconciledAt;
+      const nextDirectoryRevision = Math.max(directoryRevision, snapshotBase.directoryRevision);
+      const nextCompleted = Math.max(work.completed, snapshotBase.completed);
+      if (
+        nextDirectoryRevision === snapshotBase.directoryRevision &&
+        nextCompleted === snapshotBase.completed &&
+        reconciledAt === snapshotBase.reconciledAt
+      ) {
+        return snapshotBase;
+      }
+      const updated: PublishedCatalog = {
+        ...snapshotBase,
+        directoryRevision: nextDirectoryRevision,
+        completed: nextCompleted,
+        reconciledAt,
+      };
+      if (isNewerOrEqualSnapshot(updated, this.cachedRawLocal)) {
+        this.cachedRawLocal = updated;
+      }
+      return this.cachedRawLocal ?? updated;
+    })();
+
+    const entry = { generation: targetGen, promise };
+    this.inFlightRawLocal = entry;
+    const clear = () => {
+      if (this.inFlightRawLocal === entry) {
+        this.inFlightRawLocal = undefined;
+      }
+    };
+    promise.then(clear, clear);
+    return promise;
+  }
+
+  private async executeLocal(minimumRequest: number): Promise<LocalCatalog> {
+    await this.initializeOwnershipCoalesced();
     const signal = AbortSignal.any([this.shutdown, AbortSignal.timeout(this.readyTimeoutMs)]);
-    // Remember the newest durable snapshot so a missed generation can still be
-    // served as degraded data instead of turning a populated catalog into 503.
     let snapshot: PublishedCatalog | undefined;
     while (!signal.aborted) {
       const current = await this.readLocalSnapshot();
       if (current) snapshot = current;
       if (current && current.completed >= minimumRequest) {
-        await this.service.refreshOwnershipLedger();
+        await this.refreshOwnershipLedgerCoalesced();
         return this.scoped(current);
       }
       try {
@@ -223,9 +336,23 @@ export class SessionDirectory {
     if (durable) {
       return { ...this.scoped(durable), stale: true };
     }
-    // No catalog has ever been published: this is a genuine first-init failure,
-    // not a slow runtime with cached content.
     throw new PierError('catalog_unavailable', '会话目录尚未采集完成。', 503);
+  }
+
+  async local(minimumRequest = 0): Promise<LocalCatalog> {
+    const key = this.flightIsolationKey(minimumRequest);
+    let flight = this.inFlightLocal.get(key);
+    if (!flight) {
+      flight = this.executeLocal(minimumRequest);
+      this.inFlightLocal.set(key, flight);
+      const clear = () => {
+        if (this.inFlightLocal.get(key) === flight) {
+          this.inFlightLocal.delete(key);
+        }
+      };
+      flight.then(clear, clear);
+    }
+    return cloneLocalCatalog(await flight);
   }
 
   scoped(current: PublishedCatalog): PublishedCatalog {
@@ -270,12 +397,10 @@ export class SessionDirectory {
     return { ...current, list: { ...current.list, sessions: [...sessions] } };
   }
 
-  async read(minimumRequest = 0) {
-    // Capture the invalidation epoch before reading so concurrent federated status
-    // changes cannot be overwritten by an in-flight snapshot from an earlier state.
-    const readEpoch = this.summaryEpoch;
-    // Publish the same workspace revision as the catalog SSE event. The local
-    // inventory revision remains the device publisher's replication cursor.
+  private async executeRead(
+    minimumRequest: number,
+    readEpoch: number,
+  ): Promise<ReadDirectoryResult> {
     const {
       list,
       directoryRevision: revision,
@@ -297,7 +422,12 @@ export class SessionDirectory {
     for (const session of decorated.sessions) {
       if (session.visibility !== 'hidden') visibleCount += 1;
     }
-    if (this.summaryEpoch === readEpoch) {
+    if (
+      this.summaryEpoch === readEpoch &&
+      (!this.lastSummary ||
+        this.lastSummary.summaryEpoch !== readEpoch ||
+        revision >= this.lastSummary.directoryRevision)
+    ) {
       this.lastSummary = {
         directoryRevision: revision,
         ownershipGeneration,
@@ -315,5 +445,22 @@ export class SessionDirectory {
         ...(stale ? { refreshState: 'stale' as const } : {}),
       },
     };
+  }
+
+  async read(minimumRequest = 0): Promise<ReadDirectoryResult> {
+    const readEpoch = this.summaryEpoch;
+    const key = this.flightIsolationKey(minimumRequest);
+    let flight = this.inFlightRead.get(key);
+    if (!flight) {
+      flight = this.executeRead(minimumRequest, readEpoch);
+      this.inFlightRead.set(key, flight);
+      const clear = () => {
+        if (this.inFlightRead.get(key) === flight) {
+          this.inFlightRead.delete(key);
+        }
+      };
+      flight.then(clear, clear);
+    }
+    return cloneReadResult(await flight);
   }
 }

@@ -22,6 +22,7 @@ export interface PostgresEventTableNames {
   readonly liveItems: string;
   readonly liveVersions: string;
   readonly catalogChangeLog: string;
+  readonly sourceHealth: string;
 }
 
 export function postgresEventTables(rawSchema?: string): PostgresEventTableNames {
@@ -44,6 +45,7 @@ export function postgresEventTables(rawSchema?: string): PostgresEventTableNames
     liveItems: qualifiedTable(schema, 'pier_event_live_items'),
     liveVersions: qualifiedTable(schema, 'pier_event_live_versions'),
     catalogChangeLog: qualifiedTable(schema, 'pier_event_catalog_change_log'),
+    sourceHealth: qualifiedTable(schema, 'pier_event_source_health'),
   };
 }
 

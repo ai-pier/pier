@@ -11,6 +11,9 @@ import type { PendingCatalogChange } from './catalog-change-log.ts';
 import type { TxNotificationBatch } from './postgres-events-live.ts';
 import type { PostgresEventTableNames } from './postgres-events-schema.ts';
 import type { SqlExecutor } from './types.ts';
+import { classifyPendingReason, mergePendingReasonSql } from './observation/pending-tiers.ts';
+import { assertPostgresSummaryFormatReadyInTx } from './observation/postgres-summary-migration.ts';
+import { extractStoredSessionArchived } from './observation/summary-format.ts';
 
 type ObservedRow = {
   id: string;
@@ -37,6 +40,7 @@ export interface PostgresUpsertCatalogDeps {
     old: StoredObservedSession | undefined,
     signature: string,
     waitSig: string,
+    priorArchived?: boolean,
   ) => Promise<void>;
   bumpCatalogInTx: (
     tx: SqlExecutor,
@@ -47,13 +51,14 @@ export interface PostgresUpsertCatalogDeps {
 
 /**
  * Atomically upsert a single local session into PostgreSQL `local_catalog` + `observed`
- * and advance `catalog_revision` + `directory_revision` without running a full reconcile.
+ * and advance `catalog_revision` + `directory_revision` only when the stored summary changed.
  */
 export async function upsertPostgresCatalogSessionInTx(
   deps: PostgresUpsertCatalogDeps,
   session: Session,
 ): Promise<void> {
   const { tx, batch, tables, isSessionVisible, announceSummaryInTx, bumpCatalogInTx } = deps;
+  await assertPostgresSummaryFormatReadyInTx(tx, tables);
   if (!isSessionVisible(session.id, session.cwd)) return;
   const prevRes = await tx.query<ObservedRow>(
     `SELECT id, cwd, agent, summary, state, wait_signature, seen, pending, fresh
@@ -80,10 +85,10 @@ export async function upsertPostgresCatalogSessionInTx(
     `SELECT payload FROM ${tables.localCatalog} WHERE id = $1 FOR UPDATE`,
     [session.id],
   );
-  if (isStaleCatalogUpsert(session, priorCat.rows[0]?.payload)) return;
-  const summarySession = withStoredSessionMetadata(session, priorCat.rows[0]?.payload, old?.state);
-  // Atomic monotonic conditional upsert eliminates first-insert concurrency races when
-  // two transactions simultaneously observe zero prior rows for the same session ID.
+  const priorPayload = priorCat.rows[0]?.payload;
+  if (isStaleCatalogUpsert(session, priorPayload)) return;
+  const priorArchived = extractStoredSessionArchived(priorPayload);
+  const summarySession = withStoredSessionMetadata(session, priorPayload, old?.state);
   const upsertRes = await tx.query(
     `INSERT INTO ${tables.localCatalog} (id, payload) VALUES ($1, $2::jsonb)
      ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload
@@ -99,7 +104,8 @@ export async function upsertPostgresCatalogSessionInTx(
        )`,
     [summarySession.id, JSON.stringify(summarySession)],
   );
-  if ((upsertRes.rowCount ?? 0) === 0) {
+  const saved = upsertRes.rowCount ?? 0;
+  if (saved === 0) {
     const currentCat = await tx.query<{ payload: unknown }>(
       `SELECT payload FROM ${tables.localCatalog} WHERE id = $1`,
       [session.id],
@@ -114,26 +120,40 @@ export async function upsertPostgresCatalogSessionInTx(
   const activity = summarySession.activity;
   const waitSig = waitingSignature(activity.waiting);
   const fresh = !old && sourceRes.rows.length > 0;
-  await announceSummaryInTx(tx, batch, summarySession, old, signature, waitSig);
-  const pending = Boolean(
-    fresh ||
-    isWorkingActivityState(activity.state) ||
-    (activity.state === 'failed' && !summarySession.lastFailure) ||
-    (old &&
-      (old.summary !== signature ||
-        old.state !== activity.state ||
-        (old.waitSignature ?? '') !== waitSig)),
+  await announceSummaryInTx(tx, batch, summarySession, old, signature, waitSig, priorArchived);
+  const changedObserved = Boolean(
+    old &&
+    (old.summary !== signature ||
+      old.state !== activity.state ||
+      (old.waitSignature ?? '') !== waitSig),
+  );
+  const pendingReason = classifyPendingReason({
+    fresh,
+    working: isWorkingActivityState(activity.state),
+    failedWithoutFailureRecord: activity.state === 'failed' && !summarySession.lastFailure,
+    changed: changedObserved,
+  });
+  const pending = pendingReason !== null;
+  const nowMs = Date.now();
+  const mergedReasonSql = mergePendingReasonSql(
+    `${tables.observed}.pending_reason`,
+    'EXCLUDED.pending_reason',
   );
   await tx.query(
     `INSERT INTO ${tables.observed}
-       (id, cwd, agent, summary, state, wait_signature, pending, fresh)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       (id, cwd, agent, summary, state, wait_signature, pending, fresh,
+        pending_reason, pending_generation, pending_content_revision, pending_updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
      ON CONFLICT (id) DO UPDATE SET
        cwd = EXCLUDED.cwd,
        summary = EXCLUDED.summary,
        state = EXCLUDED.state,
        wait_signature = EXCLUDED.wait_signature,
-       pending = (${tables.observed}.pending OR EXCLUDED.pending)`,
+       pending = (${tables.observed}.pending OR EXCLUDED.pending),
+       pending_reason = CASE WHEN EXCLUDED.pending THEN ${mergedReasonSql} ELSE ${tables.observed}.pending_reason END,
+       pending_generation = CASE WHEN EXCLUDED.pending THEN ${tables.observed}.pending_generation + 1 ELSE ${tables.observed}.pending_generation END,
+       pending_content_revision = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_content_revision ELSE ${tables.observed}.pending_content_revision END,
+       pending_updated_at = CASE WHEN EXCLUDED.pending THEN EXCLUDED.pending_updated_at ELSE ${tables.observed}.pending_updated_at END`,
     [
       summarySession.id,
       summarySession.cwd,
@@ -143,19 +163,25 @@ export async function upsertPostgresCatalogSessionInTx(
       waitSig,
       pending,
       fresh,
+      pendingReason,
+      pending ? 1 : 0,
+      pending ? signature : null,
+      pending ? nowMs : 0,
     ],
   );
-  await tx.query(
-    `INSERT INTO ${tables.settings} (key, value) VALUES ('catalog_observed_at', $1)
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-    [new Date().toISOString()],
-  );
-  await bumpCatalogInTx(tx, batch, [
-    {
-      op: 'upsert',
-      sessionId: summarySession.id,
-      cwd: summarySession.cwd,
-      session: summarySession,
-    },
-  ]);
+  if (saved > 0) {
+    await tx.query(
+      `INSERT INTO ${tables.settings} (key, value) VALUES ('catalog_observed_at', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [new Date(nowMs).toISOString()],
+    );
+    await bumpCatalogInTx(tx, batch, [
+      {
+        op: 'upsert',
+        sessionId: summarySession.id,
+        cwd: summarySession.cwd,
+        session: summarySession,
+      },
+    ]);
+  }
 }
