@@ -5,6 +5,7 @@ import {
   type InputBindingLookup,
   type ObservedNativeBindingConfirmation,
 } from './contract.ts';
+import { reconcileStaleProvisionalUserMessages } from './provisional-reconcile.ts';
 
 function isUserInputMessage(message: Message): boolean {
   return (
@@ -247,7 +248,8 @@ export function deduplicateProjectedUserInputs(messages: readonly Message[]): Me
     output.push(message);
   }
 
-  return changed ? output : (messages as Message[]);
+  const idDeduped = changed ? output : (messages as Message[]);
+  return reconcileStaleProvisionalUserMessages(idDeduped);
 }
 
 /**

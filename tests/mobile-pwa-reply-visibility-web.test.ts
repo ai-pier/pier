@@ -1,0 +1,619 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { chromium, type Page } from 'playwright';
+import type {
+  Activity,
+  Adapter,
+  Message,
+  NativeChange,
+  NativeSession,
+  TurnSummary,
+} from '../packages/core/src/index.ts';
+import { PierService } from '../packages/core/src/service.ts';
+import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { buildServer } from '../apps/daemon/src/server.ts';
+
+const webRoot = fileURLToPath(new URL('../apps/web/dist/', import.meta.url));
+const iso = (ms: number) => new Date(ms).toISOString();
+
+async function listSentDraftKeys(page: Page, sessionId: string): Promise<string[]> {
+  return page.evaluate((sid) => {
+    const rawMarker = `sent:${sid}:`;
+    const encMarker = `sent:${encodeURIComponent(sid)}:`;
+    return Object.keys(localStorage).filter(
+      (k) => k.startsWith('ai-pier.draft.') && (k.includes(rawMarker) || k.includes(encMarker)),
+    );
+  }, sessionId);
+}
+
+async function waitForZeroSentDrafts(page: Page, sessionId: string): Promise<void> {
+  await page.waitForFunction((sid) => {
+    const rawMarker = `sent:${sid}:`;
+    const encMarker = `sent:${encodeURIComponent(sid)}:`;
+    return (
+      Object.keys(localStorage).filter(
+        (k) => k.startsWith('ai-pier.draft.') && (k.includes(rawMarker) || k.includes(encMarker)),
+      ).length === 0
+    );
+  }, sessionId);
+}
+
+async function assertElementInViewport(page: Page, selector: string, label: string): Promise<void> {
+  const box = await page.locator(selector).boundingBox();
+  assert.ok(box, `${label}: expected boundingBox`);
+  const vp = page.viewportSize();
+  assert.ok(vp, `${label}: expected viewportSize`);
+  assert.ok(
+    box.y + box.height > 0 && box.y < vp.height,
+    `${label}: expected visible inside 0..${vp.height}, got y=${box.y.toFixed(1)}, h=${box.height.toFixed(1)}`,
+  );
+}
+
+test(
+  'Mobile PWA 390px E2E (light & dark): watchdog coexistence retires ghost pending & stale copies, preserves undelivered drafts, handles consecutive same-text prompts, and recovers after reload/reconnect',
+  { timeout: 120_000 },
+  async (t) => {
+    const state = await mkdtemp(join(tmpdir(), 'pier-mobile-pwa-reply-'));
+    const nativeId = 'mobile-pwa-watchdog-session';
+    const baseAt = Date.now() - 240_000;
+    const peerAt = baseAt;
+    const peerPendingAt = baseAt + 200;
+    const askAt = baseAt + 120_000;
+    const askPendingAt = askAt + 900;
+    const askReplyAt = askAt + 14_000;
+    const wakeAt = askAt + 90_000;
+    const wakeReplyAt = wakeAt + 12_000;
+    const firstAskRequestId = 'ace331ec-d49a-49a7-bc60-e7531cdf3a13';
+
+    const watchdogWaiting: NonNullable<Activity['waiting']> = [
+      {
+        kind: 'task',
+        count: 1,
+        label: 'Watchdog tick: monitor background verification shards',
+        since: iso(askAt - 60_000),
+        id: `${nativeId}/task-watchdog`,
+      },
+    ];
+
+    let activity: Activity = {
+      state: 'running',
+      since: iso(peerPendingAt),
+      waiting: watchdogWaiting,
+    };
+    let steerableTurnId: string | undefined = 'pending-74bef5f6';
+    let messages: Message[] = [
+      {
+        id: 'turn-23949/step-23949',
+        turnId: 'turn-23949',
+        role: 'user',
+        text: '<pier-peer-message replyMode="none">\n跨会话通知\n</pier-peer-message>\n\n补充已定位的直接原因，请并入故障记录。',
+        at: iso(peerAt),
+      },
+      {
+        id: 'turn-23949/step-23952',
+        turnId: 'turn-23949',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '已并入故障记录并持续跟进。',
+        at: iso(peerAt + 18_000),
+      },
+      {
+        id: 'turn-23959/step-23959',
+        turnId: 'turn-23959',
+        role: 'user',
+        text: '目前你恢复执行了吗',
+        at: iso(askAt),
+      },
+      {
+        id: 'turn-23959/step-23962',
+        turnId: 'turn-23959',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '已经完全恢复正常执行了！后台回归验证正在稳步推进。',
+        at: iso(askReplyAt),
+      },
+      {
+        id: 'turn-23963/step-23963',
+        turnId: 'turn-23963',
+        role: 'system',
+        text: '后台任务唤醒',
+        presentation: { kind: 'notice', title: '后台任务唤醒' },
+        at: iso(wakeAt),
+      },
+      {
+        id: 'turn-23963/step-23969',
+        turnId: 'turn-23963',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '最新巡检结论：全部验证分片运行正常。',
+        at: iso(wakeReplyAt),
+      },
+      // Reproduces the exact :4477 ghost trailing provisional turns pushing real replies off-screen.
+      {
+        id: 'pending-1788b66f/user',
+        turnId: 'pending-1788b66f',
+        sourceMessageId: '7c742fa9-1c51-583c-a1fa-f127232073e6',
+        role: 'user',
+        text: '<pier-peer-message replyMode="none">\n跨会话通知\n</pier-peer-message>\n\n补充已定位的直接原因，请并入故障记录。',
+        at: iso(peerPendingAt),
+        provisional: true,
+      },
+      {
+        id: 'pending-74bef5f6/user',
+        turnId: 'pending-74bef5f6',
+        sourceMessageId: firstAskRequestId,
+        role: 'user',
+        text: '目前你恢复执行了吗',
+        at: iso(askPendingAt),
+        provisional: true,
+      },
+    ];
+    let turns: TurnSummary[] = [
+      {
+        id: 'turn-23949',
+        status: 'completed',
+        startedAt: iso(peerAt),
+        completedAt: iso(peerAt + 18_000),
+      },
+      {
+        id: 'turn-23959',
+        status: 'completed',
+        startedAt: iso(askAt),
+        completedAt: iso(askReplyAt),
+      },
+      {
+        id: 'turn-23963',
+        status: 'completed',
+        startedAt: iso(wakeAt),
+        completedAt: iso(wakeReplyAt),
+      },
+      { id: 'pending-1788b66f', status: 'running', startedAt: iso(peerPendingAt) },
+      { id: 'pending-74bef5f6', status: 'running', startedAt: iso(askPendingAt) },
+    ];
+
+    let sendCount = 0;
+    let holdSecondSameTextAsPending = false;
+    let heldSecondRequest: { reqId: string; text: string; sentAt: number } | undefined;
+    let publish!: (change: NativeChange) => void;
+
+    const sessionObj = (): NativeSession => ({
+      nativeId,
+      title: '移动 PWA 验收主控',
+      cwd: state,
+      updatedAt: iso(Date.now()),
+      activity,
+    });
+
+    const adapter: Adapter = {
+      agent: 'agy-app',
+      supportsTurnDelivery: true,
+      async observe(notify) {
+        publish = notify;
+        return () => {};
+      },
+      async list() {
+        return [sessionObj()];
+      },
+      async lookup(id) {
+        if (id !== nativeId) throw new Error('not_found');
+        return sessionObj();
+      },
+      async read(id) {
+        if (id !== nativeId) throw new Error('not_found');
+        return {
+          session: sessionObj(),
+          access: { mode: 'reply' },
+          messages: messages.slice(),
+          turns: turns.slice(),
+          ...(steerableTurnId ? { steerableTurnId } : {}),
+        };
+      },
+      async send(id, text, _images, _settings, context) {
+        const reqId = context?.requestId ?? randomUUID();
+        const now = Date.now();
+        sendCount += 1;
+
+        if (holdSecondSameTextAsPending && text.trim() === '继续推进') {
+          // Hold the second consecutive identical prompt as provisional only (not yet committed).
+          heldSecondRequest = { reqId, text, sentAt: now };
+          const pendingTurnId = `pending-dup-${sendCount}`;
+          messages.push({
+            id: `${pendingTurnId}/user`,
+            turnId: pendingTurnId,
+            sourceMessageId: reqId,
+            role: 'user',
+            text,
+            at: iso(now),
+            provisional: true,
+          });
+          turns.push({ id: pendingTurnId, status: 'running', startedAt: iso(now) });
+          activity = { state: 'running', since: iso(now), waiting: watchdogWaiting };
+          steerableTurnId = pendingTurnId;
+          publish({ nativeId: id, scope: 'messages' });
+          return { nativeId: id, clientMessageId: reqId };
+        }
+
+        // Simulate a non-proving runtime with active watchdog: commits user + final_answer
+        // WITHOUT echoing sourceMessageId, while keeping turn.status='running' and watchdog running.
+        const turnId = `turn-live-${sendCount}`;
+        const replyText =
+          text.trim() === '继续推进'
+            ? `同文回复 #${sendCount}：第一问已独立完成。`
+            : `后台任务并存回复 #${sendCount}：已收到「${text.trim()}」并完整作答。`;
+        messages.push(
+          {
+            id: `${turnId}/user`,
+            turnId,
+            role: 'user',
+            text,
+            at: iso(now - 50),
+          },
+          {
+            id: `${turnId}/reply`,
+            turnId,
+            role: 'assistant',
+            phase: 'final_answer',
+            text: replyText,
+            at: iso(now),
+          },
+        );
+        turns.push({
+          id: turnId,
+          status: text.trim() === '继续推进' ? 'completed' : 'running',
+          startedAt: iso(now - 50),
+          ...(text.trim() === '继续推进' ? { completedAt: iso(now) } : {}),
+        });
+        activity =
+          text.trim() === '继续推进'
+            ? { state: 'idle' }
+            : { state: 'running', since: iso(now), waiting: watchdogWaiting };
+        steerableTurnId = text.trim() === '继续推进' ? undefined : turnId;
+        publish({ nativeId: id, scope: 'messages' });
+        return { nativeId: id, clientMessageId: reqId };
+      },
+    };
+
+    const journal = new SendJournal(state);
+    const service = new PierService([{ adapter, source: 'e2e' }], () => true, {
+      inputBindings: journal.inputBindings,
+    });
+    const server = buildServer({ service, journal, webRoot });
+    t.after(async () => {
+      await server.close();
+      await rm(state, { recursive: true, force: true });
+    });
+
+    const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
+    const sessionId = (await service.list()).sessions[0]!.id;
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+    });
+    t.after(() => browser.close());
+
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+      locale: 'zh-CN',
+    });
+    page.setDefaultTimeout(12_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    // Seed auth token, the replied steer draft matching `目前你恢复执行了吗`,
+    // and an active unsent composer draft to prove unsent drafts are never clobbered.
+    await page.addInitScript(
+      ({ token, sid, reqId, sentAt }) => {
+        sessionStorage.setItem('ai-pier.token', token);
+        if (!sessionStorage.getItem('__pier_mobile_seeded')) {
+          sessionStorage.setItem('__pier_mobile_seeded', '1');
+          localStorage.setItem(
+            `ai-pier.draft.sent:${sid}:${reqId}`,
+            JSON.stringify({
+              requestId: reqId,
+              text: '目前你恢复执行了吗',
+              receiptClientId: reqId,
+              deliveryMode: 'steer',
+              submittedAt: sentAt,
+              acceptedAt: sentAt + 200,
+            }),
+          );
+          localStorage.setItem(
+            `ai-pier.draft.${sid}`,
+            JSON.stringify({ text: '真实未发草稿保留测试' }),
+          );
+        }
+      },
+      { token: journal.token, sid: sessionId, reqId: firstAskRequestId, sentAt: askAt },
+    );
+
+    // 1. 390px Light & Dark verification of the exact 22:26 incident + watchdog coexistence.
+    await page.goto(`${baseUrl}/?lang=zh#session=${encodeURIComponent(sessionId)}`);
+    const transcript = page.getByTestId('transcript');
+    await transcript.locator('[data-message-id="turn-23959/step-23962"]').waitFor({
+      state: 'visible',
+    });
+    await transcript.locator('[data-message-id="turn-23963/step-23969"]').waitFor({
+      state: 'visible',
+    });
+
+    for (const theme of ['light', 'dark'] as const) {
+      await page.evaluate((value) => {
+        localStorage.setItem('ai-pier.theme', value);
+        document.documentElement.setAttribute('data-theme', value);
+      }, theme);
+      await page.reload();
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      await transcript.locator('[data-message-id="turn-23963/step-23969"]').waitFor({
+        state: 'visible',
+      });
+
+      // Wait for confirmed sentDraft to auto-settle -> zero stale local copy banner.
+      await waitForZeroSentDrafts(page, sessionId);
+      assert.equal(await transcript.getByTestId('unlinked-copies').count(), 0);
+      assert.equal(await transcript.getByTestId('submission-unconfirmed').count(), 0);
+
+      // Ghost pending bubbles must not exist and `目前你恢复执行了吗` appears exactly once.
+      assert.equal(
+        await transcript.locator('[data-message-id="pending-74bef5f6/user"]').count(),
+        0,
+      );
+      assert.equal(
+        await transcript.locator('[data-message-id="pending-1788b66f/user"]').count(),
+        0,
+      );
+      assert.equal(await transcript.getByText('目前你恢复执行了吗').count(), 1);
+
+      // Exact chronological DOM order: 22:23 ask -> 22:23:21 full reply -> 22:26:12 latest reply.
+      const orderOk = await transcript.evaluate((root) => {
+        const ids = [...root.querySelectorAll('[data-message-id]')].map((el) =>
+          el.getAttribute('data-message-id'),
+        );
+        const iAsk = ids.indexOf('turn-23959/step-23959');
+        const iReply = ids.indexOf('turn-23959/step-23962');
+        const iWakeReply = ids.indexOf('turn-23963/step-23969');
+        return iAsk >= 0 && iReply > iAsk && iWakeReply > iReply;
+      });
+      assert.equal(orderOk, true, `${theme}: replies must follow prompt in chronological order`);
+
+      // Latest replies must actually be inside the 390px mobile viewport (not pushed off-screen!).
+      await assertElementInViewport(
+        page,
+        '[data-testid="transcript"] [data-message-id="turn-23963/step-23969"]',
+        `${theme} 390px latest reply`,
+      );
+      await assertElementInViewport(
+        page,
+        '[data-testid="transcript"] [data-message-id="turn-23959/step-23962"]',
+        `${theme} 390px 22:23:21 reply`,
+      );
+
+      // Watchdog waiting line remains visible while false `本轮用时` disappears!
+      assert.equal(await page.getByText('本轮用时').count(), 0);
+      assert.ok(
+        (await page.getByText(/Watchdog tick/).count()) >= 1,
+        `${theme} 390px: watchdog waiting status must remain visible`,
+      );
+
+      // Genuine editable composer draft must NEVER be wiped by stale-copy reconciliation.
+      const composerDraftText = (await page.getByTestId('reply-input').textContent())?.trim() ?? '';
+      assert.equal(composerDraftText, '真实未发草稿保留测试');
+
+      // Zero horizontal overflow on 390px mobile viewport.
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - window.innerWidth,
+      );
+      assert.ok(overflow <= 1, `${theme} 390px horizontal overflow: ${overflow}px`);
+    }
+
+    // 1b. Verify a genuinely unlanded local sentDraft (never matched in transcript) is NEVER deleted.
+    await page.evaluate(
+      ({ sid, sentAt }) => {
+        localStorage.setItem(
+          `ai-pier.draft.sent:${sid}:req-true-undelivered`,
+          JSON.stringify({
+            requestId: 'req-true-undelivered',
+            text: '真正未送达待发消息',
+            receiptClientId: 'req-true-undelivered',
+            deliveryMode: 'steer',
+            submittedAt: sentAt,
+            acceptedAt: sentAt + 100,
+          }),
+        );
+      },
+      { sid: sessionId, sentAt: askAt - 30_000 },
+    );
+    await page.reload();
+    const unlinkedBanner = transcript.getByTestId('unlinked-copies');
+    await unlinkedBanner.waitFor({ state: 'visible' });
+    // Clear it manually so subsequent live-send scenarios start clean.
+    await unlinkedBanner.locator('.flow-sync-toggle').click();
+    await unlinkedBanner.getByTestId('unlinked-copy-remove').click();
+    await unlinkedBanner.waitFor({ state: 'detached' });
+
+    // 2. Live send during active Watchdog coexistence (final_answer lands while turn/activity stays running).
+    //    Set server into active watchdog+running state first and wait for the UI to enter steer mode.
+    messages = messages.filter((m) => !m.provisional);
+    turns = turns.filter((t) => !t.id.startsWith('pending-'));
+    activity = { state: 'running', since: iso(Date.now() - 5_000), waiting: watchdogWaiting };
+    steerableTurnId = 'turn-23963';
+    publish({ nativeId, scope: 'messages' });
+
+    const directToggle = page.getByTestId('composer-delivery-direct');
+    await directToggle.waitFor({ state: 'visible' });
+    if ((await directToggle.getAttribute('aria-pressed')) !== 'true') {
+      await directToggle.click();
+    }
+
+    const replyInput = page.getByTestId('reply-input');
+    await replyInput.click();
+    await page.keyboard.press('ControlOrMeta+A');
+    await page.keyboard.press('Backspace');
+    await replyInput.fill('后台并存期间的新提问');
+    await page.getByTestId('send').click();
+
+    await transcript.locator('[data-message-id="turn-live-1/reply"]').waitFor({ state: 'visible' });
+    await assertElementInViewport(
+      page,
+      '[data-testid="transcript"] [data-message-id="turn-live-1/reply"]',
+      '390px watchdog live reply',
+    );
+    await waitForZeroSentDrafts(page, sessionId);
+    assert.equal(await transcript.getByTestId('unlinked-copies').count(), 0);
+    assert.equal(
+      await transcript
+        .locator('[data-role="user"]')
+        .filter({ hasText: '后台并存期间的新提问' })
+        .count(),
+      1,
+    );
+
+    // 3. Consecutive identical prompts ("同文连续两问"):
+    //    Prompt #1 commits and replies; prompt #2 (exact same text) stays pending across a full reload
+    //    and MUST NOT be falsely merged/dropped by prompt #1's reply; then commits with reply #2.
+    await directToggle.waitFor({ state: 'visible' });
+    if ((await directToggle.getAttribute('aria-pressed')) !== 'true') {
+      await directToggle.click();
+    }
+    await replyInput.fill('继续推进');
+    await page.getByTestId('send').click();
+    await transcript.locator('[data-message-id="turn-live-2/reply"]').waitFor({ state: 'visible' });
+    await waitForZeroSentDrafts(page, sessionId);
+
+    // Wait until browser reflects idle state from Prompt #1 so Prompt #2 sends directly (not queued).
+    await directToggle.waitFor({ state: 'detached' });
+
+    holdSecondSameTextAsPending = true;
+    await replyInput.fill('继续推进');
+    await page.getByTestId('send').click();
+    await transcript.locator('[data-message-id="pending-dup-3/user"]').waitFor({
+      state: 'visible',
+    });
+    // Wait for send HTTP ACK + settleDraft to persist the local sent copy before reloading.
+    await page.waitForFunction((sid) => {
+      const rawMarker = `sent:${sid}:`;
+      const encMarker = `sent:${encodeURIComponent(sid)}:`;
+      return (
+        Object.keys(localStorage).filter(
+          (k) => k.startsWith('ai-pier.draft.') && (k.includes(rawMarker) || k.includes(encMarker)),
+        ).length === 1
+      );
+    }, sessionId);
+    assert.equal(
+      await transcript.locator('[data-role="user"]').filter({ hasText: '继续推进' }).count(),
+      2,
+    );
+
+    // Full page reload while prompt #2 is still provisional (clears in-memory submission baseline!).
+    await page.reload();
+    await transcript.locator('[data-message-id="pending-dup-3/user"]').waitFor({
+      state: 'visible',
+    });
+    assert.equal(
+      await transcript.locator('[data-role="user"]').filter({ hasText: '继续推进' }).count(),
+      2,
+      'Second identical prompt must survive reload without merging into first turn',
+    );
+    assert.equal(
+      (await listSentDraftKeys(page, sessionId)).length,
+      1,
+      'Unreplied second identical prompt keeps its local copy until its own reply lands',
+    );
+
+    // Now commit prompt #2 and its own reply (without echoing sourceMessageId, leaving pending-dup-3 stale).
+    assert.ok(heldSecondRequest);
+    const secondCommitAt = heldSecondRequest.sentAt + 200;
+    messages.push(
+      {
+        id: 'turn-live-3/user',
+        turnId: 'turn-live-3',
+        role: 'user',
+        text: '继续推进',
+        at: iso(secondCommitAt),
+      },
+      {
+        id: 'turn-live-3/reply',
+        turnId: 'turn-live-3',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '同文回复 #3：第二问已独立完成。',
+        at: iso(secondCommitAt + 1_200),
+      },
+    );
+    turns.push({
+      id: 'turn-live-3',
+      status: 'completed',
+      startedAt: iso(secondCommitAt),
+      completedAt: iso(secondCommitAt + 1_200),
+    });
+    publish({ nativeId, scope: 'messages' });
+
+    await transcript.locator('[data-message-id="turn-live-3/reply"]').waitFor({ state: 'visible' });
+    assert.equal(await transcript.locator('[data-message-id="pending-dup-3/user"]').count(), 0);
+    assert.equal(
+      await transcript.locator('[data-role="user"]').filter({ hasText: '继续推进' }).count(),
+      2,
+    );
+    await waitForZeroSentDrafts(page, sessionId);
+    assert.equal(await transcript.getByTestId('unlinked-copies').count(), 0);
+
+    // 4. Disconnect / reconnect recovery: simulate network drop & SSE reconnect while a new reply lands.
+    let blockEvents = true;
+    await page.route('**/api/events**', async (route) => {
+      if (blockEvents) {
+        await route.abort('internetdisconnected');
+        return;
+      }
+      await route.continue();
+    });
+
+    // Drop browser offline, push a new turn on backend, then come back online and restore SSE.
+    await page.context().setOffline(true);
+    const reconnectAt = Date.now();
+    messages = messages.filter((m) => !m.provisional);
+    turns = turns.filter((t) => !t.id.startsWith('pending-'));
+    messages.push(
+      {
+        id: 'turn-reconnect/user',
+        turnId: 'turn-reconnect',
+        role: 'user',
+        text: '断网重连后检查',
+        at: iso(reconnectAt),
+      },
+      {
+        id: 'turn-reconnect/reply',
+        turnId: 'turn-reconnect',
+        role: 'assistant',
+        phase: 'final_answer',
+        text: '重连恢复后最新完整回复可见。',
+        at: iso(reconnectAt + 600),
+      },
+    );
+    turns.push({
+      id: 'turn-reconnect',
+      status: 'completed',
+      startedAt: iso(reconnectAt),
+      completedAt: iso(reconnectAt + 600),
+    });
+    activity = { state: 'idle', waiting: watchdogWaiting };
+    steerableTurnId = undefined;
+
+    blockEvents = false;
+    await page.context().setOffline(false);
+    publish({ nativeId, scope: 'messages' });
+
+    await transcript.locator('[data-message-id="turn-reconnect/reply"]').waitFor({
+      state: 'visible',
+      timeout: 15_000,
+    });
+    await assertElementInViewport(
+      page,
+      '[data-testid="transcript"] [data-message-id="turn-reconnect/reply"]',
+      '390px reconnect recovery reply',
+    );
+    assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
+  },
+);

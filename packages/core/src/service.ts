@@ -75,6 +75,7 @@ import {
   projectInputBindingsOntoMessages,
   syncObservedNativeBindings,
 } from './input-binding/projection.ts';
+import { reconcileProjectedDetailMetadata } from './input-binding/provisional-detail.ts';
 
 export interface PierServiceOptions {
   ownership?: SessionOwnershipStore;
@@ -842,15 +843,19 @@ export class PierService {
       options ? adapter.read(nativeId, options) : adapter.read(nativeId),
     );
     const scoped = this.scopedDetail(id, adapter, nativeId, detail);
-    const projectedMessages = await this.projectBoundMessages(id, scoped.messages);
-    if (projectedMessages !== scoped.messages) scoped.messages = projectedMessages;
+    const rawMessages = scoped.messages;
+    const projectedMessages = await this.projectBoundMessages(id, rawMessages);
+    const reconciled =
+      projectedMessages !== rawMessages
+        ? reconcileProjectedDetailMetadata(scoped, rawMessages, projectedMessages)
+        : scoped;
     // Windowed sources own this projection. Never walk older pages on a bounded read.
     // Prose-only maintenance reads skip tool/plan parsing and never need `latestPlan`.
-    if (!options?.proseOnly && !scoped.latestPlan && !scoped.history?.before) {
-      const plan = selectLatestPlan(scoped.messages);
-      if (plan) scoped.latestPlan = plan;
+    if (!options?.proseOnly && !reconciled.latestPlan && !reconciled.history?.before) {
+      const plan = selectLatestPlan(reconciled.messages);
+      if (plan) reconciled.latestPlan = plan;
     }
-    return scoped;
+    return reconciled;
   }
 
   async readObserved(id: string, request: HistoryObservationRequest) {
@@ -863,9 +868,13 @@ export class PierService {
           : { detail: await adapter.read(nativeId) },
     );
     const scoped = this.scopedDetail(id, adapter, nativeId, observation.detail);
-    const projectedMessages = await this.projectBoundMessages(id, scoped.messages);
-    if (projectedMessages !== scoped.messages) scoped.messages = projectedMessages;
-    return { ...observation, detail: scoped };
+    const rawMessages = scoped.messages;
+    const projectedMessages = await this.projectBoundMessages(id, rawMessages);
+    const reconciled =
+      projectedMessages !== rawMessages
+        ? reconcileProjectedDetailMetadata(scoped, rawMessages, projectedMessages)
+        : scoped;
+    return { ...observation, detail: reconciled };
   }
 
   private scopedDetail(

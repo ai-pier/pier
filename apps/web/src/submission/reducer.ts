@@ -282,6 +282,37 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
       continue;
     }
 
+    // Build sibling set and baseline lookup before checking settled replies, provisional overlays,
+    // and unproven native arrivals.
+    const otherLocalRequestIds = new Set<string>();
+    for (const localId of allLocalRequestIds) {
+      if (localId !== requestId) otherLocalRequestIds.add(localId);
+    }
+    const baseline = baselines.get(requestId);
+
+    // Rule 2b: Replied & settled native exchange match for acknowledged sends whose runtime
+    // did not echo `operationId`/`sourceMessageId` (e.g. after daemon restart, steer opening
+    // a new turn, or a lingering adapter provisional after the real turn already replied).
+    // Evaluated before Rule 3 so a stale provisional cannot trap a replied local copy.
+    if (!isQueuedSend && status === 'success') {
+      const settledMatchId = findSettledRepliedUserMessageMatch({
+        send,
+        messages,
+        turnStatusById,
+        activeTurnIds,
+        sessionActivityState: session.activity.state,
+        baseline,
+        otherLocalRequestIds,
+        claimedMessageIds,
+      });
+      if (settledMatchId) {
+        claimedMessageIds.add(settledMatchId);
+        nextStages.set(scopeKey, 'nativeReady');
+        settledRequestIds.push(requestId);
+        continue;
+      }
+    }
+
     // Rule 3: Exact same-operation adapter provisional is ALREADY visible in transcript.
     // Applies EVEN WHEN `status === 'pending'` OR `images.length > 0`!
     // Never renders a second text bubble; merges local image previews onto provisional slots
@@ -363,36 +394,6 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
         nextStages.set(scopeKey, 'bound');
       }
       continue;
-    }
-
-    // Build sibling set and baseline lookup before checking pending vs unproven native arrival.
-    const otherLocalRequestIds = new Set<string>();
-    for (const localId of allLocalRequestIds) {
-      if (localId !== requestId) otherLocalRequestIds.add(localId);
-    }
-    const baseline = baselines.get(requestId);
-
-    // Rule 4b: Replied & completed native exchange match for acknowledged sends whose runtime
-    // did not echo `operationId`/`sourceMessageId` (e.g. after daemon restart or steer opening
-    // a new turn). Requires unclaimed matching text in window, all uploaded images landed with
-    // native keys, a committed non-reasoning assistant reply, and terminal turn or idle session.
-    if (!isQueuedSend && status === 'success') {
-      const settledMatchId = findSettledRepliedUserMessageMatch({
-        send,
-        messages,
-        turnStatusById,
-        activeTurnIds,
-        sessionActivityState: session.activity.state,
-        baseline,
-        otherLocalRequestIds,
-        claimedMessageIds,
-      });
-      if (settledMatchId) {
-        claimedMessageIds.add(settledMatchId);
-        nextStages.set(scopeKey, 'nativeReady');
-        settledRequestIds.push(requestId);
-        continue;
-      }
     }
 
     // Strict boundary for cold-restored stored drafts (>2min old, no live mutation, no baseline)

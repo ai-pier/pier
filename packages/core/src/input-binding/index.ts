@@ -29,3 +29,5 @@ export {
   projectInputBindingsOntoMessages,
   syncObservedNativeBindings,
 } from './projection.ts';
+export { reconcileProjectedDetailMetadata } from './provisional-detail.ts';
+export { reconcileStaleProvisionalUserMessages } from './provisional-reconcile.ts';

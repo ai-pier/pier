@@ -15,6 +15,7 @@ const LEADING_STRUCTURED_ENVELOPE =
 
 const TRAILING_STRUCTURED_ENVELOPE =
   /\r?\n*<pier-([a-z0-9-]+)(?:\s[^>]*)?>\r?\n([\s\S]*?)\r?\n<\/pier-\1>\s*$/i;
+const UUID_IDENTITY_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export function parseMessageTimestamp(at?: string): number | undefined {
   if (!at) return undefined;
@@ -171,13 +172,26 @@ export function isMessageEarlierThanTurn(
   return false;
 }
 
-/** Return true when the committed user message at `userIndex` already has a committed assistant reply. */
-export function hasCommittedAssistantReplyForUserMessage(
+interface CommittedReplyInspection {
+  readonly hasReply: boolean;
+  readonly hasFinalAnswer: boolean;
+  readonly latestReplyAt?: number;
+  readonly latestReplyWholeSecond: boolean;
+}
+
+/** Inspect committed non-reasoning assistant replies belonging to the user message at `userIndex`. */
+function inspectCommittedAssistantReplyForUserMessage(
   messages: readonly Message[],
   userIndex: number,
-): boolean {
+): CommittedReplyInspection {
   const userMsg = messages[userIndex];
-  if (!userMsg || userMsg.provisional || userMsg.role !== 'user') return false;
+  if (!userMsg || userMsg.provisional || userMsg.role !== 'user') {
+    return { hasReply: false, hasFinalAnswer: false, latestReplyWholeSecond: false };
+  }
+  let hasReply = false;
+  let hasFinalAnswer = false;
+  let latestReplyAt: number | undefined;
+  let latestReplyWholeSecond = false;
   for (let j = userIndex + 1; j < messages.length; j += 1) {
     const next = messages[j]!;
     if (next.provisional) continue;
@@ -188,9 +202,25 @@ export function hasCommittedAssistantReplyForUserMessage(
     }
     if (next.role !== 'assistant') continue;
     if (next.presentation?.kind === 'reasoning') continue;
-    if (next.text.trim().length > 0 || next.presentation !== undefined) return true;
+    if (next.text.trim().length > 0 || next.presentation !== undefined) {
+      hasReply = true;
+      if (next.phase === 'final_answer') hasFinalAnswer = true;
+      const parsedAt = parseMessageTimestamp(next.at);
+      if (parsedAt !== undefined && (latestReplyAt === undefined || parsedAt >= latestReplyAt)) {
+        latestReplyAt = parsedAt;
+        latestReplyWholeSecond = parsedAt % 1000 === 0;
+      }
+    }
   }
-  return false;
+  return { hasReply, hasFinalAnswer, latestReplyAt, latestReplyWholeSecond };
+}
+
+/** Return true when the committed user message at `userIndex` already has a committed assistant reply. */
+export function hasCommittedAssistantReplyForUserMessage(
+  messages: readonly Message[],
+  userIndex: number,
+): boolean {
+  return inspectCommittedAssistantReplyForUserMessage(messages, userIndex).hasReply;
 }
 
 function isTerminalTurnStatus(status: TurnSummary['status'] | undefined): boolean {
@@ -248,8 +278,16 @@ export function findSettledRepliedUserMessageMatch(params: {
     if (message.provisional) continue;
     if (message.role !== 'user' || message.presentation?.kind === 'attachment') continue;
     if (claimedMessageIds.has(message.id)) continue;
-    if (message.operationId && otherLocalRequestIds.has(message.operationId)) continue;
+    if (message.operationId && message.operationId !== send.outgoing.requestId) continue;
     if (message.sourceMessageId && otherLocalRequestIds.has(message.sourceMessageId)) continue;
+    if (
+      message.sourceMessageId &&
+      UUID_IDENTITY_PATTERN.test(message.sourceMessageId) &&
+      message.sourceMessageId !== send.outgoing.requestId &&
+      message.sourceMessageId !== send.clientId
+    ) {
+      continue;
+    }
     if (baseline && baseline.committedUserMessageIds.has(message.id)) continue;
 
     if (
@@ -273,10 +311,22 @@ export function findSettledRepliedUserMessageMatch(params: {
       continue;
     }
 
+    const reply = inspectCommittedAssistantReplyForUserMessage(messages, i);
+    if (!reply.hasReply) continue;
     const turnTerminal =
       message.turnId !== undefined && isTerminalTurnStatus(turnStatusById.get(message.turnId));
-    if (!sessionInactive && !turnTerminal) continue;
-    if (!hasCommittedAssistantReplyForUserMessage(messages, i)) continue;
+    // While background tasks or watchdogs keep the session active (or delay turn.completed),
+    // a committed `final_answer` reply still proves this prompt landed and was answered.
+    if (!sessionInactive && !turnTerminal && !reply.hasFinalAnswer) continue;
+    // Causal timestamp guard: a reply completed strictly before this send started belongs to
+    // an earlier turn (e.g. consecutive identical prompts across a reload) and must never settle it.
+    if (reply.latestReplyAt !== undefined) {
+      const causalFloor = submittedAt ?? anchorAt;
+      const minReplyAt = reply.latestReplyWholeSecond
+        ? Math.floor(causalFloor / 1000) * 1000
+        : causalFloor;
+      if (reply.latestReplyAt < minReplyAt) continue;
+    }
 
     return message.id;
   }

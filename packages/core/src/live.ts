@@ -1,5 +1,6 @@
 import type { Detail, LiveConversation, LiveMessage, Message, TurnSummary } from './index.ts';
 import { deduplicateProjectedUserInputs } from './input-binding/projection.ts';
+import { reconcileProjectedDetailMetadata } from './input-binding/provisional-detail.ts';
 
 function nativeAssistantId(message: Message) {
   return !message.provisional && message.role === 'assistant' ? message.sourceMessageId : undefined;
@@ -292,7 +293,9 @@ export function projectLiveMessages(messages: Message[], previews: readonly Live
 export function applyLiveConversation(detail: Detail, live: LiveConversation | undefined): Detail {
   const dedupedMessages = deduplicateProjectedUserInputs(detail.messages);
   const baseDetail =
-    dedupedMessages === detail.messages ? detail : { ...detail, messages: dedupedMessages };
+    dedupedMessages === detail.messages
+      ? detail
+      : reconcileProjectedDetailMetadata(detail, detail.messages, dedupedMessages);
   if (!live || live.sessionId !== baseDetail.session.id) return baseDetail;
   const version = baseDetail.liveVersion;
   if (!version || version.epoch !== live.version.epoch || version.sequence >= live.version.sequence)
