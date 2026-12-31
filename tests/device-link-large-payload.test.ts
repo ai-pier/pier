@@ -22,6 +22,7 @@ import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { FederatedService } from '../apps/daemon/src/federated-service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import { DEFAULT_UNBOUNDED_DETAIL_MAX_BYTES } from '../apps/daemon/src/server/detail-guard.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 
 const MiB = 1024 * 1024;
@@ -195,10 +196,13 @@ async function fixture(t: TestContext, legacy = false) {
 
 async function checkDetail(response: Response, id: string, expected: string) {
   assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-pier-detail-truncated'), null);
   const detail = (await response.json()) as {
     session: { id: string };
     messages: { text: string; presentation: { output: string } }[];
+    truncated?: unknown;
   };
+  assert.equal(detail.truncated, undefined);
   assert.equal(detail.session.id, id);
   assert.equal(detail.messages.length, 2);
   assert.ok(
@@ -209,7 +213,7 @@ async function checkDetail(response: Response, id: string, expected: string) {
 }
 
 test(
-  'bare HTTP read crosses maxPayload intact alongside other calls on one socket',
+  'full HTTP read crosses maxPayload intact alongside other calls on one socket while bare read enforces detail-guard',
   { timeout: 30_000 },
   async (t) => {
     const f = await fixture(t);
@@ -218,7 +222,7 @@ test(
     f.setOutput(output);
     const plugin = { pluginId: 'payload', callerPluginId: 'payload', method: 'read' };
     const [detail, result, summary] = await Promise.all([
-      f.read(),
+      f.read('?full=1'),
       f.hub.callPlugin<string>(f.device, plugin),
       f.read('?toolBodies=on-demand'),
     ]);
@@ -227,6 +231,36 @@ test(
     await checkDetail(summary, f.id, 'summary');
     assert.ok(f.frames.filter((bytes) => bytes > MiB / 2).length > (2 * maxDeviceFrame) / MiB);
     assert.ok(f.frames.every((bytes) => bytes <= maxRpcFrame));
+
+    // Bare GET without ?turns= or ?full=1 still crosses chunked RPC safely without dropping the
+    // link, and enforces the 4 MiB detail-guard response cap with explicit truncation metadata.
+    const bare = await f.read();
+    assert.equal(bare.status, 200);
+    assert.equal(bare.headers.get('x-pier-detail-truncated'), 'true');
+    const bareRaw = await bare.text();
+    assert.ok(
+      Buffer.byteLength(bareRaw, 'utf8') <= DEFAULT_UNBOUNDED_DETAIL_MAX_BYTES,
+      'bare HTTP detail response must stay within DEFAULT_UNBOUNDED_DETAIL_MAX_BYTES',
+    );
+    const bareDetail = JSON.parse(bareRaw) as {
+      session: { id: string };
+      messages: { text: string }[];
+      truncated?: {
+        reason: string;
+        totalMessages: number;
+        returnedMessages: number;
+        maxBytes: number;
+        hint: string;
+      };
+    };
+    assert.equal(bareDetail.session.id, f.id);
+    assert.equal(bareDetail.messages.length, 1);
+    assert.equal(bareDetail.messages[0].text, 'end of transcript');
+    assert.equal(bareDetail.truncated?.reason, 'payload_limit_exceeded');
+    assert.equal(bareDetail.truncated?.totalMessages, 2);
+    assert.equal(bareDetail.truncated?.returnedMessages, 1);
+    assert.equal(bareDetail.truncated?.maxBytes, DEFAULT_UNBOUNDED_DETAIL_MAX_BYTES);
+    assert.match(bareDetail.truncated?.hint ?? '', /\?full=1/);
 
     const start = Date.now();
     await checkDetail(await f.read('?toolBodies=on-demand'), f.id, 'summary');

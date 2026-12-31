@@ -123,6 +123,10 @@ export class LiveHintThrottler {
     return { ready, deferred, ...(minWait !== undefined ? { nextDelayMs: minWait } : {}) };
   }
 
+  get size(): number {
+    return this.lastPublishedAt.size;
+  }
+
   clear(): void {
     this.lastPublishedAt.clear();
   }
@@ -146,6 +150,18 @@ export class LiveHintDispatcher {
     this.onError = opts.onError;
     this.isClosed = opts.isClosed;
     this.throttler = new LiveHintThrottler(opts.cooldownMs);
+  }
+
+  get pendingSize(): number {
+    return this.pending.size;
+  }
+
+  get hasPendingTimer(): boolean {
+    return this.timer !== undefined;
+  }
+
+  get throttlerSize(): number {
+    return this.throttler.size;
   }
 
   enqueue(id: string, scope: 'session' | 'messages'): void {
