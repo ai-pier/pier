@@ -83,11 +83,15 @@ export class CaptainInboxService {
   private async inspectDeliveryOperation(
     requestId: string,
   ): Promise<
-    { kind: 'completed'; receipt?: Receipt } | { kind: 'not_delivered' } | { kind: 'uncertain' }
+    | { kind: 'completed'; receipt?: Receipt }
+    | { kind: 'failed' }
+    | { kind: 'missing' }
+    | { kind: 'uncertain' }
   > {
     try {
       const op = await this.host.readOperation(requestId);
-      if (!op || op.state === 'failed') return { kind: 'not_delivered' };
+      if (!op) return { kind: 'missing' };
+      if (op.state === 'failed') return { kind: 'failed' };
       if (op.state === 'completed') return { kind: 'completed', receipt: op.receipt };
       return { kind: 'uncertain' };
     } catch (error) {
@@ -108,11 +112,16 @@ export class CaptainInboxService {
     eventExtra?: Record<string, unknown>;
   }): Promise<CaptainInboxItem> {
     const { ownerId, captain, item, requestId, targetSessionId, eventExtra } = params;
-    const replied =
-      (await this.store.updateInboxState(item.id, captain.id, item.version, {
-        state: 'replied',
-        replyRequestId: requestId,
-      })) ?? item;
+    const replied = await this.store.updateInboxState(item.id, captain.id, item.version, {
+      state: 'replied',
+      replyRequestId: requestId,
+    });
+    if (!replied) {
+      // A competing reader may have reconciled this exact receipt first.
+      const latest = await this.store.getInboxItem(item.id);
+      if (latest?.state === 'replied' && latest.replyRequestId === requestId) return latest;
+      throw new PierError('version_conflict', '回复已投递，待拍板条目状态已变更。', 409);
+    }
 
     await this.events.emit({
       type: 'inbox.updated',
@@ -145,7 +154,8 @@ export class CaptainInboxService {
     let current = params.item;
     let expectedVersion = params.expectedVersion;
 
-    // Self-heal any stale reply_request_id left behind from an interrupted attempt.
+    // A claim is durable before requestAs registers its operation. Only an
+    // explicit terminal result lets another request reconcile or release it.
     if (current.state === 'open' && current.replyRequestId) {
       const prior = await this.inspectDeliveryOperation(current.replyRequestId);
       if (prior.kind === 'completed') {
@@ -165,22 +175,23 @@ export class CaptainInboxService {
         }
         throw new PierError('version_conflict', '该待拍板条目已完成回复。', 409);
       }
-      if (prior.kind === 'not_delivered') {
-        const released = await this.store.releaseInboxReplyClaim(
-          current.id,
-          captain.id,
-          current.version,
-          current.replyRequestId,
-        );
-        if (released) {
-          if (expectedVersion === current.version) {
-            expectedVersion = released.version;
-          }
-          current = released;
-        }
+      if (prior.kind !== 'failed' || expectedVersion !== current.version) {
+        throw new PierError('version_conflict', '该待拍板条目正在处理或版本已变更。', 409);
       }
+      const released = await this.store.releaseInboxReplyClaim(
+        current.id,
+        captain.id,
+        current.version,
+        current.replyRequestId,
+      );
+      if (!released) {
+        throw new PierError('version_conflict', '该待拍板条目的回复状态已变更。', 409);
+      }
+      current = released;
+      expectedVersion = released.version;
     }
 
+    const subject = captureRecoverableSubject(this.host, req);
     const claimed = await this.store.claimInboxReply(
       current.id,
       captain.id,
@@ -191,7 +202,6 @@ export class CaptainInboxService {
       throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
     }
 
-    const subject = captureRecoverableSubject(this.host, req);
     let receipt: Receipt;
     try {
       receipt = await this.host.requestAs<Receipt>(subject, {
@@ -208,7 +218,15 @@ export class CaptainInboxService {
       if (outcome.kind === 'completed') {
         receipt = outcome.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId };
       } else {
-        if (outcome.kind === 'not_delivered') {
+        // Only the caller whose own synchronous internal request was rejected
+        // before registration can release a missing operation. Timeouts stay held.
+        const rejectedBeforeRegistration =
+          outcome.kind === 'missing' &&
+          error instanceof PierError &&
+          ['invalid_request', 'forbidden', 'session_access_denied', 'share_scope_denied'].includes(
+            error.code,
+          );
+        if (outcome.kind === 'failed' || rejectedBeforeRegistration) {
           await this.store.releaseInboxReplyClaim(
             claimed.id,
             captain.id,

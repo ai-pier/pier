@@ -127,9 +127,9 @@ export class SqliteCaptainInboxRepo {
              version = version + 1,
              updated_at = ?
          WHERE id = ? AND captain_id = ? AND state = 'open' AND version = ?
-           AND (reply_request_id IS NULL OR reply_request_id = ?)`,
+           AND reply_request_id IS NULL`,
       )
-      .run(replyRequestId, now, id, captainId, expectedVersion, replyRequestId);
+      .run(replyRequestId, now, id, captainId, expectedVersion);
     if (Number(res.changes) !== 1) return undefined;
     this.bumpRevision();
     return this.getInboxItem(id);

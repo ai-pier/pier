@@ -420,6 +420,14 @@ async function runInboxClaimRecoverySuite(backend: 'sqlite' | 'postgres') {
     let failNextRequestAs: 'none' | 'not_delivered' | 'delivered_after_throw' | 'in_flight' =
       'not_delivered';
     let deliveredCount = 0;
+    const dispatchEntered = Promise.withResolvers<void>();
+    const resumeDispatch = Promise.withResolvers<void>();
+    const firstRequestId = randomUUID();
+    let dispatchEntries = 0;
+    const rejectedId = randomUUID();
+    const unknownId = randomUUID();
+    const receiptRecorded = Promise.withResolvers<void>();
+    const returnReceipt = Promise.withResolvers<void>();
 
     const host = makeMinimalHost({
       stateDir: dir,
@@ -430,6 +438,14 @@ async function runInboxClaimRecoverySuite(backend: 'sqlite' | 'postgres') {
       readOperation: async (reqId) => opByReqId.get(reqId),
       requestAs: async <T>(_subject: PluginSubject, input: { payload?: unknown }): Promise<T> => {
         const payload = input.payload as { requestId: string; text: string };
+        if (payload.requestId === rejectedId)
+          throw new PierError('invalid_request', 'rejected', 400);
+        if (payload.requestId === unknownId)
+          throw new PierError('timeout', 'unknown delivery', 504);
+        if (payload.requestId === firstRequestId && ++dispatchEntries === 1) {
+          dispatchEntered.resolve();
+          await resumeDispatch.promise;
+        }
         if (failNextRequestAs === 'not_delivered') {
           opByReqId.set(payload.requestId, {
             requestId: payload.requestId,
@@ -473,6 +489,10 @@ async function runInboxClaimRecoverySuite(backend: 'sqlite' | 'postgres') {
           state: 'completed',
           receipt,
         });
+        if (payload.requestId === firstRequestId && dispatchEntries === 1) {
+          receiptRecorded.resolve();
+          await returnReceipt.promise;
+        }
         return receipt as T;
       },
     });
@@ -577,6 +597,89 @@ async function runInboxClaimRecoverySuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(healed.item.state, 'replied');
     assert.equal(deliveredCount, 3);
+
+    // Pause A after the durable claim, before the daemon has registered an operation.
+    // A fresh service must not take the claim, even with the same request ID.
+    const { item: concurrent } = await store.createInboxItem({
+      id: randomUUID(),
+      captainId: cap.id,
+      ownerId,
+      matterId: 'm-concurrent',
+      matterTitle: 'Concurrent decisions',
+      sessionId: 'codex.lead-1',
+      sourceTurnId: 't-concurrent',
+      bucket: 'action_needed',
+      priority: 'high',
+      summary: 'Approve migration?',
+    });
+    await assert.rejects(
+      inboxSvc.decideItem(fakeReq, concurrent.id, { replyText: '测试拒绝', requestId: rejectedId }),
+      (err: unknown) => err instanceof PierError && err.code === 'invalid_request',
+    );
+    assert.equal((await store.getInboxItem(concurrent.id))?.replyRequestId, undefined);
+    const first = inboxSvc.decideItem(fakeReq, concurrent.id, {
+      replyText: '同意',
+      requestId: firstRequestId,
+    });
+    await Promise.race([dispatchEntered.promise, first]);
+    const competing = new CaptainInboxService({ host, store, events });
+    try {
+      const held = await store.getInboxItem(concurrent.id);
+      assert.ok(held);
+      assert.equal(held.replyRequestId, firstRequestId);
+      for (const requestId of [randomUUID(), firstRequestId]) {
+        await assert.rejects(
+          competing.decideItem(fakeReq, concurrent.id, { replyText: '稍后', requestId }),
+          (err: unknown) => err instanceof PierError && err.code === 'version_conflict',
+        );
+        assert.equal(
+          await store.claimInboxReply(held.id, cap.id, held.version, requestId),
+          undefined,
+        );
+      }
+      assert.deepEqual(await store.getInboxItem(held.id), held);
+      assert.equal(deliveredCount, 3);
+      resumeDispatch.resolve();
+      await Promise.race([receiptRecorded.promise, first]);
+      const reconciled = await competing.decideItem(fakeReq, concurrent.id, {
+        replyText: '同意',
+        requestId: firstRequestId,
+      });
+      assert.equal(reconciled.item.state, 'replied');
+    } finally {
+      resumeDispatch.resolve();
+      returnReceipt.resolve();
+      await first;
+    }
+    const confirmed = await store.getInboxItem(concurrent.id);
+    assert.equal(confirmed?.state, 'replied');
+    assert.equal(confirmed?.replyRequestId, firstRequestId);
+    assert.deepEqual((await first).item, confirmed);
+    assert.equal(dispatchEntries, 1);
+    assert.equal(deliveredCount, 4);
+
+    const { item: uncertain } = await store.createInboxItem({
+      id: randomUUID(),
+      captainId: cap.id,
+      ownerId,
+      matterId: 'm-uncertain',
+      matterTitle: 'Pending delivery',
+      sessionId: 'codex.lead-1',
+      sourceTurnId: 't-uncertain',
+      bucket: 'action_needed',
+      priority: 'high',
+      summary: 'Confirm?',
+    });
+    await assert.rejects(
+      inboxSvc.decideItem(fakeReq, uncertain.id, { replyText: '同意', requestId: unknownId }),
+      (err: unknown) => err instanceof PierError && err.code === 'timeout',
+    );
+    await assert.rejects(
+      competing.decideItem(fakeReq, uncertain.id, { replyText: '稍后' }),
+      (err: unknown) => err instanceof PierError && err.code === 'version_conflict',
+    );
+    assert.equal((await store.getInboxItem(uncertain.id))?.replyRequestId, unknownId);
+    assert.equal(deliveredCount, 4);
   } finally {
     await store.close();
     if (pglite) await pglite.close();

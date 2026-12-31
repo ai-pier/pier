@@ -136,7 +136,7 @@ export class PostgresCaptainInboxRepo {
            version = version + 1,
            updated_at = $2
        WHERE id = $3 AND captain_id = $4 AND state = 'open' AND version = $5
-         AND (reply_request_id IS NULL OR reply_request_id = $1)
+         AND reply_request_id IS NULL
        RETURNING *`,
       [replyRequestId, now, id, captainId, expectedVersion],
     );
