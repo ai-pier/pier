@@ -216,6 +216,7 @@ export interface BrokerDispatchContext {
 export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
 
 const BROKER_DETACHED_TAG = Symbol.for('ai-pier.broker_detached');
+export const BROKER_DETACHED_MESSAGE = '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。';
 
 export class BrokerDetachedError extends PierError {
   readonly [BROKER_DETACHED_TAG] = true;
@@ -226,7 +227,7 @@ export class BrokerDetachedError extends PierError {
     );
   }
   constructor() {
-    super('delivery_unknown', '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。', 502);
+    super('delivery_unknown', BROKER_DETACHED_MESSAGE, 502);
     this.name = 'BrokerDetachedError';
   }
 }

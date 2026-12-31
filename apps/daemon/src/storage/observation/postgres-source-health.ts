@@ -1,3 +1,4 @@
+import type { SourceIssue } from '@ai-pier/core';
 import { advisoryLockKey, qualifiedTable, runPostgresMigrations } from '../postgres-schema.ts';
 import {
   POSTGRES_EVENT_MIGRATIONS,
@@ -9,12 +10,15 @@ import type { SqlExecutor } from '../types.ts';
 import {
   DEFAULT_SOURCE_HEALTH_DEVICE,
   DEFAULT_SOURCE_HEALTH_WORKSPACE,
+  clearTransientRestartHealthRecords,
+  isTransientBrokerConnectionIssue,
   reconcileSourceHealth,
   type ReconcileSourceHealthInput,
   type ReconcileSourceHealthResult,
   type SourceHealthCategory,
   type SourceHealthRecord,
   type SourceHealthStatus,
+  type SourceStatusChangePayload,
 } from './source-health.ts';
 
 type PgSourceHealthRow = {
@@ -232,11 +236,23 @@ export async function reconcilePostgresSourceHealthInTx(
 ): Promise<ReconcileSourceHealthResult> {
   const workspaceId = input.workspaceId ?? DEFAULT_SOURCE_HEALTH_WORKSPACE;
   const deviceId = input.deviceId ?? DEFAULT_SOURCE_HEALTH_DEVICE;
-  const table = postgresSourceHealthTable(schema);
   const existing = await loadPostgresSourceHealth(tx, schema, workspaceId, deviceId);
   const reconciled = reconcileSourceHealth(existing, { ...input, workspaceId, deviceId });
 
-  for (const rec of reconciled.changedRecords) {
+  if (reconciled.changedRecords.length > 0) {
+    await upsertPostgresSourceHealthRecords(tx, schema, reconciled.changedRecords);
+  }
+
+  return reconciled;
+}
+
+async function upsertPostgresSourceHealthRecords(
+  tx: SqlExecutor,
+  schema: string,
+  records: readonly SourceHealthRecord[],
+): Promise<void> {
+  const table = postgresSourceHealthTable(schema);
+  for (const rec of records) {
     await tx.query(
       `INSERT INTO ${table} (
          workspace_id, device_id, source_key, status, category, severity,
@@ -288,6 +304,69 @@ export async function reconcilePostgresSourceHealthInTx(
       ],
     );
   }
+}
 
-  return reconciled;
+function parsePgCatalogIssues(raw: string | undefined): SourceIssue[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SourceIssue[]) : [];
+  } catch (error) {
+    console.warn(
+      'pier.catalog_issues.parse_failed',
+      error instanceof Error ? error.name : 'unknown',
+    );
+    return [];
+  }
+}
+
+export async function clearPostgresTransientRestartSourceHealthInTx(
+  tx: SqlExecutor,
+  schema: string,
+  settingsTable: string,
+  options?: { workspaceId?: string; deviceId?: string; nowIso?: string },
+): Promise<{
+  clearedCount: number;
+  statusChanges: SourceStatusChangePayload[];
+  issuesMutated: boolean;
+}> {
+  const workspaceId = options?.workspaceId ?? DEFAULT_SOURCE_HEALTH_WORKSPACE;
+  const deviceId = options?.deviceId ?? DEFAULT_SOURCE_HEALTH_DEVICE;
+  const existing = await loadPostgresSourceHealth(tx, schema, workspaceId, deviceId);
+  const cleared = clearTransientRestartHealthRecords(existing, options?.nowIso);
+  if (cleared.changedRecords.length > 0) {
+    await upsertPostgresSourceHealthRecords(tx, schema, cleared.changedRecords);
+  }
+
+  const priorRes = await tx.query<{ value: string }>(
+    `SELECT value FROM ${settingsTable} WHERE key = 'catalog_issues'`,
+  );
+  const priorRaw = priorRes.rows[0]?.value ?? '[]';
+  const priorIssues = parsePgCatalogIssues(priorRaw);
+  const hasTransientInSetting = priorIssues.some((issue) =>
+    isTransientBrokerConnectionIssue(issue),
+  );
+  if (cleared.changedRecords.length === 0 && !hasTransientInSetting) {
+    return { clearedCount: 0, statusChanges: [], issuesMutated: false };
+  }
+
+  const nextIssues =
+    cleared.changedRecords.length > 0
+      ? cleared.effectiveIssues
+      : priorIssues.filter((issue) => !isTransientBrokerConnectionIssue(issue));
+  const nextRaw = JSON.stringify(nextIssues);
+  const issuesMutated = priorRaw !== nextRaw;
+  if (issuesMutated) {
+    await tx.query(
+      `INSERT INTO ${settingsTable} (key, value) VALUES ('catalog_issues', $1)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+       WHERE ${settingsTable}.value <> EXCLUDED.value`,
+      [nextRaw],
+    );
+  }
+  const clearedCount = Math.max(
+    cleared.clearedSources.length,
+    hasTransientInSetting ? priorIssues.length - nextIssues.length : 0,
+  );
+  return { clearedCount, statusChanges: cleared.statusChanges, issuesMutated };
 }

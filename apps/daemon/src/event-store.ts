@@ -285,6 +285,9 @@ export class EventStore {
   sourceHealth(): SourceHealthRecord[] {
     return this.observations.sourceHealth();
   }
+  clearTransientRestartIssues(): number {
+    return this.observations.clearTransientRestartIssues();
+  }
   notifyDirectoryChange(): number {
     return this.transaction(() => {
       const rev = this.bumpDirectory();

@@ -124,7 +124,10 @@ export function registerCaptainCli(ctx: PierPluginCliContext): void {
     .command('inbox')
     .description('List upstream decision inbox items')
     .option('--captain <id>', 'Filter by Captain ID')
-    .option('--state <state>', 'Filter by state (open|replied|snoozed|dismissed)')
+    .option(
+      '--state <state>',
+      'Filter by state (open|replied|snoozed|dismissed|resolved_externally|superseded)',
+    )
     .option('--json', 'Output JSON')
     .action(async (opts: { captain?: string; state?: string; json?: boolean }) => {
       const client = createCliClient(ctx);

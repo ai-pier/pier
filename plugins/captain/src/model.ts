@@ -177,7 +177,14 @@ export interface CaptainChoiceRecord {
 
 export type CaptainInboxBucket = 'action_needed' | 'review' | 'info' | 'filtered';
 export type CaptainInboxPriority = 'urgent' | 'high' | 'normal' | 'low';
-export type CaptainInboxState = 'open' | 'replied' | 'snoozed' | 'dismissed' | 'archived';
+export type CaptainInboxState =
+  | 'open'
+  | 'replied'
+  | 'snoozed'
+  | 'dismissed'
+  | 'archived'
+  | 'resolved_externally'
+  | 'superseded';
 
 export interface CaptainInboxItem {
   id: string;

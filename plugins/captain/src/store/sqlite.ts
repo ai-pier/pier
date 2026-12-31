@@ -22,6 +22,7 @@ import {
   type CaptainSubjectRecord,
   type CaptainTriageQueueItem,
   type CaptainTriageState,
+  type CaptainTriageVerdict,
   type CaptainTurnRecord,
   type CaptainTurnState,
 } from '../model.ts';
@@ -36,9 +37,12 @@ import type {
   CreateRouteInput,
   CreateTriagePolicyInput,
   CreateTurnInput,
+  LegacyInboxBackfillOptions,
+  LegacyInboxBackfillResult,
   UpdateCaptainInput,
   UpdateRouteInput,
 } from './contract.ts';
+import { backfillSqliteLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
 import {
   mapCaptainRow,
   mapPreferenceRow,
@@ -70,6 +74,7 @@ export class SqliteCaptainStore implements CaptainStore {
     this.inbox = new SqliteCaptainInboxRepo(this.db, () => this.bumpRevision());
     this.meta = new SqliteCaptainMetaRepo(this.db, () => this.bumpRevision());
     this.triage = new SqliteCaptainTriagePolicyRepo(this.db, () => this.bumpRevision());
+    this.backfillLegacyUntriagedInbox();
   }
 
   close(): void {
@@ -379,10 +384,32 @@ export class SqliteCaptainStore implements CaptainStore {
   listInboxItems(filter?: {
     captainId?: string;
     ownerId?: string;
+    sessionId?: string;
     state?: CaptainInboxState;
+    verdict?: CaptainTriageVerdict;
     limit?: number;
   }): CaptainInboxItem[] {
     return this.inbox.listInboxItems(filter);
+  }
+  listOpenInboxBySession(sessionId: string): CaptainInboxItem[] {
+    return this.inbox.listOpenInboxBySession(sessionId);
+  }
+  listOpenInboxByDelegation(delegationId: string): CaptainInboxItem[] {
+    return this.inbox.listOpenInboxByDelegation(delegationId);
+  }
+  resolveInboxExternally(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    patch: {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      triageReason: string;
+    },
+  ): CaptainInboxItem | undefined {
+    return this.inbox.resolveInboxExternally(id, captainId, expectedVersion, patch);
+  }
+  backfillLegacyUntriagedInbox(options?: LegacyInboxBackfillOptions): LegacyInboxBackfillResult {
+    return backfillSqliteLegacyUntriagedInbox(this.db, () => this.bumpRevision(), options);
   }
   claimInboxReply(id: string, captainId: string, expectedVersion: number, replyRequestId: string) {
     return this.inbox.claimInboxReply(id, captainId, expectedVersion, replyRequestId);

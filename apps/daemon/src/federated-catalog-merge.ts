@@ -6,6 +6,7 @@ import {
 } from '@ai-pier/core';
 import type { DeviceHub } from './device-hub.ts';
 import { remoteSession } from './device-hub.ts';
+import { filterDaemonRestartIssues } from './storage/observation/restart-source-issues.ts';
 import type { PairedDevice } from './storage/types.ts';
 
 export function decorateRemoteSession(
@@ -81,9 +82,10 @@ export class FederatedCatalogMerger {
     const remoteIssues: SessionList['issues'] = [];
     for (const device of devices) {
       const online = hub.online(device.id);
+      const visibleIssues = filterDaemonRestartIssues(device.issues);
       const unavailableAgents = online
         ? new Set(
-            device.issues
+            visibleIssues
               .filter(
                 (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
               )
@@ -93,8 +95,8 @@ export class FederatedCatalogMerger {
       for (const s of device.sessions) {
         remote.push(decorateRemoteSession(hub, device, s, unavailableAgents));
       }
-      if (online && device.issues.length > 0) {
-        for (const issue of device.issues) {
+      if (online && visibleIssues.length > 0) {
+        for (const issue of visibleIssues) {
           remoteIssues.push({
             ...issue,
             deviceId: device.id,

@@ -42,9 +42,11 @@ import {
 import { reconcileSqliteCatalog } from './observation/sqlite-catalog-reconcile.ts';
 import { observeSqliteDetail } from './observation/sqlite-detail-observe.ts';
 import {
+  clearSqliteTransientRestartSourceHealthInTx,
   isSqliteSourceDegraded,
   listSqliteSourceHealth,
 } from './observation/sqlite-source-health.ts';
+import { buildSourceStatusCatalogChanges } from './observation/restart-source-issues.ts';
 import type { SourceHealthRecord } from './observation/source-health.ts';
 import { buildSessionUpdatedPayload } from './observation/summary-format.ts';
 import {
@@ -297,6 +299,16 @@ export class SqliteEventObservations {
 
   sourceHealth(): SourceHealthRecord[] {
     return listSqliteSourceHealth(this.db);
+  }
+
+  clearTransientRestartIssues(): number {
+    return this.context.transaction(() => {
+      const res = clearSqliteTransientRestartSourceHealthInTx(this.db);
+      if (res.clearedCount > 0 || res.issuesMutated) {
+        this.bumpCatalog(buildSourceStatusCatalogChanges(res.statusChanges));
+      }
+      return res.clearedCount;
+    });
   }
 
   private readStoredPayload(id: string): unknown {

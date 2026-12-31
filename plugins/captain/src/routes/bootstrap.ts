@@ -17,10 +17,11 @@ import type {
   CaptainInstance,
   CaptainRunningMatterSummary,
 } from '../model.ts';
+import { cleanMarkdownText } from '../markdown-text.ts';
 import { sanitizeProjectionText } from '../redaction.ts';
 import { evaluateCaptainScope } from '../scope.ts';
 import type { CaptainService } from '../service.ts';
-import { inboxItemToDecisionCard } from '../triage-pipeline.ts';
+import { inboxItemToDecisionCard, isActionableOpenDecision } from '../triage-pipeline.ts';
 
 const SEVERITY_ORDER: Readonly<Record<CaptainDecisionSeverity, number>> = {
   urgent: 0,
@@ -182,6 +183,13 @@ export function registerCaptainBootstrapRoutes(
       const workspaceId = service.host.workspace().id;
       const ownerId = resolveOwnerId(service.host, req);
 
+      await service.reconciler.ensureRecentlyReconciled().catch((error) => {
+        console.warn(
+          '[pier.captain] Bootstrap open-inbox reconciliation degraded:',
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+
       const [captains, pref, storeRevision] = await Promise.all([
         service.store.listCaptains({ workspaceId, ownerId }),
         service.store.getPreference(workspaceId, ownerId),
@@ -209,7 +217,8 @@ export function registerCaptainBootstrapRoutes(
           ownerId,
           ...(captain && { captainId: captain.id }),
           state: 'open',
-          limit: 100,
+          verdict: 'decision',
+          limit: 200,
         }),
         service.store.listDigestEntries({
           ownerId,
@@ -256,6 +265,7 @@ export function registerCaptainBootstrapRoutes(
       ]);
 
       const decisions: CaptainDecisionCard[] = authorizedOpenItems
+        .filter(isActionableOpenDecision)
         .map((item) => inboxItemToDecisionCard(item))
         .sort((a, b) => {
           const sevDiff = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
@@ -270,8 +280,8 @@ export function registerCaptainBootstrapRoutes(
         ...(entry.matterId && { matterId: entry.matterId }),
         ...(entry.matterTitle && { matterTitle: entry.matterTitle }),
         ...(entry.sessionId && { sessionId: entry.sessionId }),
-        title: entry.title,
-        summary: entry.summary,
+        title: cleanMarkdownText(entry.title) || entry.title,
+        summary: cleanMarkdownText(entry.summary) || entry.summary,
         kind: entry.kind,
         createdAt: entry.createdAt,
       }));

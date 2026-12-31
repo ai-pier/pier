@@ -1,6 +1,7 @@
 import { normalizeSourceIssueSeverity } from '@ai-pier/core';
 import type { DeviceHub } from './device-hub.ts';
 import type { RuntimeRemoteIssue } from './runtime-catalog.ts';
+import { filterDaemonRestartIssues } from './storage/observation/restart-source-issues.ts';
 
 /**
  * Single authoritative reader for remote paired-device runtime issues.
@@ -16,8 +17,9 @@ export async function collectHubRemoteRuntimeIssues(hub: DeviceHub): Promise<Run
     return aOnline - bOnline || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
   });
   for (const device of sorted) {
-    if (!device.issues.length) continue;
-    for (const issue of device.issues) {
+    const visibleIssues = filterDaemonRestartIssues(device.issues);
+    if (!visibleIssues.length) continue;
+    for (const issue of visibleIssues) {
       out.push({
         deviceId: device.id,
         deviceName: device.name,

@@ -75,7 +75,7 @@
   overflow: hidden;
   display: flex;
   flex-direction: column;
-  max-height: min(44vh, 340px);
+  max-height: min(52vh, 420px);
   animation: pierCapDockSlide 0.16s ease-out;
 }
 
@@ -200,12 +200,18 @@
 
 /* Decision Body */
 .pier-cap-decision-body {
+  flex: 1 1 auto;
   padding: 10px 13px 11px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   min-height: 0;
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+
+.pier-cap-decision-body > * {
+  flex-shrink: 0;
 }
 
 .pier-cap-decision-question {
@@ -227,6 +233,7 @@
 
 /* Collapsible EvidenceFold */
 .pier-cap-evidence-fold {
+  flex-shrink: 0;
   border-radius: 8px;
   background: var(--cap-surface-subtle);
   border: 1px solid var(--cap-border-subtle);
@@ -351,13 +358,16 @@
   overflow-wrap: anywhere;
 }
 
-/* Decision Footer Actions */
+/* Decision Footer Actions (pinned outside scroll body so actions never clip) */
 .pier-cap-decision-foot {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 2px;
+  padding: 8px 13px 9px;
+  border-top: 1px solid var(--cap-border-subtle);
+  background: var(--cap-elevated);
   flex-wrap: wrap;
 }
 

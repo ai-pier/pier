@@ -43,10 +43,12 @@ import {
 import { alignPostgresSourceAgentsInTx } from './observation/postgres-device-events.ts';
 import { observePostgresDetail } from './observation/postgres-detail-observe.ts';
 import {
+  clearPostgresTransientRestartSourceHealthInTx,
   isPostgresSourceDegraded,
   listPostgresSourceHealth,
   reconcilePostgresSourceHealthInTx,
 } from './observation/postgres-source-health.ts';
+import { buildSourceStatusCatalogChanges } from './observation/restart-source-issues.ts';
 import type { SourceHealthRecord } from './observation/source-health.ts';
 import { assertPostgresSummaryFormatReadyInTx } from './observation/postgres-summary-migration.ts';
 import {
@@ -99,6 +101,20 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
 
   async sourceHealth(): Promise<SourceHealthRecord[]> {
     return listPostgresSourceHealth(this.runner, this.tables.schema);
+  }
+
+  async clearTransientRestartIssues(): Promise<number> {
+    return this.txWithNotifications(async (tx, batch) => {
+      const res = await clearPostgresTransientRestartSourceHealthInTx(
+        tx,
+        this.tables.schema,
+        this.tables.settings,
+      );
+      if (res.clearedCount > 0 || res.issuesMutated) {
+        await this.bumpCatalogInTx(tx, batch, buildSourceStatusCatalogChanges(res.statusChanges));
+      }
+      return res.clearedCount;
+    });
   }
 
   async alignSourceAgents(
@@ -288,6 +304,9 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           unavailableAgents.add(issue.agent);
         }
       }
+      for (const suppressed of health.suppressedRestartSources) {
+        unavailableAgents.add(suppressed);
+      }
       const healthy = agents.filter((a) => !unavailableAgents.has(a));
       const complete = new Set(
         agents.filter(
@@ -475,14 +494,7 @@ export abstract class PostgresEventObserverStorage extends PostgresEventLiveStor
           await this.bumpCatalogInTx(tx, batch, []);
         } else if (issuesMutated) {
           if (health.statusChanges.length > 0) {
-            for (const statusChange of health.statusChanges) {
-              pendingChanges.push({
-                op: 'source.status',
-                sessionId: `source:${statusChange.sourceKey}`,
-                cwd: '',
-                sourceStatus: statusChange,
-              });
-            }
+            pendingChanges.push(...buildSourceStatusCatalogChanges(health.statusChanges));
             await this.bumpCatalogInTx(tx, batch, pendingChanges);
           } else {
             await this.bumpCatalogInTx(tx, batch, []);

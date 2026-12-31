@@ -3,6 +3,7 @@ import { PierError, type Detail, type PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
 import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
 import type { CaptainEventPublisher } from './events.ts';
+import type { CaptainInboxReconciler } from './inbox-reconciliation.ts';
 import type { MattersRoutingEvidenceResponse } from './matters-client.ts';
 import { CAPTAIN_DEFAULT_OWNER_ID, type CaptainInstance } from './model.ts';
 import { selectCaptainForUpstream } from './scope.ts';
@@ -12,16 +13,61 @@ import { isEscalationEventType, runCaptainTriagePipeline } from './triage-pipeli
 const COLLECTOR_CONSUMER_ID = 'upstream-collector';
 
 const WATCHED_EVENT_TYPES: readonly string[] = [
+  'turn.started',
   'turn.completed',
   'turn.failed',
   'session.failed',
   'approval.requested',
+  'approval.resolved',
+  'message.added',
+  'transcript.changed',
+  'session.updated',
   'session.activity',
   'session.discovered',
   'plugin.matters.delegation.escalated',
+  'plugin.matters.delegation.completed',
+  'plugin.matters.delegation.cancelled',
   'plugin.matters.matter.escalated',
   'matter.escalated',
+  'delegation.completed',
+  'delegation.cancelled',
 ];
+
+function delegationTerminalStatus(eventType: string): 'completed' | 'cancelled' | undefined {
+  if (eventType === 'plugin.matters.delegation.completed' || eventType === 'delegation.completed') {
+    return 'completed';
+  }
+  if (eventType === 'plugin.matters.delegation.cancelled' || eventType === 'delegation.cancelled') {
+    return 'cancelled';
+  }
+  return undefined;
+}
+
+function isOriginProgressSignalEvent(event: PierEvent): boolean {
+  if (event.type.startsWith('plugin.captain.')) return false;
+  if (
+    event.type === 'turn.started' ||
+    event.type === 'approval.resolved' ||
+    event.type === 'message.added' ||
+    event.type === 'transcript.changed' ||
+    event.type === 'session.updated'
+  ) {
+    return true;
+  }
+  if (event.type === 'session.activity') {
+    const state = event.activity?.state;
+    return state !== 'waiting-approval' && state !== 'waiting-input';
+  }
+  return false;
+}
+
+function isTurnOutcomeEvent(event: PierEvent): boolean {
+  return (
+    event.type === 'turn.completed' ||
+    event.type === 'turn.failed' ||
+    event.type === 'session.failed'
+  );
+}
 
 function extractAssistantTextForTurn(
   messages: readonly { role: string; text?: string; turnId?: string }[],
@@ -128,6 +174,7 @@ export class CaptainUpstreamCollector {
   private readonly store: CaptainStore;
   private readonly exclusions: CaptainCaptureExclusions;
   private readonly events: CaptainEventPublisher;
+  private readonly reconciler?: CaptainInboxReconciler;
   private stopWatch?: () => void;
 
   constructor(deps: {
@@ -135,11 +182,13 @@ export class CaptainUpstreamCollector {
     store: CaptainStore;
     exclusions: CaptainCaptureExclusions;
     events: CaptainEventPublisher;
+    reconciler?: CaptainInboxReconciler;
   }) {
     this.host = deps.host;
     this.store = deps.store;
     this.exclusions = deps.exclusions;
     this.events = deps.events;
+    this.reconciler = deps.reconciler;
   }
 
   async start(): Promise<void> {
@@ -227,6 +276,26 @@ export class CaptainUpstreamCollector {
   }
 
   async handleEvent(event: PierEvent): Promise<void> {
+    const terminalDelStatus = delegationTerminalStatus(event.type);
+    if (terminalDelStatus) {
+      const delegationId =
+        (event.payload && typeof event.payload.delegationId === 'string'
+          ? event.payload.delegationId
+          : undefined) ?? event.resourceId;
+      if (delegationId) {
+        await this.reconciler?.resolveByDelegationTerminal(delegationId, terminalDelStatus);
+      }
+      return;
+    }
+
+    if (isOriginProgressSignalEvent(event)) {
+      const originSessionId = event.sessionId?.trim();
+      if (originSessionId) {
+        await this.reconciler?.reconcileSessionOpenItems(originSessionId);
+      }
+      return;
+    }
+
     if (!isRelevantCollectorEvent(event)) return;
     const sessionId = resolveTargetSessionId(event);
     if (!sessionId) return;
@@ -306,6 +375,7 @@ export class CaptainUpstreamCollector {
       });
 
       const sourceTurnId = resolveSourceTurnId(event, detail);
+      const isTurnEvent = isTurnOutcomeEvent(event);
 
       if (outcome.verdict === 'decision') {
         const { item, created } = await this.store.createInboxItem({
@@ -331,6 +401,15 @@ export class CaptainUpstreamCollector {
           summary: outcome.summary,
         });
 
+        if (isTurnEvent) {
+          await this.reconciler?.supersedeOlderForSession({
+            captainId: winner.id,
+            sessionId,
+            excludeSourceTurnId: sourceTurnId,
+            excludeItemId: item.id,
+          });
+        }
+
         if (created) {
           await this.events.emit({
             type: 'inbox.updated',
@@ -350,6 +429,16 @@ export class CaptainUpstreamCollector {
           });
         }
         continue;
+      }
+
+      // A newer routine progress/completion turn on the same origin session supersedes
+      // older open turn-based decision cards from that session.
+      if (isTurnEvent) {
+        await this.reconciler?.supersedeOlderForSession({
+          captainId: winner.id,
+          sessionId,
+          excludeSourceTurnId: sourceTurnId,
+        });
       }
 
       // Non-decision progress/completion/policy-filtered updates archive silently into digest_archive.

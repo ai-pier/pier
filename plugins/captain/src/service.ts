@@ -8,6 +8,7 @@ import { CaptainCaptureExclusions } from './capture-exclusions.ts';
 import { CaptainUpstreamCollector } from './collector.ts';
 import { CaptainEventPublisher } from './events.ts';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
+import { CaptainInboxReconciler } from './inbox-reconciliation.ts';
 import { CaptainMattersClient } from './matters-client.ts';
 import type { CaptainInstance, CaptainProjectionResponse, CaptainStatusResponse } from './model.ts';
 import { buildCaptainProjection } from './redaction.ts';
@@ -15,6 +16,7 @@ import { CaptainInstanceService } from './service-captains.ts';
 import { CaptainInboxService } from './service-inbox.ts';
 import { CaptainRoutingService } from './service-routing.ts';
 import type { CaptainStore } from './store/contract.ts';
+import { isActionableOpenDecision } from './triage-pipeline.ts';
 
 export class CaptainService {
   readonly host: PierPluginServerHost;
@@ -22,10 +24,12 @@ export class CaptainService {
   readonly events: CaptainEventPublisher;
   readonly matters: CaptainMattersClient;
   readonly exclusions: CaptainCaptureExclusions;
+  readonly reconciler: CaptainInboxReconciler;
   readonly collector: CaptainUpstreamCollector;
   readonly captains: CaptainInstanceService;
   readonly routing: CaptainRoutingService;
   readonly inbox: CaptainInboxService;
+  private startupReconcileTimer?: ReturnType<typeof setTimeout>;
 
   constructor(host: PierPluginServerHost, store: CaptainStore) {
     this.host = host;
@@ -33,11 +37,17 @@ export class CaptainService {
     this.events = new CaptainEventPublisher(host, store);
     this.matters = new CaptainMattersClient(host);
     this.exclusions = new CaptainCaptureExclusions(host, store);
+    this.reconciler = new CaptainInboxReconciler({
+      host,
+      store,
+      events: this.events,
+    });
     this.collector = new CaptainUpstreamCollector({
       host,
       store,
       exclusions: this.exclusions,
       events: this.events,
+      reconciler: this.reconciler,
     });
     this.captains = new CaptainInstanceService(host, store);
     this.routing = new CaptainRoutingService({
@@ -54,11 +64,29 @@ export class CaptainService {
   }
 
   async start(): Promise<void> {
+    await this.store.backfillLegacyUntriagedInbox();
     await this.routing.reconcileInflightRoutes();
     await this.collector.start();
+    // Defer origin-session HTTP reconciliation past Fastify plugin registration so
+    // `host.requestAs` (`app.inject`) never runs before route registration finishes.
+    this.startupReconcileTimer = setTimeout(() => {
+      this.startupReconcileTimer = undefined;
+      void this.reconciler.ensureRecentlyReconciled(0).catch((error) => {
+        console.warn(
+          '[pier.captain] Startup open-inbox reconciliation degraded:',
+          error instanceof Error ? error.message : String(error),
+        );
+      });
+    }, 50);
+    this.startupReconcileTimer.unref?.();
   }
 
   close(): void {
+    if (this.startupReconcileTimer !== undefined) {
+      clearTimeout(this.startupReconcileTimer);
+      this.startupReconcileTimer = undefined;
+    }
+    this.reconciler.close();
     this.collector.close();
   }
 
@@ -78,20 +106,29 @@ export class CaptainService {
     const workspaceId = this.host.workspace().id;
     const ownerId = resolveOwnerId(this.host, req);
     const subject = captureRecoverableSubject(this.host, req);
+    await this.reconciler.ensureRecentlyReconciled().catch((error) => {
+      console.warn(
+        '[pier.captain] Status open-inbox reconciliation degraded:',
+        error instanceof Error ? error.message : String(error),
+      );
+    });
     const [dep, captains, pref, openItems, revision] = await Promise.all([
       this.matters.checkDependency(subject),
       this.store.listCaptains({ workspaceId, ownerId }),
       this.store.getPreference(workspaceId, ownerId),
-      this.store.listInboxItems({ ownerId, state: 'open', limit: 200 }),
+      this.store.listInboxItems({ ownerId, state: 'open', verdict: 'decision', limit: 200 }),
       this.store.getRevision(),
     ]);
     const captainById = new Map(captains.map((c) => [c.id, c]));
     const acl = await loadRequestAclContext(this.host, req);
-    const authorizedOpenItems = await filterAuthorizedInboxItems({
-      acl,
-      captainById,
-      items: openItems,
-    });
+    const authorizedOpenItems = (
+      await filterAuthorizedInboxItems({
+        acl,
+        captainById,
+        items: openItems,
+        checkMutedForOpen: true,
+      })
+    ).filter(isActionableOpenDecision);
     return {
       enabled: true,
       mattersDependency: dep.status,
@@ -125,6 +162,12 @@ export class CaptainService {
   ): Promise<CaptainProjectionResponse> {
     const workspaceId = this.host.workspace().id;
     const ownerId = resolveOwnerId(this.host, req);
+    await this.reconciler.ensureRecentlyReconciled().catch((error) => {
+      console.warn(
+        '[pier.captain] Projection open-inbox reconciliation degraded:',
+        error instanceof Error ? error.message : String(error),
+      );
+    });
     const limit = Math.max(1, Math.min(50, options?.limit ?? 20));
     const allCaptains = await this.store.listCaptains({ workspaceId, ownerId });
     const filteredCaptains = options?.captainId
@@ -139,7 +182,8 @@ export class CaptainService {
         ownerId,
         ...(options?.captainId && { captainId: options.captainId }),
         state: 'open',
-        limit: 100,
+        verdict: 'decision',
+        limit: 200,
       }),
       filteredCaptainIds.length
         ? this.store.listRoutes({
@@ -153,11 +197,14 @@ export class CaptainService {
 
     const captainById = new Map(filteredCaptains.map((c) => [c.id, c]));
     const acl = await loadRequestAclContext(this.host, req);
-    const pendingItems = await filterAuthorizedInboxItems({
-      acl,
-      captainById,
-      items: pendingAll.filter((item) => captainIds.has(item.captainId)),
-    });
+    const pendingItems = (
+      await filterAuthorizedInboxItems({
+        acl,
+        captainById,
+        items: pendingAll.filter((item) => captainIds.has(item.captainId)),
+        checkMutedForOpen: true,
+      })
+    ).filter(isActionableOpenDecision);
     const recentRoutes = await filterAuthorizedRoutes({
       acl,
       captainById,

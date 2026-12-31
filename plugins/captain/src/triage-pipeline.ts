@@ -17,6 +17,7 @@ import type {
   CaptainTriagePolicy,
   CaptainTriageVerdict,
 } from './model.ts';
+import { cleanMarkdownText } from './markdown-text.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 
 export interface TriagePipelineInput {
@@ -496,24 +497,51 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
   };
 }
 
+/**
+ * Single source of truth for whether an inbox row counts as an actionable open
+ * decision across `/bootstrap`, `/status`, `/projection`, `/inbox`, and the bottom-bar badge.
+ * Excludes untriaged legacy rows (`verdict === undefined`), downgraded progress/digest items,
+ * and non-actionable legacy buckets (`info` / `filtered`).
+ */
+export function isActionableOpenDecision(
+  item: Pick<CaptainInboxItem, 'state' | 'verdict' | 'bucket'>,
+): boolean {
+  if (item.state !== 'open') return false;
+  if (item.bucket === 'info' || item.bucket === 'filtered') return false;
+  return item.verdict === 'decision';
+}
+
 export function inboxItemToDecisionCard(item: CaptainInboxItem): CaptainDecisionCard {
   const sourceKind: CaptainDecisionSourceKind = item.sourceKind ?? 'triage';
   const severity: CaptainDecisionSeverity =
     item.severity ??
     (item.priority === 'urgent' ? 'urgent' : item.priority === 'high' ? 'decision' : 'attention');
-  const question =
-    item.question ??
-    sanitizeProjectionText(item.summary, 180, `「${item.matterTitle}」需要你的确认。`);
-  const whyNeedsUser =
-    item.whyNeedsUser ?? buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary));
-  const evidence =
+  const question = sanitizeProjectionText(
+    item.question ?? item.summary,
+    180,
+    `「${item.matterTitle}」需要你的确认。`,
+  );
+  const whyNeedsUser = sanitizeProjectionText(
+    item.whyNeedsUser ?? buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary)),
+    180,
+    buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary)),
+  );
+  const rawEvidence =
     item.evidence && item.evidence.length > 0
       ? item.evidence
       : [sanitizeProjectionText(item.summary, 200, '详见原会话上下文。')];
-  const options =
+  const evidence = rawEvidence
+    .map((line) => cleanMarkdownText(line))
+    .filter((line) => line.length > 0);
+  const rawOptions =
     item.options && item.options.length > 0
       ? item.options
       : extractDecisionOptions(sourceKind, item.summary);
+  const options = rawOptions.map((opt) => ({
+    ...opt,
+    label: cleanMarkdownText(opt.label) || opt.label,
+    ...(opt.effect ? { effect: cleanMarkdownText(opt.effect) || opt.effect } : {}),
+  }));
 
   return {
     id: item.id,

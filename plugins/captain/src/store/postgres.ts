@@ -19,6 +19,7 @@ import {
   type CaptainSubjectRecord,
   type CaptainTriageQueueItem,
   type CaptainTriageState,
+  type CaptainTriageVerdict,
   type CaptainTurnRecord,
   type CaptainTurnState,
 } from '../model.ts';
@@ -33,9 +34,12 @@ import type {
   CreateRouteInput,
   CreateTriagePolicyInput,
   CreateTurnInput,
+  LegacyInboxBackfillOptions,
+  LegacyInboxBackfillResult,
   UpdateCaptainInput,
   UpdateRouteInput,
 } from './contract.ts';
+import { backfillPostgresLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
 import {
   mapCaptainRow,
   mapPreferenceRow,
@@ -69,6 +73,7 @@ export class PostgresCaptainStore implements CaptainStore {
   async init(): Promise<void> {
     if (this.initialized) return;
     await migrateCaptainPostgres(this.db, this.tables);
+    await this.backfillLegacyUntriagedInbox();
     this.initialized = true;
   }
 
@@ -395,10 +400,39 @@ export class PostgresCaptainStore implements CaptainStore {
   listInboxItems(filter?: {
     captainId?: string;
     ownerId?: string;
+    sessionId?: string;
     state?: CaptainInboxState;
+    verdict?: CaptainTriageVerdict;
     limit?: number;
   }): Promise<CaptainInboxItem[]> {
     return this.inbox.listInboxItems(filter);
+  }
+  listOpenInboxBySession(sessionId: string): Promise<CaptainInboxItem[]> {
+    return this.inbox.listOpenInboxBySession(sessionId);
+  }
+  listOpenInboxByDelegation(delegationId: string): Promise<CaptainInboxItem[]> {
+    return this.inbox.listOpenInboxByDelegation(delegationId);
+  }
+  resolveInboxExternally(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    patch: {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      triageReason: string;
+    },
+  ): Promise<CaptainInboxItem | undefined> {
+    return this.inbox.resolveInboxExternally(id, captainId, expectedVersion, patch);
+  }
+  backfillLegacyUntriagedInbox(
+    options?: LegacyInboxBackfillOptions,
+  ): Promise<LegacyInboxBackfillResult> {
+    return backfillPostgresLegacyUntriagedInbox(
+      this.db,
+      this.tables,
+      () => this.bumpRevision(),
+      options,
+    );
   }
   claimInboxReply(id: string, captainId: string, expectedVersion: number, replyRequestId: string) {
     return this.inbox.claimInboxReply(id, captainId, expectedVersion, replyRequestId);

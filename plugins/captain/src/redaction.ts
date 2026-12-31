@@ -1,3 +1,4 @@
+import { cleanMarkdownText } from './markdown-text.ts';
 import {
   CAPTAIN_PROJECTION_SCHEMA_VERSION,
   type CaptainInboxItem,
@@ -31,7 +32,8 @@ export function sanitizeProjectionText(
   fallback = '',
 ): string {
   if (!raw) return fallback;
-  const collapsed = raw.replace(/\s+/g, ' ').trim();
+  const cleaned = cleanMarkdownText(raw);
+  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
   if (!collapsed) return fallback;
   if (containsSensitiveToken(collapsed)) {
     return fallback;
@@ -77,7 +79,14 @@ export function buildCaptainProjection(params: {
   const projectedPending: CaptainProjectionPendingItem[] = [];
   for (const item of pendingItems) {
     if (projectedPending.length >= limit) break;
-    if (item.state !== 'open') continue;
+    if (
+      item.state !== 'open' ||
+      item.verdict !== 'decision' ||
+      item.bucket === 'info' ||
+      item.bucket === 'filtered'
+    ) {
+      continue;
+    }
     const captain = captainById.get(item.captainId);
     if (!captain || captain.scopeCorrupted) continue;
     const ancestors = ancestorIdsByMatter.get(item.matterId) ?? [];

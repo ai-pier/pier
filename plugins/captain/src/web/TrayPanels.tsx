@@ -1,3 +1,4 @@
+import { cleanMarkdownText } from '../markdown-text.ts';
 import type { CaptainBootstrapDigest, CaptainRunningMatterSummary } from '../model.ts';
 import type { CaptainCopy } from './i18n.ts';
 
@@ -71,7 +72,7 @@ export function RunningTrayPanel({
                     <span className="pier-cap-tray-pill">{stateLabel}</span>
                   </div>
                   {matter.summary ? (
-                    <div className="pier-cap-tray-row-sub">{matter.summary}</div>
+                    <div className="pier-cap-tray-row-sub">{cleanMarkdownText(matter.summary)}</div>
                   ) : null}
                 </div>
                 {matter.coordinatorSessionId ? (
@@ -163,7 +164,7 @@ export function DigestTrayPanel({
                   </span>
                   <span className="pier-cap-tray-pill">{kindLabel(entry.kind)}</span>
                 </div>
-                <div className="pier-cap-tray-row-sub">{entry.summary}</div>
+                <div className="pier-cap-tray-row-sub">{cleanMarkdownText(entry.summary)}</div>
               </div>
               {entry.sessionId ? (
                 <button

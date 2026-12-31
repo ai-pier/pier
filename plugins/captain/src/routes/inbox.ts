@@ -11,6 +11,7 @@ import {
   snoozeInboxBodySchema,
 } from '../schemas.ts';
 import type { CaptainService } from '../service.ts';
+import { isActionableOpenDecision } from '../triage-pipeline.ts';
 
 export function registerCaptainInboxRoutes(api: FastifyInstance, service: CaptainService): void {
   api.get<{ Querystring: { captainId?: string; state?: string; limit?: string } }>(
@@ -27,19 +28,31 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
         ? Math.max(1, Math.min(200, Number(req.query.limit) || 100))
         : 100;
       const state = req.query.state as CaptainInboxState | undefined;
+      if (!state || state === 'open') {
+        await service.reconciler.ensureRecentlyReconciled().catch((error) => {
+          console.warn(
+            '[pier.captain] Inbox open reconciliation degraded:',
+            error instanceof Error ? error.message : String(error),
+          );
+        });
+      }
       const rawItems = await service.store.listInboxItems({
         ownerId,
         ...(req.query.captainId && { captainId: req.query.captainId }),
         ...(state && { state }),
+        ...(state === 'open' && { verdict: 'decision' }),
         limit,
       });
       // Re-verify live Matter ACL, Session ACL, and scope isolation on every read boundary.
       const acl = await loadRequestAclContext(service.host, req);
-      const items = await filterAuthorizedInboxItems({
+      const authorized = await filterAuthorizedInboxItems({
         acl,
         captainById,
         items: rawItems,
       });
+      const items = authorized.filter(
+        (item) => item.state !== 'open' || isActionableOpenDecision(item),
+      );
       return { items };
     },
   );
