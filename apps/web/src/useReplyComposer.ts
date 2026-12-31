@@ -35,6 +35,7 @@ import {
   deriveComposerQueueState,
   deriveComposerSendDisabled,
   deriveRunningTurnStagedNotice,
+  hasComposerDraftPayload,
   type ComposerEffectiveDeliveryMode,
 } from './composer-send-state.ts';
 import { deriveSettingsConflict } from './composer-conflict.ts';
@@ -257,12 +258,9 @@ export function useReplyComposer({
     else dismissDraftFailedSend(id);
   };
   const receiptStatus = recoveryState.needsVerification ? '送达结果待核对' : '等待确认送达';
-  const hasPayload =
-    !delivered &&
-    (!!draft.text.trim() ||
-      !!draft.images?.length ||
-      !!draft.mentions?.length ||
-      !!draftActions.readyAttachments.length);
+  const hasDraftPayload = (current: ReturnType<typeof loadDraft>) =>
+    hasComposerDraftPayload(current, draftActions.readyAttachments.length);
+  const hasPayload = !delivered && hasDraftPayload(draft);
   const {
     occupied,
     occupiedBlocked,
@@ -342,18 +340,20 @@ export function useReplyComposer({
     },
     readOnly || locked || busy || draftActions.choosing || hasPayload || questions.expanded,
   );
-  const sendDisabled = deriveComposerSendDisabled({
-    voiceActive: voice.active,
-    hasPayload,
-    stale,
-    busy,
-    locked,
-    occupied: occupiedBlocked,
-    choosing: draftActions.choosing,
-    connectionDisconnected,
-    imagesNotAccepted: !!draft.images?.length && !detail.acceptsImages,
-    attachmentsPending: draftActions.attachmentsUploading || draftActions.attachmentsHasError,
-  });
+  const isSendBlocked = (current: ReturnType<typeof loadDraft>, includeIntercepting: boolean) =>
+    deriveComposerSendDisabled({
+      voiceActive: voice.active,
+      hasPayload: !delivered && hasDraftPayload(current),
+      stale,
+      busy: includeIntercepting ? busy : sendBusy || forkSendMutation.isPending,
+      locked,
+      occupied: occupiedBlocked,
+      choosing: draftActions.choosing,
+      connectionDisconnected,
+      imagesNotAccepted: !!current.images?.length && !detail.acceptsImages,
+      attachmentsPending: draftActions.attachmentsUploading || draftActions.attachmentsHasError,
+    });
+  const sendDisabled = isSendBlocked(draft, true);
   const conflictDecision = deriveSettingsConflict({
     error: errorDetail,
     accessMode: access.mode,
@@ -370,7 +370,17 @@ export function useReplyComposer({
   });
   const recoveryActionDisabled = !conflictDecision || conflictDecision.blocked || sendDisabled;
 
-  const isMutatingReply = () => cache.isMutating({ mutationKey: keys, exact: true }) > 0;
+  const isDispatchLocked = () =>
+    draftActions.attaching.current || cache.isMutating({ mutationKey: keys, exact: true }) > 0;
+  function submit() {
+    if (readOnly || sendDisabled || isDispatchLocked() || beforeSend.isIntercepting()) return;
+    picker.close();
+    const current = loadDraft(id);
+    if (!hasDraftPayload(current)) return;
+    if (!beforeSend.tryIntercept(current, draftActions.readyPersistedAttachments)) {
+      dispatchSubmit(current);
+    }
+  }
   function dispatchSubmit(currentDraft: ReturnType<typeof loadDraft>) {
     if (currentDraft.mentions?.length) onMentionSent?.(id, currentDraft.mentions);
     const activeFork = resolveActiveForkPlan({
@@ -401,31 +411,17 @@ export function useReplyComposer({
     }
     commitSubmission(currentDraft, errorCode);
   }
-  function submit() {
-    if (readOnly || sendDisabled || draftActions.attaching.current || isMutatingReply()) return;
-    if (beforeSend.isIntercepting()) return;
-    picker.close();
-    const current = loadDraft(id);
-    if (!beforeSend.tryIntercept(current, draftActions.readyPersistedAttachments, dispatchSubmit)) {
-      dispatchSubmit(current);
-    }
-  }
-
-  const hasDraftPayload = (current: ReturnType<typeof loadDraft>) =>
-    Boolean(
-      current.text.trim() ||
-      current.images?.length ||
-      current.mentions?.length ||
-      draftActions.readyAttachments.length,
-    );
+  beforeSend.onFallbackRef.current = (latest) => {
+    if (!readOnly && !isDispatchLocked() && !isSendBlocked(latest, false)) dispatchSubmit(latest);
+  };
 
   const canRunManualDispatch = () =>
     !readOnly &&
     !busy &&
+    !beforeSend.isIntercepting() &&
     !stale &&
     !connectionDisconnected &&
-    !draftActions.attaching.current &&
-    !isMutatingReply();
+    !isDispatchLocked();
 
   function dispatchManual(forceQueue: boolean) {
     if (!canRunManualDispatch() || (forceQueue && !canDaemonQueueEscape)) return;
@@ -486,7 +482,7 @@ export function useReplyComposer({
   }
 
   function resendAsInterjection() {
-    if (recoveryActionDisabled || draftActions.attaching.current || isMutatingReply()) return;
+    if (recoveryActionDisabled || isDispatchLocked() || beforeSend.isIntercepting()) return;
     const current = loadDraft(id);
     if (hasDraftPayload(current)) commitSubmission(current, SETTINGS_CONFLICT_CODE);
   }

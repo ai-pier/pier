@@ -197,7 +197,7 @@ export const POSTGRES_EVENT_MIGRATION_V9: PostgresMigration = {
   name: '009_event_live_input',
   statements(schema) {
     const t = postgresEventTables(schema);
-    return [`ALTER TABLE ${t.liveItems} ADD COLUMN input_id TEXT`];
+    return [`ALTER TABLE ${t.liveItems} ADD COLUMN IF NOT EXISTS input_id TEXT`];
   },
 };
 
@@ -218,32 +218,45 @@ export const POSTGRES_EVENT_MIGRATION_V10: PostgresMigration = {
   },
 };
 
+export function postgresCatalogChangeLogStatements(rawSchema?: string): readonly string[] {
+  const t = postgresEventTables(rawSchema);
+  return [
+    `CREATE TABLE IF NOT EXISTS ${t.catalogChangeLog} (
+      revision BIGINT NOT NULL,
+      seq INTEGER NOT NULL,
+      op TEXT NOT NULL CHECK (op IN ('upsert','remove','source.status')),
+      session_id TEXT NOT NULL,
+      cwd TEXT NOT NULL DEFAULT '',
+      payload JSONB,
+      byte_size INTEGER NOT NULL DEFAULT 0,
+      recorded_at BIGINT NOT NULL,
+      PRIMARY KEY (revision, seq)
+    )`,
+    `CREATE INDEX IF NOT EXISTS pier_event_catalog_change_log_recorded_at
+      ON ${t.catalogChangeLog} (recorded_at)`,
+    `INSERT INTO ${t.settings} (key, value)
+      SELECT 'catalog_log_floor',
+             COALESCE(
+               (SELECT value FROM ${t.settings} WHERE key = 'directory_revision' AND CAST(value AS BIGINT) > 0),
+               '0'
+             )
+      ON CONFLICT (key) DO NOTHING`,
+  ];
+}
+
 export const POSTGRES_EVENT_MIGRATION_V22: PostgresMigration = {
   version: 22,
   name: '022_catalog_change_log',
   statements(schema) {
-    const t = postgresEventTables(schema);
-    return [
-      `CREATE TABLE IF NOT EXISTS ${t.catalogChangeLog} (
-        revision BIGINT NOT NULL,
-        seq INTEGER NOT NULL,
-        op TEXT NOT NULL CHECK (op IN ('upsert','remove')),
-        session_id TEXT NOT NULL,
-        cwd TEXT NOT NULL DEFAULT '',
-        payload JSONB,
-        byte_size INTEGER NOT NULL DEFAULT 0,
-        recorded_at BIGINT NOT NULL,
-        PRIMARY KEY (revision, seq)
-      )`,
-      `CREATE INDEX IF NOT EXISTS pier_event_catalog_change_log_recorded_at
-        ON ${t.catalogChangeLog} (recorded_at)`,
-      `INSERT INTO ${t.settings} (key, value)
-        SELECT 'catalog_log_floor',
-               COALESCE(
-                 (SELECT value FROM ${t.settings} WHERE key = 'directory_revision' AND CAST(value AS BIGINT) > 0),
-                 '0'
-               )
-        ON CONFLICT (key) DO NOTHING`,
-    ];
+    return postgresCatalogChangeLogStatements(schema);
   },
 };
+
+export const POSTGRES_EVENT_MIGRATIONS: readonly PostgresMigration[] = [
+  POSTGRES_EVENT_MIGRATION_V2,
+  POSTGRES_EVENT_MIGRATION_V6,
+  POSTGRES_EVENT_MIGRATION_V8,
+  POSTGRES_EVENT_MIGRATION_V9,
+  POSTGRES_EVENT_MIGRATION_V10,
+  POSTGRES_EVENT_MIGRATION_V22,
+];

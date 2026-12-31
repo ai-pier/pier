@@ -632,8 +632,12 @@ test(
     await overlayPage.getByTestId('sc-channel-trigger-rule-observe').click();
     await overlayPage.getByTestId('sc-channel-sim-result').waitFor();
     await overlayPage.getByTestId('sc-channel-jump-btn').click();
+    await overlayPage.getByTestId('showcase-channel-view').waitFor({ state: 'hidden' });
     await overlayPage.getByTestId('thread-title').getByText('星海网关 v2.0 · 主控').waitFor();
-    await overlayPage.getByText('已收到通道入站上下文：回调超时定位完成。').waitFor();
+    await overlayPage
+      .getByTestId('transcript')
+      .getByText('已收到通道入站上下文：回调超时定位完成。')
+      .waitFor();
     await overlayPage.close();
 
     // D. Overlay markdown containment rejects path escape

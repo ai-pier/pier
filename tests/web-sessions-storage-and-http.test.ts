@@ -455,6 +455,10 @@ test('web session HTTP endpoints enforce CSRF, dynamic Secure/Path cookie attrib
   assert.equal(logoutRes.statusCode, 200);
   assert.equal(logoutRes.json().revoked, true);
   assert.match(String(logoutRes.headers['set-cookie'] ?? ''), /pier_refresh=;.*Max-Age=0/);
+  assert.match(
+    String(logoutRes.headers['set-cookie'] ?? ''),
+    /pier_assets=; Path=\/pier\/api\/plugins\/; Max-Age=0/,
+  );
   assert.equal(
     (
       await app.inject({

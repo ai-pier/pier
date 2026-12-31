@@ -1,5 +1,9 @@
-import { advisoryLockKey, qualifiedTable } from '../postgres-schema.ts';
-import type { PostgresEventTableNames } from '../postgres-events-schema.ts';
+import { advisoryLockKey, qualifiedTable, runPostgresMigrations } from '../postgres-schema.ts';
+import {
+  POSTGRES_EVENT_MIGRATIONS,
+  postgresCatalogChangeLogStatements,
+  type PostgresEventTableNames,
+} from '../postgres-events-schema.ts';
 import type { PgRunner } from '../postgres.ts';
 import type { SqlExecutor } from '../types.ts';
 import {
@@ -64,14 +68,27 @@ function mapPgSourceHealthRow(row: PgSourceHealthRow): SourceHealthRecord {
 }
 
 /**
- * Idempotently provisions Wave 8 PostgreSQL storage extensions (pending tiers/CAS columns,
+ * Idempotently provisions all PostgreSQL event migrations (single source of truth with
+ * `createPostgresHubStorage`) plus observation schema extensions (pending tiers/CAS columns,
  * `marks(session, turn_id, id)` covering index, `source_health` table, and `source.status`
- * CHECK constraint on `catalog_change_log`) under a schema-scoped advisory lock.
+ * CHECK constraint on `catalog_change_log`) under schema-scoped advisory locks.
  */
 export async function ensurePostgresWave8EventSchema(
   runner: PgRunner,
   tables: PostgresEventTableNames,
 ): Promise<void> {
+  return ensurePostgresEventSchema(runner, tables);
+}
+
+export async function ensurePostgresEventSchema(
+  runner: PgRunner,
+  tables: PostgresEventTableNames,
+): Promise<void> {
+  await runPostgresMigrations(
+    (fn) => runner.transaction(fn),
+    tables.schema,
+    POSTGRES_EVENT_MIGRATIONS,
+  );
   const sourceHealth = postgresSourceHealthTable(tables.schema);
   const lockKey = advisoryLockKey('ai-pier:wave8-event-schema', tables.schema);
   await runner.transaction(async (tx) => {
@@ -119,6 +136,14 @@ export async function ensurePostgresWave8EventSchema(
          PRIMARY KEY (workspace_id, device_id, source_key)
        )`,
     );
+    const catalogLogReg = await tx.query<{ rel: string | null }>(`SELECT to_regclass($1) AS rel`, [
+      tables.catalogChangeLog,
+    ]);
+    if (!catalogLogReg.rows[0]?.rel) {
+      for (const statement of postgresCatalogChangeLogStatements(tables.schema)) {
+        await tx.query(statement);
+      }
+    }
     // Widen `catalog_change_log.op` CHECK constraint idempotently to allow `'source.status'`.
     const checkRes = await tx.query<{ conname: string; def: string }>(
       `SELECT c.conname, pg_get_constraintdef(c.oid) AS def

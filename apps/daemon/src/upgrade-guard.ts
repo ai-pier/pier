@@ -22,12 +22,17 @@ import {
   DEFAULT_CIRCUIT_BREAKER_WINDOW_MS,
   DEFAULT_VERIFY_STABILITY_SAMPLE_MS,
   detectFatalOomInLogSince,
+  formatCatalogProbeFailure,
   isCircuitBreakerOpen,
+  probeLocalBrokerStatus,
+  probeLocalCatalogReadable,
   probeLocalDaemonReadyz,
   readUpgradeCircuitState,
   recordUpgradeCircuitFailure,
   resetUpgradeCircuitState,
   snapshotLogByteOffset,
+  startBoundedCatalogProbe,
+  startBoundedOptionalProbe,
   transitionStageHistory,
   type ReadyzProbeResult,
   type UpgradeLifecycleStage,
@@ -127,32 +132,6 @@ export interface VerifyDaemonDeps {
   catalogTimeoutMs?: number;
 }
 
-async function defaultCheckCatalogReadable(
-  options: DaemonOptions,
-  signal: AbortSignal,
-): Promise<boolean> {
-  const payload = await client(options).requestJson<unknown>('/api/sessions', { signal });
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
-  const record = payload as { sessions?: unknown };
-  if ('sessions' in record && !Array.isArray(record.sessions)) return false;
-  return true;
-}
-
-async function defaultCheckBrokerStatus(
-  options: DaemonOptions,
-  signal: AbortSignal,
-): Promise<{ pendingUpgrade?: boolean } | undefined> {
-  try {
-    const status = await client(options).requestJson<{ pendingUpgrade?: boolean }>(
-      '/api/runtime-broker/status',
-      { signal },
-    );
-    return status && typeof status === 'object' ? status : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export async function verifyStartedDaemon(
   options: DaemonOptions,
   pid: number,
@@ -187,11 +166,11 @@ export async function verifyStartedDaemon(
       client(options).requestJson<unknown>('/api/plugins/diagnostics', { signal }));
   const checkCatalogReadable =
     deps.checkCatalogReadable ??
-    ((signal: AbortSignal) => defaultCheckCatalogReadable(options, signal));
+    ((signal: AbortSignal) => probeLocalCatalogReadable(client(options), signal));
   const checkBrokerStatus =
     deps.checkBrokerStatus ??
     (deps.isReachable === undefined
-      ? (signal: AbortSignal) => defaultCheckBrokerStatus(options, signal)
+      ? (signal: AbortSignal) => probeLocalBrokerStatus(client(options), signal)
       : undefined);
 
   let expectedEpoch: string | undefined;
@@ -259,11 +238,20 @@ export async function verifyStartedDaemon(
     }
   }
 
+  // Legacy mock-sleep unit tests expect a single settle sleep + final check; real runs and
+  // explicit stability windows sample continuously so early crashes / OOMs fail in < 1s.
+  const singleStepLegacySleep =
+    deps.sleep !== undefined &&
+    deps.stabilityWindowMs === undefined &&
+    deps.stabilitySampleIntervalMs === undefined;
+
   let catalogReadable = true;
-  if (useCatalog && hasDatabase(options.stateDir)) {
+  let brokerPendingUpgrade: boolean | undefined;
+  const hasDb = hasDatabase(options.stateDir);
+  if (deps.checkCatalogReadable && hasDb) {
     let ok = false;
     try {
-      ok = await checkCatalogReadable(AbortSignal.timeout(catalogTimeoutMs));
+      ok = await deps.checkCatalogReadable(AbortSignal.timeout(catalogTimeoutMs));
     } catch (error) {
       throw new UpgradeFailure(
         'catalog readiness check failed: ' +
@@ -276,43 +264,67 @@ export async function verifyStartedDaemon(
     }
   }
 
-  let brokerPendingUpgrade: boolean | undefined;
-  if (checkBrokerStatus && hasDatabase(options.stateDir)) {
-    const brokerStatus = await checkBrokerStatus(AbortSignal.timeout(3_000));
-    if (brokerStatus && typeof brokerStatus.pendingUpgrade === 'boolean') {
-      brokerPendingUpgrade = brokerStatus.pendingUpgrade;
-    }
-  }
+  const probeBudgetMs = Math.max(stabilityWindowMs, 500);
+  const catalogProbe =
+    useCatalog && !deps.checkCatalogReadable && hasDb
+      ? startBoundedCatalogProbe(checkCatalogReadable, Math.min(catalogTimeoutMs, probeBudgetMs))
+      : undefined;
+  const brokerStatusProbe =
+    checkBrokerStatus && hasDb
+      ? startBoundedOptionalProbe(checkBrokerStatus, Math.min(3_000, probeBudgetMs))
+      : undefined;
 
-  // Legacy mock-sleep unit tests expect a single settle sleep + final check; real runs and
-  // explicit stability windows sample continuously so early crashes / OOMs fail in < 1s.
-  const singleStepLegacySleep =
-    deps.sleep !== undefined &&
-    deps.stabilityWindowMs === undefined &&
-    deps.stabilitySampleIntervalMs === undefined;
+  const throwCatalogFailureIfAny = () => {
+    const failure = catalogProbe?.getFailure();
+    if (!failure) return;
+    catalogReadable = false;
+    throw new UpgradeFailure(formatCatalogProbeFailure(failure));
+  };
 
-  if (singleStepLegacySleep) {
-    await sleep(settleDelayMs);
-  } else if (stabilityWindowMs > 0) {
-    const stableStart = now();
-    while (now() - stableStart < stabilityWindowMs) {
-      const remaining = stabilityWindowMs - (now() - stableStart);
-      if (remaining <= 0) break;
-      await sleep(Math.min(sampleIntervalMs, remaining));
-      assertProcessHealthy();
-      if (useReadyz) {
-        const sampleTimeout = Math.min(probeTimeoutMs, Math.max(500, sampleIntervalMs * 4));
-        const readyz = await probeReadyz(options.port, sampleTimeout);
-        if (!readyz.ok) {
-          throw new UpgradeFailure(`health probe /readyz failed (${readyz.statusCode})`);
+  try {
+    if (singleStepLegacySleep) {
+      await sleep(settleDelayMs);
+    } else if (stabilityWindowMs > 0) {
+      const stableStart = now();
+      while (now() - stableStart < stabilityWindowMs) {
+        const remaining = stabilityWindowMs - (now() - stableStart);
+        if (remaining <= 0) break;
+        await sleep(Math.min(sampleIntervalMs, remaining));
+        assertProcessHealthy();
+        throwCatalogFailureIfAny();
+        if (useReadyz) {
+          const sampleTimeout = Math.min(probeTimeoutMs, Math.max(500, sampleIntervalMs * 4));
+          const readyz = await probeReadyz(options.port, sampleTimeout);
+          if (!readyz.ok) {
+            throw new UpgradeFailure(`health probe /readyz failed (${readyz.statusCode})`);
+          }
+          if (expectedEpoch && readyz.epoch && readyz.epoch !== expectedEpoch) {
+            throw new UpgradeFailure('daemon instance epoch changed during verification');
+          }
+          if (!expectedEpoch && readyz.epoch) expectedEpoch = readyz.epoch;
+          samples += 1;
         }
-        if (expectedEpoch && readyz.epoch && readyz.epoch !== expectedEpoch) {
-          throw new UpgradeFailure('daemon instance epoch changed during verification');
-        }
-        if (!expectedEpoch && readyz.epoch) expectedEpoch = readyz.epoch;
-        samples += 1;
       }
     }
+
+    const postWindowGraceMs = singleStepLegacySleep || stabilityWindowMs <= 0 ? 500 : 0;
+    if (catalogProbe) {
+      const outcome = await catalogProbe.finish(Math.min(catalogTimeoutMs, postWindowGraceMs));
+      if (outcome.state === 'invalid' || outcome.state === 'error') {
+        catalogReadable = false;
+        throw new UpgradeFailure(formatCatalogProbeFailure(outcome));
+      }
+      catalogReadable = outcome.state === 'ready';
+    }
+    if (brokerStatusProbe) {
+      const brokerStatus = await brokerStatusProbe.finish(postWindowGraceMs);
+      if (brokerStatus && typeof brokerStatus.pendingUpgrade === 'boolean') {
+        brokerPendingUpgrade = brokerStatus.pendingUpgrade;
+      }
+    }
+  } finally {
+    catalogProbe?.cancel();
+    brokerStatusProbe?.cancel();
   }
 
   await check();

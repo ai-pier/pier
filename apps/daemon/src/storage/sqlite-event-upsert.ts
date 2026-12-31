@@ -166,7 +166,8 @@ export function upsertSqliteCatalogSession(deps: SqliteUpsertCatalogDeps, sessio
          OR observed.summary IS NOT excluded.summary
          OR observed.state IS NOT excluded.state
          OR observed.wait_signature IS NOT excluded.wait_signature
-         OR excluded.pending > observed.pending`,
+         OR excluded.pending > observed.pending
+         OR (excluded.pending = 1 AND (${mergedReasonSql}) IS NOT observed.pending_reason)`,
     ).run(
       summarySession.id,
       summarySession.cwd,

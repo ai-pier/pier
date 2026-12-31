@@ -1,13 +1,12 @@
 import type { EventSource as EventSourceInstance } from 'eventsource';
+import type { DeviceMaintenance, PierEvent } from '@ai-pier/core';
 import {
   isNonNegativeSafeInt,
   parseCatalogPatchEvent,
   parseDeviceStatusChangedEvent,
   parseLivePatchEvent,
   parseWorkspacePermissionDefaultChangedEvent,
-  type DeviceMaintenance,
-  type PierEvent,
-} from '@ai-pier/core';
+} from '@ai-pier/core/catalog-delta';
 import { PierClientError } from './transport.ts';
 import type { PierReadyMeta, PierSubscriptionOptions } from './workspace-client.ts';
 

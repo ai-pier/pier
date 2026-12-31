@@ -28,6 +28,15 @@ export interface ComposerSendStateInput {
   attachmentsPending?: boolean;
 }
 
+export function hasComposerDraftPayload(
+  draft: { text: string; images?: readonly unknown[]; mentions?: readonly unknown[] },
+  readyAttachmentCount: number,
+): boolean {
+  return Boolean(
+    draft.text.trim() || draft.images?.length || draft.mentions?.length || readyAttachmentCount,
+  );
+}
+
 export function deriveComposerSendDisabled(input: ComposerSendStateInput): boolean {
   return (
     input.voiceActive ||

@@ -1,6 +1,11 @@
 import { PierClientError } from '@ai-pier/sdk';
 import { commitNavigation } from './mobile/useMobileNavStack.ts';
-import { setDraftAccountScope } from './draft-persistence.ts';
+import {
+  formatDraftAccountScope,
+  isEphemeralDraftAccountScope,
+  setDraftAccountScope as setPersistedDraftAccountScope,
+  type DraftAccountIdentity,
+} from './draft-persistence.ts';
 import { isPairConfirmHash } from './pair-url.ts';
 export {
   DRAFT_PREFIX,
@@ -21,7 +26,6 @@ export {
   selectActiveWorkspaceScope,
   sentDraftId,
   sentDrafts,
-  setDraftAccountScope,
   type Draft,
   type DraftAccountIdentity,
   type FailedSendRecord,
@@ -31,6 +35,7 @@ export {
 } from './draft-persistence.ts';
 
 const TOKEN_KEY = 'ai-pier.token';
+const EPHEMERAL_TAB_SCOPE_KEY = 'ai-pier.ephemeral-scope';
 const LOCAL_BROWSER_GRANT_KEY = 'ai-pier.local-browser-grant';
 const PASSWORD_SESSION_KEY = 'ai-pier.password-session';
 const SHARE_TOKEN_PREFIX = 'ai-pier.share-token.';
@@ -95,14 +100,52 @@ function safeStorageRemove(kind: 'session' | 'local', key: string): void {
   }
 }
 
+function clearEphemeralTabMarkers(store: Storage | null = safeBrowserStorage('session')): void {
+  if (!store) return;
+  try {
+    const ephemeralKeys: string[] = [];
+    for (let index = 0; index < store.length; index++) {
+      const key = store.key(index);
+      if (key && (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))) {
+        ephemeralKeys.push(key);
+      }
+    }
+    for (const key of ephemeralKeys) store.removeItem(key);
+  } catch (error) {
+    console.debug('[ai-pier] sessionStorage ephemeral cleanup skipped:', error);
+  }
+}
+
+/**
+ * Update the active account scope for draft storage and clear per-tab
+ * card/question markers whenever this tab switches to a different verified
+ * workspace or account.
+ */
+export function setDraftAccountScope(scopeOrIdentity?: string | DraftAccountIdentity | null): void {
+  const next =
+    typeof scopeOrIdentity === 'string'
+      ? scopeOrIdentity.trim()
+      : formatDraftAccountScope(scopeOrIdentity);
+  if (next && !isEphemeralDraftAccountScope(next)) {
+    const prevScope = safeStorageGet('session', EPHEMERAL_TAB_SCOPE_KEY);
+    if (prevScope && prevScope !== next) {
+      clearEphemeralTabMarkers();
+    }
+    safeStorageSet('session', EPHEMERAL_TAB_SCOPE_KEY, next);
+  }
+  setPersistedDraftAccountScope(scopeOrIdentity);
+}
+
 /**
  * Keep Access Tokens strictly in process memory (never persisting plaintext
  * credentials to `sessionStorage` or `localStorage`), while preserving draft
- * storage and clearing ephemeral per-tab card/question markers on token change.
+ * storage and per-tab card/question markers across cookie-backed reloads and
+ * routine access-token refreshes for the same authenticated workspace/account.
  */
 export function storeToken(token: string) {
   const previous = memoryAccessToken;
   const legacySessionToken = safeStorageGet('session', TOKEN_KEY);
+  const legacyChanged = legacySessionToken !== null && legacySessionToken !== token;
   const changed = previous !== token && legacySessionToken !== token;
   memoryAccessToken = token;
   if (changed) {
@@ -114,15 +157,9 @@ export function storeToken(token: string) {
     if (legacySessionToken !== null) {
       store.removeItem(TOKEN_KEY);
     }
-    if (!changed) return;
-    const ephemeralKeys: string[] = [];
-    for (let index = 0; index < store.length; index++) {
-      const key = store.key(index);
-      if (key && (key.startsWith('ai-pier.card.') || key.startsWith('ai-pier.question.'))) {
-        ephemeralKeys.push(key);
-      }
+    if (legacyChanged) {
+      clearEphemeralTabMarkers(store);
     }
-    for (const key of ephemeralKeys) store.removeItem(key);
   } catch (error) {
     console.debug('[ai-pier] sessionStorage token cleanup skipped:', error);
   }
@@ -134,6 +171,8 @@ export function clearAccessToken(expectedToken?: string) {
   lastTokenFromFragment = false;
   lastTokenFromLegacySessionStorage = false;
   safeStorageRemove('session', TOKEN_KEY);
+  safeStorageRemove('session', EPHEMERAL_TAB_SCOPE_KEY);
+  clearEphemeralTabMarkers();
   setDraftAccountScope('');
 }
 
@@ -234,6 +273,8 @@ export function forgetPasswordSession(token: string) {
     safeStorageRemove('local', PASSWORD_SESSION_KEY);
   if (safeStorageGet('session', TOKEN_KEY) === token) safeStorageRemove('session', TOKEN_KEY);
   if (!memoryAccessToken) {
+    safeStorageRemove('session', EPHEMERAL_TAB_SCOPE_KEY);
+    clearEphemeralTabMarkers();
     setDraftAccountScope('');
   }
 }

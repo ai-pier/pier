@@ -3,6 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { PierError } from '@ai-pier/core';
 import { accessLinkPattern } from '../journal.ts';
 import { isLocalBrowser } from '../local-browser-approval.ts';
+import { formatClearPluginAssetCookie } from '../plugin-asset-auth.ts';
 import { TOKEN_43_REGEX } from '../storage/journal-logic.ts';
 import type { JournalStorage } from '../storage/types.ts';
 import {
@@ -266,6 +267,14 @@ export function registerPublicWebSessionRoutes(params: {
         onSessionRevoked?.(sessionId);
       }
       appendSetCookieHeader(reply, formatClearWebSessionCookie(req, cookieOptions));
+      appendSetCookieHeader(
+        reply,
+        formatClearPluginAssetCookie(
+          req,
+          cookieOptions.publicBasePath,
+          cookieOptions.trustForwardedPrefix,
+        ),
+      );
       return { ok: true, revoked };
     },
   );
@@ -303,6 +312,14 @@ export function registerAuthenticatedWebSessionRoutes(params: {
       onSessionRevoked?.(revokedId);
       if (webSessionIds.get(req) === req.params.id) {
         appendSetCookieHeader(reply, formatClearWebSessionCookie(req, cookieOptions));
+        appendSetCookieHeader(
+          reply,
+          formatClearPluginAssetCookie(
+            req,
+            cookieOptions.publicBasePath,
+            cookieOptions.trustForwardedPrefix,
+          ),
+        );
       }
       return { ok: true, id: req.params.id };
     },

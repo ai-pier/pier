@@ -1103,3 +1103,93 @@ test('[R2-P1-4b] source failure (catalog_issues) combined with another source up
     };
   });
 });
+
+test('upsertCatalogSession advances directory_revision on insert/change and skips unchanged writes symmetrically across SQLite and standalone custom-schema PostgreSQL', async () => {
+  const runUpsertParity = async (
+    label: string,
+    factory: () => Promise<{ store: EventStorage; cleanup: () => Promise<void> }>,
+  ) => {
+    const { store, cleanup } = await factory();
+    try {
+      const rev0 = await store.directoryRevision();
+      const s1 = makeSession('codex:upsert-parity', {
+        title: 'Initial Title',
+        updatedAt: '2026-12-30T10:00:00.000Z',
+        activity: { state: 'running', since: '2026-12-30T10:00:00.000Z' },
+      });
+      await store.upsertCatalogSession(s1);
+      const rev1 = await store.directoryRevision();
+      assert.ok(rev1 > rev0, `${label}: new insert must advance directory_revision`);
+      const gen1 = (await store.historyWork(s1.id)).observedGeneration;
+
+      // Identical re-upsert must not bump directory_revision or pending_generation
+      await store.upsertCatalogSession(s1);
+      assert.equal(
+        await store.directoryRevision(),
+        rev1,
+        `${label}: unchanged upsert must skip directory_revision bump`,
+      );
+      assert.equal(
+        (await store.historyWork(s1.id)).observedGeneration,
+        gen1,
+        `${label}: unchanged upsert must skip observedGeneration bump`,
+      );
+
+      // Effective summary update must advance directory_revision and emit delta
+      const s1Updated = makeSession('codex:upsert-parity', {
+        title: 'Updated Title',
+        updatedAt: '2026-12-30T10:01:00.000Z',
+        activity: { state: 'idle', since: '2026-12-30T10:01:00.000Z' },
+      });
+      await store.upsertCatalogSession(s1Updated);
+      const rev2 = await store.directoryRevision();
+      assert.ok(rev2 > rev1, `${label}: effective update must advance directory_revision`);
+      const delta = await store.catalogChangesSince!(rev1);
+      assert.equal(delta.fullSyncRequired, false);
+      assert.equal(delta.changes.length, 1);
+      assert.equal(delta.changes[0]?.op, 'upsert');
+
+      // Stale older updatedAt must be rejected without bumping directory_revision
+      const s1Stale = makeSession('codex:upsert-parity', {
+        title: 'Stale Title',
+        updatedAt: '2026-12-30T09:59:00.000Z',
+        activity: { state: 'running', since: '2026-12-30T09:59:00.000Z' },
+      });
+      await store.upsertCatalogSession(s1Stale);
+      assert.equal(
+        await store.directoryRevision(),
+        rev2,
+        `${label}: stale upsert must not advance directory_revision`,
+      );
+    } finally {
+      await cleanup();
+    }
+  };
+
+  await runUpsertParity('sqlite', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pier-upsert-parity-sqlite-'));
+    const store = asEventStorage(new EventStore(dir));
+    return {
+      store,
+      cleanup: async () => {
+        await store.close();
+        rmSync(dir, { recursive: true, force: true });
+      },
+    };
+  });
+
+  await runUpsertParity('postgres-standalone-custom-schema', async () => {
+    const db = new PGlite();
+    const runner = createPgliteRunner(db);
+    // Standalone initialization in custom schema without prior runPostgresMigrations()
+    const store = new PostgresEventStorage(runner, postgresEventTables('upsert_parity_custom'));
+    await store.init();
+    return {
+      store,
+      cleanup: async () => {
+        await store.close();
+        await runner.close();
+      },
+    };
+  });
+});

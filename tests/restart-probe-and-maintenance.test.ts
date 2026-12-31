@@ -27,6 +27,10 @@ import { DeviceNode } from '../apps/daemon/src/device-node.ts';
 import { DevicesStore } from '../apps/daemon/src/devices-store.ts';
 import { connection } from '../apps/daemon/src/device-wire.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
+import {
+  startBoundedCatalogProbe,
+  startBoundedOptionalProbe,
+} from '../apps/daemon/src/lifecycle/index.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   VERIFY_PLUGINS_DIAGNOSTICS_TIMEOUT_MS,
@@ -603,4 +607,156 @@ test('cross-version WebSocket compatibility: new Node connects and sends device.
   assert.equal(afterRpc?.maintenance?.state, 'rolled_back');
   assert.equal(afterRpc?.maintenance?.kind, 'restart');
   assert.equal(maintenanceLabel(afterRpc?.maintenance, false), '重启失败，已恢复运行 v0.16.23');
+});
+
+test('verifyStartedDaemon overlaps optional broker status with stability window and distinguishes cold catalog warm-up from real 500 errors', async (t) => {
+  // 1. Unit semantics of startBoundedCatalogProbe & startBoundedOptionalProbe
+  const readyHandle = startBoundedCatalogProbe(async () => true, 500);
+  assert.deepEqual(await readyHandle.finish(200), { state: 'ready' });
+
+  const invalidHandle = startBoundedCatalogProbe(async () => false, 500);
+  assert.deepEqual(await invalidHandle.finish(200), { state: 'invalid' });
+  assert.deepEqual(invalidHandle.getFailure(), { state: 'invalid' });
+
+  const errHandle = startBoundedCatalogProbe(async () => {
+    throw Object.assign(new Error('HTTP 500 internal_error'), {
+      status: 500,
+      code: 'internal_error',
+    });
+  }, 500);
+  assert.deepEqual(await errHandle.finish(200), {
+    state: 'error',
+    message: 'HTTP 500 internal_error',
+  });
+
+  const warmHandle = startBoundedCatalogProbe(async () => {
+    throw Object.assign(new Error('catalog warming'), {
+      status: 503,
+      code: 'catalog_unavailable',
+    });
+  }, 500);
+  assert.deepEqual(await warmHandle.finish(200), { state: 'warming_up' });
+  assert.equal(warmHandle.getFailure(), undefined);
+
+  let abortedSlowOptional = false;
+  const slowOpt = startBoundedOptionalProbe(async (signal) => {
+    await new Promise<void>((resolve) => {
+      signal.addEventListener(
+        'abort',
+        () => {
+          abortedSlowOptional = true;
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    return { pendingUpgrade: true };
+  }, 5_000);
+  const optStart = Date.now();
+  assert.equal(await slowOpt.finish(0), undefined);
+  assert.equal(abortedSlowOptional, true);
+  assert.ok(Date.now() - optStart < 300, 'slow optional probe must abort immediately');
+
+  // 2. Live HTTP server with pier.sqlite: cold slow /api/sessions + slow /api/runtime-broker/status
+  //    must NOT stall sequentially or roll back a healthy daemon when /readyz is 200.
+  const dir = await mkdtemp(join(tmpdir(), 'pier-verify-bounded-'));
+  const journal = new SendJournal(dir);
+  t.after(async () => {
+    journal.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  let sessionsMode: 'hang' | 'ok' | '500' = 'hang';
+  const server = createServer((req, res) => {
+    const path = (req.url ?? '/').split('?')[0];
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('X-Pier-Instance-Id', 'epoch-bounded-1');
+    if (path === '/readyz') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ ok: true, status: 'ready' }));
+      return;
+    }
+    if (path === '/api/access/password/status') {
+      res.statusCode = 200;
+      res.end(JSON.stringify({ enabled: false }));
+      return;
+    }
+    if (path === '/api/sessions') {
+      if (sessionsMode === 'hang') {
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.statusCode = 200;
+            res.end(JSON.stringify({ sessions: [] }));
+          }
+        }, 15_000);
+        timer.unref();
+        req.on('close', () => clearTimeout(timer));
+        return;
+      }
+      if (sessionsMode === '500') {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: { code: 'internal_error', message: 'db corrupt' } }));
+        return;
+      }
+      res.statusCode = 200;
+      res.end(JSON.stringify({ sessions: [] }));
+      return;
+    }
+    if (path === '/api/runtime-broker/status') {
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.statusCode = 200;
+          res.end(JSON.stringify({ pendingUpgrade: true }));
+        }
+      }, 15_000);
+      timer.unref();
+      req.on('close', () => clearTimeout(timer));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const port = (server.address() as { port: number }).port;
+  t.after(async () => {
+    server.close();
+    server.closeAllConnections();
+    await once(server, 'close');
+  });
+
+  const t0 = Date.now();
+  const warmSummary = await verifyStartedDaemon({ stateDir: dir, port }, process.pid, false, {
+    readPid: () => process.pid,
+    stabilityWindowMs: 300,
+    stabilitySampleIntervalMs: 75,
+  });
+  const warmElapsed = Date.now() - t0;
+  assert.equal(warmSummary.readyzOk, true);
+  assert.equal(warmSummary.catalogReadable, false);
+  assert.equal(warmSummary.brokerPendingUpgrade, undefined);
+  assert.ok(
+    warmElapsed < 1_500,
+    `cold slow /api/sessions + slow broker status must stay bounded by stabilityWindowMs, took ${warmElapsed}ms`,
+  );
+
+  // 3. Warm /api/sessions returning 200 records catalogReadable: true.
+  sessionsMode = 'ok';
+  const okSummary = await verifyStartedDaemon({ stateDir: dir, port }, process.pid, false, {
+    readPid: () => process.pid,
+    stabilityWindowMs: 200,
+    stabilitySampleIntervalMs: 50,
+  });
+  assert.equal(okSummary.catalogReadable, true);
+
+  // 4. Broken /api/sessions returning HTTP 500 still fails verification immediately.
+  sessionsMode = '500';
+  await assert.rejects(
+    verifyStartedDaemon({ stateDir: dir, port }, process.pid, false, {
+      readPid: () => process.pid,
+      stabilityWindowMs: 1_500,
+      stabilitySampleIntervalMs: 50,
+    }),
+    /catalog readiness check failed/,
+  );
 });

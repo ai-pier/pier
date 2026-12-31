@@ -336,15 +336,21 @@ test('Pier World E2E: full generic capabilities ON vs all optional capabilities 
       await page.screenshot({ path: join(captureDir, `${cfg.name}-capabilities.png`) });
     }
 
-    // Verify 1-click "前往插件管理开关" navigates to host Plugins management view!
+    // Verify 1-click "前往插件管理开关" navigates to host Plugins management view
+    // (under the host's LRU <Activity mode="hidden"> keep-alive pool, World stays
+    // mounted but hidden with its canvas RAF loop paused).
     const manageBtn = capList.locator('[data-testid="world-cap-open-plugins"]');
     await manageBtn.waitFor({ state: 'visible' });
     await manageBtn.click();
-    await page.waitForFunction(
-      () => !document.querySelector('[data-testid="pier-world-root"]'),
-      null,
-      { timeout: 6_000 },
-    );
+    const worldRoot = page.locator('[data-testid="pier-world-root"]');
+    await worldRoot.waitFor({ state: 'hidden', timeout: 6_000 });
+    await page
+      .getByRole('main', { name: '插件管理' })
+      .waitFor({ state: 'visible', timeout: 6_000 });
+    assert.equal(new URL(page.url()).searchParams.get('view'), 'plugins');
+    if ((await worldRoot.count()) > 0) {
+      assert.equal(await worldRoot.getAttribute('data-raf-active'), 'false');
+    }
 
     await context.close();
   }

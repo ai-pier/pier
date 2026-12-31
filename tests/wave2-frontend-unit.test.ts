@@ -4,6 +4,13 @@ import { resolve } from 'node:path';
 import test from 'node:test';
 import { PierClientError } from '../packages/sdk/src/index.ts';
 import { deriveComposerRecovery } from '../apps/web/src/composer-recovery.ts';
+import {
+  createBeforeSendController,
+  runComposerBeforeSend,
+} from '../apps/web/src/composer-before-send.ts';
+import { writeComposerDraft } from '../apps/web/src/composer-draft.ts';
+import type { Draft } from '../apps/web/src/draft-schema.ts';
+import { loadDraft } from '../apps/web/src/environment.ts';
 import { deriveComposerSendDisabled } from '../apps/web/src/composer-send-state.ts';
 import { readOnlyReason } from '../apps/web/src/composer-access.ts';
 import { deriveSettingsConflict } from '../apps/web/src/composer-conflict.ts';
@@ -393,15 +400,32 @@ test('U17 wiring: SharedSessionPage retries on online and visible-when-disconnec
 
 test('U14 wiring: conflict recovery reuses the single submission producer with fresh draft facts', async () => {
   const hook = await readFile(resolve('apps/web/src/useReplyComposer.ts'), 'utf8');
-  // Normal send and conflict recovery must share one envelope producer.
+  // Normal send, async beforeSend fallback, and conflict recovery must share one envelope producer
+  // fed by freshly loaded draft facts rather than stale render snapshots.
   assert.match(hook, /function commitSubmission\(/);
-  assert.match(hook, /submit\(\)[\s\S]*?commitSubmission\(draft, errorCode\)/);
   assert.match(
     hook,
-    /function resendAsInterjection\(\)[\s\S]*?commitSubmission\(current, SETTINGS_CONFLICT_CODE\)/,
+    /function submit\(\)[\s\S]*?const current = loadDraft\(id\)[\s\S]*?dispatchSubmit\(current\)/,
   );
-  // Recovery reads the freshly edited draft, not a stale render snapshot.
-  assert.match(hook, /function resendAsInterjection\(\)[\s\S]*?const current = loadDraft\(id\)/);
+  assert.match(
+    hook,
+    /function dispatchSubmit\(currentDraft[\s\S]*?commitSubmission\(currentDraft, errorCode\)/,
+  );
+  assert.match(
+    hook,
+    /beforeSend\.onFallbackRef\.current\s*=\s*\(latest\)\s*=>[\s\S]*?isSendBlocked\(latest,\s*false\)[\s\S]*?dispatchSubmit\(latest\)/,
+  );
+  assert.match(
+    hook,
+    /function resendAsInterjection\(\)[\s\S]*?beforeSend\.isIntercepting\(\)[\s\S]*?const current = loadDraft\(id\)[\s\S]*?commitSubmission\(current, SETTINGS_CONFLICT_CODE\)/,
+  );
+  const resendBlock =
+    hook.match(/function resendAsInterjection\(\)\s*\{[\s\S]*?\n\s*\}/)?.[0] ?? '';
+  assert.ok(resendBlock.length > 0, 'resendAsInterjection block must exist');
+  assert.ok(
+    !resendBlock.includes('tryIntercept'),
+    'conflict recovery must bypass onBeforeSend interception and commit directly',
+  );
   // The hook must not build its own delivery envelope anymore.
   assert.ok(
     !hook.includes('resolveCurrentDelivery'),
@@ -448,6 +472,161 @@ test('U14 wiring: conflict recovery reuses the single submission producer with f
   assert.match(recovery, /JSON\.stringify\(error\.details/);
   // A blocked decision renders no actionable button (action === 'none').
   assert.match(recovery, /decision\.action !== 'none'/);
+});
+
+test('beforeSend controller: fallback reads fresh draft after lock release and isolates session switches/unmount', async () => {
+  const drafts = new Map<string, Draft>([
+    ['sess-a', { text: 'initial a', requestId: 'req-conflict' }],
+    ['sess-b', { text: 'initial b' }],
+  ]);
+  const resolvers = new Map<string, (res: { handled: boolean }) => void>();
+  const fallbacks: Array<{ text: string; stillIntercepting: boolean }> = [];
+  const errors: string[] = [];
+  const snapshots: string[][] = [];
+
+  const controller = createBeforeSendController({
+    run: (sessionId) =>
+      new Promise<{ handled: boolean }>((resolveRun) => {
+        resolvers.set(sessionId, resolveRun);
+      }),
+    loadLatestDraft: (sessionId) => drafts.get(sessionId) ?? { text: '' },
+    onInterceptingSessionsChange: (sessions) => snapshots.push([...sessions].sort()),
+    onError: (msg) => errors.push(msg),
+    onFallbackSubmit: (latest) => {
+      fallbacks.push({
+        text: latest.text,
+        stillIntercepting: controller.isIntercepting(),
+      });
+    },
+    formatError: (err) => String(err),
+  });
+
+  const noopHook = async () => ({ handled: false });
+  controller.setActiveSession('sess-a');
+
+  // 1. In-flight intercept on sess-a releases lock before invoking fallback with latest draft.
+  assert.equal(
+    controller.tryIntercept({
+      sessionId: 'sess-a',
+      hook: noopHook,
+      current: drafts.get('sess-a')!,
+      readyPersisted: [],
+      isEn: true,
+    }),
+    true,
+  );
+  assert.equal(controller.isIntercepting('sess-a'), true);
+  // Duplicate attempt on the same session stays blocked while in flight.
+  assert.equal(
+    controller.tryIntercept({
+      sessionId: 'sess-a',
+      hook: noopHook,
+      current: drafts.get('sess-a')!,
+      readyPersisted: [],
+      isEn: true,
+    }),
+    true,
+  );
+  drafts.set('sess-a', { text: 'edited during intercept', requestId: 'req-conflict' });
+  await Promise.resolve();
+  resolvers.get('sess-a')!({ handled: false });
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(controller.isIntercepting('sess-a'), false);
+  assert.deepEqual(fallbacks, [{ text: 'edited during intercept', stillIntercepting: false }]);
+
+  // 2. Switching to sess-b while sess-a is in flight does not block sess-b or leak fallback to sess-b.
+  resolvers.clear();
+  controller.tryIntercept({
+    sessionId: 'sess-a',
+    hook: noopHook,
+    current: drafts.get('sess-a')!,
+    readyPersisted: [],
+    isEn: true,
+  });
+  controller.setActiveSession('sess-b');
+  assert.equal(controller.isIntercepting('sess-b'), false);
+  assert.equal(controller.isIntercepting('sess-a'), true);
+  controller.tryIntercept({
+    sessionId: 'sess-b',
+    hook: noopHook,
+    current: drafts.get('sess-b')!,
+    readyPersisted: [],
+    isEn: true,
+  });
+  assert.equal(controller.isIntercepting('sess-b'), true);
+  await Promise.resolve();
+  // sess-a resolves unhandled while sess-b is active: must clear sess-a only and not invoke fallback.
+  resolvers.get('sess-a')!({ handled: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(controller.isIntercepting('sess-a'), false);
+  assert.equal(controller.isIntercepting('sess-b'), true);
+  assert.equal(fallbacks.length, 1);
+
+  // Unmount before sess-b finishes: suppresses stale fallback delivery.
+  controller.setMounted(false);
+  resolvers.get('sess-b')!({ handled: false });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(controller.isIntercepting('sess-b'), false);
+  assert.equal(fallbacks.length, 1);
+  assert.equal(errors.length, 0);
+  assert.ok(snapshots.length >= 2);
+});
+
+test('runComposerBeforeSend: handled intercept clears stale conflict envelope while preserving settings and concurrent edits', async () => {
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  (globalThis as { localStorage?: Storage }).localStorage = {
+    get length() {
+      return store.size;
+    },
+    clear: () => store.clear(),
+    getItem: (key) => store.get(key) ?? null,
+    key: (index) => [...store.keys()][index] ?? null,
+    removeItem: (key) => {
+      store.delete(key);
+    },
+    setItem: (key, value) => {
+      store.set(key, String(value));
+    },
+  };
+  try {
+    const sid = 'codex.before-send-conflict-clear';
+    const initial: Draft = {
+      text: 'routed reply',
+      settings: { model: 'gpt-5.4' },
+      requestId: 'req-old-conflict',
+      failedSend: {
+        message: 'conflict',
+        code: 'reply_settings_unavailable',
+        at: Date.now(),
+        requestId: 'req-old-conflict',
+      },
+    };
+    writeComposerDraft(sid, initial);
+    const res = await runComposerBeforeSend({
+      id: sid,
+      current: initial,
+      readyPersisted: [],
+      isEn: true,
+      onBeforeSend: async (payload) => {
+        assert.equal(payload.text, 'routed reply');
+        return { handled: true };
+      },
+    });
+    assert.equal(res.handled, true);
+    const after = loadDraft(sid);
+    assert.equal(after.text, '');
+    assert.deepEqual(after.settings, { model: 'gpt-5.4' });
+    assert.equal(after.requestId, undefined);
+    assert.equal(after.failedSend, undefined);
+  } finally {
+    if (prevStorage === undefined) {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    } else {
+      (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+    }
+  }
 });
 
 test('U14 classifier: only the settings-conflict code produces a decision', () => {

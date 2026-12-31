@@ -726,3 +726,72 @@ test(
     }
   },
 );
+
+test('per-tab question and card markers survive cookie-backed reloads and access-token refreshes, but clear on logout or account switch', async () => {
+  const map = new Map<string, string>();
+  const storage: Storage = {
+    get length() {
+      return map.size;
+    },
+    clear() {
+      map.clear();
+    },
+    getItem(key: string) {
+      return map.has(key) ? (map.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return [...map.keys()][index] ?? null;
+    },
+    removeItem(key: string) {
+      map.delete(key);
+    },
+    setItem(key: string, value: string) {
+      map.set(key, String(value));
+    },
+  };
+  const prevSession = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    value: storage,
+    configurable: true,
+    writable: true,
+  });
+  const env = await import('../apps/web/src/environment.ts');
+  try {
+    env.clearAccessToken();
+
+    // 1. Initial sign-in + same-account reload (cookie refresh into fresh in-memory token)
+    env.storeToken('access-token-1');
+    env.setDraftAccountScope({ workspaceId: 'ws-a', principalId: 'alice', role: 'user' });
+    storage.setItem('ai-pier.question.["s1","dismiss"]', 'done');
+    storage.setItem('ai-pier.question.["s1","uncertain"]', 'op-123');
+    storage.setItem('ai-pier.card.["s1","v1","a1"]', '{"requestId":"c-1"}');
+
+    // Routine access-token rotation within the same session must preserve markers
+    env.storeToken('access-token-2');
+    assert.equal(storage.getItem('ai-pier.question.["s1","dismiss"]'), 'done');
+    assert.equal(storage.getItem('ai-pier.question.["s1","uncertain"]'), 'op-123');
+    assert.equal(storage.getItem('ai-pier.card.["s1","v1","a1"]'), '{"requestId":"c-1"}');
+
+    // Same verified account scope after reload preserves markers
+    env.setDraftAccountScope({ workspaceId: 'ws-a', principalId: 'alice', role: 'user' });
+    assert.equal(storage.getItem('ai-pier.question.["s1","dismiss"]'), 'done');
+    assert.equal(storage.getItem('ai-pier.question.["s1","uncertain"]'), 'op-123');
+
+    // 2. Switching to another verified account or workspace clears per-tab markers
+    env.setDraftAccountScope({ workspaceId: 'ws-a', principalId: 'bob', role: 'user' });
+    assert.equal(storage.getItem('ai-pier.question.["s1","dismiss"]'), null);
+    assert.equal(storage.getItem('ai-pier.question.["s1","uncertain"]'), null);
+    assert.equal(storage.getItem('ai-pier.card.["s1","v1","a1"]'), null);
+
+    // 3. Explicit logout clears per-tab markers
+    storage.setItem('ai-pier.question.["s2","dismiss"]', 'done');
+    storage.setItem('ai-pier.card.["s2","v1","a1"]', '{"requestId":"c-2"}');
+    env.clearAccessToken();
+    assert.equal(storage.getItem('ai-pier.question.["s2","dismiss"]'), null);
+    assert.equal(storage.getItem('ai-pier.card.["s2","v1","a1"]'), null);
+  } finally {
+    env.clearAccessToken();
+    if (prevSession) Object.defineProperty(globalThis, 'sessionStorage', prevSession);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  }
+});

@@ -217,7 +217,11 @@ test(
     await waitFor(() => hubDev.hub.online(nodeDev.store.id), 'node paired');
     const remoteId = (await hubDev.client.list()).sessions.find((s) => Boolean(s.device))!.id;
 
-    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+      args: ['--no-sandbox'],
+    });
     t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const pageErrors: string[] = [];
@@ -401,12 +405,16 @@ test(
     };
     const app = buildServer({ service, journal, webRoot, policy });
     const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
     t.after(async () => {
-      await browser.close();
       await app.close();
       journal.close();
     });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+      args: ['--no-sandbox'],
+    });
+    t.after(() => browser.close());
 
     const sessionId = (await service.list()).sessions[0]!.id;
     const sharedCtx = await browser.newContext({
@@ -419,6 +427,12 @@ test(
     for (const p of [tabA, tabB]) p.on('pageerror', (e) => pageErrors.push(e.message));
 
     const openForToken = async (page: Page, token: string) => {
+      // Custom HubAuthPolicy bearer tokens stay strictly in JS memory (never persisted to
+      // sessionStorage), so full-document reload/account-switch goes through about:blank
+      // (firing pagehide/beforeunload teardown) before loading the target principal fragment.
+      if (page.url().startsWith(baseUrl)) {
+        await page.goto('about:blank');
+      }
       await page.goto(
         `${baseUrl}/#token=${encodeURIComponent(token)}&session=${encodeURIComponent(sessionId)}`,
       );
@@ -455,8 +469,7 @@ test(
     assert.ok(
       (await editorValue(tabA.getByTestId('reply-input'))).includes('Tab A active typing survive'),
     );
-    await tabA.reload();
-    await tabA.getByTestId('reply-input').waitFor({ state: 'visible' });
+    await openForToken(tabA, tokenAlice);
     assert.ok(
       (await editorValue(tabA.getByTestId('reply-input'))).includes('Tab A active typing survive'),
     );
@@ -470,8 +483,7 @@ test(
     );
     assert.deepEqual(remainingKeys, []);
     assert.equal(await editorValue(tabA.getByTestId('reply-input')), '');
-    await tabA.reload();
-    await tabA.getByTestId('reply-input').waitFor({ state: 'visible' });
+    await openForToken(tabA, tokenAlice);
     assert.equal(await editorValue(tabA.getByTestId('reply-input')), '');
 
     // 3. Cross-account pollution rejection (Alice vs Bob)
@@ -532,12 +544,16 @@ test(
     const journal = new SendJournal(join(root, 'state'));
     const app = buildServer({ service, journal, webRoot });
     const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
     t.after(async () => {
-      await browser.close();
       await app.close();
       journal.close();
     });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+      args: ['--no-sandbox'],
+    });
+    t.after(() => browser.close());
 
     const sessionId = (await service.list()).sessions[0]!.id;
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -731,12 +747,16 @@ test(
     const journal = new SendJournal(join(root, 'state'));
     const app = buildServer({ service, journal, webRoot });
     const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
-    const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
     t.after(async () => {
-      await browser.close();
       await app.close();
       journal.close();
     });
+    const browser = await chromium.launch({
+      executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
+      headless: true,
+      args: ['--no-sandbox'],
+    });
+    t.after(() => browser.close());
 
     const sessionId = (await service.list()).sessions[0]!.id;
     const otherClient = new PierClient({ baseUrl, token: journal.token });

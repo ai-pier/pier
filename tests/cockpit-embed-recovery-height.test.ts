@@ -14,6 +14,7 @@ const PHONE = { width: 390, height: 844 };
 const DESKTOP = { width: 1440, height: 900 };
 
 const SHELL_HTML = `<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<link rel="icon" href="data:,">
 <link rel="stylesheet" href="/host.css">
 <style>
   html, body { margin: 0; padding: 0; height: 100%; background: #ffffff; }
@@ -208,6 +209,10 @@ async function serveBundle(
     if (url === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(SHELL_HTML);
+      return;
+    }
+    if (url === '/favicon.ico') {
+      res.writeHead(204).end();
       return;
     }
     const asset = assets.get(url);

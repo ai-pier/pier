@@ -317,6 +317,21 @@ export async function runServeCommand({
       else builtApp.log[level](msg);
     };
     quotaDiagnosticLog = (fields) => builtApp.log.warn(fields, 'pier.quota.read_failed');
+    if (brokerClient) {
+      const clientToDetach = brokerClient;
+      // Detach the UDS client link before transport drain so active turns remain
+      // protected inside the separate broker process while daemon-side broker RPCs
+      // (send/create/fork and observer scans) immediately settle with delivery_unknown
+      // against still-open storage and release their ShutdownLeases.
+      shutdownPhases.register(
+        'beforeTransport',
+        'cli-detach-runtime-broker',
+        async () => {
+          await clientToDetach.detachForShutdown();
+        },
+        30,
+      );
+    }
     shutdownPhases.register(
       'afterTransport',
       'cli-ownership',

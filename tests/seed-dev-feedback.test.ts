@@ -22,6 +22,7 @@ import {
   runPostgresMigrations,
 } from '../apps/daemon/src/storage/postgres-schema.ts';
 import {
+  POSTGRES_EVENT_MIGRATIONS,
   POSTGRES_EVENT_MIGRATION_V2,
   postgresEventTables,
 } from '../apps/daemon/src/storage/postgres-events-schema.ts';
@@ -389,6 +390,54 @@ test('completedTurnsSince parity across SQLite and PostgreSQL (PGlite)', async (
   ]);
   const pgRows = await pgEvents.completedTurnsSince('2026-12-24T00:00:00.000Z');
   assert.deepEqual(pgRows, [{ session: 'device.dev1.s1', at: '2026-12-25T10:00:00.000Z' }]);
+});
+
+test('standalone PostgresEventStorage provisions custom schema event tables, catalog_change_log, and composes with full migrations', async (t) => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const runner = createPgliteRunner(db);
+  const customSchema = 'standalone_events_custom';
+  const tables = postgresEventTables(customSchema);
+
+  // Initialize standalone without calling runPostgresMigrations() beforehand.
+  const pgEvents = new PostgresEventStorage(runner, tables);
+  await pgEvents.init();
+  t.after(() => pgEvents.close());
+
+  const revBefore = await pgEvents.directoryRevision();
+  await pgEvents.upsertCatalogSession({
+    id: 'codex.standalone.s1',
+    nativeId: 's1',
+    agent: 'codex',
+    cwd: '/work',
+    title: 'Standalone Custom Schema Session',
+    updatedAt: '2026-12-25T10:00:00.000Z',
+    activity: { state: 'idle' },
+  });
+  const revAfterInsert = await pgEvents.directoryRevision();
+  assert.ok(revAfterInsert > revBefore, 'standalone PG upsert must advance directory_revision');
+
+  const delta = await pgEvents.catalogChangesSince(revBefore);
+  assert.equal(delta.fullSyncRequired, false);
+  assert.equal(delta.changes.length, 1);
+  assert.equal(delta.changes[0]?.op, 'upsert');
+  assert.equal(delta.changes[0]?.sessionId, 'codex.standalone.s1');
+
+  // Re-running full hub + event migrations on the same custom schema must succeed idempotently.
+  await runPostgresMigrations((fn) => runner.transaction(fn), customSchema, [
+    ...POSTGRES_MIGRATIONS,
+    ...POSTGRES_EVENT_MIGRATIONS,
+  ]);
+  const applied = await runner.query<{ version: number | string }>(
+    `SELECT version FROM "${customSchema}"."pier_schema_migrations" ORDER BY version ASC`,
+  );
+  const versions = applied.rows.map((r) => Number(r.version));
+  for (const expectedVersion of [2, 6, 8, 9, 10, 22]) {
+    assert.ok(
+      versions.includes(expectedVersion),
+      `expected event migration v${expectedVersion} recorded`,
+    );
+  }
 });
 
 test('GET /api/sessions/activity-daily enforces visible-session isolation, share 403, validation, and SDK round-trip', async (t) => {

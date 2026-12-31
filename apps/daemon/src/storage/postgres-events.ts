@@ -34,7 +34,7 @@ import {
   removePostgresDeviceInTx,
 } from './observation/postgres-device-events.ts';
 import { sweepPostgresLiveMessages } from './observation/postgres-live-retention.ts';
-import { ensurePostgresWave8EventSchema } from './observation/postgres-source-health.ts';
+import { ensurePostgresEventSchema } from './observation/postgres-source-health.ts';
 import { migratePostgresSummaryFormat } from './observation/postgres-summary-migration.ts';
 import type { SummaryMigrationStats } from './observation/summary-format.ts';
 import {
@@ -80,7 +80,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
   }
 
   async init(): Promise<void> {
-    await ensurePostgresWave8EventSchema(this.runner, this.tables);
+    await ensurePostgresEventSchema(this.runner, this.tables);
     this._summaryMigrationStats = await migratePostgresSummaryFormat(this.runner, this.tables);
     await this.runner.query(
       `INSERT INTO ${this.tables.settings} (key, value) VALUES ('epoch', $1)

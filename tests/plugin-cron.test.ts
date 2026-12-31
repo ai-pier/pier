@@ -1336,7 +1336,18 @@ test(
     await page.waitForSelector('aside.sidebar', { timeout: 10_000 });
     await navTab.click();
     await page.waitForSelector(`[data-testid="cron-job-card-${uiJobId}"]`, { timeout: 10_000 });
-    await page.locator(`[data-testid="cron-history-toggle-${uiJobId}"]`).click();
+    // Keep-alive <Activity> preserves expanded run history state across view switches;
+    // verify it remains open on return and toggling collapse -> re-expand works cleanly.
+    const historyToggle = page.locator(`[data-testid="cron-history-toggle-${uiJobId}"]`);
+    assert.equal(await historyToggle.getAttribute('aria-expanded'), 'true');
+    await page.waitForSelector(`[data-testid="cron-history-panel-${uiJobId}"] li`, {
+      timeout: 10_000,
+    });
+    await historyToggle.click();
+    await page
+      .locator(`[data-testid="cron-history-panel-${uiJobId}"]`)
+      .waitFor({ state: 'detached' });
+    await historyToggle.click();
     await page.waitForSelector(`[data-testid="cron-history-panel-${uiJobId}"] li`, {
       timeout: 10_000,
     });

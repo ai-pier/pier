@@ -660,10 +660,16 @@ test(
             wireStatus: number;
             fromDiskCache: boolean;
             encodedBytes: number;
+            finished: boolean;
             cacheControl: string;
             etag: string;
           }
         >();
+        // Chromium delivers Network.responseReceivedExtraInfo from the network service
+        // independently of renderer Network.requestWillBeSent, so on fast loopback it can
+        // arrive BEFORE requestWillBeSent for the same requestId. Buffer by requestId so
+        // real HTTP 304 wire statuses are never dropped.
+        const extraWireStatus = new Map<string, number>();
         let accessCalls = 0;
         cdp.on('Network.requestWillBeSent', (params) => {
           const parsed = new URL(params.request.url);
@@ -671,14 +677,16 @@ test(
           reqs.set(params.requestId, {
             url: params.request.url,
             status: 0,
-            wireStatus: 0,
+            wireStatus: extraWireStatus.get(params.requestId) ?? 0,
             fromDiskCache: false,
             encodedBytes: 0,
+            finished: false,
             cacheControl: '',
             etag: '',
           });
         });
         cdp.on('Network.responseReceivedExtraInfo', (params) => {
+          extraWireStatus.set(params.requestId, params.statusCode);
           const item = reqs.get(params.requestId);
           if (!item) return;
           item.wireStatus = params.statusCode;
@@ -687,7 +695,9 @@ test(
           const item = reqs.get(params.requestId);
           if (!item) return;
           item.status = params.response.status;
-          if (!item.wireStatus) item.wireStatus = params.response.status;
+          const bufferedWire = extraWireStatus.get(params.requestId);
+          if (bufferedWire !== undefined) item.wireStatus = bufferedWire;
+          else if (!item.wireStatus) item.wireStatus = params.response.status;
           item.fromDiskCache = Boolean(params.response.fromDiskCache);
           const findHeader = (name: string) =>
             Object.entries(params.response.headers).find(([k]) => k.toLowerCase() === name)?.[1] ??
@@ -699,6 +709,7 @@ test(
           const item = reqs.get(params.requestId);
           if (!item) return;
           item.encodedBytes = params.encodedDataLength;
+          item.finished = true;
         });
 
         await page.goto(appUrl, { waitUntil: 'domcontentloaded' });
@@ -713,6 +724,15 @@ test(
           expectedTagsCount,
           { timeout: 20_000 },
         );
+        // Ensure asynchronous stylesheet/module loadingFinished events have settled before snapshotting.
+        const finishDeadline = Date.now() + 5_000;
+        while (Date.now() < finishDeadline) {
+          const assets = [...reqs.values()].filter(
+            (r) => r.url.includes('/api/plugins/') && r.url.includes('/web/'),
+          );
+          if (assets.length >= 3 && assets.every((r) => r.finished)) break;
+          await delay(25);
+        }
         const loadedTags = await page.evaluate(
           () => (window as unknown as { __pierWarmLoaded?: string[] }).__pierWarmLoaded ?? [],
         );
@@ -808,9 +828,34 @@ test(
         viewport: { width: 390, height: 844 },
       });
       try {
-        await sharedCtx.clearCookies();
         const page = sharedCtx.pages()[0] ?? (await sharedCtx.newPage());
         await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+        // Explicit server-side logout MUST clear both pier_refresh and pier_assets cookies
+        // without relying on manual browser cookie clearing.
+        const logoutStatus = await page.evaluate(async () => {
+          const res = await fetch('/api/access/session/logout', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{}',
+          });
+          return res.status;
+        });
+        assert.equal(logoutStatus, 200);
+        const remainingCookies = await sharedCtx.cookies([
+          `${baseUrl}/api/access/session/refresh`,
+          `${baseUrl}/api/plugins/warm-heavy/web/entry.js`,
+        ]);
+        assert.equal(
+          remainingCookies.find((c) => c.name === 'pier_refresh'),
+          undefined,
+          'logout must clear pier_refresh cookie',
+        );
+        assert.equal(
+          remainingCookies.find((c) => c.name === 'pier_assets'),
+          undefined,
+          'logout must clear pier_assets cookie so admin plugins cannot be reused',
+        );
         const loggedOut = await page.evaluate(
           async ({ url, etag }) => {
             const res = await fetch(url, { headers: { 'If-None-Match': etag } });

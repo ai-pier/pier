@@ -10,15 +10,7 @@ import {
   type PgListenClientLike,
 } from './event-bus.ts';
 import { PostgresDevicesStorage } from './postgres-devices.ts';
-import {
-  POSTGRES_EVENT_MIGRATION_V2,
-  POSTGRES_EVENT_MIGRATION_V6,
-  POSTGRES_EVENT_MIGRATION_V8,
-  POSTGRES_EVENT_MIGRATION_V9,
-  POSTGRES_EVENT_MIGRATION_V10,
-  POSTGRES_EVENT_MIGRATION_V22,
-  postgresEventTables,
-} from './postgres-events-schema.ts';
+import { POSTGRES_EVENT_MIGRATIONS, postgresEventTables } from './postgres-events-schema.ts';
 import { PostgresEventStorage } from './postgres-events.ts';
 import { PostgresJournalStorage } from './postgres-journal.ts';
 import { PostgresSessionSearchStorage } from './session-search-postgres.ts';
@@ -481,12 +473,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             await createdRunner.query('SELECT 1 AS ok');
             await runPostgresMigrations((fn) => createdRunner.transaction(fn), schema, [
               ...POSTGRES_MIGRATIONS,
-              POSTGRES_EVENT_MIGRATION_V2,
-              POSTGRES_EVENT_MIGRATION_V6,
-              POSTGRES_EVENT_MIGRATION_V8,
-              POSTGRES_EVENT_MIGRATION_V9,
-              POSTGRES_EVENT_MIGRATION_V10,
-              POSTGRES_EVENT_MIGRATION_V22,
+              ...POSTGRES_EVENT_MIGRATIONS,
             ]);
             const devices = new PostgresDevicesStorage(createdRunner, tables, options.name);
             const journal = new PostgresJournalStorage(createdRunner, tables, options.stateDir, {
@@ -527,10 +514,20 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             ownsEventBus = createdOwnsBus;
           } catch (error) {
             if (createdOwnsBus && createdBus) {
-              await createdBus.close().catch(() => {});
+              await createdBus.close().catch((closeError) => {
+                console.warn(
+                  'pier.postgres.init_cleanup_bus_failed',
+                  closeError instanceof Error ? closeError.name : 'unknown',
+                );
+              });
             }
             if (createdInternalPool) {
-              await createdRunner.close().catch(() => {});
+              await createdRunner.close().catch((closeError) => {
+                console.warn(
+                  'pier.postgres.init_cleanup_pool_failed',
+                  closeError instanceof Error ? closeError.name : 'unknown',
+                );
+              });
             }
             initPromise = undefined;
             const target = options.pool

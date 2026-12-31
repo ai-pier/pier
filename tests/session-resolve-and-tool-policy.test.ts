@@ -265,8 +265,6 @@ test('POST /api/sessions/resolve covers nativeId, hint, 409, 404, 400, 403, and 
     supportsDisallowedTools: false,
     enableResolveHint: false,
   });
-  codex.seed('sess-direct-1', workDir, 'Direct Lookup Target');
-  codex.seed('sess-hint-2', workDir, 'Hint Lookup Target');
   plain.seed('plain-1', workDir, 'Plain Target');
 
   const journal = new SendJournal(root);
@@ -302,8 +300,18 @@ test('POST /api/sessions/resolve covers nativeId, hint, 409, 404, 400, 403, and 
     await rm(root, { recursive: true, force: true });
   });
 
-  // Reset listCalls after any initial background startup activity so we strictly verify resolve itself
-  await delay(50);
+  // Wait for initial background startup scan to settle, then seed new sessions so resolve performs
+  // genuine single-row catalog upserts without calling adapter.list().
+  await waitFor(() => codex.listCalls >= 1 && events.directoryRevision() >= 1);
+  codex.seed('sess-direct-1', workDir, 'Direct Lookup Target');
+  codex.seed('sess-hint-2', workDir, 'Hint Lookup Target');
+  const expectedPrefix = runtimeSourcePrefix('codex', join(root, 'codex-src'));
+  const expectedId = `${expectedPrefix}.sess-direct-1`;
+  assert.equal(
+    events.catalogAfter(0)?.list.sessions.some((s) => s.id === expectedId),
+    false,
+    'newly seeded session must not exist in catalog before resolve',
+  );
   const listBefore = codex.listCalls;
   const dirRevBefore = events.directoryRevision();
 
@@ -316,8 +324,6 @@ test('POST /api/sessions/resolve covers nativeId, hint, 409, 404, 400, 403, and 
   });
   assert.equal(directRes.statusCode, 200);
   const directBody = directRes.json();
-  const expectedPrefix = runtimeSourcePrefix('codex', join(root, 'codex-src'));
-  const expectedId = `${expectedPrefix}.sess-direct-1`;
   assert.equal(directBody.sessionId, expectedId);
   assert.equal(directBody.nativeId, 'sess-direct-1');
   assert.equal(directBody.deviceId, store.id);
@@ -326,11 +332,53 @@ test('POST /api/sessions/resolve covers nativeId, hint, 409, 404, 400, 403, and 
   assert.equal(directBody.syncMode, 'offline');
   assert.equal(directBody.session.title, 'Direct Lookup Target');
   assert.equal(codex.listCalls, listBefore, 'resolve by nativeId must never call adapter.list()');
-  assert.ok(events.directoryRevision() > dirRevBefore, 'directory_revision must advance');
+  const dirRevAfterInsert = events.directoryRevision();
+  assert.ok(dirRevAfterInsert > dirRevBefore, 'directory_revision must advance');
   const snapshot = events.catalogAfter(0);
   assert.ok(snapshot?.list.sessions.some((s) => s.id === expectedId));
 
-  // 2. Hint resolve -> calls resolveNativeSession, no list()
+  // 1b. Re-resolving an unchanged session preserves skip-write optimization (no revision churn)
+  const repeatRes = await server.inject({
+    method: 'POST',
+    url: '/api/sessions/resolve',
+    headers: { authorization: `Bearer ${journal.token}` },
+    payload: { agent: 'codex', nativeId: 'sess-direct-1' },
+  });
+  assert.equal(repeatRes.statusCode, 200);
+  assert.equal(codex.listCalls, listBefore);
+  assert.equal(
+    events.directoryRevision(),
+    dirRevAfterInsert,
+    'unchanged resolve must skip redundant catalog revision bump',
+  );
+
+  // 1c. Resolving an effective session update advances directory_revision and refreshes catalog
+  codex.sessions.set('sess-direct-1', {
+    nativeId: 'sess-direct-1',
+    title: 'Direct Lookup Target Updated',
+    cwd: workDir,
+    updatedAt: '2026-12-23T09:05:00.000Z',
+    activity: { state: 'idle' },
+  });
+  const updatedRes = await server.inject({
+    method: 'POST',
+    url: '/api/sessions/resolve',
+    headers: { authorization: `Bearer ${journal.token}` },
+    payload: { agent: 'codex', nativeId: 'sess-direct-1' },
+  });
+  assert.equal(updatedRes.statusCode, 200);
+  assert.equal(codex.listCalls, listBefore);
+  const dirRevAfterUpdate = events.directoryRevision();
+  assert.ok(
+    dirRevAfterUpdate > dirRevAfterInsert,
+    'directory_revision must advance on effective session update',
+  );
+  assert.equal(
+    events.catalogAfter(0)?.list.sessions.find((s) => s.id === expectedId)?.title,
+    'Direct Lookup Target Updated',
+  );
+
+  // 2. Hint resolve -> calls resolveNativeSession, no list(), advances directory_revision
   const hintRes = await server.inject({
     method: 'POST',
     url: '/api/sessions/resolve',
@@ -341,6 +389,10 @@ test('POST /api/sessions/resolve covers nativeId, hint, 409, 404, 400, 403, and 
   assert.equal(hintRes.json().nativeId, 'sess-hint-2');
   assert.equal(codex.listCalls, listBefore, 'resolve by hint must never call adapter.list()');
   assert.deepEqual(codex.hintCalls.at(-1), { title: 'Hint Lookup Target' });
+  assert.ok(
+    events.directoryRevision() > dirRevAfterUpdate,
+    'directory_revision must advance on newly resolved hint session',
+  );
 
   // 3. Adapter without resolveNativeSession -> 409 resolve_unsupported
   const unsupportedRes = await server.inject({

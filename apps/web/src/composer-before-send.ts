@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { appendAttachmentsToText } from '@ai-pier/core';
 import type {
   HostSessionBeforeSendHandler,
@@ -17,6 +17,93 @@ export interface ComposerBeforeSendParams {
   current: Draft;
   readyPersisted: readonly PersistedDraftAttachment[];
   isEn: boolean;
+}
+
+export interface BeforeSendControllerDeps {
+  run(
+    sessionId: string,
+    hook: HostSessionBeforeSendHandler,
+    current: Draft,
+    readyPersisted: readonly PersistedDraftAttachment[],
+    isEn: boolean,
+  ): Promise<{ handled: boolean }>;
+  loadLatestDraft(sessionId: string): Draft;
+  onInterceptingSessionsChange(sessionIds: ReadonlySet<string>): void;
+  onError(message: string): void;
+  onFallbackSubmit(latestDraft: Draft): void;
+  formatError(error: unknown, locale: 'en' | 'zh'): string;
+}
+
+export interface BeforeSendAttemptInput {
+  sessionId: string;
+  hook?: HostSessionBeforeSendHandler;
+  current: Draft;
+  readyPersisted: readonly PersistedDraftAttachment[];
+  isEn: boolean;
+}
+
+/**
+ * Per-session state machine for asynchronous `onBeforeSend` interception.
+ * Tracks in-flight intercepts per session ID so switching sessions never wedges
+ * another composer, releases the lock before fallback dispatch, and suppresses
+ * stale fallback or error callbacks after unmount or session switches.
+ */
+export function createBeforeSendController(deps: BeforeSendControllerDeps) {
+  let activeSessionId = '';
+  let mounted = true;
+  let seqCounter = 0;
+  const inFlightBySession = new Map<string, number>();
+
+  function emitSessions() {
+    if (mounted) deps.onInterceptingSessionsChange(new Set(inFlightBySession.keys()));
+  }
+
+  function release(sessionId: string, seq: number) {
+    if (inFlightBySession.get(sessionId) === seq) {
+      inFlightBySession.delete(sessionId);
+      emitSessions();
+    }
+  }
+
+  return {
+    setActiveSession(sessionId: string) {
+      activeSessionId = sessionId;
+    },
+    setMounted(value: boolean) {
+      mounted = value;
+    },
+    isIntercepting(sessionId: string = activeSessionId): boolean {
+      return inFlightBySession.has(sessionId);
+    },
+    tryIntercept({
+      sessionId,
+      hook,
+      current,
+      readyPersisted,
+      isEn,
+    }: BeforeSendAttemptInput): boolean {
+      if (!hook) return false;
+      if (inFlightBySession.has(sessionId)) return true;
+      const seq = ++seqCounter;
+      inFlightBySession.set(sessionId, seq);
+      emitSessions();
+      void Promise.resolve()
+        .then(() => deps.run(sessionId, hook, current, readyPersisted, isEn))
+        .then((res) => {
+          release(sessionId, seq);
+          if (!res.handled && mounted && activeSessionId === sessionId) {
+            deps.onFallbackSubmit(deps.loadLatestDraft(sessionId));
+          }
+        })
+        .catch((err: unknown) => {
+          release(sessionId, seq);
+          if (mounted && activeSessionId === sessionId) {
+            deps.onError(deps.formatError(err, isEn ? 'en' : 'zh'));
+          }
+        });
+      return true;
+    },
+  };
 }
 
 /**
@@ -89,43 +176,64 @@ export function useComposerBeforeSend({
   isEn: boolean;
   onError(message: string): void;
 }) {
-  const [intercepting, setIntercepting] = useState(false);
-  const interceptingRef = useRef(false);
+  const [interceptingSessions, setInterceptingSessions] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const hookRef = useRef(onBeforeSend);
   hookRef.current = onBeforeSend;
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
+  const onFallbackRef = useRef<((latestDraft: Draft) => void) | undefined>(undefined);
+  const controllerRef = useRef<ReturnType<typeof createBeforeSendController> | null>(null);
+  if (!controllerRef.current) {
+    controllerRef.current = createBeforeSendController({
+      run: (sessionId, hook, current, readyPersisted, english) =>
+        runComposerBeforeSend({
+          id: sessionId,
+          onBeforeSend: hook,
+          current,
+          readyPersisted,
+          isEn: english,
+        }),
+      loadLatestDraft: loadDraft,
+      onInterceptingSessionsChange: setInterceptingSessions,
+      onError: (message) => onErrorRef.current(message),
+      onFallbackSubmit: (latestDraft) => onFallbackRef.current?.(latestDraft),
+      formatError: problem,
+    });
+  }
+  const controller = controllerRef.current;
+  controller.setActiveSession(id);
+  useEffect(() => {
+    controller.setMounted(true);
+    return () => controller.setMounted(false);
+  }, [controller]);
 
   const tryIntercept = useCallback(
     (
       current: Draft,
       readyPersisted: readonly PersistedDraftAttachment[],
-      onNotHandled: (latestDraft: Draft) => void,
+      onNotHandled?: (latestDraft: Draft) => void,
     ): boolean => {
-      const hook = hookRef.current;
-      if (!hook) return false;
-      interceptingRef.current = true;
-      setIntercepting(true);
-      void runComposerBeforeSend({ id, onBeforeSend: hook, current, readyPersisted, isEn })
-        .then((res) => {
-          if (!res.handled) onNotHandled(loadDraft(id));
-        })
-        .catch((err: unknown) => {
-          onErrorRef.current(problem(err, isEn ? 'en' : 'zh'));
-        })
-        .finally(() => {
-          interceptingRef.current = false;
-          setIntercepting(false);
-        });
-      return true;
+      if (onNotHandled) {
+        onFallbackRef.current = onNotHandled;
+      }
+      return controller.tryIntercept({
+        sessionId: id,
+        hook: hookRef.current,
+        current,
+        readyPersisted,
+        isEn,
+      });
     },
-    [id, isEn],
+    [controller, id, isEn],
   );
 
   return {
-    intercepting,
-    isIntercepting: () => interceptingRef.current,
+    intercepting: interceptingSessions.has(id),
+    isIntercepting: () => controller.isIntercepting(id),
     tryIntercept,
+    onFallbackRef,
   };
 }
 

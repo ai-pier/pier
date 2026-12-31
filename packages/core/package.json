@@ -28,6 +28,7 @@
     "./reply-settings-projection": "./src/reply-settings-projection.ts",
     "./scoped-share": "./src/scoped-share.ts",
     "./scoped-projection": "./src/scoped-projection.ts",
-    "./scoped-runtime": "./src/scoped-runtime.ts"
+    "./scoped-runtime": "./src/scoped-runtime.ts",
+    "./catalog-delta": "./src/catalog-delta.ts"
   }
 }

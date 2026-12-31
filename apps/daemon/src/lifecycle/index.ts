@@ -36,3 +36,15 @@ export {
   type UpgradeStageEntry,
   type UpgradeVerificationSummary,
 } from './upgrade-lifecycle.ts';
+export {
+  formatCatalogProbeFailure,
+  probeLocalBrokerStatus,
+  probeLocalCatalogReadable,
+  startBoundedCatalogProbe,
+  startBoundedOptionalProbe,
+  type BoundedCatalogProbeHandle,
+  type BoundedOptionalProbeHandle,
+  type CatalogProbeFailure,
+  type CatalogProbeOutcome,
+  type LocalProbeClient,
+} from './upgrade-probes.ts';

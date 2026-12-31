@@ -147,6 +147,7 @@ export class WorldCanvasController {
   }): void {
     const prevSceneId = this.scene.id;
     const skinChanged = this.skin !== next.skin;
+    const becameActive = !this.isViewActive && next.isViewActive;
     this.snapshot = next.snapshot;
     this.skin = next.skin;
     this.theme = next.theme;
@@ -188,6 +189,7 @@ export class WorldCanvasController {
       return;
     }
 
+    if (becameActive) this.handleResize();
     this.renderSingleFrame();
     this.syncLoopState();
   }
@@ -287,6 +289,7 @@ export class WorldCanvasController {
     const parent = this.canvas.parentElement;
     if (!parent) return;
     const rect = parent.getBoundingClientRect();
+    if (!this.isViewActive && (rect.width <= 0 || rect.height <= 0)) return;
     const w = Math.max(280, Math.floor(rect.width));
     const h = Math.max(240, Math.floor(rect.height));
     const nextDpr = Math.min(window.devicePixelRatio || 1, 2);

@@ -37,6 +37,17 @@ export function signAssetExpiry(key: string, scope: PluginAssetScope, expires: s
   return createHmac('sha256', key).update(`plugin-assets:${scope}:${expires}`).digest('hex');
 }
 
+export function formatClearPluginAssetCookie(
+  req: FastifyRequest,
+  staticBasePath: string,
+  trustForwardedPrefix: boolean,
+): string {
+  const cookiePath =
+    resolveCookieBasePath(req, staticBasePath, trustForwardedPrefix) + pluginAssetRoot;
+  const secureAttr = isSecureAssetRequest(req, trustForwardedPrefix) ? '; Secure' : '';
+  return `pier_assets=; Path=${cookiePath}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Strict${secureAttr}`;
+}
+
 export function authorizedAsset(req: FastifyRequest, key: string): PluginAssetScope | undefined {
   if (
     req.method !== 'GET' ||
