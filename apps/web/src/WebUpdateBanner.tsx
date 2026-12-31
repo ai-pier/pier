@@ -2,8 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { PierClient } from '@ai-pier/sdk';
 import { readCurrentWebBuildId } from './chunk-recovery.ts';
+import { flushPendingDrafts, sessionInUrl } from './environment.ts';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
+import {
+  saveRecoveryUiState,
+  tryAcquireMaintenanceReloadLock,
+  useRecoveryControllerSnapshot,
+} from './maintenance/index.ts';
 
 export interface WebUpdateBannerProps {
   api: PierClient;
@@ -15,14 +21,14 @@ export interface WebUpdateBannerProps {
 
 /**
  * Compares the active page's `<meta name="pier-web-build">` fingerprint against
- * the server's latest `webBuildId` (from `/api/devices`, falling back to
- * `/healthz` on standalone servers without a hub device route). Displays a
- * non-disruptive top banner inviting the user to refresh when the daemon's Web
- * assets have been upgraded.
+ * the server's latest `webBuildId` (from `/api/devices`, shared recovery controller
+ * `/readyz` headers, or `/healthz` fallback). Displays a non-disruptive top banner
+ * inviting the user to refresh safely after flushing drafts and saving UI anchors.
  */
 export function WebUpdateBanner({ api, disconnected, disabled = false }: WebUpdateBannerProps) {
   const { pick } = useLocale();
   const cache = useQueryClient();
+  const recovery = useRecoveryControllerSnapshot();
   const [currentBuildId] = useState<string | undefined>(() => readCurrentWebBuildId());
   const [dismissedBuildId, setDismissedBuildId] = useState<string | null>(null);
   const wasDisconnectedRef = useRef(disconnected);
@@ -38,7 +44,8 @@ export function WebUpdateBanner({ api, disconnected, disabled = false }: WebUpda
     !disabled &&
     Boolean(currentBuildId) &&
     !devicesQuery.isPending &&
-    !devicesQuery.data?.webBuildId;
+    !devicesQuery.data?.webBuildId &&
+    !recovery.lastWebBuildId;
 
   const healthQuery = useQuery({
     queryKey: ['web-build-health'],
@@ -59,10 +66,31 @@ export function WebUpdateBanner({ api, disconnected, disabled = false }: WebUpda
 
   if (disabled || !currentBuildId) return null;
 
-  const serverBuildId = devicesQuery.data?.webBuildId ?? healthQuery.data?.webBuildId;
+  const serverBuildId =
+    devicesQuery.data?.webBuildId ?? recovery.lastWebBuildId ?? healthQuery.data?.webBuildId;
   if (!serverBuildId || serverBuildId === currentBuildId || dismissedBuildId === serverBuildId) {
     return null;
   }
+
+  const handleSafeRefresh = () => {
+    try {
+      flushPendingDrafts();
+    } catch (error) {
+      console.debug('[ai-pier] Draft flush skipped before web-update refresh:', error);
+    }
+    const viewParam =
+      typeof location !== 'undefined'
+        ? (new URLSearchParams(location.search).get('view') ?? undefined)
+        : undefined;
+    saveRecoveryUiState({
+      selectedSessionId: sessionInUrl() || undefined,
+      view: viewParam,
+      scrollTop: typeof window !== 'undefined' ? window.scrollY : undefined,
+    });
+    // Record generation guard before reload; explicit user clicks always proceed.
+    tryAcquireMaintenanceReloadLock(serverBuildId);
+    window.location.reload();
+  };
 
   return (
     <div
@@ -87,7 +115,7 @@ export function WebUpdateBanner({ api, disconnected, disabled = false }: WebUpda
           type="button"
           className="web-update-banner-btn is-primary"
           data-testid="web-update-banner-refresh"
-          onClick={() => window.location.reload()}
+          onClick={handleSafeRefresh}
         >
           {pick('立即刷新', 'Refresh now')}
         </button>

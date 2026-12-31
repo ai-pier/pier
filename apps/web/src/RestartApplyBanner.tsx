@@ -3,6 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import { useLocale } from './i18n.tsx';
 import { Icon } from './Icon.tsx';
+import { getSharedRecoveryController } from './maintenance/index.ts';
 import {
   AGENT_RESTART_PROMPT_EN,
   AGENT_RESTART_PROMPT_ZH,
@@ -11,8 +12,6 @@ import {
   isTransientOutage,
 } from './restart-banner-utils.ts';
 
-const FIRST_POLL_DELAY_MS = 1200;
-const MAX_POLL_DELAY_MS = 6000;
 const WAIT_DEADLINE_MS = 120_000;
 const COPY_FEEDBACK_MS = 2000;
 
@@ -51,17 +50,17 @@ export function RestartApplyBanner({
   const [errorMessage, setErrorMessage] = useState('');
   const [copied, setCopied] = useState(false);
   const runIdRef = useRef(0);
-  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const t = (text: Bilingual) => text[isEn ? 'en' : 'zh'];
   const pollPath = scope === 'plugin' ? '/api/plugin-management' : '/api/runtime-management';
 
   useEffect(() => {
-    const timers = timersRef.current;
     return () => {
       runIdRef.current += 1;
-      timers.forEach((id) => clearTimeout(id));
+      abortRef.current?.abort();
+      abortRef.current = null;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -69,17 +68,12 @@ export function RestartApplyBanner({
   useEffect(() => {
     if (!restartRequired) {
       runIdRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
       setPhase('idle');
       setErrorMessage('');
     }
   }, [restartRequired]);
-
-  function schedule(delay: number): Promise<void> {
-    return new Promise((resolve) => {
-      const id = setTimeout(resolve, delay);
-      timersRef.current.push(id);
-    });
-  }
 
   async function recover(runId: number) {
     setPhase('recovered');
@@ -88,36 +82,48 @@ export function RestartApplyBanner({
   }
 
   async function waitForRecovery(runId: number) {
-    const startedAt = Date.now();
-    let delay = FIRST_POLL_DELAY_MS;
-    let observedOutage = false;
-    while (runId === runIdRef.current) {
-      if (Date.now() - startedAt > WAIT_DEADLINE_MS) {
-        setPhase('error');
-        setErrorMessage(t(BANNER_TEXT.timeout));
-        return;
-      }
-      await schedule(delay);
-      if (runId !== runIdRef.current) return;
-      try {
-        const snapshot = await api.requestJson<RestartSnapshot>(pollPath);
-        if (runId !== runIdRef.current) return;
-        if (snapshot.restartRequired === false || observedOutage) {
-          await recover(runId);
-          return;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let domainFailure: unknown;
+
+    const result = await getSharedRecoveryController().waitForReady<boolean>({
+      reason: 'restarting',
+      deadlineMs: WAIT_DEADLINE_MS,
+      signal: controller.signal,
+      verifyDomain: async (_ready, { observedOutage }) => {
+        if (runId !== runIdRef.current) return { done: true, value: false };
+        try {
+          const snapshot = await api.requestJson<RestartSnapshot>(pollPath);
+          if (runId !== runIdRef.current) return { done: true, value: false };
+          if (snapshot.restartRequired === false || observedOutage) {
+            return { done: true, value: true };
+          }
+          return { done: false };
+        } catch (error) {
+          if (isTransientOutage(error)) {
+            return { done: false, transientOutage: true };
+          }
+          domainFailure = error;
+          return { done: true, value: false };
         }
-        delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
-      } catch (error) {
-        if (runId !== runIdRef.current) return;
-        if (isTransientOutage(error)) {
-          observedOutage = true;
-          delay = Math.min(delay * 2, MAX_POLL_DELAY_MS);
-          continue;
-        }
-        setPhase('error');
-        setErrorMessage(t(BANNER_TEXT.recoveryUnknown));
-        return;
-      }
+      },
+    });
+
+    if (runId !== runIdRef.current) return;
+    if (result.status === 'aborted') return;
+    if (result.status === 'timeout') {
+      setPhase('error');
+      setErrorMessage(t(BANNER_TEXT.timeout));
+      return;
+    }
+    if (result.status === 'unauthorized' || domainFailure !== undefined) {
+      setPhase('error');
+      setErrorMessage(t(BANNER_TEXT.recoveryUnknown));
+      return;
+    }
+    if (result.value) {
+      await recover(runId);
     }
   }
 

@@ -1,14 +1,21 @@
+import type { DrainReport } from '../lifecycle/index.ts';
+import { localNotice } from '../upgrade-state.ts';
 import type { ServerContext } from '../server.ts';
+
+const MAINTENANCE_SSE_FLUSH_TIMEOUT_MS = 500;
 
 /**
  * Bind daemon shutdown cleanup onto the three-phase `ShutdownPhases` lifecycle:
- * - `begin`: synchronously flips `draining = true` before Fastify schedules `preClose`,
- *   immediately rejecting new HTTP write requests with `503 server_shutting_down`
- *   while letting already-admitted in-flight requests finish.
- * - `beforeTransport`: stops long-lived streams/WebSockets, disposes plugins, runs
- *   optional `onPreClose` (e.g. runtime broker detach), and sweeps idle sockets.
- * - `afterTransport`: tears down nodes, observers, services, hubs, buses, and storage
- *   after the HTTP/WS transport has finished closing.
+ * - `begin`: synchronously closes external intake via `shutdownPhases.barrier.stopIntake()`
+ *   and flips `draining = true` before Fastify schedules `preClose`, immediately rejecting
+ *   new external business requests with `503 server_shutting_down` + `Retry-After` while
+ *   letting already-admitted in-flight requests (and their ALS child calls) finish.
+ * - `beforeTransport` (`preClose`): broadcasts maintenance SSE, stops long-lived streams
+ *   and WebSockets, closes LAN TLS intake, and sweeps idle keep-alive sockets. Never
+ *   disposes plugins, detaches the runtime broker, or closes databases here!
+ * - `afterTransport` (`onClose`): drains all remaining finite work leases first, then tears
+ *   down in strict reverse dependency order: node/uplink -> observer -> search -> local
+ *   plugins -> plugin registry -> runtime broker detach -> service -> hub -> stores -> storage.
  */
 export function registerServerShutdown(context: ServerContext): void {
   const {
@@ -45,9 +52,44 @@ export function registerServerShutdown(context: ServerContext): void {
     closePluginSubscriptions,
     closeSessionHooks,
     sessionQueue,
+    maintenanceListeners,
     activePluginWsConnections,
     pluginStreamTickets,
   } = context;
+
+  let drainReport: DrainReport | undefined;
+
+  shutdownPhases.register(
+    'beforeTransport',
+    'broadcast-maintenance-sse',
+    async () => {
+      if (maintenanceListeners.size === 0) return;
+      let notice: ReturnType<typeof localNotice>;
+      try {
+        notice = localNotice(journal.directory);
+      } catch (error) {
+        app.log.warn(
+          { error: error instanceof Error ? error.message : String(error) },
+          'pier.shutdown.maintenance_notice_read_failed',
+        );
+        return;
+      }
+      if (!notice) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled([...maintenanceListeners].map((send) => send(notice))),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, MAINTENANCE_SSE_FLUSH_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    },
+    8,
+  );
 
   shutdownPhases.register(
     'beforeTransport',
@@ -91,24 +133,6 @@ export function registerServerShutdown(context: ServerContext): void {
 
   shutdownPhases.register(
     'beforeTransport',
-    'dispose-plugins',
-    async () => {
-      await registry.close(app);
-    },
-    30,
-  );
-
-  shutdownPhases.register(
-    'beforeTransport',
-    'pre-close-callback',
-    async () => {
-      await onPreClose?.();
-    },
-    40,
-  );
-
-  shutdownPhases.register(
-    'beforeTransport',
     'sweep-idle-connections',
     () => {
       if (!app.server.listening) return;
@@ -119,6 +143,27 @@ export function registerServerShutdown(context: ServerContext): void {
       app.server.once('close', () => clearInterval(closeIdle));
     },
     50,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
+    'drain-active-leases',
+    async () => {
+      if (!drainReport) {
+        drainReport = await shutdownPhases.barrier.drain();
+        if (drainReport.timedOut) {
+          app.log.warn(
+            {
+              remaining: drainReport.remaining,
+              elapsedMs: drainReport.elapsedMs,
+              pending: drainReport.pending,
+            },
+            'pier.shutdown.drain_timeout',
+          );
+        }
+      }
+    },
+    5,
   );
 
   shutdownPhases.register(
@@ -143,6 +188,24 @@ export function registerServerShutdown(context: ServerContext): void {
 
   shutdownPhases.register(
     'afterTransport',
+    'native-observer',
+    async () => {
+      await observer.close();
+    },
+    15,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
+    'session-search',
+    async () => {
+      await sessionSearch.close();
+    },
+    18,
+  );
+
+  shutdownPhases.register(
+    'afterTransport',
     'local-node-plugins',
     async () => {
       await localNodeRuntime.close();
@@ -152,18 +215,34 @@ export function registerServerShutdown(context: ServerContext): void {
 
   shutdownPhases.register(
     'afterTransport',
-    'native-observer',
+    'dispose-plugins',
     async () => {
-      await observer.close();
+      if (
+        drainReport?.timedOut &&
+        (drainReport.heldResources.has('plugin') ||
+          drainReport.heldResources.has('broker') ||
+          drainReport.heldResources.has('service'))
+      ) {
+        app.log.warn(
+          {
+            resource: 'plugin',
+            remaining: drainReport.remaining,
+            pending: drainReport.pending,
+          },
+          'pier.shutdown.skip_dispose_held_resource',
+        );
+        return;
+      }
+      await registry.close(app);
     },
-    30,
+    25,
   );
 
   shutdownPhases.register(
     'afterTransport',
-    'session-search',
+    'detach-runtime-broker',
     async () => {
-      await sessionSearch.close();
+      await onPreClose?.();
     },
     35,
   );
@@ -243,6 +322,17 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'event-bus-and-events',
     async () => {
+      if (drainReport?.timedOut && drainReport.heldResources.has('storage')) {
+        app.log.warn(
+          {
+            resource: 'events',
+            remaining: drainReport.remaining,
+            pending: drainReport.pending,
+          },
+          'pier.shutdown.skip_dispose_held_resource',
+        );
+        return;
+      }
       if (ownsEventBus) await eventBus.close();
       if (ownsEvents) await events.close();
     },
@@ -253,6 +343,17 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'storage',
     async () => {
+      if (drainReport?.timedOut && drainReport.heldResources.has('storage')) {
+        app.log.warn(
+          {
+            resource: 'storage',
+            remaining: drainReport.remaining,
+            pending: drainReport.pending,
+          },
+          'pier.shutdown.skip_dispose_held_resource',
+        );
+        return;
+      }
       if (storage) {
         await storage.close();
       } else {
@@ -264,9 +365,27 @@ export function registerServerShutdown(context: ServerContext): void {
   );
 
   const rawClose = app.close.bind(app);
+  let closePromise: Promise<void> | undefined;
   app.close = ((...args: Parameters<typeof rawClose>) => {
     shutdownPhases.runBegin();
-    return rawClose(...args);
+    if (!closePromise) {
+      closePromise = (async () => {
+        await shutdownPhases.runBeforeTransport();
+        drainReport = await shutdownPhases.barrier.drain();
+        if (drainReport.timedOut) {
+          app.log.warn(
+            {
+              remaining: drainReport.remaining,
+              elapsedMs: drainReport.elapsedMs,
+              pending: drainReport.pending,
+            },
+            'pier.shutdown.drain_timeout',
+          );
+        }
+        await rawClose(...args);
+      })();
+    }
+    return closePromise;
   }) as typeof app.close;
 
   app.addHook('preClose', async () => {

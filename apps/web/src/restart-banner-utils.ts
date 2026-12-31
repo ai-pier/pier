@@ -55,6 +55,16 @@ export function isTransientOutage(error: unknown): boolean {
   return error instanceof TypeError || (error instanceof Error && error.name === 'TypeError');
 }
 
+export function isMaintenanceOutage(error: unknown): boolean {
+  if (!(error instanceof PierClientError)) return false;
+  if (error.status !== 503) return false;
+  return (
+    error.code === 'server_shutting_down' ||
+    error.code === 'daemon_restarting_for_update' ||
+    error.code === 'unavailable'
+  );
+}
+
 // Clipboard API can be unavailable (insecure context) or denied; fall back to a
 // hidden textarea plus the legacy copy command so the Agent prompt is always copyable.
 export async function copyPromptText(text: string): Promise<boolean> {

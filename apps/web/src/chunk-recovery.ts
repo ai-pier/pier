@@ -251,12 +251,17 @@ export function clearAutoReloadLockOnBoot(
 async function fetchLatestWebBuildId(
   indexUrl: string,
   fetchImpl: typeof fetch,
-): Promise<{ reachable: boolean; buildId?: string }> {
+): Promise<{ reachable: boolean; maintenance?: boolean; buildId?: string }> {
   try {
     const response = await fetchImpl(indexUrl, {
       cache: 'no-store',
       headers: { Accept: 'text/html' },
     });
+    const isMaintenance =
+      response.status === 503 &&
+      (response.headers?.get?.('x-pier-maintenance') === '1' ||
+        response.headers?.get?.('x-pier-lifecycle-state') === 'draining');
+    if (isMaintenance) return { reachable: false, maintenance: true };
     if (!response.ok) return { reachable: false };
     return { reachable: true, buildId: extractWebBuildIdFromHtml(await response.text()) };
   } catch {
