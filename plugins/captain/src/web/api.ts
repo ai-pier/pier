@@ -1,13 +1,14 @@
 import type { Agent } from '@ai-pier/core';
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
 import type {
+  CaptainBootstrapResponse,
   CaptainChoiceRecord,
-  CaptainInboxItem,
+  CaptainDecideInboxResponse,
   CaptainInstance,
-  CaptainPolicyEntry,
-  CaptainProjectionResponse,
+  CaptainLearnProgressResponse,
   CaptainRouteRecord,
   CaptainStatusResponse,
+  CaptainTriagePolicy,
 } from '../model.ts';
 
 export interface StartCaptainRequest {
@@ -32,8 +33,18 @@ export interface ResolveChoiceApiResponse {
   route: CaptainRouteRecord;
 }
 
-export interface ReplyInboxApiResponse {
-  item: CaptainInboxItem;
+export interface DecideInboxRequest {
+  optionId?: string;
+  replyText?: string;
+  delegateToCaptain?: boolean;
+  expectedVersion?: number;
+  requestId?: string;
+}
+
+export interface LearnProgressRequest {
+  scope?: 'matter' | 'global';
+  note?: string;
+  expectedVersion?: number;
 }
 
 export class CaptainWebApi {
@@ -43,14 +54,16 @@ export class CaptainWebApi {
     this.client = client;
   }
 
-  getStatus(): Promise<CaptainStatusResponse> {
-    return this.client.request<CaptainStatusResponse>('/api/plugins/captain/status');
+  /**
+   * Single aggregated bootstrap endpoint backed by ETag / 304 caching in PierTransport.
+   */
+  getBootstrap(captainId?: string): Promise<CaptainBootstrapResponse> {
+    const qs = captainId ? `?captainId=${encodeURIComponent(captainId)}` : '';
+    return this.client.request<CaptainBootstrapResponse>(`/api/plugins/captain/bootstrap${qs}`);
   }
 
-  listCaptains(): Promise<{ captains: CaptainInstance[]; defaultCaptainId?: string }> {
-    return this.client.request<{ captains: CaptainInstance[]; defaultCaptainId?: string }>(
-      '/api/plugins/captain/captains',
-    );
+  getStatus(): Promise<CaptainStatusResponse> {
+    return this.client.request<CaptainStatusResponse>('/api/plugins/captain/status');
   }
 
   startCaptain(body: StartCaptainRequest): Promise<StartCaptainApiResponse> {
@@ -83,38 +96,42 @@ export class CaptainWebApi {
     );
   }
 
-  listPolicies(captainId: string): Promise<{ policies: CaptainPolicyEntry[] }> {
-    return this.client.request<{ policies: CaptainPolicyEntry[] }>(
-      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/policies`,
-    );
-  }
-
-  upsertPolicy(
-    captainId: string,
-    key: string,
-    value: string,
-  ): Promise<{ policy: CaptainPolicyEntry }> {
-    return this.client.request<{ policy: CaptainPolicyEntry }>(
-      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/policies/${encodeURIComponent(key)}`,
+  decideInbox(itemId: string, body: DecideInboxRequest): Promise<CaptainDecideInboxResponse> {
+    return this.client.request<CaptainDecideInboxResponse>(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/decide`,
       {
-        method: 'PUT',
+        method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ value }),
+        body: JSON.stringify(body),
       },
     );
   }
 
-  deletePolicy(captainId: string, key: string): Promise<{ deleted: boolean }> {
-    return this.client.request<{ deleted: boolean }>(
-      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/policies/${encodeURIComponent(key)}`,
-      { method: 'DELETE' },
+  learnProgress(
+    itemId: string,
+    body: LearnProgressRequest = { scope: 'matter' },
+  ): Promise<CaptainLearnProgressResponse> {
+    return this.client.request<CaptainLearnProgressResponse>(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/learn-progress`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
     );
   }
 
-  listRoutes(captainId?: string): Promise<{ routes: CaptainRouteRecord[] }> {
-    const qs = captainId ? `?captainId=${encodeURIComponent(captainId)}&limit=50` : '?limit=50';
-    return this.client.request<{ routes: CaptainRouteRecord[] }>(
-      `/api/plugins/captain/routes${qs}`,
+  listTriagePolicies(captainId?: string): Promise<{ policies: CaptainTriagePolicy[] }> {
+    const qs = captainId ? `?captainId=${encodeURIComponent(captainId)}` : '';
+    return this.client.request<{ policies: CaptainTriagePolicy[] }>(
+      `/api/plugins/captain/policies${qs}`,
+    );
+  }
+
+  deleteTriagePolicy(policyId: string): Promise<{ ok: true; deleted: boolean }> {
+    return this.client.request<{ ok: true; deleted: boolean }>(
+      `/api/plugins/captain/policies/${encodeURIComponent(policyId)}`,
+      { method: 'DELETE' },
     );
   }
 
@@ -139,58 +156,6 @@ export class CaptainWebApi {
         body: JSON.stringify({ optionId, expectedVersion }),
       },
     );
-  }
-
-  listInbox(captainId?: string): Promise<{ items: CaptainInboxItem[] }> {
-    const qs = captainId ? `?captainId=${encodeURIComponent(captainId)}&limit=100` : '?limit=100';
-    return this.client.request<{ items: CaptainInboxItem[] }>(`/api/plugins/captain/inbox${qs}`);
-  }
-
-  replyInbox(
-    itemId: string,
-    text: string,
-    expectedVersion: number,
-    requestId: string,
-  ): Promise<ReplyInboxApiResponse> {
-    return this.client.request<ReplyInboxApiResponse>(
-      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/reply`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text, expectedVersion, requestId }),
-      },
-    );
-  }
-
-  snoozeInbox(
-    itemId: string,
-    expectedVersion: number,
-    durationMinutes = 30,
-  ): Promise<{ item: CaptainInboxItem }> {
-    return this.client.request<{ item: CaptainInboxItem }>(
-      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/snooze`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ durationMinutes, expectedVersion }),
-      },
-    );
-  }
-
-  dismissInbox(itemId: string, expectedVersion: number): Promise<{ item: CaptainInboxItem }> {
-    return this.client.request<{ item: CaptainInboxItem }>(
-      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/dismiss`,
-      {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ expectedVersion }),
-      },
-    );
-  }
-
-  getProjection(captainId?: string): Promise<CaptainProjectionResponse> {
-    const qs = captainId ? `?captainId=${encodeURIComponent(captainId)}` : '';
-    return this.client.request<CaptainProjectionResponse>(`/api/plugins/captain/projection${qs}`);
   }
 
   manageMatters(action: 'install' | 'enable'): Promise<Record<string, unknown>> {

@@ -1,26 +1,43 @@
-import { useCallback, useMemo, useState } from 'react';
-import type { PierEvent, RuntimeSource, Session } from '@ai-pier/core';
-import type { PierSidePaneClient } from '@ai-pier/core/plugin';
-import { CaptainConversation } from './CaptainConversation.tsx';
-import { CaptainHeader } from './CaptainHeader.tsx';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import type { PierEvent, RuntimeSource } from '@ai-pier/core';
+import type {
+  HostSessionBeforeSendPayload,
+  HostSessionMountHandle,
+  HostSessionMountOptions,
+  PierSidePaneClient,
+} from '@ai-pier/core/plugin';
+import type { CaptainDecisionCard, CaptainDecisionOption } from '../model.ts';
+import type { StartCaptainRequest } from './api.ts';
+import { CaptainComposerDock } from './CaptainComposerDock.tsx';
 import { CaptainOnboarding } from './CaptainOnboarding.tsx';
+import {
+  applyTranscriptScrollMetrics,
+  closeDockPanels,
+  createInitialDockState,
+  getDecisionSourceLabel,
+  PROGRAMMATIC_SCROLL_SUPPRESS_MS,
+  reconcileDockDecisions,
+  toggleDockPanel,
+  type CaptainDockPanel,
+  type CaptainDockState,
+} from './dock-state.ts';
 import { getCaptainCopy, type CaptainLocale } from './i18n.ts';
 import { MattersDegradedBanner } from './MattersDegradedBanner.tsx';
-import { MobileSheet } from './MobileSheet.tsx';
-import { PierSessionOverlay, type PierSessionEmbedClient } from './pier-react.ts';
-import { SettingsDrawer } from './SettingsDrawer.tsx';
-import { SituationPane, type SituationTab } from './SituationPane.tsx';
+import { PierSelect } from './pier-react.ts';
+import { PolicyDrawer } from './PolicyDrawer.tsx';
 import { useCaptainState } from './useCaptainState.ts';
 
 export interface CaptainViewProps {
   client: PierSidePaneClient;
-  sdkClient?: PierSessionEmbedClient;
   locale: CaptainLocale;
   theme: 'light' | 'dark';
-  sessions: readonly Session[];
+  visible: boolean;
   runtimes: readonly RuntimeSource[];
   principalRole?: 'admin' | 'user';
+  mountHostSession?: (options: HostSessionMountOptions) => HostSessionMountHandle;
   onPreviewSession?: (sessionId: string) => void;
+  onRefreshCatalog?: () => void;
   pushOverlayLayer?: (onDismiss: () => void) => () => void;
   onEvent?: (listener: (event: PierEvent) => void) => () => void;
   onPluginEvent?: (pluginIdOrType: string, listener: (event: PierEvent) => void) => () => void;
@@ -29,13 +46,14 @@ export interface CaptainViewProps {
 
 export function CaptainView({
   client,
-  sdkClient,
   locale,
   theme,
-  sessions,
+  visible,
   runtimes,
   principalRole,
+  mountHostSession,
   onPreviewSession,
+  onRefreshCatalog,
   pushOverlayLayer,
   onEvent,
   onPluginEvent,
@@ -44,38 +62,183 @@ export function CaptainView({
   const copy = useMemo(() => getCaptainCopy(locale), [locale]);
   const state = useCaptainState({
     client,
+    visible,
     onEvent,
     onPluginEvent,
     onPendingCountChange,
   });
 
-  const [activeTab, setActiveTab] = useState<SituationTab>('pending');
-  const [rightCollapsed, setRightCollapsed] = useState(false);
-  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [fallbackPreviewSessionId, setFallbackPreviewSessionId] = useState<string | null>(null);
+  const [dockState, setDockState] = useState<CaptainDockState>(createInitialDockState);
+  const [routeTarget, setRouteTarget] = useState<CaptainDecisionCard | null>(null);
+  const [digestVisited, setDigestVisited] = useState(false);
+  const [policyDrawerOpen, setPolicyDrawerOpen] = useState(false);
 
-  const captainSessionIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const c of state.captains) {
-      if (c.sessionId) ids.add(c.sessionId);
+  const sessionContainerRef = useRef<HTMLDivElement | null>(null);
+  const hostHandleRef = useRef<HostSessionMountHandle | null>(null);
+  const suppressScrollFoldUntilRef = useRef(0);
+  const lastScrollTopRef = useRef<number | null>(null);
+  const prevVisibleRef = useRef(visible);
+  const visibleRef = useRef(visible);
+  if (visible && !prevVisibleRef.current) {
+    // Synchronously guard before layout/scroll restoration fires on <Activity mode="visible">.
+    suppressScrollFoldUntilRef.current = performance.now() + 500;
+  }
+  prevVisibleRef.current = visible;
+  visibleRef.current = visible;
+  const routeTargetRef = useRef<CaptainDecisionCard | null>(routeTarget);
+  routeTargetRef.current = routeTarget;
+  const decisionsRef = useRef(state.decisions);
+  decisionsRef.current = state.decisions;
+  const decideFnRef = useRef(state.decideDecision);
+  decideFnRef.current = state.decideDecision;
+  const pushNoteRef = useRef(state.pushReceiptNote);
+  pushNoteRef.current = state.pushReceiptNote;
+  const showToastRef = useRef(state.showToast);
+  showToastRef.current = state.showToast;
+  const copyRef = useRef(copy);
+  copyRef.current = copy;
+
+  // Detached portal containers handed to host.mountHostSession; preserved across updates.
+  const aboveComposerEl = useMemo(() => {
+    const el = document.createElement('div');
+    el.className = 'pier-cap-above-composer-portal';
+    return el;
+  }, []);
+
+  const headerExtraEl = useMemo(() => {
+    const el = document.createElement('div');
+    el.className = 'pier-cap-header-extra-portal';
+    return el;
+  }, []);
+
+  // Reconcile dock pagination, default expansion, and +N newly arrived count on server updates.
+  useEffect(() => {
+    setDockState((prev) =>
+      reconcileDockDecisions(prev, state.decisions, routeTargetRef.current !== null),
+    );
+  }, [state.decisions]);
+
+  // Clear RouteChip automatically if the targeted decision was resolved elsewhere.
+  useEffect(() => {
+    if (!routeTarget) return;
+    if (!state.decisions.some((d) => d.id === routeTarget.id)) {
+      setRouteTarget(null);
     }
-    return ids;
-  }, [state.captains]);
+  }, [routeTarget, state.decisions]);
 
-  const runningCount = useMemo(() => {
-    const activeSessions = sessions.filter(
-      (s) =>
-        !captainSessionIds.has(s.id) &&
-        (s.activity.state === 'running' ||
-          s.activity.state === 'waiting-approval' ||
-          s.activity.state === 'waiting-input'),
-    ).length;
-    const activeRoutes = state.routes.filter(
-      (r) => r.state === 'delivered' || r.state === 'dispatching',
-    ).length;
-    return activeSessions + activeRoutes;
-  }, [captainSessionIds, sessions, state.routes]);
+  // Reset digestVisited when new unseen high-signal digest items arrive.
+  const latestDigestId = state.digest.entries[0]?.id ?? '';
+  useEffect(() => {
+    if (state.digest.needsLook) {
+      setDigestVisited(false);
+    }
+  }, [latestDigestId, state.digest.needsLook]);
+
+  // Suppress scroll-fold across layout restoration when returning from <Activity mode="hidden">.
+  useLayoutEffect(() => {
+    if (visible) {
+      suppressScrollFoldUntilRef.current = performance.now() + 500;
+    }
+  }, [visible]);
+
+  const handleRouteBeforeSend = useCallback(
+    async (payload: HostSessionBeforeSendPayload): Promise<{ handled: boolean }> => {
+      const target = routeTargetRef.current;
+      if (!target) return { handled: false };
+      const trimmed = payload.text.trim();
+      const imageCount = payload.images?.length ?? 0;
+      if (!trimmed && imageCount === 0) return { handled: false };
+
+      const replyText =
+        trimmed && imageCount > 0
+          ? `${trimmed}\n\n[${imageCount} attached image(s)]`
+          : trimmed || `[${imageCount} attached image(s)]`;
+      const receiptNote = await decideFnRef.current(target, { replyText });
+      setRouteTarget(null);
+      pushNoteRef.current('✓', receiptNote);
+      showToastRef.current(copyRef.current.toastRouteSent);
+      return { handled: true };
+    },
+    [],
+  );
+
+  const captainSessionId = state.captain?.sessionId;
+  const hasMountHostSession = typeof mountHostSession === 'function';
+  const mountHostSessionRef = useRef(mountHostSession);
+  mountHostSessionRef.current = mountHostSession;
+
+  // Mount the REAL AI Pier <SessionThreadPane /> + <Composer /> into full-width stage.
+  useLayoutEffect(() => {
+    const container = sessionContainerRef.current;
+    const mountFn = mountHostSessionRef.current;
+    if (!hasMountHostSession || !mountFn || !captainSessionId || !container) return;
+
+    suppressScrollFoldUntilRef.current = performance.now() + PROGRAMMATIC_SCROLL_SUPPRESS_MS;
+    const activeTarget = routeTargetRef.current;
+    const handle = mountFn({
+      sessionId: captainSessionId,
+      container,
+      aboveComposerContainer: aboveComposerEl,
+      headerExtraContainer: headerExtraEl,
+      composerPlaceholder: activeTarget
+        ? copyRef.current.routeComposerPlaceholder(getDecisionSourceLabel(activeTarget))
+        : copyRef.current.composerPlaceholder,
+      onBeforeSend: activeTarget ? handleRouteBeforeSend : undefined,
+    });
+    hostHandleRef.current = handle;
+
+    const offScroll = handle.onTranscriptScroll((metrics) => {
+      if (!visibleRef.current) return;
+      const prevScrollTop = lastScrollTopRef.current;
+      lastScrollTopRef.current = metrics.scrollTop;
+      setDockState((prev) => {
+        const next = applyTranscriptScrollMetrics(
+          prev,
+          metrics,
+          decisionsRef.current,
+          routeTargetRef.current !== null,
+          performance.now(),
+          suppressScrollFoldUntilRef.current,
+          prevScrollTop,
+        );
+        if (prev.scrollFolded && !next.scrollFolded && next.activePanel === 'decision') {
+          suppressScrollFoldUntilRef.current = performance.now() + 500;
+          requestAnimationFrame(() => {
+            suppressScrollFoldUntilRef.current = performance.now() + 500;
+            hostHandleRef.current?.scrollToBottom('auto');
+          });
+        }
+        return next;
+      });
+    });
+
+    return () => {
+      offScroll();
+      lastScrollTopRef.current = null;
+      handle.dispose();
+      if (hostHandleRef.current === handle) {
+        hostHandleRef.current = null;
+      }
+    };
+  }, [
+    hasMountHostSession,
+    captainSessionId,
+    aboveComposerEl,
+    headerExtraEl,
+    handleRouteBeforeSend,
+  ]);
+
+  // Synchronize RouteChip placeholder & onBeforeSend intercept without remounting the session portal.
+  useEffect(() => {
+    const handle = hostHandleRef.current;
+    if (!handle) return;
+    handle.update({
+      composerPlaceholder: routeTarget
+        ? copy.routeComposerPlaceholder(getDecisionSourceLabel(routeTarget))
+        : copy.composerPlaceholder,
+      onBeforeSend: routeTarget ? handleRouteBeforeSend : undefined,
+    });
+  }, [copy, handleRouteBeforeSend, routeTarget]);
 
   const handlePreviewSession = useCallback(
     (sessionId: string) => {
@@ -83,21 +246,82 @@ export function CaptainView({
         onPreviewSession(sessionId);
         return;
       }
-      if (sdkClient) {
-        setFallbackPreviewSessionId(sessionId);
-        return;
-      }
       state.showToast(copy.previewUnavailable);
     },
-    [copy.previewUnavailable, onPreviewSession, sdkClient, state],
+    [copy.previewUnavailable, onPreviewSession, state],
   );
 
+  const handleTogglePanel = useCallback(
+    (panel: Exclude<CaptainDockPanel, null>) => {
+      if (panel === 'decision' && state.decisions.length === 0) {
+        state.showToast(copy.capsuleNoDecisionsToast);
+        return;
+      }
+      if (panel === 'digest') {
+        setDigestVisited(true);
+      }
+      suppressScrollFoldUntilRef.current = performance.now() + 500;
+      setDockState((prev) => toggleDockPanel(prev, panel, state.decisions));
+    },
+    [copy.capsuleNoDecisionsToast, state],
+  );
+
+  const handleClosePanels = useCallback(() => {
+    setDockState((prev) => closeDockPanels(prev));
+  }, []);
+
+  const handleSelectDecisionId = useCallback((id: string) => {
+    setDockState((prev) => ({ ...prev, selectedDecisionId: id }));
+  }, []);
+
+  const handleChooseOption = useCallback(
+    async (card: CaptainDecisionCard, option: CaptainDecisionOption) => {
+      const receiptNote = await state.decideDecision(card, { optionId: option.id });
+      state.pushReceiptNote('✓', receiptNote);
+      state.showToast(copy.toastDecisionSent);
+    },
+    [copy.toastDecisionSent, state],
+  );
+
+  const handleDelegate = useCallback(
+    async (card: CaptainDecisionCard) => {
+      const receiptNote = await state.decideDecision(card, { delegateToCaptain: true });
+      state.pushReceiptNote('↻', receiptNote);
+      state.showToast(copy.toastDelegated);
+    },
+    [copy.toastDelegated, state],
+  );
+
+  const handleLearnProgress = useCallback(
+    async (card: CaptainDecisionCard) => {
+      await state.learnProgress(card, 'matter');
+      const label = getDecisionSourceLabel(card);
+      state.pushReceiptNote('✦', copy.receiptLearnProgress(label));
+      state.showToast(copy.toastLearnProgress);
+    },
+    [copy, state],
+  );
+
+  const handleReplyInComposer = useCallback((card: CaptainDecisionCard) => {
+    setRouteTarget(card);
+    setDockState((prev) => ({ ...prev, activePanel: null, scrollFolded: false }));
+    queueMicrotask(() => {
+      suppressScrollFoldUntilRef.current = performance.now() + PROGRAMMATIC_SCROLL_SUPPRESS_MS;
+      hostHandleRef.current?.focusComposer();
+    });
+  }, []);
+
+  const handleClearRouteTarget = useCallback(() => {
+    setRouteTarget(null);
+  }, []);
+
   const handleStartCaptain = useCallback(
-    async (input: Parameters<typeof state.startCaptain>[0]) => {
+    async (input: StartCaptainRequest) => {
       await state.startCaptain(input);
+      onRefreshCatalog?.();
       state.showToast(copy.toastCaptainStarted);
     },
-    [copy.toastCaptainStarted, state],
+    [copy.toastCaptainStarted, onRefreshCatalog, state],
   );
 
   const handleResolveChoice = useCallback(
@@ -108,36 +332,12 @@ export function CaptainView({
     [copy.toastChoiceResolved, state],
   );
 
-  const handleReplyInbox = useCallback(
-    async (item: Parameters<typeof state.replyInbox>[0], text: string) => {
-      await state.replyInbox(item, text);
-      state.showToast(copy.toastReplySent);
+  const handleDeletePolicy = useCallback(
+    async (policyId: string) => {
+      await state.deleteTriagePolicy(policyId);
+      state.showToast(copy.toastPolicyDeleted);
     },
-    [copy.toastReplySent, state],
-  );
-
-  const handleSnoozeInbox = useCallback(
-    async (item: Parameters<typeof state.snoozeInbox>[0]) => {
-      await state.snoozeInbox(item);
-      state.showToast(copy.toastSnoozed);
-    },
-    [copy.toastSnoozed, state],
-  );
-
-  const handleDismissInbox = useCallback(
-    async (item: Parameters<typeof state.dismissInbox>[0]) => {
-      await state.dismissInbox(item);
-      state.showToast(copy.toastDismissed);
-    },
-    [copy.toastDismissed, state],
-  );
-
-  const handleMuteMatter = useCallback(
-    async (matterId: string) => {
-      await state.updateExclusion(matterId, 'mute');
-      state.showToast(copy.toastMuted);
-    },
-    [copy.toastMuted, state],
+    [copy.toastPolicyDeleted, state],
   );
 
   const handleUpdateExclusion = useCallback(
@@ -154,179 +354,151 @@ export function CaptainView({
     [copy.toastIsolated, copy.toastMuted, copy.toastRestored, state],
   );
 
-  const handleRefreshDigest = useCallback(async () => {
-    await state.refreshAll();
-    state.showToast(copy.toastDigestRefreshed);
-  }, [copy.toastDigestRefreshed, state]);
+  const headerExtraContent = state.captain ? (
+    <div className="pier-cap-header-extra" data-testid="captain-header-extra">
+      <span className="pier-cap-header-meta" data-testid="captain-header-meta">
+        {copy.managedMattersLabel(state.managedMatterCount)}
+      </span>
 
-  const situationNode = (headerExtra?: React.ReactNode) => (
-    <SituationPane
-      activeTab={activeTab}
-      onTabChange={setActiveTab}
-      locale={locale}
-      copy={copy}
-      pendingItems={state.pendingItems}
-      historyItems={state.historyItems}
-      routes={state.routes}
-      sessions={sessions}
-      captainSessionIds={captainSessionIds}
-      projection={state.projection}
-      onReplyInbox={handleReplyInbox}
-      onSnoozeInbox={handleSnoozeInbox}
-      onDismissInbox={handleDismissInbox}
-      onMuteMatter={handleMuteMatter}
-      onPreviewSession={handlePreviewSession}
-      onRefreshDigest={handleRefreshDigest}
-      headerExtra={headerExtra}
-    />
-  );
+      {state.captains.length > 1 ? (
+        <PierSelect
+          className="pier-cap-switcher"
+          variant="compact"
+          locale={locale}
+          theme={theme}
+          testId="captain-switcher"
+          ariaLabel={copy.switchCaptainLabel}
+          value={state.captain.id}
+          onChange={state.setActiveCaptainId}
+          options={state.captains.map((cap) => ({
+            value: cap.id,
+            label: cap.name,
+          }))}
+        />
+      ) : null}
 
-  const visiblePolicyCount = state.policies.filter(
-    (p) => p.key !== 'digest.morning.enabled' && p.key !== 'digest.evening.enabled',
-  ).length;
+      <button
+        type="button"
+        className="pier-cap-policy-btn"
+        data-testid="captain-policy-btn"
+        onClick={() => setPolicyDrawerOpen(true)}
+      >
+        <svg
+          width="14"
+          height="14"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="1.8"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="3" />
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+        <span>{copy.policyBtn}</span>
+        {state.policies.length > 0 ? (
+          <span className="pier-cap-policy-count" data-testid="captain-policy-count">
+            {state.policies.length}
+          </span>
+        ) : null}
+      </button>
+    </div>
+  ) : null;
 
   return (
     <div className="pier-cap-root" data-theme={theme} data-testid="captain-view-root">
-      <div
-        className={`pier-cap-grid ${rightCollapsed ? 'is-right-collapsed' : ''}`}
-        data-testid="captain-workspace-grid"
-      >
-        <main className="pier-cap-main">
-          <CaptainHeader
-            copy={copy}
-            locale={locale}
-            theme={theme}
-            status={state.status}
-            captains={state.captains}
-            activeCaptain={state.activeCaptain}
-            pendingCount={state.pendingItems.length}
-            policyCount={visiblePolicyCount}
-            rightCollapsed={rightCollapsed}
-            onSelectCaptain={state.setActiveCaptainId}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onToggleRightPane={() => setRightCollapsed((prev) => !prev)}
-            onExpandPending={() => {
-              setRightCollapsed(false);
-              setActiveTab('pending');
-            }}
+      {state.mattersStatus && state.mattersStatus.dependency !== 'ready' ? (
+        <MattersDegradedBanner
+          copy={copy}
+          dependency={state.mattersStatus.dependency}
+          message={state.mattersStatus.message}
+          isAdmin={principalRole !== 'user'}
+          onManageMatters={state.manageMatters}
+        />
+      ) : null}
+
+      {state.error ? (
+        <div className="pier-cap-error-banner" role="alert" data-testid="captain-global-error">
+          {state.error}
+        </div>
+      ) : null}
+
+      {!state.loading && !state.captain ? (
+        <CaptainOnboarding copy={copy} runtimes={runtimes} onStart={handleStartCaptain} />
+      ) : state.captain?.sessionId ? (
+        mountHostSession ? (
+          <div
+            ref={sessionContainerRef}
+            className="pier-cap-session-stage"
+            data-testid="captain-session-stage"
+            data-captain-id={state.captain.id}
+            data-captain-session-id={state.captain.sessionId}
           />
+        ) : (
+          <div className="pier-cap-error-banner" role="alert">
+            {copy.hostSessionUnsupported}
+          </div>
+        )
+      ) : (
+        <div className="pier-cap-loading-stage" data-testid="captain-loading" />
+      )}
 
-          <button
-            type="button"
-            className="pier-cap-mobile-strip"
-            data-testid="captain-mobile-strip"
-            onClick={() => setMobileSheetOpen(true)}
-          >
-            <span className="pier-cap-mobile-strip-left">
-              <span
-                className={`pier-cap-dot ${state.pendingItems.length > 0 ? 'is-red' : 'is-green'}`}
-              />
-              <span>{copy.mobileStripSummary(state.pendingItems.length, runningCount)}</span>
-            </span>
-            <span className="pier-cap-mobile-strip-action">{copy.mobileStripExpand}</span>
-          </button>
+      {state.captain?.sessionId && mountHostSession
+        ? createPortal(headerExtraContent, headerExtraEl)
+        : null}
 
-          {state.status && state.status.mattersDependency !== 'ready' ? (
-            <MattersDegradedBanner
+      {state.captain?.sessionId && mountHostSession
+        ? createPortal(
+            <CaptainComposerDock
               copy={copy}
-              dependency={state.status.mattersDependency}
-              message={state.status.mattersMessage}
-              isAdmin={principalRole !== 'user'}
-              onManageMatters={state.manageMatters}
-            />
-          ) : null}
-
-          {state.error ? (
-            <div className="pier-cap-error-banner" role="alert" data-testid="captain-global-error">
-              {state.error}
-            </div>
-          ) : null}
-
-          {!state.loading && !state.activeCaptain ? (
-            <CaptainOnboarding copy={copy} runtimes={runtimes} onStart={handleStartCaptain} />
-          ) : state.activeCaptain ? (
-            <CaptainConversation
-              captain={state.activeCaptain}
-              sdkClient={sdkClient}
-              locale={locale}
-              copy={copy}
-              routes={state.routes}
+              activePanel={dockState.activePanel}
+              selectedDecisionId={dockState.selectedDecisionId}
+              newArrivedCount={dockState.newArrivedCount}
+              digestVisited={digestVisited}
+              decisions={state.decisions}
+              runningMatters={state.runningMatters}
+              digest={state.digest}
               choices={state.choices}
-              onResolveChoice={handleResolveChoice}
+              routeTarget={routeTarget}
+              receiptNotes={state.receiptNotes}
+              onTogglePanel={handleTogglePanel}
+              onClosePanels={handleClosePanels}
+              onSelectDecisionId={handleSelectDecisionId}
               onPreviewSession={handlePreviewSession}
-              onMessageSent={() => void state.refreshAll()}
-            />
-          ) : (
-            <div className="pier-cap-loading-stage" data-testid="captain-loading" />
-          )}
-        </main>
+              onChooseOption={handleChooseOption}
+              onDelegate={handleDelegate}
+              onLearnProgress={handleLearnProgress}
+              onReplyInComposer={handleReplyInComposer}
+              onClearRouteTarget={handleClearRouteTarget}
+              onResolveChoice={handleResolveChoice}
+              onDismissReceiptNote={state.dismissReceiptNote}
+            />,
+            aboveComposerEl,
+          )
+        : null}
 
-        <aside
-          className="pier-cap-status-pane"
-          aria-hidden={rightCollapsed}
-          data-testid="captain-desktop-situation"
-        >
-          {situationNode()}
-        </aside>
-      </div>
-
-      <MobileSheet
-        open={mobileSheetOpen}
-        onClose={() => setMobileSheetOpen(false)}
-        pushOverlayLayer={pushOverlayLayer}
-      >
-        {situationNode(
-          <button
-            type="button"
-            className="pier-cap-icon-close"
-            data-testid="captain-mobile-sheet-close"
-            aria-label={copy.settingsClose}
-            onClick={() => setMobileSheetOpen(false)}
-          >
-            ×
-          </button>,
-        )}
-      </MobileSheet>
-
-      <SettingsDrawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+      <PolicyDrawer
+        open={policyDrawerOpen}
+        onClose={() => setPolicyDrawerOpen(false)}
         pushOverlayLayer={pushOverlayLayer}
         copy={copy}
         locale={locale}
         theme={theme}
+        captain={state.captain}
         captains={state.captains}
-        activeCaptain={state.activeCaptain}
-        defaultCaptainId={state.defaultCaptainId}
-        inboxItems={state.inboxItems}
-        routes={state.routes}
+        decisions={state.decisions}
+        runningMatters={state.runningMatters}
+        digestEntries={state.digest.entries}
         policies={state.policies}
         runtimes={runtimes}
+        onDeletePolicy={handleDeletePolicy}
         onUpdateExclusion={handleUpdateExclusion}
-        onUpsertPolicy={async (key, val) => {
-          await state.upsertPolicy(key, val);
-          state.showToast(copy.toastPolicySaved);
-        }}
-        onDeletePolicy={state.deletePolicy}
         onCreateCaptain={handleStartCaptain}
         onDeleteCaptain={async (id) => {
           await state.deleteCaptain(id);
           state.showToast(copy.toastCaptainDeleted);
         }}
       />
-
-      {fallbackPreviewSessionId && sdkClient ? (
-        <PierSessionOverlay
-          open
-          sessionId={fallbackPreviewSessionId}
-          client={sdkClient}
-          pushOverlayLayer={pushOverlayLayer}
-          theme={theme}
-          locale={locale}
-          closeOnBackdrop
-          onClose={() => setFallbackPreviewSessionId(null)}
-        />
-      ) : null}
 
       {state.toast ? (
         <div className="pier-cap-toast-host" role="status" aria-live="polite">

@@ -1,0 +1,290 @@
+/* ==========================================================================
+   AI Pier Captain v2 — Running/Digest Trays, Capsule Strip, RouteChip & Mobile
+   ========================================================================== */
+
+.pier-cap-tray-list {
+  overflow-y: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.pier-cap-tray-empty {
+  padding: 16px 14px;
+  font-size: 12.5px;
+  color: var(--cap-text-muted);
+  text-align: center;
+}
+
+.pier-cap-tray-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--cap-border-subtle);
+  transition: background 0.12s ease;
+}
+
+.pier-cap-tray-row:last-child {
+  border-bottom: none;
+}
+
+.pier-cap-tray-row:hover {
+  background: var(--cap-surface-subtle);
+}
+
+.pier-cap-tray-row-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pier-cap-tray-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cap-text);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pier-cap-tray-title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-cap-tray-row-sub {
+  font-size: 12px;
+  color: var(--cap-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pier-cap-tray-pill {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cap-text-muted);
+  background: var(--cap-surface-subtle);
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-cap-tray-pill.is-accent {
+  background: var(--cap-accent-soft);
+  color: var(--cap-text-secondary);
+}
+
+/* Single-Line 30px Persona Capsule Strip */
+.pier-cap-capsule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-cap-capsules-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 1px 0;
+}
+
+.pier-cap-capsules-left::-webkit-scrollbar {
+  display: none;
+}
+
+.pier-cap-capsule {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  background: var(--cap-field);
+  color: var(--cap-text);
+  border: 1px solid transparent;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.pier-cap-capsule:hover {
+  background: var(--cap-surface-hover);
+}
+
+.pier-cap-capsule.is-open {
+  background: var(--cap-elevated);
+  border-color: var(--cap-border);
+  box-shadow: var(--cap-shadow-xs);
+}
+
+.pier-cap-capsule.is-quiet {
+  background: var(--cap-surface-subtle);
+  color: var(--cap-text-muted);
+}
+
+.pier-cap-capsule-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.pier-cap-capsule-count.is-needs {
+  color: var(--cap-amber);
+}
+
+.pier-cap-new-arrived-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--cap-red);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Status Dots & Breathing Pulse */
+.pier-cap-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.pier-cap-dot.is-green {
+  background: var(--cap-dot-running);
+}
+.pier-cap-dot.is-amber {
+  background: var(--cap-dot-attention);
+}
+.pier-cap-dot.is-red {
+  background: var(--cap-dot-danger);
+}
+.pier-cap-dot.is-blue {
+  background: var(--cap-dot-blue);
+}
+.pier-cap-dot.is-muted {
+  background: var(--cap-text-faint);
+}
+
+.pier-cap-pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cap-dot-running);
+  flex-shrink: 0;
+  box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  animation: pierCapPulse 2s infinite;
+}
+
+@keyframes pierCapPulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+/* RouteChip ("正在直接回复「XX」 ×") right above native Composer */
+.pier-cap-route-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  height: 26px;
+  padding: 0 6px 0 10px;
+  border-radius: 999px;
+  background: var(--cap-blue-tint);
+  color: var(--cap-blue-ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pier-cap-route-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-cap-route-chip-close {
+  border: none;
+  background: transparent;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  color: var(--cap-blue-ink);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pier-cap-route-chip-close:hover {
+  background: rgba(37, 99, 235, 0.14);
+}
+
+@media (max-width: 640px) {
+  .pier-cap-header-meta {
+    display: none;
+  }
+
+  .pier-cap-dock-panel {
+    max-height: min(44vh, 326px);
+  }
+
+  .pier-cap-decision-body {
+    padding: 8px 11px 10px;
+    gap: 7px;
+  }
+
+  .pier-cap-foot-actions {
+    width: 100%;
+  }
+
+  .pier-cap-mini-btn {
+    white-space: normal;
+    height: auto;
+    min-height: 28px;
+    padding: 4px 9px;
+    text-align: left;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pier-cap-dock-panel,
+  .pier-cap-pulse-dot {
+    animation: none;
+  }
+}

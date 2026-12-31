@@ -1,0 +1,375 @@
+/* ==========================================================================
+   AI Pier Captain v2 — Design Tokens, Full-Width Stage, Header Extra & Shared UI
+   ========================================================================== */
+
+.pier-cap-root {
+  --cap-bg: var(--bg-app, #f7f7f8);
+  --cap-surface: var(--bg-canvas, #ffffff);
+  --cap-elevated: var(--bg-elevated, #ffffff);
+  --cap-surface-subtle: var(--bg-subtle, #f3f4f6);
+  --cap-field: #efeff3;
+  --cap-surface-hover: var(--bg-hover, #eceef1);
+  --cap-border-subtle: var(--border-subtle, rgba(17, 24, 39, 0.065));
+  --cap-border: var(--border-default, rgba(17, 24, 39, 0.1));
+  --cap-border-strong: var(--border-strong, rgba(17, 24, 39, 0.18));
+  --cap-overlay: var(--bg-overlay, rgba(15, 23, 42, 0.24));
+
+  --cap-text: var(--ink-primary, #111827);
+  --cap-text-secondary: var(--ink-secondary, #4b5563);
+  --cap-text-muted: var(--ink-muted, #6b7280);
+  --cap-text-faint: var(--ink-faint, #9ca3af);
+  --cap-accent: var(--accent, #18181b);
+  --cap-accent-strong: var(--accent-strong, #09090b);
+  --cap-accent-fg: var(--ink-inverse, #ffffff);
+  --cap-accent-soft: var(--accent-soft, rgba(24, 24, 27, 0.06));
+
+  --cap-blue: var(--link-color, #2563eb);
+  --cap-blue-tint: #eff6ff;
+  --cap-blue-ink: #1d4ed8;
+  --cap-dot-running: var(--dot-running, #10b981);
+  --cap-dot-attention: var(--dot-attention, #f59e0b);
+  --cap-dot-danger: var(--dot-danger, #ef4444);
+  --cap-dot-blue: var(--dot-mesh, #3b82f6);
+
+  --cap-green: var(--tone-running, #047857);
+  --cap-green-soft: var(--tone-running-bg, #ecfdf5);
+  --cap-amber: var(--tone-attention, #b45309);
+  --cap-amber-soft: var(--tone-attention-bg, #fffbeb);
+  --cap-amber-border: var(--tone-attention-border, rgba(217, 119, 6, 0.26));
+  --cap-red: var(--tone-danger, #dc2626);
+  --cap-red-soft: var(--tone-danger-bg, #fef2f2);
+  --cap-red-border: var(--tone-danger-border, rgba(220, 38, 38, 0.24));
+
+  --cap-shadow-xs: var(--shadow-xs, 0 1px 2px rgba(17, 24, 39, 0.04));
+  --cap-shadow-sm: var(--shadow-sm, 0 2px 8px rgba(17, 24, 39, 0.06));
+  --cap-shadow-md: var(--shadow-md, 0 8px 24px rgba(17, 24, 39, 0.09));
+  --cap-shadow-lg: var(--shadow-lg, 0 18px 44px rgba(17, 24, 39, 0.14));
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--cap-surface);
+  color: var(--cap-text);
+  font-family: var(
+    --font-sans,
+    'Inter',
+    -apple-system,
+    BlinkMacSystemFont,
+    'SF Pro Text',
+    'PingFang SC',
+    sans-serif
+  );
+}
+
+.pier-cap-root[data-theme='dark'],
+[data-theme='dark'] .pier-cap-root {
+  --cap-bg: var(--bg-app, #0c0e12);
+  --cap-surface: var(--bg-canvas, #14171e);
+  --cap-elevated: var(--bg-elevated, #191d26);
+  --cap-surface-subtle: var(--bg-subtle, #1d222c);
+  --cap-field: #20242e;
+  --cap-surface-hover: var(--bg-hover, #232936);
+  --cap-border-subtle: var(--border-subtle, rgba(255, 255, 255, 0.065));
+  --cap-border: var(--border-default, rgba(255, 255, 255, 0.11));
+  --cap-border-strong: var(--border-strong, rgba(255, 255, 255, 0.2));
+  --cap-overlay: var(--bg-overlay, rgba(0, 0, 0, 0.42));
+
+  --cap-text: var(--ink-primary, #f3f4f6);
+  --cap-text-secondary: var(--ink-secondary, #b4b8c2);
+  --cap-text-muted: var(--ink-muted, #8b909c);
+  --cap-text-faint: var(--ink-faint, #676c77);
+  --cap-accent: var(--accent, #f3f4f6);
+  --cap-accent-strong: var(--accent-strong, #ffffff);
+  --cap-accent-fg: var(--ink-inverse, #0c0e12);
+  --cap-accent-soft: var(--accent-soft, rgba(255, 255, 255, 0.08));
+
+  --cap-blue: var(--link-color, #60a5fa);
+  --cap-blue-tint: rgba(59, 130, 246, 0.16);
+  --cap-blue-ink: #93c5fd;
+  --cap-dot-running: var(--dot-running, #34d399);
+  --cap-dot-attention: var(--dot-attention, #fbbf24);
+  --cap-dot-danger: var(--dot-danger, #f87171);
+  --cap-dot-blue: var(--dot-mesh, #60a5fa);
+
+  --cap-green: var(--tone-running, #34d399);
+  --cap-green-soft: var(--tone-running-bg, rgba(16, 185, 129, 0.14));
+  --cap-amber: var(--tone-attention, #fbbf24);
+  --cap-amber-soft: var(--tone-attention-bg, rgba(245, 158, 11, 0.14));
+  --cap-amber-border: var(--tone-attention-border, rgba(251, 191, 36, 0.3));
+  --cap-red: var(--tone-danger, #f87171);
+  --cap-red-soft: var(--tone-danger-bg, rgba(239, 68, 68, 0.14));
+  --cap-red-border: var(--tone-danger-border, rgba(248, 113, 113, 0.3));
+}
+
+.pier-cap-root *,
+.pier-cap-root *::before,
+.pier-cap-root *::after {
+  box-sizing: border-box;
+}
+
+/* Full-width native session mount stage (ZERO right sidebar) */
+.pier-cap-session-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.pier-cap-loading-stage {
+  flex: 1;
+  min-height: 160px;
+}
+
+/* Native ThreadHeader extra controls (managed matter count + Policy drawer trigger) */
+.pier-cap-header-extra-portal {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.pier-cap-header-extra {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-cap-header-meta {
+  font-size: 12px;
+  color: var(--cap-text-muted);
+  white-space: nowrap;
+}
+
+.pier-cap-policy-btn {
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--cap-text-secondary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    color 0.15s ease;
+}
+
+.pier-cap-policy-btn:hover {
+  background: var(--cap-surface-hover);
+  color: var(--cap-text);
+}
+
+.pier-cap-policy-count {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 999px;
+  background: var(--cap-accent-soft);
+  color: var(--cap-text-secondary);
+  display: inline-flex;
+  align-items: center;
+}
+
+.pier-cap-switcher {
+  height: 28px;
+  max-width: 150px;
+  font-size: 12px;
+}
+
+/* Shared Buttons, Ambiguity Choice Card, Degraded Banner, Toast */
+.pier-cap-primary-btn {
+  border: none;
+  border-radius: 8px;
+  background: var(--cap-accent);
+  color: var(--cap-accent-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 7px 13px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 0.15s ease;
+}
+
+.pier-cap-primary-btn:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.pier-cap-primary-btn:disabled,
+.pier-cap-text-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-cap-primary-btn.is-lg {
+  padding: 9px 18px;
+  font-size: 13.5px;
+  border-radius: 10px;
+}
+
+.pier-cap-primary-btn.is-sm {
+  padding: 5px 11px;
+  font-size: 12px;
+}
+
+.pier-cap-text-btn {
+  border: none;
+  background: transparent;
+  color: var(--cap-text-muted);
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.pier-cap-text-btn:hover:not(:disabled) {
+  color: var(--cap-text);
+  background: var(--cap-surface-hover);
+}
+
+.pier-cap-choice-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pier-cap-choice-card {
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--cap-border);
+  background: var(--cap-elevated);
+  box-shadow: var(--cap-shadow-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pier-cap-choice-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--cap-text);
+}
+
+.pier-cap-choice-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pier-cap-choice-pill {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--cap-border-strong);
+  background: var(--cap-surface);
+  color: var(--cap-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pier-cap-choice-pill:hover:not(:disabled) {
+  background: var(--cap-accent);
+  color: var(--cap-accent-fg);
+  border-color: var(--cap-accent);
+}
+
+.pier-cap-choice-pill.is-muted {
+  color: var(--cap-text-muted);
+  font-weight: 500;
+}
+
+.pier-cap-degraded-banner {
+  flex-shrink: 0;
+  padding: 9px 16px;
+  border-bottom: 1px solid var(--cap-border);
+  background: var(--cap-amber-soft);
+  color: var(--cap-text);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.pier-cap-degraded-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pier-cap-degraded-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pier-cap-degraded-hint {
+  font-size: 12px;
+  color: var(--cap-text-secondary);
+}
+
+.pier-cap-error-banner {
+  margin: 8px 16px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--cap-red-border);
+  background: var(--cap-red-soft);
+  color: var(--cap-red);
+  font-size: 12.5px;
+}
+
+.pier-cap-error-banner.is-inline {
+  margin: 0;
+}
+
+.pier-cap-inline-error {
+  font-size: 12px;
+  color: var(--cap-red);
+}
+
+.pier-cap-toast-host {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100% - 24px);
+  z-index: 60;
+  pointer-events: none;
+}
+
+.pier-cap-toast {
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: var(--cap-accent);
+  color: var(--cap-accent-fg);
+  font-size: 12px;
+  font-weight: 500;
+  box-shadow: var(--cap-shadow-md);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -1,96 +1,146 @@
 /* ==========================================================================
-   AI Pier Captain — Settings Modal & Two-Tier Exclusion Controls
+   AI Pier Captain v2 — Lightweight Slide-Over Policy & Scope Drawer
    ========================================================================== */
 
-.pier-cap-modal-backdrop {
+.pier-cap-drawer-backdrop {
   position: absolute;
   inset: 0;
-  z-index: 40;
-  background: rgba(10, 14, 22, 0.48);
-  backdrop-filter: blur(3px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
+  background: var(--cap-overlay);
+  z-index: 35;
 }
 
-.pier-cap-settings-modal {
-  width: 100%;
-  max-width: 580px;
-  max-height: 88%;
+.pier-cap-policy-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(440px, 92vw);
+  max-width: 100%;
   background: var(--cap-surface);
-  border: 1px solid var(--cap-border);
-  border-radius: 15px;
+  border-left: 1px solid var(--cap-border);
   box-shadow: var(--cap-shadow-lg);
+  z-index: 40;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
-.pier-cap-modal-header {
-  padding: 13px 16px;
-  border-bottom: 1px solid var(--cap-border);
+.pier-cap-drawer-head {
+  height: 50px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--cap-border-subtle);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-}
-
-.pier-cap-modal-header h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 700;
-}
-
-.pier-cap-icon-close {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  border: 1px solid var(--cap-border);
-  background: var(--cap-surface-subtle);
-  color: var(--cap-text-secondary);
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
   flex-shrink: 0;
 }
 
-.pier-cap-icon-close:hover {
-  background: var(--cap-surface-hover);
+.pier-cap-drawer-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
   color: var(--cap-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.pier-cap-settings-body {
+.pier-cap-drawer-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 14px 16px 18px;
+  padding: 14px 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
 
-.pier-cap-settings-section h4 {
+.pier-cap-drawer-card {
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: var(--cap-surface-subtle);
+  border: 1px solid var(--cap-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pier-cap-drawer-card h4,
+.pier-cap-drawer-section h4 {
   margin: 0 0 4px;
-  font-size: 13.5px;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cap-text);
 }
 
-.pier-cap-settings-desc {
-  margin: 0 0 10px;
+.pier-cap-drawer-desc {
+  margin: 0 0 8px;
   font-size: 12px;
   color: var(--cap-text-muted);
   line-height: 1.5;
 }
 
-.pier-cap-settings-empty {
+.pier-cap-drawer-card .pier-cap-drawer-desc {
+  margin: 0;
+}
+
+.pier-cap-drawer-sub {
+  font-size: 11.5px;
+  color: var(--cap-text-muted);
+}
+
+.pier-cap-drawer-empty {
   font-size: 12px;
   color: var(--cap-text-muted);
-  padding: 8px 10px;
-  border-radius: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
   background: var(--cap-surface-subtle);
   border: 1px dashed var(--cap-border);
-  margin-bottom: 8px;
+  line-height: 1.5;
+}
+
+.pier-cap-policy-list {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.pier-cap-policy-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--cap-border-subtle);
+  background: var(--cap-surface-subtle);
+  font-size: 12.5px;
+}
+
+.pier-cap-policy-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pier-cap-policy-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.pier-cap-policy-note {
+  font-size: 12px;
+  color: var(--cap-text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .pier-cap-exclusion-list {
@@ -103,7 +153,7 @@
 .pier-cap-exclusion-row {
   padding: 8px 10px;
   border-radius: 9px;
-  border: 1px solid var(--cap-border);
+  border: 1px solid var(--cap-border-subtle);
   background: var(--cap-surface-subtle);
   display: flex;
   align-items: center;
@@ -138,7 +188,7 @@
 .pier-cap-tier-btn {
   border: none;
   background: transparent;
-  padding: 4px 8px;
+  padding: 4px 7px;
   border-radius: 6px;
   font: inherit;
   font-size: 11.5px;
@@ -158,16 +208,14 @@
   color: #ffffff;
 }
 
-.pier-cap-manual-exclusion-row,
-.pier-cap-policy-form {
+.pier-cap-manual-row {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
   align-items: center;
 }
 
-.pier-cap-manual-exclusion-row input,
-.pier-cap-policy-form input {
+.pier-cap-manual-row input {
   flex: 1;
   min-width: 120px;
   padding: 6px 9px;
@@ -179,46 +227,8 @@
   font-size: 12px;
 }
 
-.pier-cap-toggle-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 0;
-  font-size: 12.5px;
-  color: var(--cap-text-secondary);
-  cursor: pointer;
-}
-
-.pier-cap-policy-list {
-  list-style: none;
-  margin: 0 0 8px;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.pier-cap-policy-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--cap-border);
-  background: var(--cap-surface-subtle);
-  font-size: 12.5px;
-}
-
-.pier-cap-policy-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.pier-cap-policy-text span {
+.pier-cap-select {
+  height: 29px;
+  max-width: 140px;
   font-size: 12px;
-  color: var(--cap-text-secondary);
-  overflow-wrap: anywhere;
 }

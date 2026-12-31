@@ -1,0 +1,403 @@
+/* ==========================================================================
+   AI Pier Captain v2 — Persona Composer-Top Dock & DecisionPager Card
+   ========================================================================== */
+
+.pier-cap-above-composer-portal {
+  width: 100%;
+  min-width: 0;
+}
+
+.pier-cap-dock {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+
+/* Lightweight 1-line CardReplyNote receipt */
+.pier-cap-receipt-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.pier-cap-card-reply-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px 4px 10px;
+  border-radius: 999px;
+  background: var(--cap-surface-subtle);
+  border: 1px solid var(--cap-border-subtle);
+  color: var(--cap-text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.pier-cap-note-icon {
+  color: var(--cap-green);
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.pier-cap-note-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pier-cap-note-close {
+  border: none;
+  background: transparent;
+  color: var(--cap-text-faint);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.pier-cap-note-close:hover {
+  color: var(--cap-text);
+}
+
+/* Expandable Panel Shell (Mutually Exclusive: Decision / Running / Digest) */
+.pier-cap-dock-panel {
+  border-radius: 14px;
+  background: var(--cap-elevated);
+  border: 1px solid var(--cap-border);
+  box-shadow: var(--cap-shadow-md);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  max-height: min(44vh, 340px);
+  animation: pierCapDockSlide 0.16s ease-out;
+}
+
+@keyframes pierCapDockSlide {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pier-cap-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 13px 8px;
+  border-bottom: 1px solid var(--cap-border-subtle);
+  flex-shrink: 0;
+}
+
+.pier-cap-panel-head-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pier-cap-panel-source {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--cap-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pier-cap-panel-head-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.pier-cap-decision-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  color: var(--cap-amber);
+  background: var(--cap-amber-soft);
+  border: 1px solid var(--cap-amber-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-cap-decision-tag.is-urgent {
+  color: var(--cap-red);
+  background: var(--cap-red-soft);
+  border-color: var(--cap-red-border);
+}
+
+.pier-cap-link-quiet {
+  border: none;
+  background: transparent;
+  color: var(--cap-text-muted);
+  font: inherit;
+  font-size: 12px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pier-cap-link-quiet:hover {
+  background: var(--cap-surface-hover);
+  color: var(--cap-text);
+}
+
+.pier-cap-pager-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--cap-surface-subtle);
+  border: 1px solid var(--cap-border-subtle);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--cap-text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.pier-cap-pager-btn {
+  border: none;
+  background: transparent;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  color: var(--cap-text-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.pier-cap-pager-btn:hover:not(:disabled) {
+  background: var(--cap-surface-hover);
+  color: var(--cap-text);
+}
+
+.pier-cap-pager-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+/* Decision Body */
+.pier-cap-decision-body {
+  padding: 10px 13px 11px;
+  overflow-y: auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.pier-cap-decision-question {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.48;
+  color: var(--cap-text);
+  overflow-wrap: anywhere;
+}
+
+.pier-cap-decision-reason {
+  font-size: 12.5px;
+  color: var(--cap-text-secondary);
+  line-height: 1.5;
+  border-left: 2px solid var(--cap-dot-attention);
+  padding-left: 9px;
+  overflow-wrap: anywhere;
+}
+
+/* Collapsible EvidenceFold */
+.pier-cap-evidence-fold {
+  border-radius: 8px;
+  background: var(--cap-surface-subtle);
+  border: 1px solid var(--cap-border-subtle);
+  overflow: hidden;
+}
+
+.pier-cap-evidence-toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cap-text-secondary);
+  cursor: pointer;
+  text-align: left;
+}
+
+.pier-cap-evidence-toggle:hover {
+  background: var(--cap-surface-hover);
+}
+
+.pier-cap-evidence-list {
+  margin: 0;
+  padding: 0 12px 9px 24px;
+  font-size: 12px;
+  color: var(--cap-text-muted);
+  line-height: 1.55;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+/* Decision Options (Recommended first, nowrap tag) */
+.pier-cap-option-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pier-cap-option-row {
+  width: 100%;
+  text-align: left;
+  padding: 8px 11px;
+  border-radius: 9px;
+  background: var(--cap-field);
+  border: 1px solid transparent;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  font: inherit;
+  color: var(--cap-text);
+  cursor: pointer;
+  transition:
+    background 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.pier-cap-option-row:hover:not(:disabled) {
+  background: var(--cap-surface-hover);
+  border-color: var(--cap-border);
+}
+
+.pier-cap-option-row:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.pier-cap-option-row.is-recommended {
+  background: var(--cap-surface);
+  border-color: var(--cap-accent);
+  box-shadow: var(--cap-shadow-xs);
+}
+
+.pier-cap-option-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  width: 100%;
+}
+
+.pier-cap-option-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--cap-text);
+}
+
+.pier-cap-option-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.pier-cap-rec-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 0 7px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  background: var(--cap-accent);
+  color: var(--cap-accent-fg);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.pier-cap-option-effect {
+  font-size: 12px;
+  color: var(--cap-text-muted);
+  overflow-wrap: anywhere;
+}
+
+/* Decision Footer Actions */
+.pier-cap-decision-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+  flex-wrap: wrap;
+}
+
+.pier-cap-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pier-cap-mini-btn {
+  height: 27px;
+  padding: 0 9px;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--cap-text-secondary);
+  background: var(--cap-surface-subtle);
+  border: 1px solid var(--cap-border-subtle);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pier-cap-mini-btn:hover:not(:disabled) {
+  background: var(--cap-surface-hover);
+  color: var(--cap-text);
+  border-color: var(--cap-border);
+}
+
+.pier-cap-mini-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.pier-cap-triage-note {
+  font-size: 11px;
+  color: var(--cap-text-faint);
+  white-space: nowrap;
+}

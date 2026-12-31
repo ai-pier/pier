@@ -84,7 +84,7 @@
   box-shadow: 0 0 0 1px var(--cap-accent);
 }
 
-.pier-cap-rec-tag {
+.pier-cap-runtime-choice .pier-cap-rec-tag {
   font-style: normal;
   font-size: 10px;
   margin-left: 4px;

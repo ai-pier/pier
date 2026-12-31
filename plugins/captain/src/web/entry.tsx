@@ -1,30 +1,27 @@
 import { createRoot } from 'react-dom/client';
 import type {
-  BubblePresentation,
   PierWebPluginHost,
   PierWebState,
   PierWorkspaceViewContext,
 } from '@ai-pier/core/plugin';
-import type { CaptainStatusResponse } from '../model.ts';
+import type { CaptainBootstrapResponse } from '../model.ts';
 import { CaptainView } from './CaptainView.tsx';
-import { BubbleTransformer, type PierSessionEmbedClient } from './pier-react.ts';
+import { transformCaptainBubble } from './dock-state.ts';
 
-const CAPTAIN_ENVELOPE_RE = /<pier-captain\b[^>]*>[\s\S]*?<\/pier-captain>/gi;
+export { transformCaptainBubble };
 
-export function transformCaptainBubble(text: string): BubblePresentation {
-  if (!/<pier-captain\b[^>]*>/i.test(text)) return { text };
-  const cleaned = text.replace(CAPTAIN_ENVELOPE_RE, '').trim();
-  return {
-    text: cleaned,
-    pills: [{ label: 'Captain', tone: 'muted' }],
-  };
+function runtimeSignature(state: PierWebState): string {
+  const runtimes = state.runtimes
+    .map((rt) => `${rt.id}:${rt.canCreate ? '1' : '0'}:${rt.label ?? ''}`)
+    .join('|');
+  return `${state.principalRole ?? ''}\0${runtimes}`;
 }
 
 export function register(host: PierWebPluginHost): () => void {
   let pendingCount = 0;
-  let activeViewCount = 0;
-  let statusSeq = 0;
-  let debounceTimer: ReturnType<typeof setTimeout> | undefined;
+  let mountedViewCount = 0;
+  let badgeSeq = 0;
+  let badgeTimer: ReturnType<typeof setTimeout> | undefined;
 
   const updateBadge = (next: number) => {
     const safe = Number.isFinite(next) && next > 0 ? Math.trunc(next) : 0;
@@ -34,33 +31,34 @@ export function register(host: PierWebPluginHost): () => void {
     }
   };
 
-  const fetchBadgeStatus = () => {
-    const seq = ++statusSeq;
+  const fetchBadgeFromBootstrap = () => {
+    if (mountedViewCount > 0) return;
+    const seq = ++badgeSeq;
     void host
-      .request<CaptainStatusResponse>('/api/plugins/captain/status')
+      .request<CaptainBootstrapResponse>('/api/plugins/captain/bootstrap')
       .then((snap) => {
-        if (seq !== statusSeq) return;
-        updateBadge(snap.pendingCount);
+        if (seq !== badgeSeq || mountedViewCount > 0) return;
+        updateBadge(snap.decisions.length);
       })
       .catch((err) => {
-        if (seq !== statusSeq) return;
+        if (seq !== badgeSeq) return;
         console.warn(
-          '[pier.captain] Background status fetch failed:',
+          '[pier.captain] Initial bootstrap badge fetch failed:',
           err instanceof Error ? err.message : String(err),
         );
       });
   };
 
   const scheduleBadgeRefresh = () => {
-    if (activeViewCount > 0) return;
-    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => {
-      debounceTimer = undefined;
-      fetchBadgeStatus();
+    if (mountedViewCount > 0) return;
+    if (badgeTimer !== undefined) clearTimeout(badgeTimer);
+    badgeTimer = setTimeout(() => {
+      badgeTimer = undefined;
+      fetchBadgeFromBootstrap();
     }, 150);
   };
 
-  fetchBadgeStatus();
+  fetchBadgeFromBootstrap();
 
   const unsubEvents =
     host.onPluginEvent?.('*', (event) => {
@@ -80,15 +78,20 @@ export function register(host: PierWebPluginHost): () => void {
     id: 'captain',
     title: { zh: '船长', en: 'Captain' },
     description: {
-      zh: '单入口船长对话与外置待拍板态势栏',
-      en: 'Single-entry Captain conversation and externalized decision inbox',
+      zh: '单入口船长对话与输入框顶部待拍板 Dock',
+      en: 'Single-entry Captain conversation and composer-top decision dock',
     },
     icon: 'compass',
     order: 15,
     placement: 'primary',
     getBadgeCount: () => (pendingCount > 0 ? pendingCount : undefined),
     mount(container: HTMLElement, initialCtx: PierWorkspaceViewContext) {
-      activeViewCount += 1;
+      mountedViewCount += 1;
+      if (badgeTimer !== undefined) {
+        clearTimeout(badgeTimer);
+        badgeTimer = undefined;
+      }
+
       const root = createRoot(container, {
         onUncaughtError: (error) => {
           console.error('[pier.captain] View render error:', error);
@@ -97,9 +100,9 @@ export function register(host: PierWebPluginHost): () => void {
 
       let currentCtx: PierWorkspaceViewContext = initialCtx;
       let currentState: PierWebState = host.getState();
+      let lastSig = runtimeSignature(currentState);
+      let viewVisible = host.viewVisible ?? initialCtx.isActive;
       let disposed = false;
-
-      const sdkClient = currentCtx.createSdkClient?.() as PierSessionEmbedClient | undefined;
 
       const stablePreview = (sessionId: string) => {
         if (currentCtx.previewSession) {
@@ -110,34 +113,53 @@ export function register(host: PierWebPluginHost): () => void {
       };
 
       const hasHostPreview = Boolean(initialCtx.previewSession ?? host.previewSession);
-      const bubbleTransform = (raw: string): BubblePresentation =>
-        host.transformBubble ? host.transformBubble(raw) : transformCaptainBubble(raw);
+      const hasMountHostSession = typeof host.mountHostSession === 'function';
+      const stableMountHostSession: PierWebPluginHost['mountHostSession'] = hasMountHostSession
+        ? (options) => {
+            const mount = host.mountHostSession;
+            if (!mount) {
+              throw new Error('Host mountHostSession is unavailable');
+            }
+            return mount(options);
+          }
+        : undefined;
+      const stableRefreshCatalog = () => host.refreshCatalog();
 
       const render = () => {
         if (disposed) return;
         root.render(
-          <BubbleTransformer.Provider value={bubbleTransform}>
-            <CaptainView
-              client={currentCtx.client}
-              sdkClient={sdkClient}
-              locale={currentCtx.locale}
-              theme={currentCtx.theme}
-              sessions={currentState.sessions}
-              runtimes={currentState.runtimes}
-              principalRole={currentState.principalRole}
-              onPreviewSession={hasHostPreview ? stablePreview : undefined}
-              pushOverlayLayer={currentCtx.pushOverlayLayer}
-              onEvent={currentCtx.onEvent ?? host.onEvent}
-              onPluginEvent={currentCtx.onPluginEvent ?? host.onPluginEvent}
-              onPendingCountChange={updateBadge}
-            />
-          </BubbleTransformer.Provider>,
+          <CaptainView
+            client={currentCtx.client}
+            locale={currentCtx.locale}
+            theme={currentCtx.theme}
+            visible={viewVisible}
+            runtimes={currentState.runtimes}
+            principalRole={currentState.principalRole}
+            mountHostSession={stableMountHostSession}
+            onPreviewSession={hasHostPreview ? stablePreview : undefined}
+            onRefreshCatalog={stableRefreshCatalog}
+            pushOverlayLayer={currentCtx.pushOverlayLayer}
+            onEvent={currentCtx.onEvent ?? host.onEvent}
+            onPluginEvent={currentCtx.onPluginEvent ?? host.onPluginEvent}
+            onPendingCountChange={updateBadge}
+          />,
         );
       };
 
-      const unsubHost = host.subscribe(() => {
-        currentState = host.getState();
+      const unsubVisibility = host.onViewVisibilityChange?.((nextVisible) => {
+        if (nextVisible === viewVisible) return;
+        viewVisible = nextVisible;
         render();
+      });
+
+      // Only re-render when runtimes or principalRole change — never on full-session catalog churn.
+      const unsubHost = host.subscribe(() => {
+        const nextState = host.getState();
+        const nextSig = runtimeSignature(nextState);
+        if (nextSig === lastSig) return;
+        lastSig = nextSig;
+        currentState = nextState;
+        if (viewVisible) render();
       });
 
       render();
@@ -145,12 +167,18 @@ export function register(host: PierWebPluginHost): () => void {
       return {
         update(nextCtx: PierWorkspaceViewContext) {
           currentCtx = nextCtx;
-          currentState = host.getState();
+          if (!host.onViewVisibilityChange) {
+            viewVisible = nextCtx.isActive;
+          }
+          const nextState = host.getState();
+          lastSig = runtimeSignature(nextState);
+          currentState = nextState;
           render();
         },
         dispose() {
           disposed = true;
-          activeViewCount = Math.max(0, activeViewCount - 1);
+          mountedViewCount = Math.max(0, mountedViewCount - 1);
+          unsubVisibility?.();
           unsubHost();
           queueMicrotask(() => root.unmount());
         },
@@ -167,7 +195,7 @@ export function register(host: PierWebPluginHost): () => void {
   });
 
   return () => {
-    if (debounceTimer !== undefined) clearTimeout(debounceTimer);
+    if (badgeTimer !== undefined) clearTimeout(badgeTimer);
     unsubEvents?.();
     unregisterBubbleTransformer();
     unregisterCommand();

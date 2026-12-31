@@ -2,57 +2,75 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PierEvent } from '@ai-pier/core';
 import type { PierSidePaneClient } from '@ai-pier/core/plugin';
 import type {
+  CaptainBootstrapDigest,
   CaptainChoiceRecord,
-  CaptainInboxItem,
+  CaptainDecisionCard,
   CaptainInstance,
-  CaptainPolicyEntry,
-  CaptainProjectionResponse,
-  CaptainRouteRecord,
-  CaptainStatusResponse,
+  CaptainRunningMatterSummary,
+  CaptainTriagePolicy,
+  MattersDependency,
 } from '../model.ts';
-import { CaptainWebApi, generateClientUuid, type StartCaptainRequest } from './api.ts';
+import {
+  CaptainWebApi,
+  generateClientUuid,
+  type DecideInboxRequest,
+  type StartCaptainRequest,
+} from './api.ts';
+import type { CaptainReceiptNote } from './CaptainComposerDock.tsx';
 
 export interface UseCaptainStateOptions {
   client: PierSidePaneClient;
+  visible: boolean;
   onEvent?: (listener: (event: PierEvent) => void) => () => void;
   onPluginEvent?: (pluginIdOrType: string, listener: (event: PierEvent) => void) => () => void;
   onPendingCountChange?: (count: number) => void;
 }
 
+export interface CaptainMattersStatus {
+  dependency: MattersDependency;
+  message?: string;
+}
+
 export interface CaptainStateResult {
   loading: boolean;
   error: string | null;
-  status: CaptainStatusResponse | null;
+  revision: string | null;
+  captain: CaptainInstance | null;
   captains: readonly CaptainInstance[];
-  defaultCaptainId?: string;
-  activeCaptain: CaptainInstance | null;
-  setActiveCaptainId: (id: string) => void;
-  inboxItems: readonly CaptainInboxItem[];
-  pendingItems: readonly CaptainInboxItem[];
-  historyItems: readonly CaptainInboxItem[];
-  routes: readonly CaptainRouteRecord[];
+  managedMatterCount: number;
+  decisions: readonly CaptainDecisionCard[];
+  runningMatters: readonly CaptainRunningMatterSummary[];
+  digest: CaptainBootstrapDigest;
+  policies: readonly CaptainTriagePolicy[];
   choices: readonly CaptainChoiceRecord[];
-  policies: readonly CaptainPolicyEntry[];
-  projection: CaptainProjectionResponse | null;
+  mattersStatus: CaptainMattersStatus | null;
+  receiptNotes: readonly CaptainReceiptNote[];
   toast: string | null;
   showToast: (msg: string) => void;
-  refreshAll: () => Promise<void>;
+  pushReceiptNote: (icon: CaptainReceiptNote['icon'], text: string) => void;
+  dismissReceiptNote: (id: string) => void;
+  setActiveCaptainId: (id: string) => void;
+  refreshBootstrap: (opts?: { includeChoices?: boolean }) => Promise<void>;
   startCaptain: (input: StartCaptainRequest) => Promise<CaptainInstance>;
   deleteCaptain: (id: string) => Promise<void>;
-  resolveChoice: (choice: CaptainChoiceRecord, optionId: string) => Promise<void>;
-  replyInbox: (item: CaptainInboxItem, text: string) => Promise<void>;
-  snoozeInbox: (item: CaptainInboxItem) => Promise<void>;
-  dismissInbox: (item: CaptainInboxItem) => Promise<void>;
+  decideDecision: (card: CaptainDecisionCard, input: DecideInboxRequest) => Promise<string>;
+  learnProgress: (card: CaptainDecisionCard, scope?: 'matter' | 'global') => Promise<void>;
+  deleteTriagePolicy: (policyId: string) => Promise<void>;
   updateExclusion: (
     matterId: string,
     mode: 'mute' | 'unmute' | 'isolate' | 'unisolate',
   ) => Promise<void>;
-  upsertPolicy: (key: string, value: string) => Promise<void>;
-  deletePolicy: (key: string) => Promise<void>;
+  resolveChoice: (choice: CaptainChoiceRecord, optionId: string) => Promise<void>;
   manageMatters: (action: 'install' | 'enable') => Promise<void>;
 }
 
-const CAPTAIN_EVENT_TYPES = new Set([
+const EMPTY_DIGEST: CaptainBootstrapDigest = {
+  needsLook: false,
+  unseenCount: 0,
+  entries: [],
+};
+
+const CAPTAIN_BOOTSTRAP_EVENTS = new Set([
   'plugin.captain.route.dispatched',
   'plugin.captain.choice.pending',
   'plugin.captain.choice.resolved',
@@ -61,8 +79,14 @@ const CAPTAIN_EVENT_TYPES = new Set([
   'plugin.captain.digest.generated',
 ]);
 
+const CAPTAIN_CHOICE_EVENTS = new Set([
+  'plugin.captain.choice.pending',
+  'plugin.captain.choice.resolved',
+]);
+
 export function useCaptainState({
   client,
+  visible,
   onEvent,
   onPluginEvent,
   onPendingCountChange,
@@ -71,22 +95,32 @@ export function useCaptainState({
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<CaptainStatusResponse | null>(null);
+  const [revision, setRevision] = useState<string | null>(null);
+  const [captain, setCaptain] = useState<CaptainInstance | null>(null);
   const [captains, setCaptains] = useState<CaptainInstance[]>([]);
-  const [defaultCaptainId, setDefaultCaptainId] = useState<string | undefined>(undefined);
   const [selectedCaptainId, setSelectedCaptainId] = useState<string | undefined>(undefined);
-  const [inboxItems, setInboxItems] = useState<CaptainInboxItem[]>([]);
-  const [routes, setRoutes] = useState<CaptainRouteRecord[]>([]);
+  const [managedMatterCount, setManagedMatterCount] = useState(0);
+  const [decisions, setDecisions] = useState<CaptainDecisionCard[]>([]);
+  const [runningMatters, setRunningMatters] = useState<CaptainRunningMatterSummary[]>([]);
+  const [digest, setDigest] = useState<CaptainBootstrapDigest>(EMPTY_DIGEST);
+  const [policies, setPolicies] = useState<CaptainTriagePolicy[]>([]);
   const [choices, setChoices] = useState<CaptainChoiceRecord[]>([]);
-  const [policies, setPolicies] = useState<CaptainPolicyEntry[]>([]);
-  const [projection, setProjection] = useState<CaptainProjectionResponse | null>(null);
+  const [mattersStatus, setMattersStatus] = useState<CaptainMattersStatus | null>(null);
+  const [receiptNotes, setReceiptNotes] = useState<CaptainReceiptNote[]>([]);
   const [toast, setToast] = useState<string | null>(null);
 
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const selectedIdRef = useRef<string | undefined>(selectedCaptainId);
+  selectedIdRef.current = selectedCaptainId;
+  const hasLoadedRef = useRef(false);
+  const checkedMattersRef = useRef(false);
+  const dirtyWhileHiddenRef = useRef(false);
+  const choicesDirtyRef = useRef(false);
+  const seqRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const seqRef = useRef(0);
-  const selectedIdRef = useRef<string | undefined>(undefined);
-  selectedIdRef.current = selectedCaptainId;
+  const noteTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -94,81 +128,138 @@ export function useCaptainState({
     toastTimerRef.current = setTimeout(() => {
       toastTimerRef.current = undefined;
       setToast(null);
-    }, 2800);
+    }, 2600);
   }, []);
 
-  const loadForCaptain = useCallback(
-    async (captainId: string | undefined, seq: number) => {
-      const [inboxRes, routesRes, choicesRes, projRes, policyRes] = await Promise.all([
-        api.listInbox(captainId),
-        api.listRoutes(captainId),
-        api.listPendingChoices(captainId),
-        api.getProjection(captainId),
-        captainId ? api.listPolicies(captainId) : Promise.resolve({ policies: [] }),
-      ]);
-      if (seq !== seqRef.current) return;
-      setInboxItems(inboxRes.items);
-      setRoutes(routesRes.routes);
-      setChoices(choicesRes.choices);
-      setProjection(projRes);
-      setPolicies(policyRes.policies);
-    },
-    [api],
-  );
+  const dismissReceiptNote = useCallback((id: string) => {
+    const timer = noteTimersRef.current.get(id);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      noteTimersRef.current.delete(id);
+    }
+    setReceiptNotes((prev) => prev.filter((item) => item.id !== id));
+  }, []);
 
-  const refreshAll = useCallback(async () => {
-    const seq = ++seqRef.current;
+  const pushReceiptNote = useCallback((icon: CaptainReceiptNote['icon'], text: string) => {
+    const id = generateClientUuid();
+    setReceiptNotes((prev) => [...prev.slice(-2), { id, icon, text }]);
+    const timer = setTimeout(() => {
+      noteTimersRef.current.delete(id);
+      setReceiptNotes((prev) => prev.filter((item) => item.id !== id));
+    }, 9000);
+    noteTimersRef.current.set(id, timer);
+  }, []);
+
+  const checkMattersStatusOnce = useCallback(async () => {
     try {
-      const [nextStatus, capRes] = await Promise.all([api.getStatus(), api.listCaptains()]);
-      if (seq !== seqRef.current) return;
-      setStatus(nextStatus);
-      setCaptains(capRes.captains);
-      setDefaultCaptainId(capRes.defaultCaptainId);
-      onPendingCountChange?.(nextStatus.pendingCount);
+      const status = await api.getStatus();
+      setMattersStatus({
+        dependency: status.mattersDependency,
+        ...(status.mattersMessage && { message: status.mattersMessage }),
+      });
+    } catch (err) {
+      console.warn(
+        '[pier.captain] Matters dependency probe failed:',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }, [api]);
 
-      const currentSelected = selectedIdRef.current;
-      const resolvedId =
-        capRes.captains.find((c) => c.id === currentSelected)?.id ??
-        capRes.captains.find((c) => c.id === capRes.defaultCaptainId)?.id ??
-        capRes.captains[0]?.id;
-
-      if (resolvedId !== currentSelected) {
-        setSelectedCaptainId(resolvedId);
-      }
-      await loadForCaptain(resolvedId, seq);
-      if (seq === seqRef.current) {
+  const refreshBootstrap = useCallback(
+    async (opts?: { includeChoices?: boolean; captainId?: string }) => {
+      const seq = ++seqRef.current;
+      const targetId = opts && 'captainId' in opts ? opts.captainId : selectedIdRef.current;
+      try {
+        const snap = await api.getBootstrap(targetId);
+        if (seq !== seqRef.current) return;
+        hasLoadedRef.current = true;
+        dirtyWhileHiddenRef.current = false;
+        setRevision(snap.revision);
+        setCaptain(snap.captain);
+        setCaptains(snap.captains);
+        setManagedMatterCount(snap.managedMatterCount);
+        setDecisions(snap.decisions);
+        setRunningMatters(snap.runningMatters);
+        setDigest(snap.digest);
+        setPolicies(snap.policies);
         setError(null);
         setLoading(false);
+        onPendingCountChange?.(snap.decisions.length);
+
+        const resolvedId = snap.captain?.id;
+        if (resolvedId !== selectedIdRef.current) {
+          selectedIdRef.current = resolvedId;
+          setSelectedCaptainId(resolvedId);
+        }
+
+        // Only probe Matters dependency once when onboarding or no matters are visible yet.
+        if (!checkedMattersRef.current && (!snap.captain || snap.managedMatterCount === 0)) {
+          checkedMattersRef.current = true;
+          void checkMattersStatusOnce();
+        }
+
+        if (opts?.includeChoices || choicesDirtyRef.current) {
+          choicesDirtyRef.current = false;
+          const choiceRes = await api.listPendingChoices(resolvedId);
+          if (seq === seqRef.current) {
+            setChoices(choiceRes.choices);
+          }
+        }
+      } catch (err) {
+        if (seq !== seqRef.current) return;
+        setError(err instanceof Error ? err.message : String(err));
+        setLoading(false);
       }
-    } catch (err) {
-      if (seq !== seqRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-      setLoading(false);
-    }
-  }, [api, loadForCaptain, onPendingCountChange]);
+    },
+    [api, checkMattersStatusOnce, onPendingCountChange],
+  );
 
-  const scheduleRefresh = useCallback(() => {
-    if (debounceTimerRef.current !== undefined) clearTimeout(debounceTimerRef.current);
-    debounceTimerRef.current = setTimeout(() => {
-      debounceTimerRef.current = undefined;
-      void refreshAll();
-    }, 120);
-  }, [refreshAll]);
+  const scheduleBootstrapRefresh = useCallback(
+    (includeChoices = false) => {
+      if (includeChoices) choicesDirtyRef.current = true;
+      if (!visibleRef.current) {
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
+      if (debounceTimerRef.current !== undefined) clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = setTimeout(() => {
+        debounceTimerRef.current = undefined;
+        void refreshBootstrap({ includeChoices: choicesDirtyRef.current });
+      }, 120);
+    },
+    [refreshBootstrap],
+  );
 
+  // Pause background refreshes while hidden; resume immediately on return if dirty or first mount.
   useEffect(() => {
-    void refreshAll();
+    if (!visible) {
+      if (debounceTimerRef.current !== undefined) {
+        clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = undefined;
+      }
+      return;
+    }
+    if (!hasLoadedRef.current || dirtyWhileHiddenRef.current) {
+      void refreshBootstrap({ includeChoices: choicesDirtyRef.current });
+    }
+  }, [visible, refreshBootstrap]);
+
+  // Cleanup timers on unmount only.
+  useEffect(() => {
+    const timers = noteTimersRef.current;
     return () => {
       if (toastTimerRef.current !== undefined) clearTimeout(toastTimerRef.current);
       if (debounceTimerRef.current !== undefined) clearTimeout(debounceTimerRef.current);
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
     };
-  }, [refreshAll]);
+  }, []);
 
-  // Subscribe to real-time SSE events (zero polling).
+  // Real-time SSE delta subscription (zero setInterval polling).
   useEffect(() => {
     const handleEvent = (event: PierEvent) => {
-      if (CAPTAIN_EVENT_TYPES.has(event.type)) {
-        scheduleRefresh();
-      }
+      if (!CAPTAIN_BOOTSTRAP_EVENTS.has(event.type)) return;
+      scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type));
     };
     const unsubPlugin = onPluginEvent?.('*', handleEvent);
     const unsubHost = !unsubPlugin ? onEvent?.(handleEvent) : undefined;
@@ -176,34 +267,15 @@ export function useCaptainState({
       unsubPlugin?.();
       unsubHost?.();
     };
-  }, [onEvent, onPluginEvent, scheduleRefresh]);
+  }, [onEvent, onPluginEvent, scheduleBootstrapRefresh]);
 
   const setActiveCaptainId = useCallback(
     (id: string) => {
+      selectedIdRef.current = id;
       setSelectedCaptainId(id);
-      const seq = ++seqRef.current;
-      void loadForCaptain(id, seq).catch((err) => {
-        if (seq === seqRef.current) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      });
+      void refreshBootstrap({ captainId: id });
     },
-    [loadForCaptain],
-  );
-
-  const activeCaptain = useMemo(
-    () => captains.find((c) => c.id === selectedCaptainId) ?? captains[0] ?? null,
-    [captains, selectedCaptainId],
-  );
-
-  const pendingItems = useMemo(
-    () => inboxItems.filter((item) => item.state === 'open'),
-    [inboxItems],
-  );
-
-  const historyItems = useMemo(
-    () => inboxItems.filter((item) => item.state !== 'open'),
-    [inboxItems],
+    [refreshBootstrap],
   );
 
   const startCaptain = useCallback(
@@ -212,115 +284,121 @@ export function useCaptainState({
         ...input,
         requestId: input.requestId ?? generateClientUuid(),
       });
+      selectedIdRef.current = res.captain.id;
       setSelectedCaptainId(res.captain.id);
-      await refreshAll();
+      await refreshBootstrap({ captainId: res.captain.id });
       return res.captain;
     },
-    [api, refreshAll],
+    [api, refreshBootstrap],
   );
 
   const deleteCaptain = useCallback(
     async (id: string) => {
       await api.deleteCaptain(id);
-      await refreshAll();
+      if (selectedIdRef.current === id) {
+        selectedIdRef.current = undefined;
+        setSelectedCaptainId(undefined);
+      }
+      await refreshBootstrap({ captainId: undefined });
     },
-    [api, refreshAll],
+    [api, refreshBootstrap],
+  );
+
+  const decideDecision = useCallback(
+    async (card: CaptainDecisionCard, input: DecideInboxRequest): Promise<string> => {
+      const res = await api.decideInbox(card.id, {
+        ...input,
+        requestId: input.requestId ?? generateClientUuid(),
+      });
+      setDecisions((prev) => {
+        const next = prev.filter((d) => d.id !== card.id);
+        onPendingCountChange?.(next.length);
+        return next;
+      });
+      void refreshBootstrap();
+      return res.receiptNote;
+    },
+    [api, onPendingCountChange, refreshBootstrap],
+  );
+
+  const learnProgress = useCallback(
+    async (card: CaptainDecisionCard, scope: 'matter' | 'global' = 'matter') => {
+      const res = await api.learnProgress(card.id, { scope });
+      setDecisions((prev) => {
+        const next = prev.filter((d) => d.id !== card.id);
+        onPendingCountChange?.(next.length);
+        return next;
+      });
+      setPolicies((prev) => [res.policy, ...prev.filter((p) => p.id !== res.policy.id)]);
+      void refreshBootstrap();
+    },
+    [api, onPendingCountChange, refreshBootstrap],
+  );
+
+  const deleteTriagePolicy = useCallback(
+    async (policyId: string) => {
+      await api.deleteTriagePolicy(policyId);
+      setPolicies((prev) => prev.filter((p) => p.id !== policyId));
+      void refreshBootstrap();
+    },
+    [api, refreshBootstrap],
+  );
+
+  const updateExclusion = useCallback(
+    async (matterId: string, mode: 'mute' | 'unmute' | 'isolate' | 'unisolate') => {
+      if (!captain) return;
+      await api.updateExclusion(captain.id, matterId, mode);
+      await refreshBootstrap();
+    },
+    [api, captain, refreshBootstrap],
   );
 
   const resolveChoice = useCallback(
     async (choice: CaptainChoiceRecord, optionId: string) => {
       await api.resolveChoice(choice.id, optionId, choice.version);
-      await refreshAll();
+      setChoices((prev) => prev.filter((c) => c.id !== choice.id));
+      await refreshBootstrap({ includeChoices: true });
     },
-    [api, refreshAll],
-  );
-
-  const replyInbox = useCallback(
-    async (item: CaptainInboxItem, text: string) => {
-      await api.replyInbox(item.id, text, item.version, generateClientUuid());
-      await refreshAll();
-    },
-    [api, refreshAll],
-  );
-
-  const snoozeInbox = useCallback(
-    async (item: CaptainInboxItem) => {
-      await api.snoozeInbox(item.id, item.version, 30);
-      await refreshAll();
-    },
-    [api, refreshAll],
-  );
-
-  const dismissInbox = useCallback(
-    async (item: CaptainInboxItem) => {
-      await api.dismissInbox(item.id, item.version);
-      await refreshAll();
-    },
-    [api, refreshAll],
-  );
-
-  const updateExclusion = useCallback(
-    async (matterId: string, mode: 'mute' | 'unmute' | 'isolate' | 'unisolate') => {
-      if (!activeCaptain) return;
-      await api.updateExclusion(activeCaptain.id, matterId, mode);
-      await refreshAll();
-    },
-    [activeCaptain, api, refreshAll],
-  );
-
-  const upsertPolicy = useCallback(
-    async (key: string, value: string) => {
-      if (!activeCaptain) return;
-      await api.upsertPolicy(activeCaptain.id, key, value);
-      await refreshAll();
-    },
-    [activeCaptain, api, refreshAll],
-  );
-
-  const deletePolicy = useCallback(
-    async (key: string) => {
-      if (!activeCaptain) return;
-      await api.deletePolicy(activeCaptain.id, key);
-      await refreshAll();
-    },
-    [activeCaptain, api, refreshAll],
+    [api, refreshBootstrap],
   );
 
   const manageMatters = useCallback(
     async (action: 'install' | 'enable') => {
       await api.manageMatters(action);
-      await refreshAll();
+      checkedMattersRef.current = false;
+      await checkMattersStatusOnce();
+      await refreshBootstrap();
     },
-    [api, refreshAll],
+    [api, checkMattersStatusOnce, refreshBootstrap],
   );
 
   return {
     loading,
     error,
-    status,
+    revision,
+    captain,
     captains,
-    defaultCaptainId,
-    activeCaptain,
-    setActiveCaptainId,
-    inboxItems,
-    pendingItems,
-    historyItems,
-    routes,
-    choices,
+    managedMatterCount,
+    decisions,
+    runningMatters,
+    digest,
     policies,
-    projection,
+    choices,
+    mattersStatus,
+    receiptNotes,
     toast,
     showToast,
-    refreshAll,
+    pushReceiptNote,
+    dismissReceiptNote,
+    setActiveCaptainId,
+    refreshBootstrap,
     startCaptain,
     deleteCaptain,
-    resolveChoice,
-    replyInbox,
-    snoozeInbox,
-    dismissInbox,
+    decideDecision,
+    learnProgress,
+    deleteTriagePolicy,
     updateExclusion,
-    upsertPolicy,
-    deletePolicy,
+    resolveChoice,
     manageMatters,
   };
 }

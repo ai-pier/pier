@@ -1,65 +1,59 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { Agent, RuntimeSource } from '@ai-pier/core';
 import type {
-  CaptainInboxItem,
+  CaptainBootstrapDigestEntry,
+  CaptainDecisionCard,
   CaptainInstance,
-  CaptainPolicyEntry,
-  CaptainRouteRecord,
+  CaptainRunningMatterSummary,
+  CaptainTriagePolicy,
 } from '../model.ts';
 import type { StartCaptainRequest } from './api.ts';
 import type { CaptainCopy, CaptainLocale } from './i18n.ts';
 import { PierSelect } from './pier-react.ts';
 
-export interface SettingsDrawerProps {
+export interface PolicyDrawerProps {
   open: boolean;
   onClose: () => void;
   pushOverlayLayer?: (onDismiss: () => void) => () => void;
   copy: CaptainCopy;
   locale: CaptainLocale;
   theme: 'light' | 'dark';
+  captain: CaptainInstance | null;
   captains: readonly CaptainInstance[];
-  activeCaptain: CaptainInstance | null;
-  defaultCaptainId?: string;
-  inboxItems: readonly CaptainInboxItem[];
-  routes: readonly CaptainRouteRecord[];
-  policies: readonly CaptainPolicyEntry[];
+  decisions: readonly CaptainDecisionCard[];
+  runningMatters: readonly CaptainRunningMatterSummary[];
+  digestEntries: readonly CaptainBootstrapDigestEntry[];
+  policies: readonly CaptainTriagePolicy[];
   runtimes: readonly RuntimeSource[];
+  onDeletePolicy: (policyId: string) => Promise<void>;
   onUpdateExclusion: (
     matterId: string,
     mode: 'mute' | 'unmute' | 'isolate' | 'unisolate',
   ) => Promise<void>;
-  onUpsertPolicy: (key: string, value: string) => Promise<void>;
-  onDeletePolicy: (key: string) => Promise<void>;
   onCreateCaptain: (input: StartCaptainRequest) => Promise<void>;
   onDeleteCaptain: (id: string) => Promise<void>;
 }
 
-const DIGEST_MORNING_KEY = 'digest.morning.enabled';
-const DIGEST_EVENING_KEY = 'digest.evening.enabled';
-
-export function SettingsDrawer({
+export function PolicyDrawer({
   open,
   onClose,
   pushOverlayLayer,
   copy,
   locale,
   theme,
+  captain,
   captains,
-  activeCaptain,
-  defaultCaptainId,
-  inboxItems,
-  routes,
+  decisions,
+  runningMatters,
+  digestEntries,
   policies,
   runtimes,
-  onUpdateExclusion,
-  onUpsertPolicy,
   onDeletePolicy,
+  onUpdateExclusion,
   onCreateCaptain,
   onDeleteCaptain,
-}: SettingsDrawerProps) {
+}: PolicyDrawerProps) {
   const [manualMatterId, setManualMatterId] = useState('');
-  const [policyKey, setPolicyKey] = useState('');
-  const [policyVal, setPolicyVal] = useState('');
   const [newCaptainName, setNewCaptainName] = useState('');
   const [newCaptainAgent, setNewCaptainAgent] = useState<Agent | undefined>(
     runtimes.find((r) => r.canCreate)?.id ?? runtimes[0]?.id,
@@ -68,43 +62,48 @@ export function SettingsDrawer({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!open || !pushOverlayLayer) return;
-    return pushOverlayLayer(onClose);
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    const popOverlay = pushOverlayLayer?.(onClose);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      popOverlay?.();
+    };
   }, [open, onClose, pushOverlayLayer]);
 
   const knownMatters = useMemo(() => {
     const map = new Map<string, string>();
-    for (const item of inboxItems) {
-      if (item.matterId) map.set(item.matterId, item.matterTitle || item.matterId);
+    for (const m of runningMatters) {
+      map.set(m.matterId, m.title || m.matterId);
     }
-    for (const r of routes) {
-      if (r.targetMatterId && !map.has(r.targetMatterId)) {
-        map.set(r.targetMatterId, r.receipt?.label || r.targetMatterId);
+    for (const d of decisions) {
+      if (d.matterId && !map.has(d.matterId)) {
+        map.set(d.matterId, d.matterTitle || d.matterId);
       }
     }
-    if (activeCaptain) {
-      for (const id of activeCaptain.scope.excludeGroupIds) {
+    for (const e of digestEntries) {
+      if (e.matterId && !map.has(e.matterId)) {
+        map.set(e.matterId, e.matterTitle || e.title || e.matterId);
+      }
+    }
+    if (captain) {
+      for (const id of captain.scope.excludeGroupIds) {
         if (!map.has(id)) map.set(id, id);
       }
-      for (const id of activeCaptain.scope.isolatedGroupIds) {
+      for (const id of captain.scope.isolatedGroupIds) {
         if (!map.has(id)) map.set(id, id);
       }
     }
     return [...map.entries()].map(([id, title]) => ({ id, title }));
-  }, [activeCaptain, inboxItems, routes]);
-
-  const policyMap = useMemo(() => new Map(policies.map((p) => [p.key, p.value])), [policies]);
-  const morningEnabled = policyMap.get(DIGEST_MORNING_KEY) !== 'false';
-  const eveningEnabled = policyMap.get(DIGEST_EVENING_KEY) !== 'false';
-  const visiblePolicies = useMemo(
-    () => policies.filter((p) => p.key !== DIGEST_MORNING_KEY && p.key !== DIGEST_EVENING_KEY),
-    [policies],
-  );
+  }, [captain, decisions, digestEntries, runningMatters]);
 
   if (!open) return null;
 
-  const mutedSet = new Set(activeCaptain?.scope.excludeGroupIds ?? []);
-  const isolatedSet = new Set(activeCaptain?.scope.isolatedGroupIds ?? []);
+  const mutedSet = new Set(captain?.scope.excludeGroupIds ?? []);
+  const isolatedSet = new Set(captain?.scope.isolatedGroupIds ?? []);
 
   const run = async (fn: () => Promise<void>) => {
     if (busy) return;
@@ -134,44 +133,119 @@ export function SettingsDrawer({
     });
   };
 
+  const formatPolicyAction = (action: CaptainTriagePolicy['action']): string => {
+    switch (action) {
+      case 'ignore':
+        return copy.drawerPolicyActionIgnore;
+      case 'decision':
+        return copy.drawerPolicyActionDecision;
+      default:
+        return copy.drawerPolicyActionDigest;
+    }
+  };
+
+  const formatPolicyKind = (kind: CaptainTriagePolicy['patternKind']): string => {
+    switch (kind) {
+      case 'matter':
+        return copy.drawerPolicyKindMatter;
+      case 'category':
+        return copy.drawerPolicyKindCategory;
+      case 'keyword':
+        return copy.drawerPolicyKindKeyword;
+      default:
+        return copy.drawerPolicyKindSource;
+    }
+  };
+
+  const creatableRuntimes = runtimes.filter((r) => r.canCreate);
+
   return (
-    <div
-      className="pier-cap-modal-backdrop"
-      data-testid="captain-settings-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-    >
+    <>
       <div
-        className="pier-cap-settings-modal"
+        className="pier-cap-drawer-backdrop"
+        data-testid="captain-policy-backdrop"
+        onClick={onClose}
+      />
+      <aside
+        className="pier-cap-policy-drawer"
         role="dialog"
         aria-modal="true"
-        data-testid="captain-settings-drawer"
+        aria-label={copy.drawerTitle}
+        data-testid="captain-policy-drawer"
       >
-        <div className="pier-cap-modal-header">
-          <h3>{copy.settingsTitle}</h3>
+        <div className="pier-cap-drawer-head">
+          <h3>{copy.drawerTitle}</h3>
           <button
             type="button"
-            className="pier-cap-icon-close"
-            data-testid="captain-settings-close"
-            aria-label={copy.settingsClose}
+            className="pier-cap-link-quiet"
+            data-testid="captain-policy-drawer-close"
             onClick={onClose}
           >
-            ×
+            {copy.drawerClose} ✕
           </button>
         </div>
 
-        <div className="pier-cap-settings-body">
+        <div className="pier-cap-drawer-body">
           {error ? (
-            <div className="pier-cap-error-banner" role="alert">
+            <div className="pier-cap-error-banner is-inline" role="alert">
               {error}
             </div>
           ) : null}
 
-          {activeCaptain ? (
-            <section className="pier-cap-settings-section" data-testid="captain-exclusions-section">
-              <h4>{copy.settingsExclusionsTitle}</h4>
-              <p className="pier-cap-settings-desc">{copy.settingsExclusionsDesc}</p>
+          <section className="pier-cap-drawer-card">
+            <h4>{copy.drawerL0Title}</h4>
+            <p className="pier-cap-drawer-desc">{copy.drawerL0Desc}</p>
+          </section>
+
+          <section
+            className="pier-cap-drawer-section"
+            data-testid="captain-triage-policies-section"
+          >
+            <h4>{copy.drawerL1Title(policies.length)}</h4>
+            {policies.length === 0 ? (
+              <div className="pier-cap-drawer-empty" data-testid="captain-triage-policies-empty">
+                {copy.drawerL1Empty}
+              </div>
+            ) : (
+              <ul className="pier-cap-policy-list">
+                {policies.map((policy) => (
+                  <li
+                    key={policy.id}
+                    className="pier-cap-policy-item"
+                    data-testid={`captain-triage-policy-${policy.id}`}
+                  >
+                    <div className="pier-cap-policy-main">
+                      <div className="pier-cap-policy-badges">
+                        <span className="pier-cap-tray-pill">
+                          {formatPolicyKind(policy.patternKind)}
+                        </span>
+                        <span className="pier-cap-tray-pill is-accent">
+                          {formatPolicyAction(policy.action)}
+                        </span>
+                      </div>
+                      <div className="pier-cap-policy-note">
+                        {policy.note || policy.patternValue}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="pier-cap-text-btn"
+                      data-testid={`captain-delete-policy-${policy.id}`}
+                      disabled={busy}
+                      onClick={() => void run(() => onDeletePolicy(policy.id))}
+                    >
+                      {copy.drawerPolicyDelete}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {captain ? (
+            <section className="pier-cap-drawer-section" data-testid="captain-exclusions-section">
+              <h4>{copy.drawerExclusionsTitle}</h4>
+              <p className="pier-cap-drawer-desc">{copy.drawerExclusionsDesc}</p>
 
               {knownMatters.length > 0 ? (
                 <div className="pier-cap-exclusion-list">
@@ -213,7 +287,9 @@ export function SettingsDrawer({
                           </button>
                           <button
                             type="button"
-                            className={`pier-cap-tier-btn is-danger ${tier === 'isolated' ? 'is-active' : ''}`}
+                            className={`pier-cap-tier-btn is-danger ${
+                              tier === 'isolated' ? 'is-active' : ''
+                            }`}
                             data-testid={`captain-tier-isolated-${m.id}`}
                             disabled={busy}
                             onClick={() => void setMatterTier(m.id, 'isolated')}
@@ -226,10 +302,10 @@ export function SettingsDrawer({
                   })}
                 </div>
               ) : (
-                <div className="pier-cap-settings-empty">{copy.exclusionEmpty}</div>
+                <div className="pier-cap-drawer-empty">{copy.exclusionEmpty}</div>
               )}
 
-              <div className="pier-cap-manual-exclusion-row">
+              <div className="pier-cap-manual-row">
                 <input
                   type="text"
                   value={manualMatterId}
@@ -240,7 +316,7 @@ export function SettingsDrawer({
                 />
                 <button
                   type="button"
-                  className="pier-cap-secondary-btn is-sm"
+                  className="pier-cap-mini-btn"
                   data-testid="captain-manual-mute-btn"
                   disabled={busy || !manualMatterId.trim()}
                   onClick={() => {
@@ -253,7 +329,7 @@ export function SettingsDrawer({
                 </button>
                 <button
                   type="button"
-                  className="pier-cap-secondary-btn is-sm"
+                  className="pier-cap-mini-btn"
                   data-testid="captain-manual-isolate-btn"
                   disabled={busy || !manualMatterId.trim()}
                   onClick={() => {
@@ -268,119 +344,20 @@ export function SettingsDrawer({
             </section>
           ) : null}
 
-          {activeCaptain ? (
-            <section className="pier-cap-settings-section" data-testid="captain-digest-settings">
-              <h4>{copy.settingsDigestTitle}</h4>
-              <label className="pier-cap-toggle-row">
-                <input
-                  type="checkbox"
-                  checked={morningEnabled}
-                  disabled={busy}
-                  data-testid="captain-digest-morning-toggle"
-                  onChange={(e) =>
-                    void run(() =>
-                      onUpsertPolicy(DIGEST_MORNING_KEY, e.target.checked ? 'true' : 'false'),
-                    )
-                  }
-                />
-                <span>{copy.settingsDigestMorning}</span>
-              </label>
-              <label className="pier-cap-toggle-row">
-                <input
-                  type="checkbox"
-                  checked={eveningEnabled}
-                  disabled={busy}
-                  data-testid="captain-digest-evening-toggle"
-                  onChange={(e) =>
-                    void run(() =>
-                      onUpsertPolicy(DIGEST_EVENING_KEY, e.target.checked ? 'true' : 'false'),
-                    )
-                  }
-                />
-                <span>{copy.settingsDigestEvening}</span>
-              </label>
-            </section>
-          ) : null}
+          <section className="pier-cap-drawer-section" data-testid="captain-manage-section">
+            <h4>{copy.drawerCaptainsTitle}</h4>
+            <p className="pier-cap-drawer-desc">{copy.drawerCaptainsDesc}</p>
 
-          {activeCaptain ? (
-            <section className="pier-cap-settings-section">
-              <h4>{copy.settingsPolicyTitle}</h4>
-              <p className="pier-cap-settings-desc">{copy.settingsPolicyDesc}</p>
-              {visiblePolicies.length > 0 ? (
-                <ul className="pier-cap-policy-list">
-                  {visiblePolicies.map((p) => (
-                    <li key={p.key} className="pier-cap-policy-item">
-                      <div className="pier-cap-policy-text">
-                        <strong>{p.key}</strong>
-                        <span>{p.value}</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="pier-cap-text-btn"
-                        disabled={busy}
-                        onClick={() => void run(() => onDeletePolicy(p.key))}
-                      >
-                        ×
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <div className="pier-cap-settings-empty">{copy.settingsPolicyEmpty}</div>
-              )}
-              <form
-                className="pier-cap-policy-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const k = policyKey.trim();
-                  const v = policyVal.trim();
-                  if (!k || !v) return;
-                  setPolicyKey('');
-                  setPolicyVal('');
-                  void run(() => onUpsertPolicy(k, v));
-                }}
-              >
-                <input
-                  type="text"
-                  value={policyKey}
-                  onChange={(e) => setPolicyKey(e.target.value)}
-                  placeholder={copy.settingsPolicyKeyPlaceholder}
-                  disabled={busy}
-                  data-testid="captain-policy-key-input"
-                />
-                <input
-                  type="text"
-                  value={policyVal}
-                  onChange={(e) => setPolicyVal(e.target.value)}
-                  placeholder={copy.settingsPolicyValPlaceholder}
-                  disabled={busy}
-                  data-testid="captain-policy-val-input"
-                />
-                <button
-                  type="submit"
-                  className="pier-cap-primary-btn is-sm"
-                  disabled={busy || !policyKey.trim() || !policyVal.trim()}
-                  data-testid="captain-policy-add-btn"
-                >
-                  {copy.settingsPolicyAdd}
-                </button>
-              </form>
-            </section>
-          ) : null}
-
-          <section className="pier-cap-settings-section" data-testid="captain-manage-section">
-            <h4>{copy.settingsCaptainsTitle}</h4>
-            <p className="pier-cap-settings-desc">{copy.settingsCaptainsDesc}</p>
             {captains.length > 0 ? (
               <ul className="pier-cap-policy-list">
                 {captains.map((cap) => (
                   <li key={cap.id} className="pier-cap-policy-item">
-                    <div className="pier-cap-policy-text">
+                    <div className="pier-cap-policy-main">
                       <strong>
                         {cap.name}
-                        {cap.id === defaultCaptainId ? ` (${copy.settingsDefaultTag})` : ''}
+                        {cap.id === captain?.id ? ` (${copy.drawerDefaultTag})` : ''}
                       </strong>
-                      <span>{cap.agent}</span>
+                      <span className="pier-cap-drawer-sub">{cap.agent}</span>
                     </div>
                     {captains.length > 1 ? (
                       <button
@@ -390,7 +367,7 @@ export function SettingsDrawer({
                         disabled={busy}
                         onClick={() => void run(() => onDeleteCaptain(cap.id))}
                       >
-                        {copy.settingsDeleteCaptain}
+                        {copy.drawerDeleteCaptain}
                       </button>
                     ) : null}
                   </li>
@@ -399,7 +376,7 @@ export function SettingsDrawer({
             ) : null}
 
             <form
-              className="pier-cap-manual-exclusion-row"
+              className="pier-cap-manual-row"
               onSubmit={(e) => {
                 e.preventDefault();
                 const name = newCaptainName.trim();
@@ -417,31 +394,24 @@ export function SettingsDrawer({
                 type="text"
                 value={newCaptainName}
                 onChange={(e) => setNewCaptainName(e.target.value)}
-                placeholder={copy.settingsNewCaptainPlaceholder}
+                placeholder={copy.drawerNewCaptainPlaceholder}
                 disabled={busy}
                 data-testid="captain-new-name-input"
               />
-              {runtimes.length > 1 ? (
+              {creatableRuntimes.length > 1 ? (
                 <PierSelect
-                  className="pier-cap-switcher"
+                  className="pier-cap-select"
                   variant="compact"
                   locale={locale}
                   theme={theme}
-                  ariaLabel={copy.settingsCreateCaptain}
-                  value={
-                    newCaptainAgent ??
-                    runtimes.find((r) => r.canCreate)?.id ??
-                    runtimes[0]?.id ??
-                    ''
-                  }
+                  ariaLabel={copy.drawerCreateCaptain}
+                  value={newCaptainAgent ?? creatableRuntimes[0]?.id ?? ''}
                   onChange={(value) => setNewCaptainAgent(value as Agent)}
                   disabled={busy}
-                  options={runtimes
-                    .filter((r) => r.canCreate)
-                    .map((r) => ({
-                      value: r.id,
-                      label: r.label || r.id,
-                    }))}
+                  options={creatableRuntimes.map((r) => ({
+                    value: r.id,
+                    label: r.label || r.id,
+                  }))}
                 />
               ) : null}
               <button
@@ -450,12 +420,12 @@ export function SettingsDrawer({
                 disabled={busy || !newCaptainName.trim()}
                 data-testid="captain-create-extra-btn"
               >
-                {copy.settingsCreateCaptain}
+                {copy.drawerCreateCaptain}
               </button>
             </form>
           </section>
         </div>
-      </div>
-    </div>
+      </aside>
+    </>
   );
 }
