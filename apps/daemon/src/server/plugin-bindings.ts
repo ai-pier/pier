@@ -19,15 +19,12 @@ import {
 } from '../storage/read-cursors.ts';
 import { readUnifiedQuotaOverview } from './quota-overview.ts';
 import { createCapabilityProviderRegistry } from './capability-providers.ts';
-import { createPluginDeviceBindings } from './plugin-device-bindings.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import { createRemotePluginSession } from './remote-session-create.ts';
-import type { ActivePluginWsEntry, ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
 import type { HostContext } from '../server.ts';
 export function createPluginBindings({
   service,
   hub,
-  node,
   journal,
   providerStore,
   app,
@@ -35,8 +32,6 @@ export function createPluginBindings({
   directory,
   observer,
   localDeviceId,
-  localDeviceName,
-  localNodeRuntime,
   agentToolAuth,
   shareGrants,
   principals,
@@ -47,14 +42,9 @@ export function createPluginBindings({
   assertDeviceOwner,
   trustedCallers,
   sessionCredentialHeader,
-  assertPluginCallScope,
-  assertPluginDeviceAccess,
   extensionRouteRegistrations,
   extensionWebSocketRegistrations,
-  forbiddenWsQueryTokenKeys,
-  normalizePluginWsPath,
-  issuePluginStreamTicket,
-  consumePluginStreamTicket,
+  streamBindings,
   creationHooks,
   permissionDefaultResolvers,
   quota,
@@ -93,18 +83,6 @@ export function createPluginBindings({
     getPrincipal: (request) =>
       request && typeof request === 'object' ? principals.get(request) : undefined,
     logWarn: (fields, message) => app.log.warn(fields, message),
-  });
-  const deviceBindings = createPluginDeviceBindings({
-    service,
-    hub,
-    node,
-    localDeviceId,
-    localDeviceName,
-    localNodeRuntime,
-    shareGrants,
-    principals,
-    assertPluginCallScope,
-    assertPluginDeviceAccess,
   });
   const pluginBindings: PluginHostBindings = {
     registerSessionCreationHook(pluginId, hook) {
@@ -324,63 +302,7 @@ export function createPluginBindings({
         allowRequestAs: options?.allowRequestAs,
       });
     },
-    registerWebSocket(pluginId, path, handler, options) {
-      if (typeof handler !== 'function') {
-        throw new Error(`Invalid WebSocket handler for plugin ${pluginId}`);
-      }
-      const { apiPath, fullUrl } = normalizePluginWsPath(pluginId, path);
-      if (extensionWebSocketRegistrations.some((reg) => reg.fullUrl === fullUrl)) {
-        throw new Error(`Duplicate plugin WebSocket route: ${fullUrl}`);
-      }
-      const ticketQueryParam = options?.ticketQueryParam?.trim() || 'ticket';
-      if (forbiddenWsQueryTokenKeys.has(ticketQueryParam.toLowerCase())) {
-        throw new Error(`Invalid ticketQueryParam name: ${ticketQueryParam}`);
-      }
-      const activeConnections = new Set<ActivePluginWsEntry>();
-      const registration: ExtensionWebSocketRegistration = {
-        pluginId,
-        path: apiPath,
-        fullUrl,
-        handler,
-        allowUserPrincipals: options?.allowUserPrincipals === true,
-        requireTicket: options?.requireTicket !== false,
-        ticketQueryParam,
-        resourceAction: options?.resourceAction ?? 'read',
-        allowOfflineDevice: options?.allowOfflineDevice === true,
-        authorize: options?.authorize,
-        activeConnections,
-      };
-      extensionWebSocketRegistrations.push(registration);
-      return {
-        revoke(filter, reason = 'connection revoked') {
-          let closedCount = 0;
-          for (const entry of [...activeConnections]) {
-            const match =
-              !filter ||
-              filter({
-                principal: entry.principal,
-                deviceId: entry.getDeviceId(),
-                metadata: entry.metadata,
-              });
-            if (match) {
-              entry.revoke(4003, reason);
-              closedCount++;
-            }
-          }
-          return closedCount;
-        },
-        activeCount() {
-          return activeConnections.size;
-        },
-      };
-    },
-    issueStreamTicket(pluginId, options) {
-      return issuePluginStreamTicket(pluginId, options);
-    },
-    consumeStreamTicket(pluginId, ticket) {
-      return consumePluginStreamTicket(pluginId, ticket);
-    },
-    ...deviceBindings,
+    ...streamBindings,
     getRequestPrincipal(request) {
       if (!request || typeof request !== 'object') return undefined;
       return principals.get(request);

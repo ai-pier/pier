@@ -3,19 +3,18 @@ import { PierError } from '@ai-pier/core';
 import type {
   ConsumedPluginStreamTicket,
   IssuedPluginStreamTicket,
+  PierDeviceStream,
   PluginPrincipal,
   PluginRouteOptions,
   PluginStreamTicketOptions,
 } from '@ai-pier/core/plugin';
 import type { ActivePluginWsEntry, ExtensionWebSocketRegistration } from './plugin-stream-types.ts';
 import type { AccessContext } from '../server.ts';
-export function createPluginStreams({
-  hub,
-  shareGrants,
-  principals,
-  webSessionIds,
-  eventBus,
-}: AccessContext) {
+import type { PluginHostBindings } from '../plugin-server.ts';
+import { createPluginDeviceBindings } from './plugin-device-bindings.ts';
+
+export function createPluginStreams(context: AccessContext) {
+  const { hub, journal, shareGrants, principals, webSessionIds, eventBus } = context;
   const extensionRouteRegistrations: Array<{
     pluginId: string;
     register: (api: unknown) => void;
@@ -50,6 +49,50 @@ export function createPluginStreams({
       }
     }
   });
+  const deviceStreamsBySession = new Map<string, Set<() => void>>();
+  async function openSessionDeviceStream(
+    request: unknown,
+    signal: AbortSignal | undefined,
+    open: (signal: AbortSignal | undefined) => Promise<PierDeviceStream>,
+  ): Promise<PierDeviceStream> {
+    const sessionId = webSessionIds.get(request as object);
+    if (!sessionId) return open(signal);
+
+    // Subscribe before reading durable state so a revocation cannot slip between
+    // request authentication, the active check and transport handoff.
+    const entries = deviceStreamsBySession.get(sessionId) ?? new Set<() => void>();
+    deviceStreamsBySession.set(sessionId, entries);
+    const controller = new AbortController();
+    let stream: PierDeviceStream | undefined;
+    const revoke = () => {
+      if (stream) stream.close(4001, 'session revoked');
+      else {
+        unregister();
+        controller.abort();
+      }
+    };
+    const unregister = () => {
+      if (entries.delete(revoke) && !entries.size) deviceStreamsBySession.delete(sessionId);
+    };
+    entries.add(revoke);
+    try {
+      if (!(await journal.webSessions?.isActive(sessionId)) || controller.signal.aborted) {
+        throw new PierError('unauthorized', '登录会话已失效，请重新登录。', 401);
+      }
+      stream = await open(
+        signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
+      );
+      if (controller.signal.aborted) {
+        stream.close(4001, 'session revoked');
+        throw new PierError('unauthorized', '登录会话已失效，请重新登录。', 401);
+      }
+      stream.onClose(unregister);
+      return stream;
+    } catch (error) {
+      unregister();
+      throw error;
+    }
+  }
   function revokeWebSessionPluginStreams(revokedSessionId: string): void {
     for (const [key, ticket] of pluginStreamTickets.entries()) {
       if (ticketWebSessionIds.get(ticket) === revokedSessionId) {
@@ -60,6 +103,11 @@ export function createPluginStreams({
       if (activePluginWsSessionIds.get(entry) === revokedSessionId) {
         entry.revoke(4001, 'session revoked');
       }
+    }
+    // WS close callbacks may also release their device streams.
+    const entries = deviceStreamsBySession.get(revokedSessionId);
+    if (entries) {
+      for (const revoke of [...entries]) revoke();
     }
   }
   const unsubscribeWebSessionRevoked = eventBus.subscribe((message) => {
@@ -191,6 +239,63 @@ export function createPluginStreams({
     return entry;
   }
 
+  const streamBindings: Pick<
+    PluginHostBindings,
+    'registerWebSocket' | 'issueStreamTicket' | 'consumeStreamTicket'
+  > = {
+    registerWebSocket(pluginId, path, handler, options) {
+      if (typeof handler !== 'function') {
+        throw new Error(`Invalid WebSocket handler for plugin ${pluginId}`);
+      }
+      const { apiPath, fullUrl } = normalizePluginWsPath(pluginId, path);
+      if (extensionWebSocketRegistrations.some((reg) => reg.fullUrl === fullUrl)) {
+        throw new Error(`Duplicate plugin WebSocket route: ${fullUrl}`);
+      }
+      const ticketQueryParam = options?.ticketQueryParam?.trim() || 'ticket';
+      if (forbiddenWsQueryTokenKeys.has(ticketQueryParam.toLowerCase())) {
+        throw new Error(`Invalid ticketQueryParam name: ${ticketQueryParam}`);
+      }
+      const activeConnections = new Set<ActivePluginWsEntry>();
+      const registration: ExtensionWebSocketRegistration = {
+        pluginId,
+        path: apiPath,
+        fullUrl,
+        handler,
+        allowUserPrincipals: options?.allowUserPrincipals === true,
+        requireTicket: options?.requireTicket !== false,
+        ticketQueryParam,
+        resourceAction: options?.resourceAction ?? 'read',
+        allowOfflineDevice: options?.allowOfflineDevice === true,
+        authorize: options?.authorize,
+        activeConnections,
+      };
+      extensionWebSocketRegistrations.push(registration);
+      return {
+        revoke(filter, reason = 'connection revoked') {
+          let closedCount = 0;
+          for (const entry of [...activeConnections]) {
+            const match =
+              !filter ||
+              filter({
+                principal: entry.principal,
+                deviceId: entry.getDeviceId(),
+                metadata: entry.metadata,
+              });
+            if (match) {
+              entry.revoke(4003, reason);
+              closedCount++;
+            }
+          }
+          return closedCount;
+        },
+        activeCount() {
+          return activeConnections.size;
+        },
+      };
+    },
+    issueStreamTicket: issuePluginStreamTicket,
+    consumeStreamTicket: consumePluginStreamTicket,
+  };
   return {
     extensionRouteRegistrations,
     extensionWebSocketRegistrations,
@@ -203,8 +308,10 @@ export function createPluginStreams({
     forbiddenWsQueryTokenKeys,
     unsubscribeDeviceDisconnect,
     unsubscribeWebSessionRevoked,
-    normalizePluginWsPath,
-    issuePluginStreamTicket,
+    streamBindings: {
+      ...streamBindings,
+      ...createPluginDeviceBindings({ ...context, openSessionDeviceStream }),
+    },
     consumePluginStreamTicket,
   };
 }

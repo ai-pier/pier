@@ -425,8 +425,12 @@ export class NodePluginRuntime {
     params?: Record<string, unknown>;
     maxBufferedBytes?: number;
     idleTimeoutMs?: number;
+    signal?: AbortSignal;
   }): Promise<PierDeviceStream> {
     await this.init();
+    if (input.signal?.aborted) {
+      throw new PierError('stream_aborted', '建立设备数据流已取消。', 499);
+    }
     if (this.closed) {
       throw new PierError('device_offline', '节点插件运行时已关闭。', 503);
     }

@@ -9,7 +9,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { FederatedService } from '../federated-service.ts';
 import type { HubPrincipal } from '../hub-policy.ts';
-import type { HostContext } from '../server.ts';
+import type { AccessContext } from '../server.ts';
 
 export function createPluginDeviceBindings({
   service,
@@ -22,8 +22,9 @@ export function createPluginDeviceBindings({
   principals,
   assertPluginCallScope,
   assertPluginDeviceAccess,
+  openSessionDeviceStream,
 }: Pick<
-  HostContext,
+  AccessContext,
   | 'service'
   | 'hub'
   | 'node'
@@ -34,7 +35,13 @@ export function createPluginDeviceBindings({
   | 'principals'
   | 'assertPluginCallScope'
   | 'assertPluginDeviceAccess'
->) {
+> & {
+  openSessionDeviceStream: (
+    request: unknown,
+    signal: AbortSignal | undefined,
+    open: (signal: AbortSignal | undefined) => Promise<PierDeviceStream>,
+  ) => Promise<PierDeviceStream>;
+}) {
   return {
     async listDevices(options?: ListDevicesOptions): Promise<PierPluginDeviceInfo[]> {
       await localNodeRuntime.init();
@@ -183,41 +190,24 @@ export function createPluginDeviceBindings({
       }
       const targetPluginId = options.pluginId ?? callerPluginId;
       assertPluginCallScope(callerPluginId, targetPluginId);
-      await assertPluginDeviceAccess(callerPluginId, options.request, deviceId);
-      if (deviceId === localDeviceId) {
-        return localNodeRuntime.openLocalStream({
+      const { request, signal, connectTimeoutMs } = options;
+      await assertPluginDeviceAccess(callerPluginId, request, deviceId);
+      return openSessionDeviceStream(request, signal, (openSignal) => {
+        const input = {
           pluginId: targetPluginId,
           callerPluginId,
           streamType: options.streamType,
           params: options.params,
           maxBufferedBytes: options.maxBufferedBytes,
           idleTimeoutMs: options.idleTimeoutMs,
-        });
-      }
-      if (!hub) {
-        throw new PierError('device_not_found', '设备不存在。', 404);
-      }
-      if (service instanceof FederatedService) {
-        return service.openRemoteDeviceStream(deviceId, {
-          pluginId: targetPluginId,
-          callerPluginId,
-          streamType: options.streamType,
-          params: options.params,
-          maxBufferedBytes: options.maxBufferedBytes,
-          idleTimeoutMs: options.idleTimeoutMs,
-          connectTimeoutMs: options.connectTimeoutMs,
-          signal: options.signal,
-        });
-      }
-      return hub.openDeviceStream(deviceId, {
-        pluginId: targetPluginId,
-        callerPluginId,
-        streamType: options.streamType,
-        params: options.params,
-        maxBufferedBytes: options.maxBufferedBytes,
-        idleTimeoutMs: options.idleTimeoutMs,
-        connectTimeoutMs: options.connectTimeoutMs,
-        signal: options.signal,
+          signal: openSignal,
+        };
+        if (deviceId === localDeviceId) return localNodeRuntime.openLocalStream(input);
+        if (!hub) throw new PierError('device_not_found', '设备不存在。', 404);
+        const remote = { ...input, connectTimeoutMs };
+        return service instanceof FederatedService
+          ? service.openRemoteDeviceStream(deviceId, remote)
+          : hub.openDeviceStream(deviceId, remote);
       });
     },
   };
