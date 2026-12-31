@@ -1,6 +1,14 @@
 import type { EventSource as EventSourceInstance } from 'eventsource';
-import type { CatalogPatchEvent, DeviceMaintenance, PierEvent } from '@ai-pier/core';
-import type { PierSubscriptionOptions } from './workspace-client.ts';
+import {
+  isNonNegativeSafeInt,
+  parseCatalogPatchEvent,
+  parseDeviceStatusChangedEvent,
+  parseLivePatchEvent,
+  parseWorkspacePermissionDefaultChangedEvent,
+  type DeviceMaintenance,
+  type PierEvent,
+} from '@ai-pier/core';
+import type { PierReadyMeta, PierSubscriptionOptions } from './workspace-client.ts';
 
 const RAW_NON_200_PATTERN = /^Non-200 status code \((\d+)\)/i;
 
@@ -103,42 +111,76 @@ export function openPierEventStream(params: {
         options.onMaintenance?.(notice ?? undefined);
       });
       source.addEventListener('catalog.patch', (e) => {
-        const patch = JSON.parse(e.data) as CatalogPatchEvent;
-        if (
-          patch &&
-          typeof patch === 'object' &&
-          Number.isSafeInteger(patch.revision) &&
-          Array.isArray(patch.changes)
-        ) {
-          options.onCatalogPatch?.(patch);
+        try {
+          const patch = parseCatalogPatchEvent(JSON.parse(e.data));
+          if (patch) {
+            options.onCatalogPatch?.(patch);
+          }
+        } catch {
+          // Malformed SSE frame is ignored without advancing client cursor.
         }
       });
       source.addEventListener('catalog', (e) => {
-        const { revision } = JSON.parse(e.data) as { revision: number };
-        if (Number.isSafeInteger(revision)) options.onCatalog?.(revision);
+        try {
+          const { revision } = JSON.parse(e.data) as { revision: unknown };
+          if (isNonNegativeSafeInt(revision)) options.onCatalog?.(revision);
+        } catch {
+          // Malformed SSE frame is ignored.
+        }
+      });
+      source.addEventListener('workspace.permission-default.changed', (e) => {
+        try {
+          const parsed = parseWorkspacePermissionDefaultChangedEvent(JSON.parse(e.data));
+          if (parsed) options.onPermissionDefaultChanged?.(parsed);
+        } catch {
+          // Malformed permission-default event frame is ignored.
+        }
+      });
+      source.addEventListener('device.status', (e) => {
+        try {
+          const parsed = parseDeviceStatusChangedEvent(JSON.parse(e.data));
+          if (parsed) options.onDeviceStatus?.(parsed);
+        } catch {
+          // Malformed device.status event frame is ignored.
+        }
+      });
+      source.addEventListener('live.patch', (e) => {
+        try {
+          const parsed = parseLivePatchEvent(JSON.parse(e.data));
+          if (parsed) options.onLivePatch?.(parsed);
+        } catch {
+          // Malformed live.patch event frame is ignored.
+        }
       });
       source.addEventListener('heartbeat', () => options.onHeartbeat?.());
       for (const type of ['ready', 'reset']) {
         source.addEventListener(type, (e) => {
           let catalogRevision: number | undefined;
+          let permissionDefaultRevision: number | undefined;
           if (typeof e.data === 'string' && e.data) {
             try {
-              const parsed = JSON.parse(e.data) as { catalogRevision?: unknown };
-              if (
-                typeof parsed.catalogRevision === 'number' &&
-                Number.isSafeInteger(parsed.catalogRevision)
-              ) {
+              const parsed = JSON.parse(e.data) as {
+                catalogRevision?: unknown;
+                permissionDefaultRevision?: unknown;
+              };
+              if (isNonNegativeSafeInt(parsed.catalogRevision)) {
                 catalogRevision = parsed.catalogRevision;
+              }
+              if (isNonNegativeSafeInt(parsed.permissionDefaultRevision)) {
+                permissionDefaultRevision = parsed.permissionDefaultRevision;
               }
             } catch {
               // Legacy servers or empty payloads omit structured ready metadata.
             }
           }
-          options.onReady?.(
-            Number(e.lastEventId),
-            type === 'reset',
-            catalogRevision !== undefined ? { catalogRevision } : undefined,
-          );
+          const meta: PierReadyMeta | undefined =
+            catalogRevision !== undefined || permissionDefaultRevision !== undefined
+              ? {
+                  ...(catalogRevision !== undefined ? { catalogRevision } : {}),
+                  ...(permissionDefaultRevision !== undefined ? { permissionDefaultRevision } : {}),
+                }
+              : undefined;
+          options.onReady?.(Number(e.lastEventId), type === 'reset', meta);
         });
       }
       source.onerror = (e) => {

@@ -298,26 +298,25 @@ export function collectSessionDrainTargets(params: {
   keys: ReturnType<typeof pierQueryKeys>;
 }): void {
   const { all, sessions, detailSessions, liveSessions, dirty, cache, keys } = params;
-  if (all) dirty.set('sessions', keys.sessions);
-  else {
-    for (const id of sessions) dirty.set('session:' + id, keys.session(id));
-    for (const id of detailSessions) {
-      if (!sessions.has(id)) {
-        dirty.set('detail:' + id, keys.detail(id));
-        if (hasConversationQueries(cache, keys, id, false)) {
-          dirty.set('conversation:' + id, keys.conversations(id));
-        }
+  if (all) {
+    dirty.set('sessions', keys.sessions);
+    return;
+  }
+  for (const id of sessions) dirty.set('session:' + id, keys.session(id));
+  for (const id of detailSessions) {
+    if (!sessions.has(id)) {
+      dirty.set('detail:' + id, keys.detail(id));
+      if (hasConversationQueries(cache, keys, id, false)) {
+        dirty.set('conversation:' + id, keys.conversations(id));
       }
     }
   }
   for (const id of liveSessions) {
+    // Enforce single recovery read per session within the same drain batch:
+    // if a full/detail read is already scheduled for `id`, do not emit a paired concurrent live GET.
+    if (sessions.has(id) || detailSessions.has(id)) continue;
     dirty.set('live:' + id, keys.live(id));
-    if (
-      !all &&
-      !sessions.has(id) &&
-      !dirty.has('conversation:' + id) &&
-      hasConversationQueries(cache, keys, id, true)
-    ) {
+    if (!dirty.has('conversation:' + id) && hasConversationQueries(cache, keys, id, true)) {
       dirty.set('conversation:' + id, keys.conversations(id));
     }
   }
@@ -363,11 +362,17 @@ export function alignCatalogWithReadyRevision(params: {
 }
 
 export type SessionInvalidationKind =
+  | 'none'
   | 'live'
   | 'detail'
-  | 'detail-and-live'
+  | 'detail-then-live'
   | 'full'
   | 'deferred-detail';
+
+const NOOP_SESSION_DETAIL_EVENTS = new Set<string>([
+  'session.read_cursors.updated',
+  'attention.changed',
+]);
 
 const FULL_SESSION_RESET_EVENTS = new Set<string>(['session.removed', 'session.capabilities']);
 
@@ -376,14 +381,12 @@ const LIVE_ELIGIBLE_STREAM_EVENTS = new Set<string>(['message.delta', 'message.p
 /**
  * Decide the narrowest query invalidation scope for an incoming `PierObservation`.
  *
- * Eliminates the `transcript.changed` → `keys.session(id)` prefix invalidation storm:
- * - Streaming deltas with an active `live` query refresh ONLY `keys.live(id)` (plus active
- *   `keys.conversations(id)` queries via prefix match).
- * - Non-terminal `transcript.changed` / `turn.*` / `message.*` / `tool.*` / `session.updated`
- *   refresh ONLY `keys.detail(id)` and cached/active `keys.conversations(id)` queries (never
- *   wiping stable `history`, `tool-body`, or `operation` queries).
- * - Only destructive/structural events (`session.removed`, `session.capabilities`) invalidate
- *   the full `keys.session(id)` prefix.
+ * Guarantees at most ONE recovery read target per event:
+ * - Principal-state events (`session.read_cursors.updated`, `attention.changed`) return `'none'`.
+ * - Pure streaming deltas with an active `live` query refresh ONLY `keys.live(id)`.
+ * - Missing steer-input anchors serialize `'detail-then-live'` (never launching paired concurrent GETs).
+ * - Structural/metadata events refresh ONLY `keys.detail(id)` (and conversations), never `history`/`tool-body`.
+ * - Destructive/capability events (`session.removed`, `session.capabilities`) invalidate `keys.session(id)`.
  */
 export function classifySessionInvalidation(params: {
   event: PierObservation;
@@ -396,6 +399,10 @@ export function classifySessionInvalidation(params: {
 }): SessionInvalidationKind {
   const { event, cache, keys, hasReadLive, detailCooldownMs, lastDetailRefreshAt, now } = params;
   const id = event.sessionId;
+
+  if (!id || NOOP_SESSION_DETAIL_EVENTS.has(event.type)) {
+    return 'none';
+  }
 
   if (FULL_SESSION_RESET_EVENTS.has(event.type)) {
     return 'full';
@@ -423,7 +430,7 @@ export function classifySessionInvalidation(params: {
         .findAll({ queryKey: keys.detail(id), type: 'active' })
         .some((query) => !containsInput(query.state.data, turnId, inputId))
     ) {
-      return 'detail-and-live';
+      return 'detail-then-live';
     }
     return 'live';
   }

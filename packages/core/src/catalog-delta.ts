@@ -1,4 +1,5 @@
 import type { Session, SessionList, SourceIssue } from './index.ts';
+export * from './stream-delta/contracts.ts';
 
 export type CatalogProjection = 'compact-v1';
 
@@ -35,6 +36,9 @@ export interface CatalogDeltaResponse {
   revision: number;
   changes: CatalogChangeEntry[];
   fullSyncRequired?: false;
+  /** True when more complete revision pages exist beyond `revision` up to `latestRevision`. */
+  hasMore?: boolean;
+  latestRevision?: number;
   projection?: CatalogProjection;
   catalog?: SessionList['catalog'];
   machineId?: string;

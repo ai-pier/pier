@@ -18,6 +18,7 @@ import type {
   LanCaCertificateDownload,
   PierWorkspace,
   WorkspacePermissionDefault,
+  WorkspacePermissionDefaultSnapshot,
 } from './workspace-types.ts';
 
 /**
@@ -92,21 +93,61 @@ export class WorkspaceDeviceClient extends PierTransport {
       ...(expiresAt && { expiresAt }),
     };
   }
-  getWorkspacePermissionDefault(options: { signal?: AbortSignal } = {}) {
-    return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', options);
+  async getWorkspacePermissionDefaultSnapshot(
+    options: { signal?: AbortSignal } = {},
+  ): Promise<WorkspacePermissionDefaultSnapshot> {
+    const res = await this.request<{
+      defaultDispatchPermissionMode: WorkspacePermissionDefault['defaultDispatchPermissionMode'];
+      revision?: number;
+    }>('/api/workspace/permission-default', options);
+    return {
+      defaultDispatchPermissionMode: res.defaultDispatchPermissionMode,
+      revision:
+        typeof res.revision === 'number' && Number.isSafeInteger(res.revision) && res.revision >= 0
+          ? res.revision
+          : 0,
+    };
   }
-  setWorkspacePermissionDefault(
+  async getWorkspacePermissionDefault(
+    options: { signal?: AbortSignal } = {},
+  ): Promise<WorkspacePermissionDefault> {
+    const res = await this.getWorkspacePermissionDefaultSnapshot(options);
+    return { defaultDispatchPermissionMode: res.defaultDispatchPermissionMode };
+  }
+  async setWorkspacePermissionDefaultSnapshot(
     defaultDispatchPermissionMode:
       | WorkspacePermissionDefault['defaultDispatchPermissionMode']
       | 'unset',
     options: { signal?: AbortSignal } = {},
-  ) {
-    return this.request<WorkspacePermissionDefault>('/api/workspace/permission-default', {
+  ): Promise<WorkspacePermissionDefaultSnapshot> {
+    const res = await this.request<{
+      defaultDispatchPermissionMode: WorkspacePermissionDefault['defaultDispatchPermissionMode'];
+      revision?: number;
+    }>('/api/workspace/permission-default', {
       ...options,
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ defaultDispatchPermissionMode }),
     });
+    return {
+      defaultDispatchPermissionMode: res.defaultDispatchPermissionMode,
+      revision:
+        typeof res.revision === 'number' && Number.isSafeInteger(res.revision) && res.revision >= 0
+          ? res.revision
+          : 0,
+    };
+  }
+  async setWorkspacePermissionDefault(
+    defaultDispatchPermissionMode:
+      | WorkspacePermissionDefault['defaultDispatchPermissionMode']
+      | 'unset',
+    options: { signal?: AbortSignal } = {},
+  ): Promise<WorkspacePermissionDefault> {
+    const res = await this.setWorkspacePermissionDefaultSnapshot(
+      defaultDispatchPermissionMode,
+      options,
+    );
+    return { defaultDispatchPermissionMode: res.defaultDispatchPermissionMode };
   }
   deviceInvitation(origin: string) {
     return this.request<DeviceInvitation>('/api/devices/invitation', {

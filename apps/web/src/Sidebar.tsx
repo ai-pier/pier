@@ -102,7 +102,7 @@ export function Sidebar({
       }
       const sid = row.dataset.sessionId;
       if (sid && sid !== selectedRef.current) {
-        scheduler.cancelPending();
+        scheduler.cancelInFlight();
         onSelectRef.current(sid);
       }
     };

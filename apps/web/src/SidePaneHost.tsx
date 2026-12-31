@@ -16,6 +16,7 @@ export { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
 import { usePlugins } from './plugin-host.ts';
 import { appBase } from './environment.ts';
 import type { UiLocale } from './i18n.tsx';
+import { ThreadVisibilityContext } from './thread-window/visibility-context.ts';
 
 export type SidePaneEntry =
   | {
@@ -277,7 +278,11 @@ export function SidePaneHost({
             {isEn ? 'Open in Console' : '在主工作台打开'}
           </button>
         ),
-        content: ({ isActive }) => renderSessionPane(entry.sessionId, isActive),
+        content: ({ isActive }) => (
+          <ThreadVisibilityContext.Provider value={open && isActive}>
+            {renderSessionPane(entry.sessionId, isActive)}
+          </ThreadVisibilityContext.Provider>
+        ),
       });
     } else if (entry.kind === 'plugin') {
       const registered = plugins.getSidePaneTab(entry.pluginTabKey);

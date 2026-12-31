@@ -4,6 +4,8 @@ import {
   WorkspacePermissionSettingsStore,
   type WorkspaceDispatchPermissionMode,
   type WorkspaceDispatchPermissionModeOption,
+  type WorkspacePermissionDefaultState,
+  type WorkspacePermissionDefaultWriteResult,
   type WorkspacePermissionSettings,
 } from '../permission-defaults.ts';
 import type { PostgresTableNames } from './postgres-schema.ts';
@@ -11,6 +13,13 @@ import type { SqlExecutor } from './types.ts';
 
 // Same schema boundary as the Hub's master credential. An explicit clear is a durable decision.
 const key = 'workspace:default-dispatch-permission-mode';
+const revisionKey = 'workspace:default-dispatch-permission-mode:revision';
+
+function parseRevision(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
 
 export class PostgresWorkspacePermissionSettings implements WorkspacePermissionSettings {
   private readonly db: SqlExecutor;
@@ -22,10 +31,10 @@ export class PostgresWorkspacePermissionSettings implements WorkspacePermissionS
   }
 
   async init(directory: string): Promise<void> {
-    const shared = await this.read();
+    const shared = await this.readRow();
     const legacy = new WorkspacePermissionSettingsStore(directory);
     // The old file contains neither a Hub identity nor proof of authority over this schema.
-    if (shared !== undefined) {
+    if (shared.present) {
       if (statSync(legacy.file, { throwIfNoEntry: false })) {
         process.emitWarning(
           'PostgreSQL owns the workspace dispatch default. Archive the ignored workspace-settings.json after review.',
@@ -41,34 +50,117 @@ export class PostgresWorkspacePermissionSettings implements WorkspacePermissionS
     }
   }
 
-  private async read(): Promise<WorkspaceDispatchPermissionModeOption | undefined> {
-    const { rows } = await this.db.query<{ value: unknown }>(
-      `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
-      [key],
+  private async readRow(): Promise<{
+    present: boolean;
+    option: WorkspaceDispatchPermissionModeOption | undefined;
+    revision: number;
+  }> {
+    const { rows } = await this.db.query<{ key: string; value: unknown }>(
+      `SELECT key, value FROM ${this.tables.journalSettings} WHERE key IN ($1, $2)`,
+      [key, revisionKey],
     );
-    if (!rows.length) return undefined;
-    const value = rows[0].value;
-    if (value === 'unset' || isWorkspaceDispatchPermissionMode(value)) return value;
+    let rawMode: unknown;
+    let present = false;
+    let rawRevision: unknown;
+    for (const row of rows) {
+      if (row.key === key) {
+        present = true;
+        rawMode = row.value;
+      } else if (row.key === revisionKey) {
+        rawRevision = row.value;
+      }
+    }
+    if (!present) {
+      return { present: false, option: undefined, revision: parseRevision(rawRevision) };
+    }
+    if (rawMode === 'unset' || isWorkspaceDispatchPermissionMode(rawMode)) {
+      const revision = parseRevision(rawRevision);
+      return {
+        present: true,
+        option: rawMode,
+        revision: revision === 0 && rawMode !== 'unset' ? 1 : revision,
+      };
+    }
     throw new Error('Invalid PostgreSQL workspace dispatch permission default');
   }
 
-  async getDefaultDispatchPermissionMode(): Promise<WorkspaceDispatchPermissionMode | undefined> {
-    const mode = await this.read();
-    return mode === 'unset' ? undefined : mode;
+  async getDefaultDispatchPermissionState(): Promise<WorkspacePermissionDefaultState> {
+    const row = await this.readRow();
+    return {
+      mode: row.option === 'unset' ? undefined : row.option,
+      revision: row.revision,
+    };
   }
 
-  async setDefaultDispatchPermissionMode(mode: WorkspaceDispatchPermissionMode | null) {
+  async getDefaultDispatchPermissionMode(): Promise<WorkspaceDispatchPermissionMode | undefined> {
+    const state = await this.getDefaultDispatchPermissionState();
+    return state.mode;
+  }
+
+  async setDefaultDispatchPermissionModeWithRevision(
+    mode: WorkspaceDispatchPermissionMode | null,
+  ): Promise<WorkspacePermissionDefaultWriteResult> {
     if (mode !== null && !isWorkspaceDispatchPermissionMode(mode)) {
       throw new Error('Invalid workspace dispatch permission default');
     }
     const value = mode ?? 'unset';
-    const { rows } = await this.db.query<{ value: unknown }>(
-      `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2)
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value RETURNING value`,
-      [key, value],
+    const table = this.tables.journalSettings;
+    const { rows } = await this.db.query<{
+      value: unknown;
+      changed: boolean;
+      revision: unknown;
+    }>(
+      `WITH prev AS (
+         SELECT
+           MAX(CASE WHEN key = $1 THEN value END) AS prev_mode,
+           MAX(CASE WHEN key = $3 THEN value END) AS prev_rev
+         FROM ${table}
+         WHERE key IN ($1, $3)
+       ),
+       diff AS (
+         SELECT (COALESCE((SELECT prev_mode FROM prev), 'unset') IS DISTINCT FROM $2) AS changed
+       ),
+       upsert_mode AS (
+         INSERT INTO ${table} (key, value)
+         VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+         RETURNING value
+       ),
+       upsert_rev AS (
+         INSERT INTO ${table} (key, value)
+         SELECT $3,
+           CASE
+             WHEN (SELECT changed FROM diff)
+               THEN (COALESCE(NULLIF((SELECT prev_rev FROM prev), ''), '0')::BIGINT + 1)::TEXT
+             ELSE COALESCE(NULLIF((SELECT prev_rev FROM prev), ''), '0')
+           END
+         ON CONFLICT (key) DO UPDATE
+           SET value = CASE
+             WHEN (SELECT changed FROM diff)
+               THEN (COALESCE(NULLIF(${table}.value, ''), '0')::BIGINT + 1)::TEXT
+             ELSE ${table}.value
+           END
+         RETURNING value
+       )
+       SELECT
+         (SELECT value FROM upsert_mode) AS value,
+         (SELECT changed FROM diff) AS changed,
+         (SELECT value FROM upsert_rev) AS revision`,
+      [key, value, revisionKey],
     );
-    if (rows[0]?.value !== value)
+    const row = rows[0];
+    if (!row || row.value !== value) {
       throw new Error('Failed to store workspace dispatch permission default');
-    return mode ?? undefined;
+    }
+    return {
+      mode: mode ?? undefined,
+      revision: parseRevision(row.revision),
+      changed: Boolean(row.changed),
+    };
+  }
+
+  async setDefaultDispatchPermissionMode(mode: WorkspaceDispatchPermissionMode | null) {
+    const res = await this.setDefaultDispatchPermissionModeWithRevision(mode);
+    return res.mode;
   }
 }

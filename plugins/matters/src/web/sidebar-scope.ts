@@ -76,18 +76,20 @@ export function createSidebarScope(
     }
   }
 
-  function runRefreshNow() {
+  function runRefreshNow(includeReadCursors = false) {
     clearPendingRefresh();
     lastRefreshAt = now();
     refresh();
-    readCursors.refreshFromServer();
+    if (includeReadCursors) {
+      readCursors.refreshFromServer();
+    }
   }
 
   function schedulePassiveRefresh() {
     if (disposed) return;
     const elapsed = now() - lastRefreshAt;
     if (lastRefreshAt === 0 || elapsed >= cooldownMs) {
-      runRefreshNow();
+      runRefreshNow(false);
       return;
     }
     if (pendingRefreshTimer === undefined) {
@@ -97,7 +99,6 @@ export function createSidebarScope(
         if (disposed) return;
         lastRefreshAt = now();
         refresh();
-        readCursors.refreshFromServer();
       }, waitMs);
     }
   }
@@ -105,7 +106,6 @@ export function createSidebarScope(
   function markRefreshed() {
     clearPendingRefresh();
     lastRefreshAt = now();
-    readCursors.refreshFromServer();
   }
 
   // Layer 1: Persistent normal-mode sidebar scope (when hasActiveFilter === false).
@@ -380,7 +380,8 @@ export function createSidebarScope(
           : focusedScope,
         drillMatterId,
       });
-      if (manual || bypassCooldown) runRefreshNow();
+      if (manual) runRefreshNow(true);
+      else if (bypassCooldown) runRefreshNow(false);
       else if (changed && hadRevision) schedulePassiveRefresh();
     }
     syncSelection();

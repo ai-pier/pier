@@ -1,9 +1,16 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { compareIsoTimestamps, type PierEvent } from '@ai-pier/core';
+import type { PierEvent } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { buildSseCatalogPatch } from './event-stream-catalog.ts';
 import { lookupCatalogProjectionDeps } from './catalog-change-projector.ts';
+import {
+  mergeMonotonicReadCursors,
+  readAdminPermissionDefaultRevision,
+  resolveIsAdminRequest,
+  SseControlEventQueue,
+} from './delta-stream/sse-control-events.ts';
 import type { DeviceHub } from './device-hub.ts';
+import type { WorkspacePermissionSettings } from './permission-defaults.ts';
 import {
   lookupSessionSummaryProjector,
   type SessionSummaryProjector,
@@ -15,9 +22,10 @@ import {
 } from './event-stream-writer.ts';
 import type { HubEventBus } from './storage/event-bus.ts';
 import type { EventStoreInput } from './storage/event-types.ts';
-import { createSafeCursorMap, isForbiddenReadCursorKey } from './storage/read-cursors.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 import type { JournalStorage, MaybePromise } from './storage/types.ts';
+
+export { mergeMonotonicReadCursors };
 
 const DEFAULT_SSE_HEARTBEAT_MS = 15_000;
 const DEFAULT_SSE_POLL_BACKSTOP_MS = 5_000;
@@ -38,44 +46,14 @@ export interface EventStreamOptions {
   hub?: DeviceHub;
   journal?: JournalStorage;
   sessionSummaryProjector?: SessionSummaryProjector;
+  /** Optional explicit permission-default settings store & admin predicate (falls back to store-bound server deps). */
+  workspacePermissionSettings?: WorkspacePermissionSettings;
+  isAdminRequest?: (req: FastifyRequest) => boolean;
 }
 
 interface EphemeralItem {
   event: PierEvent;
   requiresSessionAuth: boolean;
-}
-
-interface PendingReadCursorSlot {
-  cursors: Record<string, string>;
-  observedAt: string;
-}
-
-interface PendingAttentionChangeSlot {
-  principalId: string;
-  observedAt: string;
-  sessionIds?: string[];
-  action?: 'dismiss' | 'restore';
-  allSessions?: boolean;
-}
-
-/**
- * Merge incoming read-cursor timestamps monotonically into `target` so backpressure
- * coalescing never regresses a newer read timestamp back to an older one (P2-2).
- */
-export function mergeMonotonicReadCursors(
-  target: Record<string, string>,
-  incoming: Readonly<Record<string, string>>,
-): boolean {
-  let updated = false;
-  for (const [sid, readAt] of Object.entries(incoming)) {
-    if (isForbiddenReadCursorKey(sid) || !readAt) continue;
-    const prev = target[sid];
-    if (!prev || compareIsoTimestamps(readAt, prev) > 0) {
-      target[sid] = readAt;
-      updated = true;
-    }
-  }
-  return updated;
 }
 
 function enqueueEphemeralItem(queue: EphemeralItem[], next: EphemeralItem): void {
@@ -143,16 +121,12 @@ export function eventRoutes(
         }
       };
 
-      // Dedicated per-principal monotonic read-cursor coalescing slot so bursts of normal
-      // ephemeral events can NEVER evict pending read-cursor sync updates (P2-2).
-      const pendingReadCursors = new Map<string, PendingReadCursorSlot>();
-      let pendingAttentionChange: PendingAttentionChangeSlot | undefined;
+      // Dedicated coalescing queues for read cursors, attention, permission-default, and device status.
       const ephemeralQueue: EphemeralItem[] = [];
+      const controlQueue = new SseControlEventQueue();
+      const isAdmin = () => resolveIsAdminRequest(store, options, readPrincipalId, req);
 
-      const hasPendingEphemeral = () =>
-        pendingReadCursors.size > 0 ||
-        pendingAttentionChange !== undefined ||
-        ephemeralQueue.length > 0;
+      const hasPendingEphemeral = () => ephemeralQueue.length > 0 || controlQueue.hasPending();
 
       const writer = new SseConnectionWriter({
         reply,
@@ -205,32 +179,9 @@ export function eventRoutes(
         if (message.type === 'session.read_cursors.updated') {
           const clientPrincipalId = readPrincipalId?.(req);
           if (!clientPrincipalId || clientPrincipalId !== message.principalId) return;
-          const filteredCursors = createSafeCursorMap();
-          if (sessionFilter) {
-            if (
-              !isForbiddenReadCursorKey(sessionFilter) &&
-              Object.hasOwn(message.cursors, sessionFilter)
-            ) {
-              const match = message.cursors[sessionFilter];
-              if (match) filteredCursors[sessionFilter] = match;
-            }
-          } else {
-            for (const [sid, readAt] of Object.entries(message.cursors)) {
-              if (!isForbiddenReadCursorKey(sid) && readAt) {
-                filteredCursors[sid] = readAt;
-              }
-            }
+          if (controlQueue.recordReadCursors(message.principalId, message.cursors, sessionFilter)) {
+            wake();
           }
-          if (!Object.keys(filteredCursors).length) return;
-          let slot = pendingReadCursors.get(message.principalId);
-          if (!slot) {
-            slot = { cursors: createSafeCursorMap(), observedAt: new Date().toISOString() };
-            pendingReadCursors.set(message.principalId, slot);
-          }
-          if (mergeMonotonicReadCursors(slot.cursors, filteredCursors)) {
-            slot.observedAt = new Date().toISOString();
-          }
-          wake();
           return;
         }
         if (message.type === 'attention.changed') {
@@ -245,30 +196,31 @@ export function eventRoutes(
           ) {
             return;
           }
-          const observedAt = new Date().toISOString();
-          if (!pendingAttentionChange) {
-            pendingAttentionChange = {
-              principalId: clientPrincipalId,
-              observedAt,
-              ...(message.sessionIds?.length
-                ? { sessionIds: [...message.sessionIds] }
-                : { allSessions: true }),
-              ...(message.action ? { action: message.action } : {}),
-            };
-          } else {
-            pendingAttentionChange.observedAt = observedAt;
-            if (message.action) pendingAttentionChange.action = message.action;
-            if (!message.sessionIds?.length || pendingAttentionChange.allSessions) {
-              pendingAttentionChange.allSessions = true;
-              pendingAttentionChange.sessionIds = undefined;
-            } else {
-              const mergedIds = new Set([
-                ...(pendingAttentionChange.sessionIds ?? []),
-                ...message.sessionIds,
-              ]);
-              pendingAttentionChange.sessionIds = [...mergedIds];
-            }
+          controlQueue.recordAttentionChange(clientPrincipalId, message.sessionIds, message.action);
+          wake();
+          return;
+        }
+        if (message.type === 'workspace.permission-default.changed') {
+          if (sessionFilter || !isAdmin()) return;
+          if (
+            controlQueue.recordPermissionDefault({
+              revision: message.revision,
+              defaultDispatchPermissionMode: message.defaultDispatchPermissionMode,
+            })
+          ) {
+            wake();
           }
+          return;
+        }
+        if (message.type === 'device.status') {
+          if (sessionFilter) return;
+          const allowed =
+            isAdmin() || (Boolean(message.ownerId) && readPrincipalId?.(req) === message.ownerId);
+          if (!allowed) return;
+          controlQueue.recordDeviceStatus({
+            deviceId: message.deviceId,
+            online: message.online,
+          });
           wake();
           return;
         }
@@ -312,9 +264,8 @@ export function eventRoutes(
         unsubscribeDirectory?.();
         unsubscribeBus?.();
         maintenanceListeners?.delete(announce);
-        pendingReadCursors.clear();
-        pendingAttentionChange = undefined;
         ephemeralQueue.length = 0;
+        controlQueue.clear();
         wake();
       };
 
@@ -356,11 +307,18 @@ export function eventRoutes(
         let directoryRevision = await store.directoryRevision();
         let page = await store.replay(cursor, sessionFilter);
         if (page.reset !== undefined) cursor = page.reset;
+        const permissionDefaultRevision = !sessionFilter
+          ? await readAdminPermissionDefaultRevision(store, options, isAdmin())
+          : undefined;
         if (signal.aborted || !reply.sse.isConnected) return;
         const sentReady = await writer.send({
           event: page.reset === undefined ? 'ready' : 'reset',
           id: String(cursor),
-          data: { cursor, catalogRevision: directoryRevision },
+          data: {
+            cursor,
+            catalogRevision: directoryRevision,
+            ...(permissionDefaultRevision !== undefined ? { permissionDefaultRevision } : {}),
+          },
         });
         if (!sentReady) return;
         const current = readMaintenance?.();
@@ -379,7 +337,6 @@ export function eventRoutes(
             const revision = await store.directoryRevision();
             if (revision !== directoryRevision) {
               const previousRevision = directoryRevision;
-              directoryRevision = revision;
               const boundProjection = lookupCatalogProjectionDeps(store);
               const resolvedProjector =
                 options?.sessionSummaryProjector ??
@@ -399,8 +356,14 @@ export function eventRoutes(
               });
               if (patch) {
                 if (!(await writer.send({ event: 'catalog.patch', data: patch }))) break;
+                directoryRevision = patch.revision;
+                if (patch.revision < revision) {
+                  directoryDirty = true;
+                }
+              } else {
+                directoryRevision = revision;
+                if (!(await writer.send({ event: 'catalog', data: { revision } }))) break;
               }
-              if (!(await writer.send({ event: 'catalog', data: { revision } }))) break;
             }
           }
           if (page.rows.length > 0) {
@@ -439,54 +402,16 @@ export function eventRoutes(
               }
             }
           }
-          while (pendingReadCursors.size > 0 && !signal.aborted && reply.sse.isConnected) {
-            const firstEntry = pendingReadCursors.entries().next().value as
-              | [string, PendingReadCursorSlot]
-              | undefined;
-            if (!firstEntry) break;
-            const [principalId, slot] = firstEntry;
-            pendingReadCursors.delete(principalId);
-            const sessionIds = Object.keys(slot.cursors);
-            if (!sessionIds.length) continue;
-            const cursorEvent: PierEvent = {
-              cursor: 0,
-              type: 'session.read_cursors.updated',
-              sessionId: sessionIds[0]!,
-              agent: 'pier',
-              source: 'snapshot',
-              observedAt: slot.observedAt,
-              payload: {
-                principalId,
-                cursors: slot.cursors,
-              },
-            };
-            // Intentionally omit SSE `id` so ephemeral bus frames never overwrite Last-Event-ID.
-            if (!(await writer.send({ event: 'pier', data: cursorEvent }))) break;
-          }
-          if (pendingAttentionChange && !signal.aborted && reply.sse.isConnected) {
-            const slot = pendingAttentionChange;
-            pendingAttentionChange = undefined;
-            const attentionState = readAttentionDismissalState
-              ? await readAttentionDismissalState(slot.principalId)
-              : { dismissals: {}, revision: 0 };
-            if (!signal.aborted && reply.sse.isConnected) {
-              const attentionEvent: PierEvent = {
-                cursor: 0,
-                type: 'attention.changed',
-                sessionId: slot.sessionIds?.[0] ?? '',
-                agent: 'pier',
-                source: 'snapshot',
-                observedAt: slot.observedAt,
-                payload: {
-                  principalId: slot.principalId,
-                  revision: attentionState.revision,
-                  dismissals: attentionState.dismissals,
-                  ...(slot.sessionIds?.length ? { sessionIds: slot.sessionIds } : {}),
-                  ...(slot.action ? { action: slot.action } : {}),
-                },
-              };
-              if (!(await writer.send({ event: 'pier', data: attentionEvent }))) break;
-            }
+          if (
+            !(await controlQueue.flush({
+              writer,
+              isAdmin,
+              signal,
+              isConnected: () => reply.sse.isConnected,
+              readAttentionDismissalState,
+            }))
+          ) {
+            break;
           }
           while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
             const item = ephemeralQueue.shift()!;
@@ -517,11 +442,20 @@ export function eventRoutes(
             if (page.reset !== undefined) {
               cursor = page.reset;
               directoryRevision = await store.directoryRevision();
+              const resetPermissionRev = !sessionFilter
+                ? await readAdminPermissionDefaultRevision(store, options, isAdmin())
+                : undefined;
               if (
                 !(await writer.send({
                   event: 'reset',
                   id: String(cursor),
-                  data: { cursor, catalogRevision: directoryRevision },
+                  data: {
+                    cursor,
+                    catalogRevision: directoryRevision,
+                    ...(resetPermissionRev !== undefined
+                      ? { permissionDefaultRevision: resetPermissionRev }
+                      : {}),
+                  },
                 }))
               ) {
                 break;

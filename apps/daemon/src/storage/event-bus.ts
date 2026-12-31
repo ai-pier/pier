@@ -1,4 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import {
+  isNonNegativeSafeInt,
+  isValidWorkspacePermissionDefaultMode,
+  type WorkspacePermissionDefaultModeValue,
+} from '@ai-pier/core';
 import { quoteIdent, validatePostgresSchema } from './postgres-schema.ts';
 import type { SqlExecutor } from './types.ts';
 
@@ -18,7 +23,12 @@ export type HubEventBusMessage =
       principalId: string;
       cursors: Record<string, string>;
     }
-  | { type: 'session.queue.changed'; sessionId: string; queuedCount: number };
+  | { type: 'session.queue.changed'; sessionId: string; queuedCount: number }
+  | {
+      type: 'workspace.permission-default.changed';
+      revision: number;
+      defaultDispatchPermissionMode: WorkspacePermissionDefaultModeValue;
+    };
 
 export interface HubEventBusEnvelope {
   readonly originId: string;
@@ -95,6 +105,7 @@ const VALID_MESSAGE_TYPES = new Set([
   'device.status',
   'session.read_cursors.updated',
   'session.queue.changed',
+  'workspace.permission-default.changed',
 ]);
 
 export interface SplitReadCursorBusMessagesOptions {
@@ -218,6 +229,14 @@ export function parseHubEventBusPayload(raw: string): HubEventBusEnvelope | unde
   if (!msg || typeof msg !== 'object') return undefined;
   const msgRec = msg as Record<string, unknown>;
   if (typeof msgRec.type !== 'string' || !VALID_MESSAGE_TYPES.has(msgRec.type)) return undefined;
+  if (msgRec.type === 'workspace.permission-default.changed') {
+    if (
+      !isNonNegativeSafeInt(msgRec.revision) ||
+      !isValidWorkspacePermissionDefaultMode(msgRec.defaultDispatchPermissionMode)
+    ) {
+      return undefined;
+    }
+  }
   return {
     originId: rec.originId,
     emittedAt: rec.emittedAt,

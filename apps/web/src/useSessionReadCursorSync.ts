@@ -35,6 +35,7 @@ export function createSessionReadCursorSyncController(
     (() => typeof document === 'undefined' || document.visibilityState === 'visible');
   const isShareGuest = options.isShareGuest ?? (() => Boolean(currentBrowserShareScope()));
   const synced = new Map<string, string>();
+  const inflight = new Map<string, string>();
   let latest: SessionReadCursorSyncState = {
     sessionId: '',
     effectiveTs: '',
@@ -53,7 +54,12 @@ export function createSessionReadCursorSyncController(
     if (disposed || shareDenied || !latest.active || latest.disabled) return undefined;
     if (!latest.sessionId || !latest.effectiveTs || !isVisible() || isShareGuest()) return;
     const prev = synced.get(latest.sessionId);
-    return prev && compareIsoTimestamps(prev, latest.effectiveTs) >= 0 ? undefined : latest;
+    if (prev && compareIsoTimestamps(prev, latest.effectiveTs) >= 0) return undefined;
+    const activeInflight = inflight.get(latest.sessionId);
+    if (activeInflight && compareIsoTimestamps(activeInflight, latest.effectiveTs) >= 0) {
+      return undefined;
+    }
+    return latest;
   };
   const flushNow = () => {
     timer = undefined;
@@ -61,6 +67,7 @@ export function createSessionReadCursorSyncController(
     if (!target) return;
     const { sessionId, effectiveTs } = target;
     synced.set(sessionId, effectiveTs);
+    inflight.set(sessionId, effectiveTs);
     // Strictly anchor read progress to the server-authored readable watermark; never use client Date.now().
     void Promise.resolve(
       options.markSessionsRead([sessionId], {
@@ -79,6 +86,11 @@ export function createSessionReadCursorSyncController(
           err && typeof err === 'object' ? (err as { status?: unknown; code?: unknown }) : null;
         if (e?.status === 403 && e?.code === 'share_scope_denied') shareDenied = true;
         else if (!disposed) console.debug('[web] markSessionsRead failed', err);
+      })
+      .finally(() => {
+        if (inflight.get(sessionId) === effectiveTs) {
+          inflight.delete(sessionId);
+        }
       });
   };
   const schedule = () => {

@@ -2,6 +2,7 @@ import { useLayoutEffect, type Dispatch, type RefObject, type SetStateAction } f
 import type { Detail } from '@ai-pier/core';
 import { exchangeStartAt } from '@ai-pier/core/timeline';
 import { nearTranscriptEnd, type createTranscriptAutoLoadGuard } from './transcript-viewport.ts';
+import { findMessageIndexCached } from './thread-window/outline-index.ts';
 
 export interface TranscriptJump {
   messageId: string;
@@ -18,6 +19,8 @@ export function useTranscriptJump({
   guard,
   setFirstId,
   setShowLatest,
+  pinnedMessageId,
+  setPinnedMessageId,
   flashHighlight,
 }: {
   jump?: TranscriptJump;
@@ -28,15 +31,19 @@ export function useTranscriptJump({
   guard: RefObject<ReturnType<typeof createTranscriptAutoLoadGuard> | undefined>;
   setFirstId: Dispatch<SetStateAction<string | undefined>>;
   setShowLatest: Dispatch<SetStateAction<boolean>>;
+  pinnedMessageId?: string;
+  setPinnedMessageId?: Dispatch<SetStateAction<string | undefined>>;
   flashHighlight(target: HTMLElement): void;
 }) {
   useLayoutEffect(() => {
     if (!jump || jump === handledJump.current) return;
-    const index = messages.findIndex((m) => m.id === jump.messageId);
+    const index = findMessageIndexCached(messages, jump.messageId);
     if (index < 0) return;
     const exchangeStart = exchangeStartAt(messages, index);
     if (index < start) {
-      setFirstId(messages[exchangeStart].id);
+      setFirstId(messages[exchangeStart]?.id);
+      // Proactively pin the target exchange so long virtualized threads mount it on the first pass.
+      setPinnedMessageId?.(jump.messageId);
       return;
     }
     const fallbackId = messages[exchangeStart]?.id;
@@ -49,12 +56,33 @@ export function useTranscriptJump({
             `[data-message-id="${CSS.escape(fallbackId)}"]`,
           )
         : null);
-    if (target && viewport.current) {
+    if (!target) {
+      if (setPinnedMessageId && pinnedMessageId !== jump.messageId) {
+        setPinnedMessageId(jump.messageId);
+      }
+      return;
+    }
+    if (viewport.current) {
       handledJump.current = jump;
       target.scrollIntoView({ block: jump.align ?? 'start' });
       guard.current!.markProgrammaticJump(viewport.current);
       setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
       flashHighlight(target);
+      if (setPinnedMessageId && pinnedMessageId === jump.messageId) {
+        const targetId = jump.messageId;
+        const release = () => setPinnedMessageId((cur) => (cur === targetId ? undefined : cur));
+        if (typeof requestAnimationFrame === 'function') {
+          let innerRaf = 0;
+          const outerRaf = requestAnimationFrame(() => {
+            innerRaf = requestAnimationFrame(release);
+          });
+          return () => {
+            cancelAnimationFrame(outerRaf);
+            if (innerRaf) cancelAnimationFrame(innerRaf);
+          };
+        }
+        release();
+      }
     }
   }, [
     jump,
@@ -65,6 +93,8 @@ export function useTranscriptJump({
     guard,
     setFirstId,
     setShowLatest,
+    pinnedMessageId,
+    setPinnedMessageId,
     flashHighlight,
   ]);
 }

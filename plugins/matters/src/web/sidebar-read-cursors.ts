@@ -236,21 +236,6 @@ export function createSidebarReadCursors(
       if (incoming && mergeServerCursors(incoming)) host.invalidate();
     }) ?? (() => {});
 
-  const onVisibilityChange = () => {
-    if (!disposed && typeof document !== 'undefined' && document.visibilityState === 'visible') {
-      refreshFromServer();
-    }
-  };
-  const onOnline = () => {
-    if (!disposed) refreshFromServer();
-  };
-  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('visibilitychange', onVisibilityChange);
-  }
-  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('online', onOnline);
-  }
-
   refreshFromServer();
 
   return {
@@ -267,12 +252,6 @@ export function createSidebarReadCursors(
       disposed = true;
       fetchAbort?.abort();
       fetchAbort = undefined;
-      if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
-        document.removeEventListener('visibilitychange', onVisibilityChange);
-      }
-      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-        window.removeEventListener('online', onOnline);
-      }
       unsubscribeEvents();
     },
   };
