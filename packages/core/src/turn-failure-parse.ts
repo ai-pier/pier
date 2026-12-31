@@ -295,7 +295,14 @@ export function collectFailureFields(
   for (const key of ['code', 'errorCode', 'error_code', 'type', 'codexErrorInfo']) {
     const raw = record[key];
     if (typeof raw === 'string' && raw.trim()) out.codes.push(raw.trim());
-    else if (raw && typeof raw === 'object') collectFailureFields(raw, out, refMs, depth + 1);
+    else if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 400 && raw <= 599) {
+      out.statuses.push(raw);
+    } else if (raw && typeof raw === 'object') {
+      collectFailureFields(raw, out, refMs, depth + 1);
+    }
+  }
+  if (typeof record.reason === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(record.reason.trim())) {
+    out.codes.push(record.reason.trim());
   }
   for (const key of ['status', 'httpStatus', 'http_status', 'statusCode', 'status_code']) {
     const raw = record[key];
@@ -321,6 +328,8 @@ export function collectFailureFields(
   }
   for (const key of [
     'message',
+    'validation_error_message',
+    'validationErrorMessage',
     'detail',
     'reason',
     'error',

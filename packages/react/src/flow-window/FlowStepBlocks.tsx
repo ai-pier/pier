@@ -5,7 +5,8 @@ import { Visualization } from '../flow/Visualization.tsx';
 import { RichText } from '../flow/RichText.tsx';
 import { FlowAttachments } from '../flow/FlowAttachments.tsx';
 import { QuestionAnswerCard } from '../flow/QuestionAnswerCard.tsx';
-import { Disclosure, Notice, PlanStep, Reasoning, ToolStep } from '../flow/Steps.tsx';
+import { Disclosure, PlanStep, Reasoning, ToolStep } from '../flow/Steps.tsx';
+import { Notice } from '../flow/NoticeCard.tsx';
 import { UserBubble } from '../flow/UserBubble.tsx';
 import type { FlowHostScope } from '../flow/useStableFlowHost.ts';
 
@@ -164,7 +165,7 @@ export const FlowStepItem = memo(function FlowStepItem({
         renderers?.notice,
         scope,
         { message, presentation: p },
-        <Notice notice={p} text={text} />,
+        <Notice notice={p} text={text} isEn={scope.isEn} />,
       );
       break;
     case 'visualization':

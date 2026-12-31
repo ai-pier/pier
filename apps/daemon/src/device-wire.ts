@@ -337,6 +337,15 @@ export const eventBatchSchema = z
                 ]),
                 code: z.string().max(128).optional(),
                 detail: z.string().max(512),
+                links: z
+                  .array(
+                    z.object({
+                      url: z.string().max(2048),
+                      label: z.string().max(128).optional(),
+                    }),
+                  )
+                  .max(4)
+                  .optional(),
                 resetsAt: z.string().max(100).optional(),
                 retryable: z.boolean(),
                 observedAt: z.string().max(100).optional(),

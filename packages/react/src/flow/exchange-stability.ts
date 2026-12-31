@@ -1,6 +1,18 @@
 import type { Message, Presentation, TurnSummary } from '@ai-pier/core';
 import type { Exchange } from '@ai-pier/core/timeline';
 
+function noticeLinksEqual(
+  a: Extract<Presentation, { kind: 'notice' }>['links'],
+  b: Extract<Presentation, { kind: 'notice' }>['links'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i]?.url !== b[i]?.url || a[i]?.label !== b[i]?.label) return false;
+  }
+  return true;
+}
+
 function presentationsEqual(a: Presentation | undefined, b: Presentation | undefined): boolean {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind) return false;
@@ -30,7 +42,12 @@ function presentationsEqual(a: Presentation | undefined, b: Presentation | undef
     }
     case 'notice': {
       const bn = b as Extract<Presentation, { kind: 'notice' }>;
-      return a.title === bn.title && a.status === bn.status && a.detail === bn.detail;
+      return (
+        a.title === bn.title &&
+        a.status === bn.status &&
+        a.detail === bn.detail &&
+        noticeLinksEqual(a.links, bn.links)
+      );
     }
     case 'visualization': {
       const bv = b as Extract<Presentation, { kind: 'visualization' }>;

@@ -4,10 +4,16 @@ import {
   classifyTurnFailure,
   extractLastFailedUserText,
   extractLastTurnFailure,
+  extractTurnFailureLinks,
   isAbnormalReadOnlyAccess,
   isShareReadOnlyAccess,
+  normalizeTurnFailure,
   parseResetTimestamp,
+  sanitizeActionUrl,
   sanitizeFailureDetail,
+  sanitizeTurnFailure,
+  sessionTurnFailureSchema,
+  splitTextWithSafeUrls,
   type Detail,
   type Message,
 } from '../src/index.ts';
@@ -334,4 +340,171 @@ test('isAbnormalReadOnlyAccess separates normal in-use/pending/capability restri
     }),
     true,
   );
+});
+
+test('classifyTurnFailure extracts Google RPC VALIDATION_REQUIRED links, deduplicates, caps at 4, and redacts sensitive queries', () => {
+  const result = classifyTurnFailure({
+    text: 'Verification Required',
+    detail: {
+      code: 403,
+      reason: 'VALIDATION_REQUIRED',
+      details: [
+        JSON.stringify({
+          '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+          reason: 'VALIDATION_REQUIRED',
+          domain: 'cloudcode-pa.googleapis.com',
+          metadata: {
+            validation_error_message: 'Verify your account to continue.',
+            validation_url:
+              'https://accounts.google.com/v3/signin/continue?plt=sample_challenge_token&continue=https://example.com/done?api_key=leak_nested&flowName=GlifWebSignIn&authuser=0&token=secret_tok&cookie=sid123',
+            validation_url_link_text: 'Verify your account',
+            appeal_url: 'https://support.example.com/appeal?case=42&api_key=secret_key',
+            appeal_url_link_text: 'Submit appeal',
+            validation_learn_more_url: 'https://support.google.com/accounts?p=example_help',
+            validation_learn_more_link_text: 'Learn more',
+          },
+        }),
+        JSON.stringify({
+          '@type': 'type.googleapis.com/google.rpc.Help',
+          links: [
+            {
+              description: 'Verify your account',
+              url: 'https://accounts.google.com/v3/signin/continue?plt=sample_challenge_token&continue=https://example.com/done&flowName=GlifWebSignIn&authuser=0',
+            },
+            {
+              description: 'Extra Docs 1',
+              url: 'https://docs.example.com/verify-1',
+            },
+            {
+              description: 'Extra Docs 2',
+              url: 'https://docs.example.com/verify-2',
+            },
+          ],
+        }),
+      ],
+    },
+  });
+
+  assert.equal(result.kind, 'auth_required');
+  assert.equal(result.code, 'VALIDATION_REQUIRED');
+  assert.equal(result.retryable, false);
+  assert.ok(result.links);
+  assert.equal(result.links.length, 4, 'links must be deduplicated and capped at 4');
+  assert.equal(result.links[0].label, 'Verify your account');
+  assert.match(result.links[0].url, /^https:\/\/accounts\.google\.com\/v3\/signin\/continue\?/);
+  assert.ok(result.links[0].url.includes('plt=sample_challenge_token'));
+  assert.ok(result.links[0].url.includes('flowName=GlifWebSignIn'));
+  assert.ok(result.links[0].url.includes('authuser=0'));
+  assert.ok(!result.links[0].url.includes('secret_tok'));
+  assert.ok(!result.links[0].url.includes('sid123'));
+  assert.ok(!result.links[0].url.includes('leak_nested'));
+  assert.equal(result.links[1].url, 'https://support.example.com/appeal?case=42');
+  assert.equal(result.links[1].label, 'Submit appeal');
+  assert.equal(result.links[2].url, 'https://support.google.com/accounts?p=example_help');
+  assert.equal(result.links[2].label, 'Learn more');
+  assert.equal(result.links[3].url, 'https://docs.example.com/verify-1');
+});
+
+test('failure link sanitization strictly rejects non-http(s) XSS protocols, strips userinfo/fragments, and normalizes TurnFailure', () => {
+  for (const unsafe of [
+    'javascript:alert(1)',
+    'JAVASCRIPT:alert(document.cookie)',
+    'data:text/html,<script>alert(1)</script>',
+    'file:///etc/passwd',
+    'vbscript:msgbox(1)',
+    'mailto:user@example.com',
+    'https://example.com/' + 'a'.repeat(2100),
+  ]) {
+    assert.equal(sanitizeActionUrl(unsafe), undefined, `must reject ${unsafe}`);
+  }
+
+  assert.equal(
+    sanitizeActionUrl(
+      'https://alice:hunter2@accounts.example.com/verify?ok=1&Authorization=Bearer%20eyJabcdef123#access_token=tok999',
+    ),
+    'https://accounts.example.com/verify?ok=1',
+  );
+
+  const extracted = extractTurnFailureLinks({
+    links: [
+      { url: 'javascript:alert(1)', label: 'evil' },
+      { url: 'data:text/html,hi', label: 'evil2' },
+      { url: 'https://verify.example.com/step1' },
+    ],
+    text: 'Please visit [Verify Now](https://verify.example.com/step1) or https://help.example.com/guide.',
+  });
+  assert.deepEqual(extracted, [
+    { url: 'https://verify.example.com/step1', label: 'Verify Now' },
+    { url: 'https://help.example.com/guide' },
+  ]);
+
+  const sanitized = sanitizeTurnFailure({
+    kind: 'auth_required',
+    code: 'VALIDATION_REQUIRED',
+    detail:
+      'Verification needed with api_key=sk-secret1234567890 at https://verify.example.com/go?token=badtok',
+    links: [
+      { url: 'javascript:alert(1)', label: 'XSS' },
+      { url: 'https://verify.example.com/go?token=badtok', label: 'Verify' },
+    ],
+    retryable: false,
+  });
+  assert.ok(!sanitized.detail.includes('sk-secret1234567890'));
+  assert.ok(!sanitized.detail.includes('badtok'));
+  assert.deepEqual(sanitized.links, [{ url: 'https://verify.example.com/go', label: 'Verify' }]);
+
+  const normalized = normalizeTurnFailure(sanitized);
+  assert.deepEqual(normalized, sanitized);
+
+  const parsed = sessionTurnFailureSchema.safeParse(sanitized);
+  assert.equal(parsed.success, true);
+  const badParsed = sessionTurnFailureSchema.safeParse({
+    ...sanitized,
+    links: [{ url: 'javascript:alert(1)', label: 'XSS' }],
+  });
+  assert.equal(badParsed.success, false);
+
+  const segments = splitTextWithSafeUrls(
+    'See "https://verify.example.com/go?ok=1&api_key=leak" and javascript:alert(1).',
+  );
+  assert.deepEqual(segments, [
+    { kind: 'text', text: 'See "' },
+    {
+      kind: 'link',
+      text: 'https://verify.example.com/go?ok=1',
+      href: 'https://verify.example.com/go?ok=1',
+    },
+    { kind: 'text', text: '" and javascript:alert(1).' },
+  ]);
+
+  const failedNotice: Message[] = [
+    {
+      id: 'm1',
+      turnId: 't1',
+      role: 'system',
+      nativeType: 'errorMessage',
+      text: 'Verification Required',
+      presentation: {
+        kind: 'notice',
+        title: '账号需要验证，请在 Antigravity 中完成验证后重发',
+        status: 'failed',
+        links: [
+          {
+            url: 'https://accounts.google.com/v3/signin/continue?plt=demo',
+            label: 'Verify your account',
+          },
+        ],
+        detail: { code: 403, reason: 'VALIDATION_REQUIRED' },
+      },
+    },
+  ];
+  const fromNotice = extractLastTurnFailure(failedNotice);
+  assert.equal(fromNotice?.kind, 'auth_required');
+  assert.equal(fromNotice?.code, 'VALIDATION_REQUIRED');
+  assert.deepEqual(fromNotice?.links, [
+    {
+      url: 'https://accounts.google.com/v3/signin/continue?plt=demo',
+      label: 'Verify your account',
+    },
+  ]);
 });
