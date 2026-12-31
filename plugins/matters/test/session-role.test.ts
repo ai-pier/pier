@@ -3,9 +3,14 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { pluginProtocolVersion, type PierPluginServerHost } from '@ai-pier/core/runtime';
+import {
+  pluginProtocolVersion,
+  type PierPluginServerHost,
+  type PluginSubject,
+} from '@ai-pier/core/runtime';
+import type { FastifyInstance } from 'fastify';
 import { createPierHub } from '../../../packages/hub/src/index.ts';
-import { createMattersPlugin } from '../src/index.ts';
+import { createMattersPlugin, type MatterWorkspaceSnapshot } from '../src/index.ts';
 
 test('session role honors matter ownership through requestAs and scopes matter grants', async (t) => {
   const stateDir = await mkdtemp(join(tmpdir(), 'pier-matters-role-'));
@@ -184,4 +189,201 @@ test('POST /api/matters/:matterId/sessions and MCP matter_assign enforce user se
   assert.match(String(ownMcpAssign.json().coordinatorHint ?? ''), /Alice Matter/);
   assert.match(String(ownMcpAssign.json().instruction ?? ''), /<pier-matter>/);
   assert.match(String(ownMcpAssign.json().instruction ?? ''), /role=coordinator/);
+});
+
+test('cross-plugin requestAs allows GET /api/matters/workspace with tenant isolation and keeps unallowed routes 403', async (t) => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'pier-matters-workspace-requestas-'));
+  let caller!: PierPluginServerHost;
+  const capturedSubjects = new Map<string, PluginSubject | undefined>();
+  const hub = await createPierHub({
+    stateDir,
+    plugins: [
+      {
+        protocolVersion: pluginProtocolVersion,
+        id: 'workspace-probe',
+        name: 'Workspace probe',
+        server(host) {
+          caller = host;
+          host.registerRoutes(
+            (rawApi) => {
+              const api = rawApi as FastifyInstance;
+              api.get<{ Querystring: { key?: string } }>(
+                '/workspace-probe/capture',
+                async (req) => {
+                  capturedSubjects.set(req.query.key ?? 'default', host.captureSubject(req));
+                  return { ok: true };
+                },
+              );
+            },
+            { allowUserPrincipals: true },
+          );
+        },
+      },
+      createMattersPlugin(),
+    ],
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+
+  async function post<T>(url: string, payload: object): Promise<T> {
+    const res = await hub.app.inject({
+      method: 'POST',
+      url,
+      headers: { authorization: 'Bearer ' + hub.masterToken },
+      payload,
+    });
+    assert.equal(res.statusCode, 200);
+    return res.json<T>();
+  }
+
+  const aliceMatter = await post<{ id: string; title: string }>('/api/matters', {
+    title: 'Alice Workspace Matter',
+    ownerId: 'alice',
+  });
+  const bobMatter = await post<{ id: string; title: string }>('/api/matters', {
+    title: 'Bob Workspace Matter',
+    ownerId: 'bob',
+  });
+  await post(`/api/matters/${aliceMatter.id}/sessions`, {
+    sessionId: 'codex.src.alice-coord',
+    role: 'coordinator',
+  });
+  await post(`/api/matters/${bobMatter.id}/sessions`, {
+    sessionId: 'codex.src.bob-member',
+    role: 'member',
+  });
+  await post(`/api/matters/${aliceMatter.id}/memory`, {
+    title: 'Alice Note',
+    content: 'Alice private workspace fact',
+  });
+  await post(`/api/matters/${bobMatter.id}/memory`, {
+    title: 'Bob Note',
+    content: 'Bob private workspace fact',
+  });
+
+  // 1. Admin caller gets full compact workspace snapshot across tenants
+  for (const origin of ['human', 'automation'] as const) {
+    const adminSnapshot = await caller.requestAs<MatterWorkspaceSnapshot>(
+      { id: 'admin', role: 'admin' },
+      { method: 'GET', origin, url: '/api/matters/workspace?compact=1' },
+    );
+    assert.equal(adminSnapshot.enabled, true);
+    assert.deepEqual(
+      adminSnapshot.matters.map((m) => m.id).sort(),
+      [aliceMatter.id, bobMatter.id].sort(),
+    );
+    assert.equal(adminSnapshot.memoryCounts[aliceMatter.id], 1);
+    assert.equal(adminSnapshot.memoryCounts[bobMatter.id], 1);
+    assert.ok(adminSnapshot.settings !== undefined);
+  }
+
+  // 2. Non-admin subjects only see their own matters, bindings, and memory counts (no admin settings)
+  const aliceCompact = await caller.requestAs<MatterWorkspaceSnapshot>(
+    { id: 'alice', role: 'user' },
+    { method: 'GET', origin: 'automation', url: '/api/matters/workspace?compact=1' },
+  );
+  assert.equal(aliceCompact.enabled, true);
+  assert.deepEqual(
+    aliceCompact.matters.map((m) => ({ id: m.id, title: m.title })),
+    [{ id: aliceMatter.id, title: 'Alice Workspace Matter' }],
+  );
+  assert.deepEqual(
+    aliceCompact.bindings.map((b) => ({ matterId: b.matterId, sessionId: b.sessionId })),
+    [{ matterId: aliceMatter.id, sessionId: 'codex.src.alice-coord' }],
+  );
+  assert.deepEqual(aliceCompact.memoryCounts, { [aliceMatter.id]: 1 });
+  assert.equal(aliceCompact.settings, undefined);
+  assert.equal(aliceCompact.intakes, undefined);
+
+  const bobCompact = await caller.requestAs<MatterWorkspaceSnapshot>(
+    { id: 'bob', role: 'user' },
+    { method: 'GET', origin: 'human', url: '/api/matters/workspace?compact=1' },
+  );
+  assert.deepEqual(
+    bobCompact.matters.map((m) => m.id),
+    [bobMatter.id],
+  );
+  assert.deepEqual(
+    bobCompact.bindings.map((b) => b.sessionId),
+    ['codex.src.bob-member'],
+  );
+  assert.deepEqual(bobCompact.memoryCounts, { [bobMatter.id]: 1 });
+  assert.equal(bobCompact.settings, undefined);
+
+  // Full (non-compact) workspace route is also allowlisted and tenant-isolated
+  const aliceFull = await caller.requestAs<MatterWorkspaceSnapshot>(
+    { id: 'alice', role: 'user' },
+    { method: 'GET', origin: 'human', url: '/api/matters/workspace' },
+  );
+  assert.deepEqual(
+    aliceFull.matters.map((m) => m.id),
+    [aliceMatter.id],
+  );
+
+  // 3. Unallowed sibling & mutating routes remain strictly blocked with 403 forbidden
+  const blockedRequests: Array<{
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
+    url: string;
+    payload?: object;
+  }> = [
+    { method: 'GET', url: '/api/matters/templates' },
+    { method: 'GET', url: '/api/matters/settings' },
+    { method: 'PATCH', url: '/api/matters/settings', payload: { autoGroupEnabled: true } },
+    { method: 'POST', url: '/api/matters', payload: { title: 'Blocked' } },
+    { method: 'PATCH', url: `/api/matters/${aliceMatter.id}`, payload: { title: 'Renamed' } },
+    { method: 'DELETE', url: `/api/matters/${aliceMatter.id}` },
+    { method: 'PUT', url: '/api/matters/order', payload: { matterIds: [aliceMatter.id] } },
+    {
+      method: 'POST',
+      url: `/api/matters/${aliceMatter.id}/sessions`,
+      payload: { sessionId: 'codex.src.extra', role: 'member' },
+    },
+    { method: 'POST', url: '/api/matters/workspace', payload: {} },
+  ];
+  for (const blocked of blockedRequests) {
+    await assert.rejects(
+      caller.requestAs({ id: 'admin', role: 'admin' }, { origin: 'automation', ...blocked }),
+      { status: 403, code: 'forbidden' },
+      `Expected 403 forbidden for ${blocked.method} ${blocked.url}`,
+    );
+  }
+
+  // 4. Scoped MatterGrant and ShareGrant visitors cannot read /api/matters/workspace or capture a subject
+  for (const mode of ['read-only', 'collaborate'] as const) {
+    const grant = await post<{ token: string }>(`/api/matters/${aliceMatter.id}/grants`, { mode });
+    const grantWs = await hub.app.inject({
+      method: 'GET',
+      url: '/api/matters/workspace?compact=1',
+      headers: { authorization: 'Bearer ' + grant.token },
+    });
+    assert.equal(grantWs.statusCode, 403);
+    assert.equal(grantWs.json().error.code, 'matter_grant_denied');
+
+    const grantCapture = await hub.app.inject({
+      method: 'GET',
+      url: `/api/workspace-probe/capture?key=grant-${mode}`,
+      headers: { authorization: 'Bearer ' + grant.token },
+    });
+    assert.equal(grantCapture.statusCode, 401);
+    assert.equal(capturedSubjects.get(`grant-${mode}`), undefined);
+  }
+
+  const shareGrant = await hub.issueSessionGrant('codex.src.alice-coord', { mode: 'reply' });
+  const shareWs = await hub.app.inject({
+    method: 'GET',
+    url: '/api/matters/workspace?compact=1',
+    headers: { authorization: 'Bearer ' + shareGrant.token },
+  });
+  assert.equal(shareWs.statusCode, 403);
+  assert.equal(shareWs.json().error.code, 'share_scope_denied');
+
+  const shareCapture = await hub.app.inject({
+    method: 'GET',
+    url: '/api/workspace-probe/capture?key=share',
+    headers: { authorization: 'Bearer ' + shareGrant.token },
+  });
+  assert.equal(shareCapture.statusCode, 403);
+  assert.equal(capturedSubjects.get('share'), undefined);
 });
