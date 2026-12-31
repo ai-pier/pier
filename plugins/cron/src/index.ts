@@ -11,6 +11,7 @@ import { registerCronServer } from './server.ts';
 import { createCronScheduleOverviewProvider } from './schedule-overview-provider.ts';
 
 export * from './model.ts';
+export * from './retry-policy.ts';
 export * from './schedule.ts';
 export * from './client.ts';
 export { CronStore, cronDatabaseFile, resolveCronDataDir } from './store.ts';

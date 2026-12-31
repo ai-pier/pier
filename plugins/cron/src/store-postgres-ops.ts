@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { cronLimits } from './model.ts';
+import { computeJobSettlementPlan } from './retry-policy.ts';
 import {
   rowToCronJob,
   rowToCronRun,
@@ -144,6 +145,20 @@ export async function migratePostgresCronSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+
+    const appliedV4 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrationsTable} WHERE plugin_id = 'cron' AND version = 4`,
+    );
+    if (appliedV4.rows.length === 0) {
+      await tx.query(
+        `ALTER TABLE ${tables.jobsTable} ADD COLUMN IF NOT EXISTS retry_count INTEGER NOT NULL DEFAULT 0`,
+      );
+      await tx.query(
+        `INSERT INTO ${tables.migrationsTable} (plugin_id, version, name)
+         VALUES ('cron', 4, '004_cron_once_busy_retry')
+         ON CONFLICT (plugin_id, version) DO NOTHING`,
+      );
+    }
   });
 }
 
@@ -160,19 +175,22 @@ export async function claimDueOccurrencePostgres(
   class DuplicateOccurrenceError extends Error {}
   try {
     return await db.transaction<ClaimDueOccurrenceResult>(async (tx) => {
+      const incRunCount = input.incrementRunCount ? 1 : 0;
       const updated = await tx.query<CronJobRow>(
         `UPDATE ${tables.jobsTable}
             SET enabled = $1,
                 next_run_at = $2,
-                last_run_at = $3,
-                last_status = $4,
-                last_error = $5,
-                updated_at = $6
-          WHERE id = $7 AND enabled = TRUE AND next_run_at = $8
+                run_count = run_count + $3,
+                last_run_at = $4,
+                last_status = $5,
+                last_error = $6,
+                updated_at = $7
+          WHERE id = $8 AND enabled = TRUE AND next_run_at = $9
          RETURNING *`,
         [
           input.nextEnabled,
           input.nextRunAt,
+          incRunCount,
           input.startedAt,
           input.status,
           input.error,
@@ -191,7 +209,7 @@ export async function claimDueOccurrencePostgres(
       const claimedJob = rowToCronJob(updated.rows[0]);
       const runId = randomUUID();
       const resolvedSessionId =
-        input.status === 'skipped' || claimedJob.targetMode === 'existing-session'
+        input.status !== 'running' || claimedJob.targetMode === 'existing-session'
           ? claimedJob.sessionId
           : null;
       const resolvedPayload =
@@ -254,8 +272,10 @@ export async function claimDueOccurrencePostgres(
 
 /**
  * Atomically transition a `running` cron_runs row to a terminal status and apply
- * `run_count` / `maxRuns` / `last_status` updates to `cron_jobs` in the SAME
- * transaction, strictly guarded by `WHERE id = $... AND status = 'running'`.
+ * `run_count` / `retry_count` / `maxRuns` / `enabled` / `next_run_at` / `last_status`
+ * updates to `cron_jobs` in the SAME transaction, acquiring row locks strictly in
+ * `jobsTable -> runsTable` order to match `deleteJob` / `claimDueOccurrence` and
+ * prevent deadlocks, strictly guarded by `status = 'running'`.
  */
 export async function settleRunningRunPostgres(
   db: PluginPostgresDatabaseContext,
@@ -263,6 +283,33 @@ export async function settleRunningRunPostgres(
   input: SettleRunningRunInput,
 ): Promise<SettleRunningRunResult> {
   return db.transaction(async (tx) => {
+    const refRes = await tx.query<{ job_id: string }>(
+      `SELECT job_id FROM ${tables.runsTable} WHERE id = $1`,
+      [input.runId],
+    );
+    const jobId = refRes.rows[0]?.job_id;
+    if (!jobId) {
+      return { settled: false, retryScheduled: false };
+    }
+
+    const jobRes = await tx.query<CronJobRow>(
+      `SELECT * FROM ${tables.jobsTable} WHERE id = $1 FOR UPDATE`,
+      [jobId],
+    );
+    const lockedJob = jobRes.rows[0] ? rowToCronJob(jobRes.rows[0]) : undefined;
+
+    const runRes = await tx.query<CronRunRow>(
+      `SELECT ${CRON_RUN_COLUMNS} FROM ${tables.runsTable} WHERE id = $1 FOR UPDATE`,
+      [input.runId],
+    );
+    const lockedRun = runRes.rows[0] ? rowToCronRun(runRes.rows[0]) : undefined;
+    if (!lockedRun || lockedRun.status !== 'running') {
+      return { settled: false, run: lockedRun, job: lockedJob, retryScheduled: false };
+    }
+
+    const plan = lockedJob ? computeJobSettlementPlan(lockedJob, lockedRun, input) : undefined;
+    const runError = plan ? plan.runError : input.error;
+
     const updatedRunRes = await tx.query<CronRunRow>(
       `UPDATE ${tables.runsTable}
           SET status = $1,
@@ -279,57 +326,47 @@ export async function settleRunningRunPostgres(
         input.requestId ?? null,
         input.finishedAt,
         input.durationMs,
-        input.error,
+        runError,
         input.runId,
       ],
     );
 
     if (!updatedRunRes.rows[0]) {
-      const existingRes = await tx.query<CronRunRow>(
-        `SELECT ${CRON_RUN_COLUMNS} FROM ${tables.runsTable} WHERE id = $1`,
-        [input.runId],
-      );
-      const existingRun = existingRes.rows[0] ? rowToCronRun(existingRes.rows[0]) : undefined;
-      let existingJob;
-      if (existingRun) {
-        const jobRes = await tx.query<CronJobRow>(
-          `SELECT * FROM ${tables.jobsTable} WHERE id = $1`,
-          [existingRun.jobId],
-        );
-        existingJob = jobRes.rows[0] ? rowToCronJob(jobRes.rows[0]) : undefined;
-      }
-      return { settled: false, run: existingRun, job: existingJob };
+      return { settled: false, run: lockedRun, job: lockedJob, retryScheduled: false };
     }
 
     const settledRun = rowToCronRun(updatedRunRes.rows[0]);
-    const jobRes = await tx.query<CronJobRow>(
-      `SELECT * FROM ${tables.jobsTable} WHERE id = $1 FOR UPDATE`,
-      [settledRun.jobId],
-    );
-    if (!jobRes.rows[0]) {
-      return { settled: true, run: settledRun, job: undefined };
+    if (!lockedJob || !plan) {
+      return { settled: true, run: settledRun, job: lockedJob, retryScheduled: false };
     }
 
-    const job = rowToCronJob(jobRes.rows[0]);
-    const nextRunCount = input.incrementRunCount ? job.runCount + 1 : job.runCount;
-    const reachedMax =
-      input.incrementRunCount && job.maxRuns !== null && nextRunCount >= job.maxRuns;
     const updatedJobRes = await tx.query<CronJobRow>(
       `UPDATE ${tables.jobsTable}
           SET run_count = $1,
-              last_status = $2,
-              last_error = $3,
-              enabled = CASE WHEN $4 THEN FALSE ELSE enabled END,
-              next_run_at = CASE WHEN $4 THEN NULL ELSE next_run_at END,
-              updated_at = $5
-        WHERE id = $6
+              retry_count = $2,
+              last_status = $3,
+              last_error = $4,
+              enabled = $5,
+              next_run_at = $6,
+              updated_at = $7
+        WHERE id = $8
        RETURNING *`,
-      [nextRunCount, input.status, input.error, reachedMax, input.finishedAt, job.id],
+      [
+        plan.nextRunCount,
+        plan.nextRetryCount,
+        plan.lastStatus,
+        plan.lastError,
+        plan.nextEnabled,
+        plan.nextRunAt,
+        input.finishedAt,
+        lockedJob.id,
+      ],
     );
     return {
       settled: true,
       run: settledRun,
-      job: updatedJobRes.rows[0] ? rowToCronJob(updatedJobRes.rows[0]) : job,
+      job: updatedJobRes.rows[0] ? rowToCronJob(updatedJobRes.rows[0]) : lockedJob,
+      retryScheduled: plan.retryScheduled,
     };
   });
 }

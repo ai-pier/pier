@@ -29,6 +29,7 @@ export type CronJobRow = {
   permission_mode: string | null;
   max_runs: number | string | null;
   run_count: number | string;
+  retry_count?: number | string | null;
   misfire_policy: CronMisfirePolicy;
   next_run_at: string | null;
   last_run_at: string | null;
@@ -132,6 +133,7 @@ export function rowToCronJob(row: CronJobRow): CronJob {
     permissionMode: row.permission_mode,
     maxRuns: row.max_runs === null ? null : Number(row.max_runs),
     runCount: Number(row.run_count),
+    retryCount: Number(row.retry_count ?? 0),
     misfirePolicy: row.misfire_policy,
     nextRunAt: row.next_run_at,
     lastRunAt: row.last_run_at,
@@ -199,6 +201,7 @@ export interface UpdateJobRecord {
   maxRuns: number | null;
   misfirePolicy: CronMisfirePolicy;
   nextRunAt: string | null;
+  retryCount?: number;
   nowIso: string;
 }
 
@@ -220,6 +223,7 @@ export interface InsertRunRecord {
 export interface CronJobRuntimePatch {
   enabled?: boolean;
   runCount?: number;
+  retryCount?: number;
   nextRunAt?: string | null;
   lastRunAt?: string | null;
   lastStatus?: CronRunStatus | null;
@@ -242,7 +246,9 @@ export interface ClaimDueOccurrenceInput {
   nextRunAt: string | null;
   nextEnabled: boolean;
   operationId: string | null;
-  status: 'running' | 'skipped';
+  status: 'running' | 'skipped' | 'failed';
+  /** Increment `run_count` atomically when claiming a terminal `failed` occurrence (e.g. expired retry window). */
+  incrementRunCount?: boolean;
   /** Optional fallback; stores derive authoritative sessionId/payload from the locked job row inside the transaction. */
   sessionId?: string | null;
   /** Pass `null` explicitly only to omit a snapshot (e.g. legacy test fixtures); otherwise derived from the locked job row. */
@@ -257,6 +263,14 @@ export type ClaimDueOccurrenceResult =
   | { claimed: true; job: CronJob; run: CronRun }
   | { claimed: false };
 
+export interface OnceBusyRetrySpec {
+  maxAttempts: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+  windowMs: number;
+  rawError: string;
+}
+
 export interface SettleRunningRunInput {
   runId: string;
   status: Exclude<CronRunStatus, 'running'>;
@@ -266,11 +280,22 @@ export interface SettleRunningRunInput {
   durationMs: number;
   error: string | null;
   incrementRunCount: boolean;
+  /**
+   * Lifecycle transition for one-shot (`once`) scheduled runs:
+   * - `'finalize'`: disable the one-shot job if it has not been concurrently rescheduled.
+   * - `'retry_or_abort'`: evaluate `onceBusyRetry` against the locked latest job row and either
+   *   keep `enabled=true` with bounded backoff `nextRunAt` + incremented `retryCount`, or abort.
+   */
+  onceLifecycle?: 'finalize' | 'retry_or_abort';
+  /** Reset `retry_count = 0` on settlement (used when delivery succeeds). */
+  resetRetryCount?: boolean;
+  /** Required when `onceLifecycle === 'retry_or_abort'`. */
+  onceBusyRetry?: OnceBusyRetrySpec;
 }
 
 export type SettleRunningRunResult =
-  | { settled: true; run: CronRun; job: CronJob | undefined }
-  | { settled: false; run?: CronRun; job?: CronJob };
+  | { settled: true; run: CronRun; job: CronJob | undefined; retryScheduled?: boolean }
+  | { settled: false; run?: CronRun; job?: CronJob; retryScheduled?: false };
 
 export interface RebindSessionJobsInput {
   fromSessionIds: readonly string[];

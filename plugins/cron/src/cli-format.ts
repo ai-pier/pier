@@ -47,7 +47,7 @@ export function formatJobDetail(job: CronJob): string {
     `State: ${job.enabled ? 'enabled' : 'paused'} · Kind: ${job.kind} · Misfire: ${job.misfirePolicy}`,
     `Schedule: ${schedule} · Timezone: ${job.timezone}`,
     `Target: ${target}`,
-    `Runs: ${job.runCount}${job.maxRuns !== null ? ` / ${job.maxRuns}` : ''} · Next: ${job.nextRunAt ?? '—'} · Last: ${job.lastStatus ?? 'never'}${job.lastRunAt ? ` (${job.lastRunAt})` : ''}`,
+    `Runs: ${job.runCount}${job.maxRuns !== null ? ` / ${job.maxRuns}` : ''}${(job.retryCount ?? 0) > 0 ? ` · Retries: ${job.retryCount}` : ''} · Next: ${job.nextRunAt ?? '—'} · Last: ${job.lastStatus ?? 'never'}${job.lastRunAt ? ` (${job.lastRunAt})` : ''}`,
   ];
   if (job.lastError) {
     lines.push(`Last Error: ${job.lastError}`);

@@ -25,7 +25,12 @@ import {
   type SettleRunningRunResult,
   type UpdateJobRecord,
 } from './store-types.ts';
-import { claimDueOccurrenceSqlite, settleRunningRunSqlite } from './store-sqlite-ops.ts';
+import {
+  claimDueOccurrenceSqlite,
+  initCronSqliteSchema,
+  rebindEnabledJobsForSessionsSqlite,
+  settleRunningRunSqlite,
+} from './store-sqlite-ops.ts';
 
 export type { InsertJobRecord, InsertRunRecord, UpdateJobRecord } from './store-types.ts';
 
@@ -73,76 +78,7 @@ export class CronStore {
     this.dataDir = resolveCronDataDir(stateDir, options?.dataDir);
     this.file = join(this.dataDir, cronDatabaseFile);
     this.db = new DatabaseSync(this.file);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = NORMAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 5000;
-
-      CREATE TABLE IF NOT EXISTS cron_jobs (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        kind TEXT NOT NULL CHECK(kind IN ('cron', 'once')),
-        cron_expr TEXT,
-        run_at TEXT,
-        timezone TEXT NOT NULL,
-        target_mode TEXT NOT NULL CHECK(target_mode IN ('existing-session', 'new-session')),
-        session_id TEXT,
-        agent TEXT,
-        cwd TEXT,
-        device_id TEXT,
-        prompt TEXT NOT NULL,
-        permission_mode TEXT,
-        max_runs INTEGER,
-        run_count INTEGER NOT NULL DEFAULT 0,
-        misfire_policy TEXT NOT NULL DEFAULT 'skip' CHECK(misfire_policy IN ('skip', 'run-once')),
-        next_run_at TEXT,
-        last_run_at TEXT,
-        last_status TEXT CHECK(last_status IS NULL OR last_status IN ('running', 'succeeded', 'failed', 'skipped')),
-        last_error TEXT,
-        owner_id TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS cron_runs (
-        id TEXT PRIMARY KEY,
-        job_id TEXT NOT NULL REFERENCES cron_jobs(id) ON DELETE CASCADE,
-        trigger TEXT NOT NULL CHECK(trigger IN ('schedule', 'manual')),
-        status TEXT NOT NULL CHECK(status IN ('running', 'succeeded', 'failed', 'skipped')),
-        session_id TEXT,
-        request_id TEXT,
-        scheduled_at TEXT,
-        payload_json TEXT,
-        started_at TEXT NOT NULL,
-        finished_at TEXT,
-        duration_ms INTEGER,
-        error TEXT
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_cron_jobs_enabled_next
-        ON cron_jobs(enabled, next_run_at);
-
-      CREATE INDEX IF NOT EXISTS idx_cron_runs_job_started
-        ON cron_runs(job_id, started_at DESC);
-    `);
-
-    const runColumns = this.db.prepare('PRAGMA table_info(cron_runs)').all() as Array<{
-      name: string;
-    }>;
-    if (!runColumns.some((col) => col.name === 'scheduled_at')) {
-      this.db.exec('ALTER TABLE cron_runs ADD COLUMN scheduled_at TEXT');
-    }
-    if (!runColumns.some((col) => col.name === 'payload_json')) {
-      this.db.exec('ALTER TABLE cron_runs ADD COLUMN payload_json TEXT');
-    }
-    this.db.exec(`
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_runs_job_scheduled_unique
-        ON cron_runs(job_id, scheduled_at)
-        WHERE scheduled_at IS NOT NULL;
-    `);
-
+    initCronSqliteSchema(this.db);
     this.ensurePrivateFileMode();
   }
 
@@ -182,6 +118,7 @@ export class CronStore {
         `UPDATE cron_jobs
          SET last_status = 'failed',
              last_error = COALESCE(last_error, 'Interrupted by daemon restart'),
+             enabled = CASE WHEN kind = 'once' AND next_run_at IS NULL THEN 0 ELSE enabled END,
              updated_at = ?
          WHERE last_status = 'running'`,
       )
@@ -279,13 +216,13 @@ export class CronStore {
         `INSERT INTO cron_jobs (
           id, name, enabled, kind, cron_expr, run_at, timezone,
           target_mode, session_id, agent, cwd, device_id, prompt,
-          permission_mode, max_runs, run_count, misfire_policy,
+          permission_mode, max_runs, run_count, retry_count, misfire_policy,
           next_run_at, last_run_at, last_status, last_error, owner_id,
           created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, 0, ?,
+          ?, ?, 0, 0, ?,
           ?, NULL, NULL, NULL, ?,
           ?, ?
         )`,
@@ -337,6 +274,7 @@ export class CronStore {
              max_runs = ?,
              misfire_policy = ?,
              next_run_at = ?,
+             retry_count = COALESCE(?, retry_count),
              updated_at = ?
          WHERE id = ?`,
       )
@@ -357,6 +295,7 @@ export class CronStore {
         input.maxRuns,
         input.misfirePolicy,
         input.nextRunAt,
+        input.retryCount ?? null,
         input.nowIso,
         id,
       );
@@ -371,6 +310,7 @@ export class CronStore {
     patch: {
       enabled?: boolean;
       runCount?: number;
+      retryCount?: number;
       nextRunAt?: string | null;
       lastRunAt?: string | null;
       lastStatus?: CronRunStatus | null;
@@ -388,6 +328,10 @@ export class CronStore {
     if (patch.runCount !== undefined) {
       sets.push('run_count = ?');
       params.push(patch.runCount);
+    }
+    if (patch.retryCount !== undefined) {
+      sets.push('retry_count = ?');
+      params.push(patch.retryCount);
     }
     if (patch.nextRunAt !== undefined) {
       sets.push('next_run_at = ?');
@@ -414,53 +358,7 @@ export class CronStore {
 
   rebindEnabledJobsForSessions(input: RebindSessionJobsInput): ReboundCronJob[] {
     this.ensureOpen();
-    const fromIds = [
-      ...new Set(input.fromSessionIds.filter((id) => id && id !== input.toSessionId)),
-    ];
-    if (fromIds.length === 0) return [];
-
-    const placeholders = fromIds.map(() => '?').join(', ');
-    const ownerClause = input.ownerId !== null ? 'owner_id = ?' : 'owner_id IS NULL';
-    const baseParams: SQLInputValue[] =
-      input.ownerId !== null ? [...fromIds, input.ownerId] : [...fromIds];
-
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const matched = this.db
-        .prepare(
-          `SELECT id, session_id
-           FROM cron_jobs
-           WHERE enabled = 1
-             AND target_mode = 'existing-session'
-             AND session_id IN (${placeholders})
-             AND ${ownerClause}
-           ORDER BY created_at ASC, id ASC`,
-        )
-        .all(...baseParams) as Array<{ id: string; session_id: string }>;
-
-      if (matched.length === 0) {
-        this.db.exec('COMMIT');
-        return [];
-      }
-
-      const updateStmt = this.db.prepare(
-        `UPDATE cron_jobs
-         SET session_id = ?, updated_at = ?
-         WHERE id = ?`,
-      );
-      for (const row of matched) {
-        updateStmt.run(input.toSessionId, input.nowIso, row.id);
-      }
-      this.db.exec('COMMIT');
-      return matched.map((row) => ({
-        jobId: row.id,
-        fromSessionId: row.session_id,
-        toSessionId: input.toSessionId,
-      }));
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+    return rebindEnabledJobsForSessionsSqlite(this.db, input);
   }
 
   deleteJob(id: string): boolean {

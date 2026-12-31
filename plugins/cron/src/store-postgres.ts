@@ -95,6 +95,7 @@ export class PostgresCronStore implements CronStoreLike {
         `UPDATE ${this.tables.jobsTable}
             SET last_status = 'failed',
                 last_error = COALESCE(last_error, 'Interrupted by daemon restart'),
+                enabled = CASE WHEN kind = 'once' AND next_run_at IS NULL THEN FALSE ELSE enabled END,
                 updated_at = $1
           WHERE last_status = 'running'`,
         [nowIso],
@@ -195,13 +196,13 @@ export class PostgresCronStore implements CronStoreLike {
         `INSERT INTO ${this.tables.jobsTable} (
           id, name, enabled, kind, cron_expr, run_at, timezone,
           target_mode, session_id, agent, cwd, device_id, prompt,
-          permission_mode, max_runs, run_count, misfire_policy,
+          permission_mode, max_runs, run_count, retry_count, misfire_policy,
           next_run_at, last_run_at, last_status, last_error, owner_id,
           created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5, $6, $7,
           $8, $9, $10, $11, $12, $13,
-          $14, $15, 0, $16,
+          $14, $15, 0, 0, $16,
           $17, NULL, NULL, NULL, $18,
           $19, $20
         )
@@ -253,8 +254,9 @@ export class PostgresCronStore implements CronStoreLike {
               max_runs = $14,
               misfire_policy = $15,
               next_run_at = $16,
-              updated_at = $17
-        WHERE id = $18
+              retry_count = COALESCE($17::integer, retry_count),
+              updated_at = $18
+        WHERE id = $19
        RETURNING *`,
       [
         input.name,
@@ -273,6 +275,7 @@ export class PostgresCronStore implements CronStoreLike {
         input.maxRuns,
         input.misfirePolicy,
         input.nextRunAt,
+        input.retryCount ?? null,
         input.nowIso,
         id,
       ],
@@ -297,6 +300,10 @@ export class PostgresCronStore implements CronStoreLike {
     if (patch.runCount !== undefined) {
       params.push(patch.runCount);
       sets.push(`run_count = $${params.length}`);
+    }
+    if (patch.retryCount !== undefined) {
+      params.push(patch.retryCount);
+      sets.push(`retry_count = $${params.length}`);
     }
     if (patch.nextRunAt !== undefined) {
       params.push(patch.nextRunAt);
