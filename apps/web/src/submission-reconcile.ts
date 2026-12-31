@@ -1,4 +1,4 @@
-import type { Activity, Message } from '@ai-pier/core';
+import type { Activity, Message, TurnSummary } from '@ai-pier/core';
 import {
   evaluateSubmissionEvidence,
   isValidEvidenceTimestamp,
@@ -18,10 +18,18 @@ import {
   TEXT_MATCH_AFTER_MS,
   TEXT_MATCH_BEFORE_MS,
 } from './submission/text-match.ts';
+import {
+  evaluateTailWindowRollout,
+  HISTORY_WINDOW_PASSED_MS,
+  inspectCommittedTailWindow,
+  type CommittedTailWindow,
+} from './submission/window-settlement.ts';
+import type { SubmissionBaseline } from './submission/types.ts';
 
 export { buildRestoredComposerDraft } from './submission/draft-restore.ts';
 
 export {
+  HISTORY_WINDOW_PASSED_MS,
   isAutomatedOrForwardedUserMessage,
   isValidEvidenceTimestamp as isValidTimestamp,
   normalizeSubmissionText,
@@ -34,8 +42,6 @@ export {
   TEXT_MATCH_BEFORE_MS,
   type SubmissionReconcilePhase,
 };
-/** Authoritative history whose earliest timestamp is strictly past `submittedAt + 60s` has passed this send. */
-export const HISTORY_WINDOW_PASSED_MS = 60_000;
 /** A strictly newer user message after `submittedAt + 5s` proves conversation moved on. */
 export const NEWER_USER_TURN_GRACE_MS = 5_000;
 
@@ -201,6 +207,11 @@ export function findEarliestMessageTimestamp(messages: readonly Message[]): numb
 export function evaluateUnlinkedSubmission(input: {
   candidate: ReconcileCandidate;
   messages: readonly Message[];
+  turns?: readonly TurnSummary[];
+  hasEarlier?: boolean;
+  sessionUpdatedAt?: string;
+  tailWindow?: CommittedTailWindow;
+  baseline?: SubmissionBaseline;
   earliestMessageAt?: number;
   otherLocalRequestIds: ReadonlySet<string>;
   claimedMessageIds: ReadonlySet<string>;
@@ -212,6 +223,10 @@ export function evaluateUnlinkedSubmission(input: {
   const {
     candidate,
     messages,
+    turns,
+    hasEarlier = false,
+    sessionUpdatedAt,
+    baseline,
     otherLocalRequestIds,
     claimedMessageIds,
     activeTurnIds,
@@ -236,11 +251,17 @@ export function evaluateUnlinkedSubmission(input: {
     candidate.clientId !== undefined &&
     candidate.clientId === candidate.requestId;
 
+  let rolloutDeadline: number | undefined;
   if (anchorAt !== undefined) {
-    const earliestMessageAt = input.earliestMessageAt ?? findEarliestMessageTimestamp(messages);
+    const earliestMessageAt =
+      input.earliestMessageAt ??
+      input.tailWindow?.earliestMessageAt ??
+      findEarliestMessageTimestamp(messages);
 
-    // (a) History window moved strictly past `anchorAt + 60s` (compacted or paged out).
-    // Strong-identity steer copies are never evicted solely by pagination/window movement.
+    // (a) History window moved strictly past `anchorAt + 60s`.
+    // Non-strong-steer copies settle on either pagination or compaction; strong-identity steer
+    // copies settle ONLY when authoritative pagination (`hasEarlier === true`) proves the turn
+    // rolled behind `history.before` with committed progress and all fresh-steer guards satisfied.
     if (
       !isStrongSteer &&
       earliestMessageAt !== undefined &&
@@ -253,6 +274,36 @@ export function evaluateUnlinkedSubmission(input: {
         unlinked: false,
         canManage: false,
       };
+    }
+
+    if (hasEarlier || input.tailWindow?.hasEarlier) {
+      const tailWindow =
+        input.tailWindow ??
+        inspectCommittedTailWindow({
+          messages,
+          turns,
+          hasEarlier,
+          sessionUpdatedAt,
+        });
+      const rollout = evaluateTailWindowRollout({
+        candidate,
+        tailWindow,
+        activeTurnIds,
+        baseline,
+        otherLocalRequestIds,
+        claimedMessageIds,
+        now,
+      });
+      if (rollout.rolledOut) {
+        return {
+          autoSettled: true,
+          reason: 'history_window_passed',
+          phase: 'linked',
+          unlinked: false,
+          canManage: false,
+        };
+      }
+      rolloutDeadline = rollout.nextDeadline;
     }
 
     // (b) A strictly newer *direct human* committed user turn (`> anchorAt + 5s`) already exists
@@ -342,12 +393,17 @@ export function evaluateUnlinkedSubmission(input: {
     now,
   });
 
+  const nextDeadline =
+    evidence.nextDeadline !== undefined && rolloutDeadline !== undefined
+      ? Math.min(evidence.nextDeadline, rolloutDeadline)
+      : (evidence.nextDeadline ?? rolloutDeadline);
+
   return {
     autoSettled: false,
     phase: evidence.phase,
     unlinked: evidence.unlinked,
     canManage: evidence.canManage,
-    nextDeadline: evidence.nextDeadline,
+    nextDeadline,
   };
 }
 

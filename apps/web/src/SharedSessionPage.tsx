@@ -310,6 +310,7 @@ function SharedSessionReader({
           ...head,
           messages: page.messages,
           turns: page.turns,
+          history: page.history,
         },
         live.data,
       ),

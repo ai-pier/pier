@@ -8,7 +8,6 @@ import {
 import {
   evaluateAttachmentsOnlySync,
   evaluateUnlinkedSubmission,
-  findEarliestMessageTimestamp,
   NEWER_USER_TURN_GRACE_MS,
 } from '../submission-reconcile.ts';
 import { advanceMonotonicStage, submissionScopeKey } from './baseline.ts';
@@ -17,68 +16,14 @@ import {
   hasUnprovenPostBaselineNativeArrival,
   TEXT_MATCH_AFTER_MS,
 } from './text-match.ts';
+import { evaluateTailWindowRollout, inspectCommittedTailWindow } from './window-settlement.ts';
+import { attachmentKeysOf, indexTranscriptInputs } from './transcript-index.ts';
 import type {
-  IndexedTranscriptInputs,
-  SubmissionInputEntry,
   SubmissionLifecycleStage,
   SubmissionPreviewItem,
   SubmissionProjectionInput,
   SubmissionProjectionResult,
 } from './types.ts';
-
-function attachmentKeysOf(
-  messages: readonly Message[],
-  options?: { allowUnmaterializedFallback?: boolean },
-): string[] {
-  const keys: string[] = [];
-  for (const message of messages) {
-    if (message.presentation?.kind !== 'attachment') continue;
-    const key = message.presentation.assetId ?? message.presentation.imageKey;
-    if (key) {
-      keys.push(key);
-    } else if (
-      options?.allowUnmaterializedFallback &&
-      (message.presentation.imageSource === 'input' ||
-        message.presentation.mediaType?.startsWith('image/'))
-    ) {
-      keys.push(message.id);
-    }
-  }
-  return keys;
-}
-
-function indexTranscriptInputs(messages: readonly Message[]): IndexedTranscriptInputs {
-  const committedByOpOrSourceId = new Map<string, Message[]>();
-  const provisionalByOpOrSourceId = new Map<string, Message[]>();
-  const committedUserMessages: Message[] = [];
-
-  const pushUnique = (map: Map<string, Message[]>, key: string, message: Message) => {
-    let list = map.get(key);
-    if (!list) {
-      list = [];
-      map.set(key, list);
-    }
-    if (!list.includes(message)) list.push(message);
-  };
-
-  for (const message of messages) {
-    if (message.role !== 'user') continue;
-    if (message.provisional) {
-      if (message.operationId) pushUnique(provisionalByOpOrSourceId, message.operationId, message);
-      if (message.sourceMessageId) {
-        pushUnique(provisionalByOpOrSourceId, message.sourceMessageId, message);
-      }
-      continue;
-    }
-    committedUserMessages.push(message);
-    if (message.operationId) pushUnique(committedByOpOrSourceId, message.operationId, message);
-    if (message.sourceMessageId) {
-      pushUnique(committedByOpOrSourceId, message.sourceMessageId, message);
-    }
-  }
-
-  return { committedByOpOrSourceId, provisionalByOpOrSourceId, committedUserMessages };
-}
 
 /**
  * Single-projection deterministic reducer for all active/persisted session submissions.
@@ -170,7 +115,13 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
     });
   }
 
-  const earliestMessageAt = findEarliestMessageTimestamp(messages);
+  const tailWindow = inspectCommittedTailWindow({
+    messages,
+    turns,
+    hasEarlier: Boolean(detail.history?.before),
+    sessionUpdatedAt: session.updatedAt,
+  });
+  const earliestMessageAt = tailWindow.earliestMessageAt;
   const imagePreviews = new Map<string, LocalImagePreview>();
   const photosInThread = new Set<string>();
   const activePreviewPhotoKeys = new Set<string>();
@@ -396,6 +347,33 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
       continue;
     }
 
+    // Rule 4b: Paginated tail-window rollout (`hasEarlier === true`) for acknowledged sends
+    // (including strong-identity `steer` copies, legacy stored drafts, and long-lived tabs)
+    // whose target turn and pre-send baseline have rolled strictly behind `history.before`.
+    if (status === 'success') {
+      const rollout = evaluateTailWindowRollout({
+        candidate: {
+          requestId,
+          status,
+          at: send.at,
+          acceptedAt: send.acceptedAt,
+          receiptTurnId: send.receiptTurnId,
+        },
+        tailWindow,
+        activeTurnIds,
+        baseline,
+        otherLocalRequestIds,
+        claimedMessageIds,
+        now,
+      });
+      if (rollout.rolledOut) {
+        nextStages.set(scopeKey, 'nativeReady');
+        settledRequestIds.push(requestId);
+        continue;
+      }
+      trackDeadline(rollout.nextDeadline);
+    }
+
     // Strict boundary for cold-restored stored drafts (>2min old, no live mutation, no baseline)
     // across reloads or daemon restarts (with or without persisted `acceptedAt`).
     const storedAnchorAt = isValidEvidenceTimestamp(send.acceptedAt)
@@ -427,6 +405,10 @@ export function projectSubmissions(input: SubmissionProjectionInput): Submission
           stored: send.stored,
         },
         messages,
+        turns,
+        hasEarlier: tailWindow.hasEarlier,
+        sessionUpdatedAt: session.updatedAt,
+        tailWindow,
         earliestMessageAt,
         otherLocalRequestIds,
         claimedMessageIds,

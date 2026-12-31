@@ -149,6 +149,7 @@ export function SessionThreadPane({
           ...current,
           messages: page.messages,
           turns: page.turns,
+          history: page.history,
         },
         live.data,
       ),
