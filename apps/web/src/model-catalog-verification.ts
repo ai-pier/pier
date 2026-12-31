@@ -27,7 +27,7 @@ export interface CatalogVerificationState {
   failure?: RefreshFailureState;
 }
 
-export const modelCatalogVersion = 'v3';
+export const modelCatalogVersion = 'v4';
 export const modelCatalogStoragePrefix = `pier:model-catalog:${modelCatalogVersion}:`;
 
 const cacheVerificationStates = new WeakMap<QueryClient, Map<string, CatalogVerificationState>>();

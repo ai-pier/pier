@@ -19,7 +19,10 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import { advisoryLockKey, postgresTables } from '../apps/daemon/src/storage/postgres-schema.ts';
-import { LegacyPermissionLeaseTimeoutError } from '../apps/daemon/src/storage/postgres-permission-lock.ts';
+import {
+  LegacyPermissionLeaseTimeoutError,
+  sessionPermissionAdvisoryKey,
+} from '../apps/daemon/src/storage/postgres-permission-lock.ts';
 import type {
   PgPoolClientLike,
   PgPoolLike,
@@ -1706,7 +1709,16 @@ test(
     );
     assert.equal(pendingCreatedNotifications, 1);
     assert.deepEqual(await storage.journal.sessionPermissionPreference(sidCreate), { revision: 0 });
-    assert.equal(await storage.journal.sessionPermissionLock(sidCreate), undefined);
+    assert.equal(
+      (await storage.journal.sessionPermissionLock(sidCreate))?.maxPermissionMode,
+      'read-only',
+      'Deferred local Fork/Create ceiling MUST be fail-closed on read even while legacy lease is active',
+    );
+    assert.equal(
+      (await storage.journal.allSessionPermissionLocks()).get(sidCreate)?.maxPermissionMode,
+      'read-only',
+      'allSessionPermissionLocks MUST also include fail-closed deferred ceilings',
+    );
 
     const deferredCreateMetaRaw = await storage.journal.readSetting('op-meta:' + reqCreate);
     assert.ok(deferredCreateMetaRaw);
@@ -1722,20 +1734,27 @@ test(
 
     await storage.journal.clearPendingSessionCreated?.(reqCreate);
     await legacyReleaseLease(sidCreate, ownerCreate);
+    // R7 #3: WITHOUT manually calling applyPendingOperationSecurity(), normal production read
+    // (`sessionPermissionLock`) automatically drains deferred permissions once legacy lease clears!
     assert.equal(
-      await storage.journal.applyPendingOperationSecurity(reqCreate, sidCreate, {
-        waitTimeoutMs: 2_000,
-      }),
-      true,
+      (await storage.journal.sessionPermissionLock(sidCreate))?.maxPermissionMode,
+      'read-only',
     );
-    assert.equal(await storage.journal.readSetting('op-meta:' + reqCreate), undefined);
+    assert.equal(
+      await storage.journal.readSetting('op-meta:' + reqCreate),
+      undefined,
+      'Normal production read MUST durably consume deferred op-meta once legacy lease clears',
+    );
     assert.deepEqual(await storage.journal.sessionPermissionPreference(sidCreate), {
       mode: 'read-only',
       revision: 1,
     });
+    // Subsequent manual applyPendingOperationSecurity is 100% idempotent (already drained)
     assert.equal(
-      (await storage.journal.sessionPermissionLock(sidCreate))?.maxPermissionMode,
-      'read-only',
+      await storage.journal.applyPendingOperationSecurity(reqCreate, sidCreate, {
+        waitTimeoutMs: 2_000,
+      }),
+      false,
     );
     assert.deepEqual(
       await storage.journal.listPendingSessionCreated?.(),
@@ -1743,6 +1762,90 @@ test(
       'Applying deferred permission op-meta MUST NOT emit duplicate op-created entries',
     );
     assert.equal(pendingCreatedNotifications, 1);
+
+    // 2b. R7 #4: First-attempt PostgreSQL 55P03 advisory lock timeout (e.g. legacy Hub holding
+    //     session-permission advisory lock during renewal) on completed reconcileOperation MUST
+    //     still degrade cleanly without 409 and drain automatically after advisory lock releases.
+    const sidAdvisory = 'codex.local.r7-advisory-timeout';
+    const reqAdvisory = randomUUID();
+    const advisoryKey = sessionPermissionAdvisoryKey(schema, sidAdvisory);
+    let inject55P03 = true;
+    const interceptedPool: PgPoolLike = {
+      query: (sql, params) => legacyPool.query(sql, params as unknown[]),
+      connect: async () => {
+        const client = await legacyPool.connect();
+        const wrapped: PgPoolClientLike = {
+          query: async (sql, params) => {
+            if (
+              inject55P03 &&
+              sql.includes('pg_advisory_xact_lock') &&
+              Array.isArray(params) &&
+              params[0] === advisoryKey
+            ) {
+              throw Object.assign(new Error('canceling statement due to lock timeout'), {
+                code: '55P03',
+              });
+            }
+            return client.query(sql, params as unknown[]);
+          },
+          release: (err) => client.release(err),
+        };
+        return wrapped;
+      },
+      end: async () => {},
+    };
+    const advStorage = createPostgresHubStorage({
+      stateDir: join(root, 'new-hub-adv'),
+      pool: interceptedPool,
+      schema,
+    });
+    await advStorage.init();
+    await legacyPool.query(
+      `INSERT INTO ${tables.sends} (id, session, digest, state, cwd, kind, created)
+       VALUES ($1, $2, $3, 'submitted', $4, 'fork', $5)`,
+      [reqAdvisory, 'codex.local.parent', 'digest-r7-advisory', root, Date.now()],
+    );
+    await advStorage.journal.savePendingOperationSecurity(reqAdvisory, {
+      maxPermissionMode: 'read-only',
+      permissionMode: 'read-only',
+      persistPermission: true,
+    });
+
+    const settledOn55P03 = await advStorage.journal.reconcileOperation(
+      reqAdvisory,
+      {
+        state: 'completed',
+        receipt: { nativeId: 'r7-adv', sessionId: sidAdvisory, turnId: 'turn-adv-1' },
+      },
+      { waitTimeoutMs: 60 },
+    );
+    assert.equal(
+      settledOn55P03,
+      true,
+      'Completed reconcile hitting first-attempt 55P03 MUST degrade instead of throwing 409',
+    );
+    const advRow = await legacyPool.query<{ state: string }>(
+      `SELECT state FROM ${tables.sends} WHERE id = $1`,
+      [reqAdvisory],
+    );
+    assert.equal(advRow.rows[0]?.state, 'completed');
+    assert.equal(
+      (await advStorage.journal.sessionPermissionLock(sidAdvisory))?.maxPermissionMode,
+      'read-only',
+      'Deferred ceiling MUST be fail-closed immediately even while advisory lock times out',
+    );
+    // Advisory lock clears -> normal production read automatically drains deferred lock + preference!
+    inject55P03 = false;
+    assert.equal(
+      (await advStorage.journal.sessionPermissionLock(sidAdvisory))?.maxPermissionMode,
+      'read-only',
+    );
+    assert.equal(await advStorage.journal.readSetting('op-meta:' + reqAdvisory), undefined);
+    assert.deepEqual(await advStorage.journal.sessionPermissionPreference(sidAdvisory), {
+      mode: 'read-only',
+      revision: 1,
+    });
+    await advStorage.close();
 
     // 3. Brand isolation check: unrelated PierErrors MUST NEVER match LegacyPermissionLeaseTimeoutError
     const leaseTimeoutErr = new LegacyPermissionLeaseTimeoutError(sidCreate);

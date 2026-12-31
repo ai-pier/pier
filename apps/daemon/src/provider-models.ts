@@ -378,7 +378,7 @@ export function providerCatalogScope(
     ? Object.entries(source.publicHeaders).sort(([a], [b]) => a.localeCompare(b))
     : [];
   return [
-    'v3',
+    'v4',
     revision,
     credentialDigest ?? '',
     principalId ?? '',

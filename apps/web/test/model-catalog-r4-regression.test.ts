@@ -1113,3 +1113,63 @@ test('R6-8(b): Armed Fork with explicitModel=false keeps explicitModel=false whe
   assert.equal(afterReset.model, undefined);
   assert.equal(afterReset.explicitModel, false);
 });
+
+test('R7-5 [P1 #8]: providerCatalogScope v4 invalidates pre-upgrade v3 disk snapshots that contained synthetic defaultModel', async (t) => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { ModelCatalogCache } = await import('../../../apps/daemon/src/model-catalog-cache.ts');
+  const { providerCatalogScope, readProviderModelCatalog } =
+    await import('../../../apps/daemon/src/provider-models.ts');
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-r7-catalog-v4-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const entry = {
+    wireApi: 'openai-responses',
+    baseUrl: 'https://proxy.example.test/v1',
+    defaultModel: 'stale-synth-m',
+    models: [] as string[],
+  };
+  const scopeV4 = providerCatalogScope(entry, join(dir, 'providers.json'), undefined, 'cred-1');
+  assert.equal(scopeV4[0], 'v4', 'providerCatalogScope MUST be bumped to v4');
+
+  // Seed a legacy v3 disk snapshot containing a pre-upgrade synthetic defaultModel
+  const cache = new ModelCatalogCache(dir, () => {});
+  const scopeV3 = ['v3', ...scopeV4.slice(1)];
+  await cache.providerReader('p-r7')(scopeV3, async () => ({
+    models: [{ id: 'stale-synth-m', name: 'stale-synth-m', efforts: [], isDefault: true }],
+    controls: { model: true, effort: false },
+  }));
+
+  // Reload from disk (simulating daemon upgrade from R6 -> R7)
+  const reloadedCache = new ModelCatalogCache(dir, () => {});
+  let liveLoads = 0;
+  const fresh = await readProviderModelCatalog({
+    entry,
+    file: join(dir, 'providers.json'),
+    credDigest: 'cred-1',
+    hasExtensionListModels: false,
+    catalog: reloadedCache.providerReader('p-r7'),
+    bypassSharedCatalog: false,
+    load: async () => {
+      liveLoads += 1;
+      return { models: [], controls: { model: true, effort: false } };
+    },
+  });
+
+  assert.equal(liveLoads, 1, 'v4 scope MUST bypass stale pre-upgrade v3 disk snapshot');
+  assert.deepEqual(fresh.models, [], 'Authoritative empty upstream MUST stay empty');
+  await assert.rejects(
+    () =>
+      validateTargetModelSubmission({
+        settings: { model: undefined },
+        provider: { id: 'p-r7', defaultModel: 'stale-synth-m' },
+        allowModelFallback: true,
+        explicit: { model: false, effort: false, serviceTier: false },
+        isEn: true,
+        loadCatalog: async () => fresh,
+      }),
+    /No models|manually/i,
+  );
+});

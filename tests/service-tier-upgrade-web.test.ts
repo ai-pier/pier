@@ -253,7 +253,7 @@ test(
 
       // Verify v3 cache was written (and v2 did not block)
       const hasV3 = await page.evaluate(() =>
-        Object.keys(localStorage).some((k) => k.startsWith('pier:model-catalog:v3:')),
+        Object.keys(localStorage).some((k) => k.startsWith('pier:model-catalog:v4:')),
       );
       assert.equal(hasV3, true, `${q.name}: v3 localStorage cache must be written`);
 

@@ -18,7 +18,13 @@ import {
 import { PostgresJournalAccess } from './postgres-journal-access.ts';
 import {
   acquireLegacyIsolatedPermissionLockInTx,
+  deferredPermissionAllBounds,
+  deferredPermissionRangeBounds,
+  isPermissionLockContentionError,
+  mergeStrictestPermissionLock,
+  parseDeferredPermissionRecord,
   runWithLegacyLeaseIsolation,
+  type DeferredPermissionRecord,
 } from './postgres-permission-lock.ts';
 import { runWithActivePgTransaction } from './postgres-tx-context.ts';
 import type {
@@ -49,6 +55,77 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
 
   private async lockSessionPermissionWriteOrder(tx: SqlExecutor, id: string): Promise<void> {
     await acquireLegacyIsolatedPermissionLockInTx(tx, this.tables, id);
+  }
+
+  private async readDeferredSessionPermissions(
+    executor: SqlExecutor,
+    sessionId: string,
+    forUpdate = false,
+  ): Promise<Array<{ key: string; record: DeferredPermissionRecord }>> {
+    const [start, end] = deferredPermissionRangeBounds(sessionId);
+    const sql = forUpdate
+      ? `SELECT key, value FROM ${this.tables.journalSettings} WHERE key >= $1 AND key < $2 ORDER BY key ASC FOR UPDATE`
+      : `SELECT key, value FROM ${this.tables.journalSettings} WHERE key >= $1 AND key < $2 ORDER BY key ASC`;
+    const res = await executor.query<{ key: string; value: string }>(sql, [start, end]);
+    const out: Array<{ key: string; record: DeferredPermissionRecord }> = [];
+    for (const row of res.rows) {
+      const record = parseDeferredPermissionRecord(row.value);
+      if (record) out.push({ key: row.key, record });
+    }
+    return out;
+  }
+
+  protected async drainDeferredSessionPermissionsInTx(
+    tx: SqlExecutor,
+    sessionId: string,
+  ): Promise<void> {
+    const id = sessionId.trim();
+    if (!id) return;
+    const rows = await this.readDeferredSessionPermissions(tx, id, true);
+    if (rows.length === 0) return;
+    for (const { key, record } of rows) {
+      await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [key]);
+      await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+        'op-meta:' + record.requestId,
+      ]);
+      if (record.maxPermissionMode) {
+        const currentLock = await tx.query<{ max_permission_mode: string }>(
+          `SELECT max_permission_mode FROM ${this.tables.sessionPermissionLocks} WHERE session_id = $1 FOR UPDATE`,
+          [id],
+        );
+        const existingMode = currentLock.rows[0]?.max_permission_mode;
+        if (
+          !existingMode ||
+          isPermissionModeWithinCeiling(record.maxPermissionMode, existingMode)
+        ) {
+          await this.lockPermission(tx, id, record.maxPermissionMode);
+        }
+      }
+      if (record.permissionMode && record.persistPermission === true) {
+        await this.rememberPermission(
+          tx,
+          id,
+          record.permissionMode,
+          pendingPermissionOptions(record),
+        );
+      }
+    }
+  }
+
+  private async tryDrainDeferredPermissionsNonBlocking(sessionId: string): Promise<void> {
+    const pending = await this.readDeferredSessionPermissions(this.runner, sessionId, false);
+    if (pending.length === 0) return;
+    try {
+      await runWithLegacyLeaseIsolation(
+        this.runner,
+        this.tables,
+        sessionId,
+        (tx) => this.drainDeferredSessionPermissionsInTx(tx, sessionId),
+        0,
+      );
+    } catch (error) {
+      if (!isPermissionLockContentionError(error)) throw error;
+    }
   }
 
   protected async applyPendingSessionSecurityInTx(
@@ -98,7 +175,10 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
       this.runner,
       this.tables,
       id,
-      (tx) => this.rememberPermission(tx, sessionId, mode, options),
+      async (tx) => {
+        await this.drainDeferredSessionPermissionsInTx(tx, id);
+        return this.rememberPermission(tx, sessionId, mode, options);
+      },
       options?.waitTimeoutMs,
     );
   }
@@ -169,6 +249,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     const id = sessionId.trim();
     if (!id) return { revision: 0 };
     const active = this.activePermissionTx(id);
+    if (!active) await this.tryDrainDeferredPermissionsNonBlocking(id);
     const executor = active?.tx ?? this.runner;
     const sql = active
       ? `SELECT permission_mode, revision FROM ${this.tables.sessionPermissions} WHERE session_id = $1 FOR UPDATE`
@@ -236,6 +317,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
           },
         };
         try {
+          await this.drainDeferredSessionPermissionsInTx(tx, id);
           return await runWithActivePgTransaction(
             this.runner,
             tx,
@@ -264,7 +346,10 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
       this.runner,
       this.tables,
       id,
-      (tx) => this.lockPermission(tx, sessionId, maxPermissionMode),
+      async (tx) => {
+        await this.drainDeferredSessionPermissionsInTx(tx, id);
+        return this.lockPermission(tx, sessionId, maxPermissionMode);
+      },
       options?.waitTimeoutMs,
     );
   }
@@ -308,6 +393,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     const id = sessionId.trim();
     if (!id) return undefined;
     const active = this.activePermissionTx(id);
+    if (!active) await this.tryDrainDeferredPermissionsNonBlocking(id);
     const executor = active?.tx ?? this.runner;
     const sql = active
       ? `SELECT session_id, max_permission_mode, locked_at
@@ -323,13 +409,20 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
       locked_at: string;
     }>(sql, [id]);
     const row = res.rows[0];
-    return row
+    const committed = row
       ? {
           sessionId: row.session_id,
           maxPermissionMode: row.max_permission_mode,
           lockedAt: row.locked_at,
         }
       : undefined;
+    const deferred = await this.readDeferredSessionPermissions(executor, id, false);
+    if (deferred.length === 0) return committed;
+    return mergeStrictestPermissionLock(
+      id,
+      committed,
+      deferred.map((entry) => entry.record),
+    );
   }
 
   async allSessionPermissionLocks(): Promise<Map<string, SessionPermissionLock>> {
@@ -347,6 +440,23 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
         maxPermissionMode: row.max_permission_mode,
         lockedAt: row.locked_at,
       });
+    }
+    const [start, end] = deferredPermissionAllBounds();
+    const deferredRes = await this.runner.query<{ value: string }>(
+      `SELECT value FROM ${this.tables.journalSettings} WHERE key >= $1 AND key < $2 ORDER BY key ASC`,
+      [start, end],
+    );
+    const bySession = new Map<string, DeferredPermissionRecord[]>();
+    for (const row of deferredRes.rows) {
+      const record = parseDeferredPermissionRecord(row.value);
+      if (!record?.maxPermissionMode) continue;
+      const list = bySession.get(record.sessionId) ?? [];
+      list.push(record);
+      bySession.set(record.sessionId, list);
+    }
+    for (const [sid, records] of bySession) {
+      const merged = mergeStrictestPermissionLock(sid, out.get(sid), records);
+      if (merged) out.set(sid, merged);
     }
     return out;
   }

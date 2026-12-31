@@ -3,8 +3,11 @@ import type { SessionCredentialRecord, SessionMcpCredentials } from './session-m
 import type { PgRunner } from './postgres.ts';
 import type { PostgresTableNames } from './postgres-schema.ts';
 import {
+  deferredPermissionSettingKey,
+  isPermissionLockContentionError,
   LegacyPermissionLeaseTimeoutError,
   runTransactionWithLegacyLeaseRetry,
+  type DeferredPermissionRecord,
 } from './postgres-permission-lock.ts';
 import { parsePendingSecurity } from './permission-revision.ts';
 import type {
@@ -126,6 +129,24 @@ async function settleCompletedDeferringPermissions(
           JSON.stringify(remainingPermissions),
           metaKey,
         ]);
+        const targetSession = (session ?? send.rows[0].session).trim();
+        if (targetSession) {
+          const deferredRecord: DeferredPermissionRecord = {
+            requestId,
+            sessionId: targetSession,
+            ...(session ? { lockAndIsolateSession: session } : {}),
+            ...remainingPermissions,
+            deferredAt: new Date().toISOString(),
+          };
+          await tx.query(
+            `INSERT INTO ${deps.tables.journalSettings} (key, value) VALUES ($1, $2)
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+            [
+              deferredPermissionSettingKey(targetSession, requestId),
+              JSON.stringify(deferredRecord),
+            ],
+          );
+        }
         deferred = true;
       } else {
         await tx.query(`DELETE FROM ${deps.tables.journalSettings} WHERE key = $1`, [metaKey]);
@@ -204,7 +225,7 @@ export async function reconcilePostgresOperation(
       waitTimeoutMs,
     );
   } catch (error) {
-    if (outcome.state !== 'completed' || !(error instanceof LegacyPermissionLeaseTimeoutError)) {
+    if (outcome.state !== 'completed' || !isPermissionLockContentionError(error)) {
       throw error;
     }
     const degraded = await settleCompletedDeferringPermissions(deps, requestId, outcome);
@@ -214,7 +235,9 @@ export async function reconcilePostgresOperation(
       JSON.stringify({
         requestId,
         sessionId: outcome.receipt.sessionId ?? degraded.reconciled.sessionId,
-        leaseSessionId: error.sessionId,
+        ...(error instanceof LegacyPermissionLeaseTimeoutError
+          ? { leaseSessionId: error.sessionId }
+          : { reason: 'advisory_lock_timeout' }),
         kind: degraded.reconciled.kind,
         deferredPermission: degraded.deferred,
       }),

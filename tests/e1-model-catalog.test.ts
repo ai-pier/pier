@@ -767,7 +767,7 @@ test(
 
     const bCacheOk = await page.evaluate(() => {
       const key = Object.keys(localStorage).find(
-        (k) => k.startsWith('pier:model-catalog:v3:') && k.includes('"proxy-b"'),
+        (k) => k.startsWith('pier:model-catalog:v4:') && k.includes('"proxy-b"'),
       );
       if (!key) return false;
       const ids = (

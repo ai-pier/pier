@@ -68,7 +68,10 @@ import type {
 import { encodePendingSecurity, parsePendingSecurity } from './permission-revision.ts';
 import { PostgresWorkspacePermissionSettings } from './postgres-workspace-permissions.ts';
 import { PostgresJournalSessions } from './postgres-journal-sessions.ts';
-import { runTransactionWithLegacyLeaseRetry } from './postgres-permission-lock.ts';
+import {
+  deferredPermissionSettingKey,
+  runTransactionWithLegacyLeaseRetry,
+} from './postgres-permission-lock.ts';
 import { reconcilePostgresOperation } from './postgres-reconcile.ts';
 import { PostgresSessionQueueStore } from './postgres-session-queue.ts';
 import type { SessionQueueStore } from '../session-queue-types.ts';
@@ -330,6 +333,9 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
           `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
           [key],
         );
+        await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+          deferredPermissionSettingKey(sessionId.trim(), requestId),
+        ]);
         if (!pending.rows.length) return { changed: false, queuedCreated: false };
         const meta = parsePendingSecurity(pending.rows[0].value);
         const queued = await this.applyPendingSessionSecurityInTx(

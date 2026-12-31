@@ -1,11 +1,111 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { PierError } from '@ai-pier/core';
+import { isPermissionModeWithinCeiling, PierError } from '@ai-pier/core';
 import type { PgRunner } from './postgres.ts';
 import { advisoryLockKey, type PostgresTableNames } from './postgres-schema.ts';
-import type { SqlExecutor } from './types.ts';
+import type { PendingOperationSecurity, SessionPermissionLock, SqlExecutor } from './types.ts';
 
 export const LEGACY_PERMISSION_LOCK_KEY_PREFIX = 'perm-lock:';
+export const DEFERRED_PERMISSION_KEY_PREFIX = 'deferred-perm:';
 export const DEFAULT_LEGACY_PERMISSION_LEASE_WAIT_MS = 15_000;
+
+export interface DeferredPermissionRecord extends PendingOperationSecurity {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly lockAndIsolateSession?: string;
+  readonly deferredAt: string;
+}
+
+export function deferredPermissionSettingKey(sessionId: string, requestId: string): string {
+  return `${DEFERRED_PERMISSION_KEY_PREFIX}${encodeURIComponent(sessionId)}:${requestId}`;
+}
+
+export function deferredPermissionRangeBounds(sessionId: string): readonly [string, string] {
+  const encoded = encodeURIComponent(sessionId);
+  return [
+    `${DEFERRED_PERMISSION_KEY_PREFIX}${encoded}:`,
+    `${DEFERRED_PERMISSION_KEY_PREFIX}${encoded};`,
+  ];
+}
+
+export function deferredPermissionAllBounds(): readonly [string, string] {
+  return [DEFERRED_PERMISSION_KEY_PREFIX, 'deferred-perm;'];
+}
+
+export function parseDeferredPermissionRecord(raw: string): DeferredPermissionRecord | undefined {
+  try {
+    const parsed = JSON.parse(raw) as Partial<DeferredPermissionRecord>;
+    if (
+      typeof parsed.requestId !== 'string' ||
+      !parsed.requestId.trim() ||
+      typeof parsed.sessionId !== 'string' ||
+      !parsed.sessionId.trim()
+    ) {
+      return undefined;
+    }
+    const maxPermissionMode =
+      typeof parsed.maxPermissionMode === 'string' && parsed.maxPermissionMode.trim()
+        ? parsed.maxPermissionMode.trim()
+        : undefined;
+    const permissionMode =
+      typeof parsed.permissionMode === 'string' && parsed.permissionMode.trim()
+        ? parsed.permissionMode.trim()
+        : undefined;
+    const persistPermission = parsed.persistPermission === true ? true : undefined;
+    const permissionRevision =
+      typeof parsed.permissionRevision === 'number' && Number.isInteger(parsed.permissionRevision)
+        ? parsed.permissionRevision
+        : undefined;
+    const lockAndIsolateSession =
+      typeof parsed.lockAndIsolateSession === 'string' && parsed.lockAndIsolateSession.trim()
+        ? parsed.lockAndIsolateSession.trim()
+        : undefined;
+    const deferredAt =
+      typeof parsed.deferredAt === 'string' && parsed.deferredAt.trim()
+        ? parsed.deferredAt.trim()
+        : new Date().toISOString();
+    return {
+      requestId: parsed.requestId.trim(),
+      sessionId: parsed.sessionId.trim(),
+      ...(lockAndIsolateSession ? { lockAndIsolateSession } : {}),
+      ...(maxPermissionMode ? { maxPermissionMode } : {}),
+      ...(permissionMode ? { permissionMode } : {}),
+      ...(persistPermission ? { persistPermission } : {}),
+      ...(permissionRevision !== undefined ? { permissionRevision } : {}),
+      deferredAt,
+    };
+  } catch (error) {
+    console.warn('[ai-pier] Ignoring malformed deferred permission record:', error);
+    return undefined;
+  }
+}
+
+/**
+ * Merge a committed permission lock with any persisted deferred ceilings for the same session,
+ * always keeping the strictest ceiling so reads stay fail-closed even while a legacy Hub lease
+ * temporarily blocks writing to `session_permission_locks`.
+ */
+export function mergeStrictestPermissionLock(
+  sessionId: string,
+  committed: SessionPermissionLock | undefined,
+  deferred: readonly DeferredPermissionRecord[],
+): SessionPermissionLock | undefined {
+  let effective = committed;
+  for (const record of deferred) {
+    const candidate = record.maxPermissionMode?.trim();
+    if (!candidate) continue;
+    if (!effective) {
+      effective = { sessionId, maxPermissionMode: candidate, lockedAt: record.deferredAt };
+      continue;
+    }
+    if (
+      candidate !== effective.maxPermissionMode &&
+      isPermissionModeWithinCeiling(candidate, effective.maxPermissionMode)
+    ) {
+      effective = { sessionId, maxPermissionMode: candidate, lockedAt: record.deferredAt };
+    }
+  }
+  return effective;
+}
 
 export interface LegacyPermissionLockLease {
   readonly owner: string;
@@ -51,19 +151,11 @@ export function isPostgresLockTimeoutError(error: unknown): boolean {
   );
 }
 
-function permissionConflictError(): PierError {
-  return new PierError(
-    'permission_conflict',
-    '该会话的权限模式正在被其他请求更新，请稍后重试。',
-    409,
-  );
-}
-
 const permissionLockTimeoutBrand = Symbol('ai-pier.permission-lock-timeout');
 const legacyPermissionLeaseTimeoutBrand = Symbol('ai-pier.legacy-permission-lease-timeout');
 
-/** Internal sentinel distinguishing PostgreSQL 55P03 lock timeouts from app-level 409 conflicts. */
-class PermissionLockTimeoutError extends PierError {
+/** Typed 409 conflict distinguishing PostgreSQL 55P03 lock timeouts from app-level 409 conflicts. */
+export class PermissionLockTimeoutError extends PierError {
   readonly [permissionLockTimeoutBrand] = true;
 
   // PierError defines a custom Symbol.hasInstance; override so unrelated PierErrors never match.
@@ -78,6 +170,13 @@ class PermissionLockTimeoutError extends PierError {
     super('permission_conflict', '该会话的权限模式正在被其他请求更新，请稍后重试。', 409);
     this.name = 'PermissionLockTimeoutError';
   }
+}
+
+export function isPermissionLockContentionError(error: unknown): boolean {
+  return (
+    error instanceof LegacyPermissionLeaseTimeoutError ||
+    error instanceof PermissionLockTimeoutError
+  );
 }
 
 /**
@@ -187,7 +286,7 @@ export async function runTransactionWithLegacyLeaseRetry<T>(
     if (attempted && hasExplicitWait && remainingBeforeAttempt <= 0) {
       throw lastBusySessionId
         ? new LegacyPermissionLeaseTimeoutError(lastBusySessionId)
-        : permissionConflictError();
+        : new PermissionLockTimeoutError();
     }
     attempted = true;
 
@@ -205,7 +304,7 @@ export async function runTransactionWithLegacyLeaseRetry<T>(
           if (isPostgresLockTimeoutError(error) || error instanceof PermissionLockTimeoutError) {
             throw lastBusySessionId
               ? new LegacyPermissionLeaseTimeoutError(lastBusySessionId)
-              : permissionConflictError();
+              : new PermissionLockTimeoutError();
           }
           throw error;
         }
