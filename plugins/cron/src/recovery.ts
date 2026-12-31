@@ -1,6 +1,13 @@
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { CronJob, CronRun, CronRunPayloadSnapshot } from './model.ts';
+import {
+  DEFAULT_ONCE_BUSY_RETRY_POLICY,
+  formatOnceRetryWindowExpiredError,
+  isOnceRetryWindowExpired,
+  isRetryableBusyErrorCode,
+  type OnceBusyRetryPolicy,
+} from './retry-policy.ts';
 import { getCronRunPayload, type CronStoreLike } from './store-types.ts';
 
 export interface RecoverRunningRunsDeps {
@@ -8,6 +15,7 @@ export interface RecoverRunningRunsDeps {
   host: PierPluginServerHost;
   now: () => number;
   misfireGraceMs: number;
+  onceBusyRetryPolicy?: OnceBusyRetryPolicy;
 }
 
 export interface ResumableCronRun {
@@ -36,7 +44,8 @@ function durationSince(iso: string, nowMs: number): number {
  * - Never re-sends when an operation already exists in the journal.
  * - Uses single-transaction CAS settlement (`settleRunningRun`) so concurrent
  *   recovery + normal execution can never double-increment `runCount` or exhaust `maxRuns`.
- * - Evaluates misfire grace strictly from persisted `run.scheduledAt ?? run.startedAt`.
+ * - Evaluates misfire grace strictly from persisted `run.scheduledAt ?? run.startedAt` for
+ *   initial triggers, and evaluates the bounded retry window for already-retrying `once` jobs.
  * - Resumes pre-dispatch crashes strictly from the immutable persisted run payload snapshot;
  *   legacy rows without a payload snapshot are marked failed rather than re-reading mutated job fields.
  */
@@ -44,6 +53,7 @@ export async function recoverRunningCronRuns(
   deps: RecoverRunningRunsDeps,
 ): Promise<RecoverRunningRunsResult> {
   const { store, host, now, misfireGraceMs } = deps;
+  const retryPolicy = deps.onceBusyRetryPolicy ?? DEFAULT_ONCE_BUSY_RETRY_POLICY;
   const nowMs = now();
   const nowIso = new Date(nowMs).toISOString();
   const runningRuns = await store.listRunningRuns();
@@ -52,6 +62,7 @@ export async function recoverRunningCronRuns(
 
   for (const run of runningRuns) {
     const elapsedMs = durationSince(run.startedAt, nowMs);
+    const finalizeOnce = run.trigger === 'schedule' ? ('finalize' as const) : undefined;
 
     if (!run.requestId || typeof host.readOperation !== 'function') {
       const settled = await store.settleRunningRun({
@@ -61,6 +72,7 @@ export async function recoverRunningCronRuns(
         durationMs: elapsedMs,
         error: 'Interrupted by daemon restart',
         incrementRunCount: false,
+        onceLifecycle: finalizeOnce,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -79,6 +91,7 @@ export async function recoverRunningCronRuns(
         durationMs: elapsedMs,
         error,
         incrementRunCount: false,
+        onceLifecycle: finalizeOnce,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -99,6 +112,8 @@ export async function recoverRunningCronRuns(
         durationMs: elapsedMs,
         error,
         incrementRunCount: true,
+        onceLifecycle: finalizeOnce,
+        resetRetryCount: !turnFailed,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -106,6 +121,16 @@ export async function recoverRunningCronRuns(
 
     if (op?.state === 'failed') {
       const error = op.error?.message || op.error?.code || 'Failed before daemon restart';
+      const job = await store.getJob(run.jobId);
+      const payload = getCronRunPayload(run);
+      const targetMode = payload?.targetMode ?? job?.targetMode;
+      const canRetryOnceBusy =
+        Boolean(job) &&
+        job!.kind === 'once' &&
+        run.trigger === 'schedule' &&
+        targetMode === 'existing-session' &&
+        isRetryableBusyErrorCode(op.error?.code, op.error?.details);
+
       const settled = await store.settleRunningRun({
         runId: run.id,
         status: 'failed',
@@ -113,6 +138,15 @@ export async function recoverRunningCronRuns(
         durationMs: elapsedMs,
         error,
         incrementRunCount: true,
+        ...(canRetryOnceBusy
+          ? {
+              onceLifecycle: 'retry_or_abort' as const,
+              onceBusyRetry: {
+                ...retryPolicy,
+                rawError: error,
+              },
+            }
+          : { onceLifecycle: finalizeOnce }),
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -136,6 +170,7 @@ export async function recoverRunningCronRuns(
         durationMs: elapsedMs,
         error,
         incrementRunCount: false,
+        onceLifecycle: finalizeOnce,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -145,19 +180,38 @@ export async function recoverRunningCronRuns(
     const job = await store.getJob(run.jobId);
     if (job && run.trigger === 'schedule') {
       const graceAnchor = run.scheduledAt ?? run.startedAt;
-      const lagMs = durationSince(graceAnchor, nowMs);
-      if (lagMs > misfireGraceMs && job.misfirePolicy === 'skip') {
-        const error = `Skipped missed schedule window after restart (delayed by ${Math.round(lagMs / 1000)}s, misfirePolicy=skip)`;
-        const settled = await store.settleRunningRun({
-          runId: run.id,
-          status: 'skipped',
-          finishedAt: nowIso,
-          durationMs: 0,
-          error,
-          incrementRunCount: false,
-        });
-        if (settled.settled) reconciledCount += 1;
-        continue;
+      const isOnceRetry = job.kind === 'once' && job.retryCount > 0;
+
+      if (isOnceRetry) {
+        if (isOnceRetryWindowExpired(job, nowMs, retryPolicy, graceAnchor)) {
+          const settled = await store.settleRunningRun({
+            runId: run.id,
+            status: 'failed',
+            finishedAt: nowIso,
+            durationMs: elapsedMs,
+            error: formatOnceRetryWindowExpiredError(job.retryCount),
+            incrementRunCount: true,
+            onceLifecycle: 'finalize',
+          });
+          if (settled.settled) reconciledCount += 1;
+          continue;
+        }
+      } else {
+        const lagMs = durationSince(graceAnchor, nowMs);
+        if (lagMs > misfireGraceMs && job.misfirePolicy === 'skip') {
+          const error = `Skipped missed schedule window after restart (delayed by ${Math.round(lagMs / 1000)}s, misfirePolicy=skip)`;
+          const settled = await store.settleRunningRun({
+            runId: run.id,
+            status: 'skipped',
+            finishedAt: nowIso,
+            durationMs: 0,
+            error,
+            incrementRunCount: false,
+            onceLifecycle: 'finalize',
+          });
+          if (settled.settled) reconciledCount += 1;
+          continue;
+        }
       }
 
       const payload = getCronRunPayload(run);
@@ -170,6 +224,7 @@ export async function recoverRunningCronRuns(
           durationMs: elapsedMs,
           error: 'Interrupted by daemon restart (missing immutable run payload snapshot)',
           incrementRunCount: false,
+          onceLifecycle: 'finalize',
         });
         if (settled.settled) reconciledCount += 1;
         continue;
@@ -186,6 +241,7 @@ export async function recoverRunningCronRuns(
       durationMs: elapsedMs,
       error: 'Interrupted by daemon restart',
       incrementRunCount: false,
+      onceLifecycle: finalizeOnce,
     });
     if (settled.settled) reconciledCount += 1;
   }

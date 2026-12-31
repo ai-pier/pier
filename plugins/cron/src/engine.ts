@@ -1,57 +1,30 @@
 import { randomUUID } from 'node:crypto';
-import { isAbsolute } from 'node:path';
-import { agentIdPattern, PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import {
-  cronKinds,
-  cronLimits,
-  cronMisfirePolicies,
-  cronTargetModes,
-  type CreateCronJobInput,
-  type CronJob,
-  type CronMisfirePolicy,
-  type CronPluginOptions,
-  type CronRun,
-  type CronRunPayloadSnapshot,
-  type CronRunTrigger,
-  type UpdateCronJobInput,
+import { dispatchCronRun, emitCronRunEvent } from './dispatcher.ts';
+import type {
+  CreateCronJobInput,
+  CronJob,
+  CronMisfirePolicy,
+  CronPluginOptions,
+  CronRun,
+  CronRunPayloadSnapshot,
+  CronRunTrigger,
+  UpdateCronJobInput,
 } from './model.ts';
-import {
-  computeNextRunAt,
-  CronScheduleError,
-  parseCronExpression,
-  validateRunAt,
-  validateTimezone,
-} from './schedule.ts';
 import { recoverRunningCronRuns } from './recovery.ts';
+import {
+  formatOnceRetryWindowExpiredError,
+  isOnceRetryWindowExpired,
+  resolveOnceBusyRetryPolicy,
+  type OnceBusyRetryPolicy,
+} from './retry-policy.ts';
+import { computeNextRunAt } from './schedule.ts';
+import { cronErrorMessageOf, normalizeCronJobSpec } from './spec-normalizer.ts';
 import { getCronRunPayload, snapshotJobPayload, type CronStoreLike } from './store-types.ts';
 
 const DEFAULT_MISFIRE_GRACE_MS = 60_000;
 const DEFAULT_MAX_TIMER_SLICE_MS = 3_600_000;
 const MAX_NODE_TIMEOUT_MS = 2_147_483_647;
-const ELEVATED_PERMISSION_MODES = new Set([
-  'full-access',
-  'bypassPermissions',
-  'turbo',
-  'danger-full-access',
-]);
-
-function truncateError(raw: string): string {
-  const clean = raw.replace(/[\r\n]+/g, ' ').trim();
-  if (clean.length <= cronLimits.maxErrorChars) return clean;
-  return clean.slice(0, cronLimits.maxErrorChars - 1) + '…';
-}
-
-function errorMessageOf(err: unknown): string {
-  if (err instanceof Error && err.message) return truncateError(err.message);
-  return truncateError(String(err));
-}
-
-function errorCodeOf(err: unknown): string {
-  if (err instanceof PierError) return err.code;
-  if (err instanceof CronScheduleError) return err.code;
-  return 'cron_execution_failed';
-}
 
 export interface CronEngineDiagnostics {
   running: boolean;
@@ -70,6 +43,7 @@ export class CronEngine {
   private readonly maxTimerSliceMs: number;
   private readonly now: () => number;
   private readonly allowElevatedPermissionModes: boolean;
+  private readonly onceBusyRetryPolicy: OnceBusyRetryPolicy;
 
   private timer: ReturnType<typeof setTimeout> | undefined;
   private scheduledForMs: number | null = null;
@@ -93,6 +67,7 @@ export class CronEngine {
         : DEFAULT_MAX_TIMER_SLICE_MS;
     this.now = options.now ?? (() => Date.now());
     this.allowElevatedPermissionModes = Boolean(options.allowElevatedPermissionModes);
+    this.onceBusyRetryPolicy = resolveOnceBusyRetryPolicy(options);
   }
 
   async start(): Promise<void> {
@@ -103,6 +78,7 @@ export class CronEngine {
       host: this.host,
       now: this.now,
       misfireGraceMs: this.misfireGraceMs,
+      onceBusyRetryPolicy: this.onceBusyRetryPolicy,
     });
     if (reconciledCount > 0) {
       this.host.log('warn', 'pier.cron.recovered_stale_runs', { count: reconciledCount });
@@ -173,288 +149,13 @@ export class CronEngine {
     return Promise.resolve();
   }
 
-  private async validatePermissionMode(
-    agent: string,
-    deviceId: string | null,
-    permissionMode: string | null,
-  ): Promise<string | null> {
-    if (!permissionMode) return null;
-    const trimmed = permissionMode.trim();
-    if (!trimmed) return null;
-    if (trimmed.length > cronLimits.maxPermissionModeChars) {
-      throw new PierError(
-        'invalid_request',
-        `permissionMode exceeds ${cronLimits.maxPermissionModeChars} characters.`,
-        400,
-      );
-    }
-
-    if (!this.allowElevatedPermissionModes && ELEVATED_PERMISSION_MODES.has(trimmed)) {
-      throw new PierError(
-        'permission_escalation_denied',
-        `Permission mode "${trimmed}" requires interactive confirmation and is blocked for unattended cron jobs.`,
-        403,
-      );
-    }
-
-    try {
-      const supported = await this.host.permissionModes(agent, deviceId ?? undefined);
-      if (supported.length > 0) {
-        const matched = supported.find((mode) => mode.id === trimmed);
-        if (!matched) {
-          throw new PierError(
-            'invalid_permission_mode',
-            `Runtime "${agent}" does not support permission mode "${trimmed}".`,
-            400,
-          );
-        }
-        if (!this.allowElevatedPermissionModes && matched.requiresConfirmation) {
-          throw new PierError(
-            'permission_escalation_denied',
-            `Permission mode "${trimmed}" requires interactive confirmation and is blocked for unattended cron jobs.`,
-            403,
-          );
-        }
-      }
-    } catch (err) {
-      if (err instanceof PierError) {
-        if (
-          err.code === 'invalid_permission_mode' ||
-          err.code === 'permission_escalation_denied' ||
-          err.code === 'device_not_found'
-        ) {
-          throw err;
-        }
-      }
-      // If a remote device is temporarily offline during edit, keep our static elevation check above.
-    }
-
-    return trimmed;
-  }
-
-  private async normalizeSpec(
-    input: {
-      name: string;
-      enabled: boolean;
-      kind: CreateCronJobInput['kind'];
-      cron: string | null;
-      runAt: string | null;
-      timezone?: string;
-      targetMode: CreateCronJobInput['targetMode'];
-      sessionId: string | null;
-      agent: string | null;
-      cwd: string | null;
-      deviceId: string | null;
-      prompt: string;
-      permissionMode: string | null;
-      maxRuns: number | null;
-      misfirePolicy: CronMisfirePolicy;
-      runCount: number;
-    },
-    options: { requireFutureRunAt: boolean },
-  ) {
-    const name = input.name.trim();
-    if (!name || name.length > cronLimits.maxNameChars) {
-      throw new PierError(
-        'invalid_request',
-        `Job name must be between 1 and ${cronLimits.maxNameChars} characters.`,
-        400,
-      );
-    }
-
-    const prompt = input.prompt.trim();
-    if (!prompt || prompt.length > cronLimits.maxPromptChars) {
-      throw new PierError(
-        'invalid_request',
-        `Prompt must be between 1 and ${cronLimits.maxPromptChars} characters.`,
-        400,
-      );
-    }
-
-    if (!cronKinds.includes(input.kind)) {
-      throw new PierError('invalid_request', `Invalid schedule kind "${String(input.kind)}".`, 400);
-    }
-    if (!cronTargetModes.includes(input.targetMode)) {
-      throw new PierError(
-        'invalid_request',
-        `Invalid targetMode "${String(input.targetMode)}".`,
-        400,
-      );
-    }
-    if (!cronMisfirePolicies.includes(input.misfirePolicy)) {
-      throw new PierError(
-        'invalid_request',
-        `Invalid misfirePolicy "${String(input.misfirePolicy)}".`,
-        400,
-      );
-    }
-
-    let timezone: string;
-    try {
-      timezone = validateTimezone(input.timezone);
-    } catch (err) {
-      throw new PierError(errorCodeOf(err), errorMessageOf(err), 400);
-    }
-
-    let cron: string | null = null;
-    let runAt: string | null = null;
-    const nowMs = this.now();
-
-    if (input.kind === 'cron') {
-      if (!input.cron || !input.cron.trim()) {
-        throw new PierError(
-          'invalid_cron_expression',
-          'Recurring cron job requires a 5-field cron expression.',
-          400,
-        );
-      }
-      if (input.cron.trim().length > cronLimits.maxCronExprChars) {
-        throw new PierError(
-          'invalid_cron_expression',
-          `Cron expression exceeds ${cronLimits.maxCronExprChars} characters.`,
-          400,
-        );
-      }
-      try {
-        cron = parseCronExpression(input.cron).normalized;
-      } catch (err) {
-        throw new PierError(errorCodeOf(err), errorMessageOf(err), 400);
-      }
-    } else {
-      if (!input.runAt || !input.runAt.trim()) {
-        throw new PierError(
-          'invalid_run_at',
-          'One-shot job requires an ISO 8601 runAt timestamp.',
-          400,
-        );
-      }
-      try {
-        runAt = validateRunAt(input.runAt);
-      } catch (err) {
-        throw new PierError(errorCodeOf(err), errorMessageOf(err), 400);
-      }
-      if (input.enabled && options.requireFutureRunAt && Date.parse(runAt) <= nowMs) {
-        throw new PierError(
-          'invalid_run_at',
-          'One-shot job runAt must be in the future when enabled.',
-          400,
-        );
-      }
-    }
-
-    let maxRuns: number | null = input.maxRuns;
-    if (maxRuns !== null) {
-      if (!Number.isInteger(maxRuns) || maxRuns < 1 || maxRuns > cronLimits.maxRunsValue) {
-        throw new PierError(
-          'invalid_request',
-          `maxRuns must be an integer between 1 and ${cronLimits.maxRunsValue}.`,
-          400,
-        );
-      }
-      if (input.enabled && input.runCount >= maxRuns) {
-        throw new PierError(
-          'cron_max_runs_reached',
-          `Job has already completed ${input.runCount}/${maxRuns} runs; increase maxRuns before enabling.`,
-          409,
-        );
-      }
-    }
-
-    let sessionId: string | null = null;
-    let agent: string | null = null;
-    let cwd: string | null = null;
-    let deviceId: string | null = null;
-    let permissionMode: string | null = null;
-
-    if (input.targetMode === 'existing-session') {
-      const sid = input.sessionId?.trim();
-      if (!sid || sid.length > cronLimits.maxSessionIdChars) {
-        throw new PierError(
-          'invalid_request',
-          'Target mode "existing-session" requires a valid sessionId.',
-          400,
-        );
-      }
-      if (input.permissionMode?.trim()) {
-        throw new PierError(
-          'permission_escalation_denied',
-          'Existing-session cron jobs cannot override or escalate the target session permission mode.',
-          403,
-        );
-      }
-      sessionId = sid;
-    } else {
-      const nextAgent = input.agent?.trim();
-      if (!nextAgent || !agentIdPattern.test(nextAgent)) {
-        throw new PierError(
-          'invalid_request',
-          'Target mode "new-session" requires a valid runtime agent ID.',
-          400,
-        );
-      }
-      const nextCwd = input.cwd?.trim();
-      if (!nextCwd || !isAbsolute(nextCwd) || nextCwd.length > cronLimits.maxCwdChars) {
-        throw new PierError(
-          'invalid_request',
-          'Target mode "new-session" requires an absolute cwd path.',
-          400,
-        );
-      }
-      const nextDevice = input.deviceId?.trim() || null;
-      if (nextDevice && nextDevice.length > cronLimits.maxDeviceIdChars) {
-        throw new PierError(
-          'invalid_request',
-          `deviceId exceeds ${cronLimits.maxDeviceIdChars} characters.`,
-          400,
-        );
-      }
-      agent = nextAgent;
-      cwd = nextCwd;
-      deviceId = nextDevice;
-      permissionMode = await this.validatePermissionMode(agent, deviceId, input.permissionMode);
-    }
-
-    let nextRunAt: string | null;
-    try {
-      nextRunAt = computeNextRunAt(
-        {
-          enabled: input.enabled,
-          kind: input.kind,
-          cron,
-          runAt,
-          timezone,
-          maxRuns,
-          runCount: input.runCount,
-        },
-        nowMs,
-      );
-    } catch (err) {
-      throw new PierError(errorCodeOf(err), errorMessageOf(err), 400);
-    }
-
-    return {
-      name,
-      enabled: input.enabled,
-      kind: input.kind,
-      cron,
-      runAt,
-      timezone,
-      targetMode: input.targetMode,
-      sessionId,
-      agent,
-      cwd,
-      deviceId,
-      prompt,
-      permissionMode,
-      maxRuns,
-      misfirePolicy: input.misfirePolicy,
-      nextRunAt,
-      nowIso: new Date(nowMs).toISOString(),
-    };
-  }
-
   async createJob(input: CreateCronJobInput, ownerId: string | null = null): Promise<CronJob> {
-    const normalized = await this.normalizeSpec(
+    const normalized = await normalizeCronJobSpec(
+      {
+        host: this.host,
+        now: this.now,
+        allowElevatedPermissionModes: this.allowElevatedPermissionModes,
+      },
       {
         name: input.name,
         enabled: input.enabled ?? true,
@@ -498,7 +199,12 @@ export class CronEngine {
       patch.timezone !== undefined ||
       (patch.enabled === true && !existing.enabled);
 
-    const normalized = await this.normalizeSpec(
+    const normalized = await normalizeCronJobSpec(
+      {
+        host: this.host,
+        now: this.now,
+        allowElevatedPermissionModes: this.allowElevatedPermissionModes,
+      },
       {
         name: patch.name ?? existing.name,
         enabled: nextEnabled,
@@ -550,10 +256,12 @@ export class CronEngine {
       !scheduleChanged && nextEnabled && existing.nextRunAt
         ? existing.nextRunAt
         : normalized.nextRunAt;
+    const resetRetryCount = scheduleChanged || !nextEnabled;
 
     const updated = await this.store.updateJob(id, {
       ...normalized,
       nextRunAt: preservedNextRunAt,
+      ...(resetRetryCount ? { retryCount: 0 } : {}),
     });
     await this.armTimer();
     this.host.notifyWorkspaceChange();
@@ -591,9 +299,55 @@ export class CronEngine {
         const scheduledMs = Date.parse(scheduledAt);
         const lagMs = Number.isFinite(scheduledMs) ? nowMs - scheduledMs : 0;
 
+        const isOnceRetry = job.kind === 'once' && job.retryCount > 0;
+        if (
+          isOnceRetry &&
+          isOnceRetryWindowExpired(job, nowMs, this.onceBusyRetryPolicy, scheduledAt)
+        ) {
+          const expiredError = formatOnceRetryWindowExpiredError(job.retryCount);
+          const expiredClaim = await this.store.claimDueOccurrence({
+            jobId: job.id,
+            scheduledAt,
+            nextRunAt: null,
+            nextEnabled: false,
+            operationId: null,
+            status: 'failed',
+            incrementRunCount: true,
+            startedAt: nowIso,
+            finishedAt: nowIso,
+            durationMs: 0,
+            error: expiredError,
+          });
+          if (expiredClaim.claimed) {
+            emitCronRunEvent(this.host, 'job.failed', expiredClaim.job, expiredClaim.run);
+            this.host.notifyWorkspaceChange();
+          }
+          continue;
+        }
+
+        const isMisfireSkip =
+          !isOnceRetry && lagMs > this.misfireGraceMs && job.misfirePolicy === 'skip';
+        // Acquire per-job execution ownership BEFORE async claimDueOccurrence so a
+        // concurrent runJobNow() cannot slip in during the DB round-trip and double-send.
+        const ownedToken = isMisfireSkip ? undefined : this.tryAcquireJobSlot(job.id);
+        const isInFlightSkip = !isMisfireSkip && ownedToken === undefined;
+        // If a manual run is actively in flight for an already-retrying one-shot job,
+        // leave the retry schedule intact rather than disabling the job prematurely.
+        if (isOnceRetry && isInFlightSkip) {
+          continue;
+        }
+
+        const skipError = isMisfireSkip
+          ? `Skipped missed schedule window (delayed by ${Math.round(lagMs / 1000)}s, misfirePolicy=skip)`
+          : isInFlightSkip
+            ? 'Skipped: previous run is still in progress'
+            : null;
+
         // Compute next schedule state before atomic claim so claim + run insert +
         // schedule advancement commit in one indivisible transaction.
-        const nextEnabled = job.kind === 'once' ? false : job.enabled;
+        // Active one-shot runs stay enabled=true with nextRunAt=null until atomic settlement
+        // either schedules a bounded busy retry or disables the job on terminal completion.
+        const nextEnabled = job.kind === 'once' ? !skipError : job.enabled;
         let nextRunAt: string | null = null;
         if (nextEnabled && job.kind === 'cron') {
           try {
@@ -605,17 +359,6 @@ export class CronEngine {
             nextRunAt = null;
           }
         }
-
-        const isMisfireSkip = lagMs > this.misfireGraceMs && job.misfirePolicy === 'skip';
-        // Acquire per-job execution ownership BEFORE async claimDueOccurrence so a
-        // concurrent runJobNow() cannot slip in during the DB round-trip and double-send.
-        const ownedToken = isMisfireSkip ? undefined : this.tryAcquireJobSlot(job.id);
-        const isInFlightSkip = !isMisfireSkip && ownedToken === undefined;
-        const skipError = isMisfireSkip
-          ? `Skipped missed schedule window (delayed by ${Math.round(lagMs / 1000)}s, misfirePolicy=skip)`
-          : isInFlightSkip
-            ? 'Skipped: previous run is still in progress'
-            : null;
 
         let claim: Awaited<ReturnType<CronStoreLike['claimDueOccurrence']>>;
         try {
@@ -644,7 +387,7 @@ export class CronEngine {
 
         if (skipError) {
           if (ownedToken) this.releaseJobSlot(job.id, ownedToken);
-          this.emitRunEvent('job.skipped', claim.job, claim.run);
+          emitCronRunEvent(this.host, 'job.skipped', claim.job, claim.run);
           this.host.notifyWorkspaceChange();
           continue;
         }
@@ -671,7 +414,7 @@ export class CronEngine {
       .catch((err) => {
         this.host.log('warn', 'pier.cron.tick_exec_error', {
           jobId: job.id,
-          error: errorMessageOf(err),
+          error: cronErrorMessageOf(err),
         });
       })
       .finally(() => {
@@ -680,38 +423,14 @@ export class CronEngine {
     this.activeExecutions.add(execPromise);
   }
 
-  private emitRunEvent(
-    type: 'job.succeeded' | 'job.failed' | 'job.skipped',
-    job: CronJob,
-    run: CronRun,
-  ): void {
-    try {
-      this.host.emitPluginEvent({
-        type,
-        resourceId: job.id,
-        ...(run.sessionId ? { sessionId: run.sessionId } : {}),
-        ...(job.ownerId ? { ownerId: job.ownerId } : {}),
-        payload: {
-          jobId: job.id,
-          runId: run.id,
-          trigger: run.trigger,
-          status: run.status,
-          ...(run.requestId ? { requestId: run.requestId } : {}),
-          ...(run.durationMs !== null ? { durationMs: run.durationMs } : {}),
-        },
-      });
-      if (type !== 'job.skipped' && run.durationMs !== null) {
-        const ok = type === 'job.succeeded';
-        this.host.emitPluginEvent({
-          type: 'job.triggered',
-          resourceId: job.id,
-          ...(job.ownerId && { ownerId: job.ownerId }),
-          payload: { jobId: job.id, kind: job.kind, ok, durationMs: run.durationMs },
-        });
-      }
-    } catch {
-      this.host.log('warn', 'pier.cron.event_failed', { jobId: job.id, type });
-    }
+  private dispatcherDeps() {
+    return {
+      store: this.store,
+      host: this.host,
+      now: this.now,
+      allowElevatedPermissionModes: this.allowElevatedPermissionModes,
+      onceBusyRetryPolicy: this.onceBusyRetryPolicy,
+    };
   }
 
   private async executeJob(
@@ -743,7 +462,7 @@ export class CronEngine {
           lastError: error,
           updatedAt: startIso,
         })) ?? job;
-      this.emitRunEvent('job.skipped', updated, skippedRun);
+      emitCronRunEvent(this.host, 'job.skipped', updated, skippedRun);
       this.host.notifyWorkspaceChange();
       return { job: updated, run: skippedRun };
     }
@@ -771,7 +490,13 @@ export class CronEngine {
         updatedAt: startIso,
       });
 
-      return await this.dispatchRun(job, run, payload, requestId, startMs);
+      return await dispatchCronRun(this.dispatcherDeps(), {
+        job,
+        run,
+        payload,
+        requestId,
+        startMs,
+      });
     } finally {
       this.releaseJobSlot(job.id, token);
       if (!this.closed && !this.store.isClosed()) {
@@ -792,164 +517,18 @@ export class CronEngine {
     const requestId = run.requestId ?? randomUUID();
 
     try {
-      return await this.dispatchRun(job, run, payload, requestId, startMs);
+      return await dispatchCronRun(this.dispatcherDeps(), {
+        job,
+        run,
+        payload,
+        requestId,
+        startMs,
+      });
     } finally {
       this.releaseJobSlot(job.id, token);
       if (!this.closed && !this.store.isClosed()) {
         await this.armTimer();
       }
-    }
-  }
-
-  private async dispatchRun(
-    job: CronJob,
-    run: CronRun,
-    payload: CronRunPayloadSnapshot,
-    requestId: string,
-    startMs: number,
-  ): Promise<{ job: CronJob; run: CronRun }> {
-    const trigger = run.trigger;
-    try {
-      let resolvedSessionId: string | null = null;
-      const resolvedRequestId: string = requestId;
-      let turnFailed = false;
-
-      if (payload.targetMode === 'existing-session') {
-        if (!payload.sessionId) {
-          throw new PierError('invalid_request', 'Job is missing target sessionId.', 400);
-        }
-        // Check catalog device online state for crisp offline diagnostics; live run/steer
-        // eligibility is resolved authoritatively by sendSystemMessage({ steerIfBusy: true }).
-        const catalog = await this.host.listSessions();
-        const live = catalog.sessions.find((s) => s.id === payload.sessionId);
-        if (live?.device && !live.device.online) {
-          throw new PierError(
-            'device_offline',
-            `Target device "${live.device.name}" is currently offline.`,
-            503,
-          );
-        }
-
-        const receipt = await this.host.sendSystemMessage(
-          payload.sessionId,
-          payload.prompt,
-          requestId,
-          {
-            steerIfBusy: true,
-            sender: { kind: 'cron', label: job.name },
-          },
-        );
-        resolvedSessionId = receipt.sessionId ?? payload.sessionId;
-        turnFailed = receipt.turnStatus === 'failed';
-      } else {
-        if (!payload.agent || !payload.cwd) {
-          throw new PierError(
-            'invalid_request',
-            'Job with targetMode "new-session" requires agent and cwd.',
-            400,
-          );
-        }
-        const safePermissionMode = await this.validatePermissionMode(
-          payload.agent,
-          payload.deviceId,
-          payload.permissionMode,
-        );
-        const receipt = await this.host.createSession({
-          ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
-          agent: payload.agent,
-          cwd: payload.cwd,
-          text: payload.prompt,
-          requestId,
-          ...(safePermissionMode ? { settings: { permissionMode: safePermissionMode } } : {}),
-        });
-        resolvedSessionId = receipt.sessionId ?? null;
-        turnFailed = receipt.turnStatus === 'failed';
-      }
-
-      if (turnFailed) {
-        throw new PierError(
-          'runtime_turn_failed',
-          'Prompt delivered, but target runtime reported a failed turn.',
-          502,
-        );
-      }
-
-      const finishMs = this.now();
-      const finishIso = new Date(finishMs).toISOString();
-      const durationMs = Math.max(0, finishMs - startMs);
-
-      if (this.store.isClosed()) {
-        return {
-          job,
-          run: {
-            ...run,
-            status: 'succeeded',
-            sessionId: resolvedSessionId,
-            requestId: resolvedRequestId,
-            finishedAt: finishIso,
-            durationMs,
-          },
-        };
-      }
-
-      const settlement = await this.store.settleRunningRun({
-        runId: run.id,
-        status: 'succeeded',
-        sessionId: resolvedSessionId,
-        requestId: resolvedRequestId,
-        finishedAt: finishIso,
-        durationMs,
-        error: null,
-        incrementRunCount: true,
-      });
-      const finishedRun = settlement.run ?? run;
-      const updatedJob = settlement.job ?? job;
-      if (settlement.settled) {
-        this.emitRunEvent('job.succeeded', updatedJob, finishedRun);
-        this.host.notifyWorkspaceChange();
-      }
-      return { job: updatedJob, run: finishedRun };
-    } catch (err) {
-      const finishMs = this.now();
-      const finishIso = new Date(finishMs).toISOString();
-      const durationMs = Math.max(0, finishMs - startMs);
-      const errorMsg = errorMessageOf(err);
-
-      this.host.log('warn', 'pier.cron.run_failed', {
-        jobId: job.id,
-        runId: run.id,
-        trigger,
-        code: errorCodeOf(err),
-      });
-
-      if (this.store.isClosed()) {
-        return {
-          job,
-          run: {
-            ...run,
-            status: 'failed',
-            finishedAt: finishIso,
-            durationMs,
-            error: errorMsg,
-          },
-        };
-      }
-
-      const settlement = await this.store.settleRunningRun({
-        runId: run.id,
-        status: 'failed',
-        finishedAt: finishIso,
-        durationMs,
-        error: errorMsg,
-        incrementRunCount: true,
-      });
-      const failedRun = settlement.run ?? run;
-      const updatedJob = settlement.job ?? job;
-      if (settlement.settled) {
-        this.emitRunEvent('job.failed', updatedJob, failedRun);
-        this.host.notifyWorkspaceChange();
-      }
-      return { job: updatedJob, run: failedRun };
     }
   }
 

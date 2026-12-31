@@ -46,6 +46,7 @@ export interface CronJob {
   permissionMode: string | null;
   maxRuns: number | null;
   runCount: number;
+  retryCount: number;
   misfirePolicy: CronMisfirePolicy;
   nextRunAt: string | null;
   lastRunAt: string | null;
@@ -160,4 +161,12 @@ export interface CronPluginOptions {
   now?: () => number;
   /** Explicitly opt in to permitting confirmation-gated full-access permission modes for unattended jobs (default false). */
   allowElevatedPermissionModes?: boolean;
+  /** Maximum bounded busy-retry attempts for one-shot (`once`) jobs (default 16; 0 disables retries). */
+  onceBusyRetryMaxAttempts?: number;
+  /** Initial backoff delay in ms before the first busy retry for `once` jobs (default 15_000). */
+  onceBusyRetryBaseDelayMs?: number;
+  /** Maximum backoff delay in ms between busy retries for `once` jobs (default 120_000). */
+  onceBusyRetryMaxDelayMs?: number;
+  /** Maximum retry window in ms from original `runAt` for `once` jobs (default 1_800_000 = 30m). */
+  onceBusyRetryWindowMs?: number;
 }

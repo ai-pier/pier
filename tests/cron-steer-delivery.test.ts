@@ -568,3 +568,111 @@ test('Real Hub + Paired Remote DeviceNode + Cron plugin: remote steer delivery, 
   assert.equal(mock.interrupted.length, 0);
   assert.equal((await center.client.sessionQueue(remoteId)).items.length, 0);
 });
+
+test('Real Hub + Cron plugin: one-shot job keeps enabled on non-steerable session_busy, delivers automatically once idle, and fails fast on session_not_found', async (t: TestContext) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-cron-once-busy-hub-'));
+  const stateDir = join(root, 'state');
+  const mock = createSteerableAdapter('codex', 'once-busy-target', root);
+
+  const hub = await createPierHub({
+    stateDir,
+    bindings: [{ adapter: mock.adapter, source: root, label: 'Codex' }],
+    plugins: [
+      createCronPlugin({
+        onceBusyRetryBaseDelayMs: 120,
+        onceBusyRetryMaxDelayMs: 250,
+        onceBusyRetryMaxAttempts: 8,
+        onceBusyRetryWindowMs: 10_000,
+      }),
+    ],
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const baseUrl = await hub.listen();
+  const api = new PierClient({ baseUrl, token: hub.masterToken });
+  const cron = new CronClient(api);
+  const sessionId = (await api.list()).sessions[0]!.id;
+
+  // Target session is running without steer support -> authoritative 409 session_busy
+  Object.assign(mock.state, {
+    catalogActivity: { state: 'running' },
+    liveActivity: { state: 'running' },
+    steerableTurnId: undefined,
+    interruptibleTurnId: 'turn-non-steerable-1',
+  });
+  await api.refreshCatalog();
+
+  const { job: onceJob } = await cron.create({
+    name: 'One-shot Busy Retry E2E',
+    kind: 'once',
+    runAt: new Date(Date.now() + 120).toISOString(),
+    timezone: 'UTC',
+    targetMode: 'existing-session',
+    sessionId,
+    prompt: 'Deliver once target finishes current turn',
+  });
+
+  // Wait until the first scheduled attempt hits session_busy and schedules retry
+  const retryDeadline = Date.now() + 5_000;
+  let retrying = (await cron.get(onceJob.id)).job;
+  while (retrying.retryCount < 1 && Date.now() < retryDeadline) {
+    await delay(30);
+    retrying = (await cron.get(onceJob.id)).job;
+  }
+  assert.equal(retrying.enabled, true, 'one-shot job must stay enabled on session_busy');
+  assert.ok(retrying.retryCount >= 1, 'retryCount must be incremented persistently');
+  assert.ok(retrying.nextRunAt, 'nextRunAt must be scheduled for backoff retry');
+  assert.equal(mock.sent.length, 0);
+  assert.equal(mock.interrupted.length, 0);
+  assert.equal((await api.sessionQueue(sessionId)).items.length, 0);
+
+  // Release target session to idle -> scheduled backoff retry delivers automatically
+  Object.assign(mock.state, {
+    catalogActivity: { state: 'idle' },
+    liveActivity: { state: 'idle' },
+    steerableTurnId: undefined,
+    interruptibleTurnId: undefined,
+  });
+
+  const deliverDeadline = Date.now() + 5_000;
+  let settled = (await cron.get(onceJob.id)).job;
+  while (settled.lastStatus !== 'succeeded' && Date.now() < deliverDeadline) {
+    await delay(30);
+    settled = (await cron.get(onceJob.id)).job;
+  }
+  assert.equal(settled.lastStatus, 'succeeded');
+  assert.equal(settled.enabled, false);
+  assert.equal(settled.nextRunAt, null);
+  assert.equal(settled.retryCount, 0);
+  assert.equal(settled.runCount, 1);
+  assert.equal(mock.sent.length, 1);
+  assert.equal(mock.sent[0]?.text, 'Deliver once target finishes current turn');
+  assert.equal(mock.interrupted.length, 0);
+  assert.equal((await api.sessionQueue(sessionId)).items.length, 0);
+
+  // Permanent error (session_not_found) must fail-fast and disable immediately without retrying
+  const missingSessionId = sessionId.replace('once-busy-target', 'missing-session');
+  const { job: missingJob } = await cron.create({
+    name: 'One-shot Permanent Missing E2E',
+    kind: 'once',
+    runAt: new Date(Date.now() + 120).toISOString(),
+    timezone: 'UTC',
+    targetMode: 'existing-session',
+    sessionId: missingSessionId,
+    prompt: 'Should fail fast',
+  });
+
+  const failDeadline = Date.now() + 5_000;
+  let failedJob = (await cron.get(missingJob.id)).job;
+  while (failedJob.lastStatus !== 'failed' && Date.now() < failDeadline) {
+    await delay(30);
+    failedJob = (await cron.get(missingJob.id)).job;
+  }
+  assert.equal(failedJob.enabled, false, 'permanent session_not_found must fail-fast');
+  assert.equal(failedJob.nextRunAt, null);
+  assert.equal(failedJob.retryCount, 0);
+  assert.equal(failedJob.runCount, 1);
+});
