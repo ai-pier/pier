@@ -564,6 +564,7 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
       images?: readonly ReplyImage[];
       queueIfBusy?: boolean;
       sendNowIfBusy?: boolean;
+      steerIfBusy?: boolean;
       sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
       skipTargetRedirect?: boolean;
     },

@@ -27,7 +27,7 @@ import {
 import { applyQueueCountToSession } from './queue-projection.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
-import { resolveSendNowIfBusy } from './message-send-now.ts';
+import { resolveSendNowIfBusy, resolveSteerIfBusy } from './message-send-now.ts';
 
 const SYSTEM_MESSAGE_SENDER_KINDS = new Set<string>(['cron', 'plugin', 'system']);
 
@@ -298,11 +298,19 @@ export function createSessionState({
       images?: readonly ReplyImage[];
       queueIfBusy?: boolean;
       sendNowIfBusy?: boolean;
+      steerIfBusy?: boolean;
       sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
       sessionQueue?: SessionQueueManager;
       beforeSend?: (effectiveSettings?: ReplySettings) => Promise<void>;
     },
   ): Promise<Receipt> {
+    if (options?.steerIfBusy && (options?.queueIfBusy || options?.sendNowIfBusy)) {
+      throw new PierError(
+        'invalid_request',
+        'steerIfBusy 不能与 queueIfBusy 或 sendNowIfBusy 同时使用。',
+        400,
+      );
+    }
     const images = options?.images;
     if (images && images.length > replyImageLimits.count) {
       throw new PierError('invalid_image', `一次最多发送 ${replyImageLimits.count} 张图片。`, 400);
@@ -324,7 +332,10 @@ export function createSessionState({
     await options?.beforeSend?.(effectiveSettings);
 
     const queue =
-      (options?.queueIfBusy || options?.sendNowIfBusy) && options.sessionQueue?.enabled
+      options?.queueIfBusy &&
+      !options?.sendNowIfBusy &&
+      !options?.steerIfBusy &&
+      options.sessionQueue?.enabled
         ? options.sessionQueue
         : undefined;
     const activeQueue = options?.sessionQueue?.enabled ? options.sessionQueue : undefined;
@@ -394,7 +405,19 @@ export function createSessionState({
 
     let activeDelivery: TurnDelivery | undefined;
     let activeEffectiveSettings = effectiveSettings;
-    if (options?.sendNowIfBusy && options.sessionQueue) {
+    if (options?.steerIfBusy) {
+      const resolved = await resolveSteerIfBusy({
+        targetSessionId: sessionId,
+        requestId,
+        service,
+        hub,
+        journal,
+      });
+      if (resolved.delivery) {
+        activeDelivery = resolved.delivery;
+        activeEffectiveSettings = undefined;
+      }
+    } else if (options?.sendNowIfBusy && options.sessionQueue) {
       const resolved = await resolveSendNowIfBusy({
         targetSessionId: sessionId,
         requestedSessionId: sessionId,
@@ -450,7 +473,7 @@ export function createSessionState({
             ...(images?.length && { images: [...images] }),
           },
           activeEffectiveSettings?.permissionMode,
-          options?.sendNowIfBusy ? { identityDelivery: null } : undefined,
+          options?.sendNowIfBusy || options?.steerIfBusy ? { identityDelivery: null } : undefined,
         );
         options?.sessionQueue?.notifySessionIdleHint(sessionId);
         return result.receipt;
@@ -458,6 +481,7 @@ export function createSessionState({
         if (
           queue &&
           !options?.sendNowIfBusy &&
+          !options?.steerIfBusy &&
           error instanceof PierError &&
           (error.code === 'send_in_progress' || error.code === 'session_in_use')
         ) {
@@ -502,6 +526,7 @@ export function createSessionState({
       if (
         queue &&
         !options?.sendNowIfBusy &&
+        !options?.steerIfBusy &&
         error instanceof PierError &&
         (error.code === 'send_in_progress' || error.code === 'session_in_use')
       ) {

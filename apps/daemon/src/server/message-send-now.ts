@@ -36,6 +36,128 @@ export type SendNowIfBusyResolution =
   | { action: 'direct'; delivery?: TurnDelivery }
   | { action: 'handled'; receipt: Receipt };
 
+export interface SteerIfBusyResolution {
+  action: 'direct';
+  delivery?: TurnDelivery;
+}
+
+type DirectProbeOutcome =
+  | { kind: 'direct'; delivery?: TurnDelivery }
+  | { kind: 'needs_interrupt_or_reject'; probed: Detail; hasActiveSend: boolean };
+
+async function probeDirectOrSteer(input: {
+  targetSessionId: string;
+  requestId: string;
+  delivery?: TurnDelivery;
+  explicitSettings?: ReplySettings;
+  service: PierService;
+  hub?: DeviceHub;
+  journal: JournalStorage;
+  checkActiveQueue?: () => Promise<boolean>;
+  blockedErrorCode: 'queue_send_now_unavailable' | 'session_busy';
+  mapOfflineToUnavailable: boolean;
+}): Promise<DirectProbeOutcome> {
+  const {
+    targetSessionId,
+    requestId,
+    delivery,
+    explicitSettings,
+    service,
+    hub,
+    journal,
+    checkActiveQueue,
+    blockedErrorCode,
+    mapOfflineToUnavailable,
+  } = input;
+
+  const alreadyRecorded =
+    (await journal.hasOperation(requestId)) || Boolean(await hub?.store.operationRoute(requestId));
+  if (alreadyRecorded) {
+    return { kind: 'direct', delivery };
+  }
+
+  const hasActiveQueue = checkActiveQueue ? await checkActiveQueue() : false;
+  const hasActiveSend = Boolean(await journal.hasActiveSend?.(targetSessionId));
+
+  let probed: Detail;
+  try {
+    probed = await service.read(targetSessionId, {
+      recentTurns: 1,
+      toolBodies: 'on-demand',
+    });
+  } catch (error) {
+    if (mapOfflineToUnavailable && error instanceof PierError && error.code === 'device_offline') {
+      throw new PierError('queue_send_now_unavailable', '目标设备当前离线，无法立即发送。', 409);
+    }
+    throw error;
+  }
+
+  const isIdleReady =
+    !hasActiveSend && isDetailReadyForDrain(probed) && probed.access.mode === 'reply';
+  if (isIdleReady && !hasActiveQueue) {
+    return { kind: 'direct', delivery };
+  }
+
+  if (!mapOfflineToUnavailable && probed.session.device && !probed.session.device.online) {
+    throw new PierError('device_offline', '目标设备当前离线，无法立即发送。', 503);
+  }
+
+  const blocked = checkSendNowBlockedReason(probed);
+  if (blocked) {
+    throw new PierError(blockedErrorCode, blocked, 409);
+  }
+
+  if (isIdleReady) {
+    return { kind: 'direct', delivery };
+  }
+
+  const steerableTurnId = probed.steerableTurnId?.trim();
+  if (!hasActiveSend && steerableTurnId && !hasExplicitQueueReplySettings(explicitSettings)) {
+    return {
+      kind: 'direct',
+      delivery: delivery ?? { mode: 'steer', turnId: steerableTurnId },
+    };
+  }
+
+  return { kind: 'needs_interrupt_or_reject', probed, hasActiveSend };
+}
+
+/**
+ * Single source of truth for `steerIfBusy: true` (direct send or live steer only).
+ *
+ * - Already recorded requestId -> direct idempotent replay.
+ * - Idle & writable -> zero-overhead direct dispatch (never queues).
+ * - Blocked (waiting-approval / waiting-input / read-only / session_in_use) -> fail-closed 409 `session_busy`.
+ * - Running + steerable (no explicit reply settings) -> direct live steer `{ mode: 'steer', turnId }`.
+ * - Running without steer support (even if interruptible) or active send in progress ->
+ *   fail-closed 409 `session_busy` (never interrupts, never enqueues).
+ */
+export async function resolveSteerIfBusy(input: {
+  targetSessionId: string;
+  requestId: string;
+  delivery?: TurnDelivery;
+  explicitSettings?: ReplySettings;
+  service: PierService;
+  hub?: DeviceHub;
+  journal: JournalStorage;
+}): Promise<SteerIfBusyResolution> {
+  const outcome = await probeDirectOrSteer({
+    ...input,
+    blockedErrorCode: 'session_busy',
+    mapOfflineToUnavailable: false,
+  });
+  if (outcome.kind === 'direct') {
+    return { action: 'direct', delivery: outcome.delivery };
+  }
+  throw new PierError(
+    'session_busy',
+    outcome.hasActiveSend
+      ? '目标会话正忙（busy）：当前已有消息正在投递中，请稍候再试。'
+      : '目标会话正在运行（busy），当前运行时不支持直接插入（steer），请等待当前轮次完成。',
+    409,
+  );
+}
+
 function mergeSendNowReceipt(input: {
   queuedReceipt: Receipt;
   sendNowResult: SendQueuedMessageNowResult;
@@ -125,54 +247,24 @@ export async function resolveSendNowIfBusy(input: {
     enqueueToDaemon,
   } = input;
 
-  const alreadyRecorded =
-    (await journal.hasOperation(requestId)) || Boolean(await hub?.store.operationRoute(requestId));
-  if (alreadyRecorded) {
-    return { action: 'direct', delivery };
+  const outcome = await probeDirectOrSteer({
+    targetSessionId,
+    requestId,
+    delivery,
+    explicitSettings,
+    service,
+    hub,
+    journal,
+    checkActiveQueue: () =>
+      sessionQueue.enabled ? sessionQueue.hasActive(targetSessionId) : Promise.resolve(false),
+    blockedErrorCode: 'queue_send_now_unavailable',
+    mapOfflineToUnavailable: true,
+  });
+  if (outcome.kind === 'direct') {
+    return { action: 'direct', delivery: outcome.delivery };
   }
 
-  const hasActiveQueue = sessionQueue.enabled && (await sessionQueue.hasActive(targetSessionId));
-  const hasActiveSend = Boolean(await journal.hasActiveSend?.(targetSessionId));
-
-  let probed: Detail;
-  try {
-    probed = await service.read(targetSessionId, {
-      recentTurns: 1,
-      toolBodies: 'on-demand',
-    });
-  } catch (error) {
-    if (error instanceof PierError && error.code === 'device_offline') {
-      throw new PierError('queue_send_now_unavailable', '目标设备当前离线，无法立即发送。', 409);
-    }
-    throw error;
-  }
-
-  const isIdleReady =
-    !hasActiveSend && isDetailReadyForDrain(probed) && probed.access.mode === 'reply';
-  if (isIdleReady && !hasActiveQueue) {
-    return { action: 'direct', delivery };
-  }
-
-  const blocked = checkSendNowBlockedReason(probed);
-  if (blocked) {
-    throw new PierError('queue_send_now_unavailable', blocked, 409);
-  }
-
-  if (isIdleReady) {
-    return { action: 'direct', delivery };
-  }
-
-  if (
-    !hasActiveSend &&
-    probed.steerableTurnId &&
-    !hasExplicitQueueReplySettings(explicitSettings)
-  ) {
-    return {
-      action: 'direct',
-      delivery: delivery ?? { mode: 'steer', turnId: probed.steerableTurnId },
-    };
-  }
-
+  const { probed, hasActiveSend } = outcome;
   if (probed.interruptibleTurnId) {
     if (!sessionQueue.enabled) {
       throw new PierError('queue_unavailable', '当前服务实例未启用持久消息队列。', 503);

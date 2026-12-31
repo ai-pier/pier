@@ -818,7 +818,8 @@ export class CronEngine {
         if (!payload.sessionId) {
           throw new PierError('invalid_request', 'Job is missing target sessionId.', 400);
         }
-        // Check live catalog state to surface crisp diagnostics for offline/busy sessions.
+        // Check catalog device online state for crisp offline diagnostics; live run/steer
+        // eligibility is resolved authoritatively by sendSystemMessage({ steerIfBusy: true }).
         const catalog = await this.host.listSessions();
         const live = catalog.sessions.find((s) => s.id === payload.sessionId);
         if (live?.device && !live.device.online) {
@@ -828,22 +829,15 @@ export class CronEngine {
             503,
           );
         }
-        if (
-          live?.activity?.state === 'running' ||
-          live?.activity?.state === 'waiting-approval' ||
-          live?.activity?.state === 'waiting-input'
-        ) {
-          throw new PierError(
-            'session_busy',
-            `Target session is currently busy (${live.activity.state}).`,
-            409,
-          );
-        }
 
         const receipt = await this.host.sendSystemMessage(
           payload.sessionId,
           payload.prompt,
           requestId,
+          {
+            steerIfBusy: true,
+            sender: { kind: 'cron', label: job.name },
+          },
         );
         resolvedSessionId = receipt.sessionId ?? payload.sessionId;
         turnFailed = receipt.turnStatus === 'failed';
