@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -61,21 +62,85 @@ interface WorkspaceSettingsFile {
   diagnosticPromptPrefix?: string | null;
 }
 
+interface WorkspaceSettingsMetaFile {
+  version: 1;
+  defaultDispatchPermissionMode: WorkspaceDispatchPermissionMode | null;
+  revision: number;
+}
+
 type WorkspaceModeResult = WorkspaceDispatchPermissionMode | undefined;
+
+export interface WorkspacePermissionDefaultState {
+  mode: WorkspaceModeResult;
+  revision: number;
+}
+
+export interface WorkspacePermissionDefaultWriteResult extends WorkspacePermissionDefaultState {
+  changed: boolean;
+}
 
 export interface WorkspacePermissionSettings {
   getDefaultDispatchPermissionMode(): WorkspaceModeResult | Promise<WorkspaceModeResult>;
   setDefaultDispatchPermissionMode(
     mode: WorkspaceDispatchPermissionMode | null,
   ): WorkspaceModeResult | Promise<WorkspaceModeResult>;
+  getDefaultDispatchPermissionState?():
+    | WorkspacePermissionDefaultState
+    | Promise<WorkspacePermissionDefaultState>;
+  setDefaultDispatchPermissionModeWithRevision?(
+    mode: WorkspaceDispatchPermissionMode | null,
+  ): WorkspacePermissionDefaultWriteResult | Promise<WorkspacePermissionDefaultWriteResult>;
+}
+
+function atomicWriteJson(file: string, payload: unknown): void {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.tmp-${process.pid}-${randomUUID()}`;
+  writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
+  renameSync(tmp, file);
 }
 
 /** Atomically replaced JSON for local workspaces and explicit legacy checks on PG upgrade. */
 export class WorkspacePermissionSettingsStore implements WorkspacePermissionSettings {
   readonly file: string;
+  readonly metaFile: string;
 
   constructor(stateDir: string) {
     this.file = join(stateDir, 'workspace-settings.json');
+    this.metaFile = join(stateDir, 'workspace-settings.meta.json');
+  }
+
+  private readMeta(): WorkspaceSettingsMetaFile | undefined {
+    let raw: string;
+    try {
+      raw = readFileSync(this.metaFile, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        return undefined;
+      }
+      throw error;
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined;
+      const rec = parsed as Record<string, unknown>;
+      const rev = rec.revision;
+      const mode = rec.defaultDispatchPermissionMode;
+      if (
+        typeof rev !== 'number' ||
+        !Number.isSafeInteger(rev) ||
+        rev < 0 ||
+        (mode !== null && !isWorkspaceDispatchPermissionMode(mode))
+      ) {
+        return undefined;
+      }
+      return {
+        version: 1,
+        defaultDispatchPermissionMode: mode,
+        revision: rev,
+      };
+    } catch {
+      return undefined;
+    }
   }
 
   read(): WorkspaceSettingsFile {
@@ -113,6 +178,22 @@ export class WorkspacePermissionSettingsStore implements WorkspacePermissionSett
     };
   }
 
+  getDefaultDispatchPermissionState(): WorkspacePermissionDefaultState {
+    const fileMode = this.read().defaultDispatchPermissionMode ?? null;
+    const meta = this.readMeta();
+    let revision: number;
+    if (meta) {
+      revision =
+        meta.defaultDispatchPermissionMode === fileMode ? meta.revision : meta.revision + 1;
+    } else {
+      revision = fileMode !== null ? 1 : 0;
+    }
+    return {
+      mode: fileMode ?? undefined,
+      revision,
+    };
+  }
+
   getDefaultDispatchPermissionMode(): WorkspaceDispatchPermissionMode | undefined {
     const mode = this.read().defaultDispatchPermissionMode;
     return mode ?? undefined;
@@ -123,10 +204,21 @@ export class WorkspacePermissionSettingsStore implements WorkspacePermissionSett
     return prefix ? normalizeDiagnosticPromptPrefix(prefix) : undefined;
   }
 
-  setDefaultDispatchPermissionMode(
+  setDefaultDispatchPermissionModeWithRevision(
     mode: WorkspaceDispatchPermissionMode | null,
-  ): WorkspaceDispatchPermissionMode | undefined {
+  ): WorkspacePermissionDefaultWriteResult {
     const existing = this.read();
+    const currentState = this.getDefaultDispatchPermissionState();
+    const prevMode = existing.defaultDispatchPermissionMode ?? null;
+    const changed = prevMode !== mode;
+    const nextRevision = changed ? currentState.revision + 1 : currentState.revision;
+    if (!changed && existing.defaultDispatchPermissionMode !== undefined) {
+      return {
+        mode: mode ?? undefined,
+        revision: nextRevision,
+        changed: false,
+      };
+    }
     const next: WorkspaceSettingsFile = {
       version: 1,
       defaultDispatchPermissionMode: mode,
@@ -134,11 +226,23 @@ export class WorkspacePermissionSettingsStore implements WorkspacePermissionSett
         diagnosticPromptPrefix: existing.diagnosticPromptPrefix,
       }),
     };
-    mkdirSync(dirname(this.file), { recursive: true });
-    const tmp = this.file + '.tmp-' + process.pid;
-    writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-    renameSync(tmp, this.file);
-    return mode ?? undefined;
+    atomicWriteJson(this.file, next);
+    atomicWriteJson(this.metaFile, {
+      version: 1,
+      defaultDispatchPermissionMode: mode,
+      revision: nextRevision,
+    } satisfies WorkspaceSettingsMetaFile);
+    return {
+      mode: mode ?? undefined,
+      revision: nextRevision,
+      changed,
+    };
+  }
+
+  setDefaultDispatchPermissionMode(
+    mode: WorkspaceDispatchPermissionMode | null,
+  ): WorkspaceDispatchPermissionMode | undefined {
+    return this.setDefaultDispatchPermissionModeWithRevision(mode).mode;
   }
 }
 

@@ -1,6 +1,12 @@
 import type { EventKind, PierEvent } from '@ai-pier/core';
 import type { PierSubscriptionOptions } from './index.ts';
 import { listenForStreamWake } from './browser-stream-wake.ts';
+import {
+  clampNumber,
+  computeBackoffDelay,
+  defaultShouldReconnect,
+  matchesEventSessionFilter,
+} from './incremental/shared-stream-helpers.ts';
 
 export type SharedEventStreamState = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed';
 
@@ -68,77 +74,40 @@ export interface SharedEventSubscriptionOptions {
   onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onCatalogPatch?: (patch: import('@ai-pier/core').CatalogPatchEvent) => void;
+  onPermissionDefaultChanged?: (
+    event: import('@ai-pier/core').WorkspacePermissionDefaultChangedEvent,
+  ) => void;
+  onDeviceStatus?: (event: import('@ai-pier/core').DeviceStatusChangedEvent) => void;
+  onLivePatch?: (patch: import('@ai-pier/core').LivePatchEvent) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   onStateChange?: (state: SharedEventStreamState) => void;
 }
 
-interface SubscriberEntry {
+type SubscriberCallbacks = Pick<
+  SharedEventSubscriptionOptions,
+  | 'onReady'
+  | 'onMaintenance'
+  | 'onCatalog'
+  | 'onCatalogPatch'
+  | 'onPermissionDefaultChanged'
+  | 'onDeviceStatus'
+  | 'onLivePatch'
+  | 'onPluginEvent'
+  | 'onError'
+  | 'onStateChange'
+>;
+
+interface SubscriberEntry extends SubscriberCallbacks {
   onEvent: (event: PierEvent) => void;
   sessions?: ReadonlySet<string>;
   types?: ReadonlySet<EventKind>;
-  onReady?: (
-    cursor: number,
-    reset: boolean,
-    meta?: import('./workspace-client.ts').PierReadyMeta,
-  ) => void;
-  onMaintenance?: (notice?: import('@ai-pier/core').DeviceMaintenance) => void;
-  onCatalog?: (revision: number) => void;
-  onCatalogPatch?: (patch: import('@ai-pier/core').CatalogPatchEvent) => void;
-  onPluginEvent?: (event: PierEvent) => void;
-  onError?: (message: string, closed: boolean, status?: number) => void;
-  onStateChange?: (state: SharedEventStreamState) => void;
 }
 
 const DEFAULT_INITIAL_DELAY_MS = 1_000;
 const DEFAULT_MAX_DELAY_MS = 30_000;
 const DEFAULT_BACKOFF_FACTOR = 2;
 const DEFAULT_JITTER_RATIO = 0.25;
-
-function matchesEventSessionFilter(event: PierEvent, sessions: ReadonlySet<string>): boolean {
-  if (event.type === 'session.read_cursors.updated') {
-    const raw =
-      event.payload && typeof event.payload === 'object' ? event.payload.cursors : undefined;
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      for (const id of Object.keys(raw)) {
-        if (sessions.has(id)) return true;
-      }
-      return false;
-    }
-  }
-  if (event.type === 'attention.changed') {
-    const ids =
-      event.payload && typeof event.payload === 'object' ? event.payload.sessionIds : undefined;
-    if (Array.isArray(ids) && ids.length > 0) {
-      return ids.some((id) => typeof id === 'string' && sessions.has(id));
-    }
-    return true;
-  }
-  return sessions.has(event.sessionId);
-}
-
-function defaultShouldReconnect(status?: number): boolean {
-  return status !== 401 && status !== 403;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function computeBackoffDelay(
-  attempt: number,
-  initialMs: number,
-  maxMs: number,
-  factor: number,
-  jitterRatio: number,
-  random: () => number,
-): number {
-  const base = Math.min(maxMs, initialMs * Math.pow(factor, Math.max(0, attempt - 1)));
-  if (jitterRatio <= 0) return Math.max(0, Math.round(base));
-  const sample = clamp(random(), 0, 1);
-  const multiplier = 1 + (sample * 2 - 1) * jitterRatio;
-  return Math.max(0, Math.min(maxMs, Math.round(base * multiplier)));
-}
 
 /**
  * Framework-agnostic reference-counted SSE multiplexer for AI Pier.
@@ -170,6 +139,7 @@ export class SharedEventStream {
   private _state: SharedEventStreamState = 'idle';
   private _lastCursor: number | undefined;
   private _lastCatalogRevision: number | undefined;
+  private _lastPermissionDefaultRevision: number | undefined;
   private _reconnectAttempts = 0;
   private disposed = false;
   private generation = 0;
@@ -189,7 +159,7 @@ export class SharedEventStream {
       options.maxReconnectDelayMs ?? DEFAULT_MAX_DELAY_MS,
     );
     this.backoffFactor = Math.max(1, options.backoffFactor ?? DEFAULT_BACKOFF_FACTOR);
-    this.jitterRatio = clamp(options.jitterRatio ?? DEFAULT_JITTER_RATIO, 0, 1);
+    this.jitterRatio = clampNumber(options.jitterRatio ?? DEFAULT_JITTER_RATIO, 0, 1);
     this.closeGraceMs = Math.max(0, options.closeGraceMs ?? 0);
     this.shouldReconnect = options.shouldReconnect ?? defaultShouldReconnect;
     this.onTokenExpired = options.onTokenExpired;
@@ -258,6 +228,9 @@ export class SharedEventStream {
       onReady: options.onReady,
       onCatalog: options.onCatalog,
       onCatalogPatch: options.onCatalogPatch,
+      onPermissionDefaultChanged: options.onPermissionDefaultChanged,
+      onDeviceStatus: options.onDeviceStatus,
+      onLivePatch: options.onLivePatch,
       onMaintenance: options.onMaintenance,
       onPluginEvent: options.onPluginEvent,
       onError: options.onError,
@@ -277,10 +250,19 @@ export class SharedEventStream {
       this.invokeCallback(() => entry.onStateChange?.('open'));
       const cursor = this._lastCursor;
       const catalogRevision = this._lastCatalogRevision;
+      const permissionDefaultRevision = this._lastPermissionDefaultRevision;
       if (cursor !== undefined && entry.onReady) {
         queueMicrotask(() => {
           if (this.subscribers.has(entry) && this._state === 'open') {
-            const meta = catalogRevision !== undefined ? { catalogRevision } : undefined;
+            const meta =
+              catalogRevision !== undefined || permissionDefaultRevision !== undefined
+                ? {
+                    ...(catalogRevision !== undefined ? { catalogRevision } : {}),
+                    ...(permissionDefaultRevision !== undefined
+                      ? { permissionDefaultRevision }
+                      : {}),
+                  }
+                : undefined;
             this.invokeCallback(() => entry.onReady?.(cursor, false, meta));
           }
         });
@@ -472,6 +454,12 @@ export class SharedEventStream {
             ) {
               this._lastCatalogRevision = meta.catalogRevision;
             }
+            if (
+              typeof meta?.permissionDefaultRevision === 'number' &&
+              Number.isSafeInteger(meta.permissionDefaultRevision)
+            ) {
+              this._lastPermissionDefaultRevision = meta.permissionDefaultRevision;
+            }
             this._reconnectAttempts = 0;
             this.setState('open');
             for (const sub of [...this.subscribers]) {
@@ -505,6 +493,37 @@ export class SharedEventStream {
             for (const sub of [...this.subscribers]) {
               if (!this.subscribers.has(sub)) continue;
               this.invokeCallback(() => sub.onCatalog?.(revision));
+            }
+          },
+          onPermissionDefaultChanged: (event) => {
+            if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
+            if (Number.isSafeInteger(event.revision)) {
+              this._lastPermissionDefaultRevision = Math.max(
+                this._lastPermissionDefaultRevision ?? 0,
+                event.revision,
+              );
+            }
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              this.invokeCallback(() => sub.onPermissionDefaultChanged?.(event));
+            }
+          },
+          onDeviceStatus: (event) => {
+            if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              this.invokeCallback(() => sub.onDeviceStatus?.(event));
+            }
+          },
+          onLivePatch: (patch) => {
+            if (gen !== this.generation || this.disposed) return;
+            this.lastFrameAt = this.now();
+            for (const sub of [...this.subscribers]) {
+              if (!this.subscribers.has(sub)) continue;
+              if (sub.sessions && !sub.sessions.has(patch.sessionId)) continue;
+              this.invokeCallback(() => sub.onLivePatch?.(patch));
             }
           },
           onPluginEvent: (event) => {

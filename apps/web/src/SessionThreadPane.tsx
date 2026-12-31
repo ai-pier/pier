@@ -1,7 +1,6 @@
 import { PluginSlot, usePlugins } from './plugin-host.ts';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { SubmissionPreview } from '@ai-pier/react';
 import {
   historyLimits,
   maintenanceLabel,
@@ -25,7 +24,8 @@ import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.tsx';
 import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
-import { ThreadSkeleton } from './ThreadSkeleton.tsx';
+import { useThreadVisibility } from './thread-window/visibility-context.ts';
+import { SessionThreadFallback } from './thread-window/SessionThreadFallback.tsx';
 import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
 import { usePaneReadReporter } from './workspace/reading-coordinator.ts';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
@@ -77,6 +77,7 @@ export function SessionThreadPane({
   sidePaneTriggers,
   sidePanePluginMenu,
   paneActive = true,
+  visible,
   shortcutsActive = true,
   onActivatePane,
   readPaneId = 'main',
@@ -88,6 +89,8 @@ export function SessionThreadPane({
 }: SessionThreadPaneProps) {
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
+  const hostVisible = useThreadVisibility();
+  const paneVisible = visible ?? hostVisible;
 
   const detail = useQuery({
     ...lifecycle.detailOptions(selected, {
@@ -95,12 +98,12 @@ export function SessionThreadPane({
       toolBodies: 'on-demand',
     }),
     staleTime: 5_000,
-    enabled: !!selected,
+    enabled: !!selected && paneVisible,
   });
   // Strict session-id ownership guard prevents any stale cross-session bleed during rapid switches.
   const ownedDetailData =
     detail.data && detail.data.session.id === selected ? detail.data : undefined;
-  const liveEnabled = !!selected && !!ownedDetailData?.liveVersion;
+  const liveEnabled = !!selected && paneVisible && !!ownedDetailData?.liveVersion;
   const live = useQuery({ ...lifecycle.liveOptions(selected), enabled: liveEnabled });
   useCancelStaleSessionQueries(cache, lifecycle, selected);
 
@@ -117,10 +120,15 @@ export function SessionThreadPane({
   );
   const invalidatedMetadataDriftRef = useRef<string | undefined>(undefined);
   useEffect(() => {
-    if (!metadataDriftKey || invalidatedMetadataDriftRef.current === metadataDriftKey) return;
+    if (
+      !paneVisible ||
+      !metadataDriftKey ||
+      invalidatedMetadataDriftRef.current === metadataDriftKey
+    )
+      return;
     invalidatedMetadataDriftRef.current = metadataDriftKey;
     void cache.invalidateQueries({ queryKey: lifecycle.keys.detail(selected) });
-  }, [cache, lifecycle.keys, metadataDriftKey, selected]);
+  }, [cache, lifecycle.keys, metadataDriftKey, paneVisible, selected]);
   const offline = !!(
     listed?.device?.online === false ||
     isDeviceOffline(detail.error) ||
@@ -192,7 +200,7 @@ export function SessionThreadPane({
     locale,
     isEn,
   });
-  const isThreadActive = Boolean(paneActive && current && transcript && !forbidden);
+  const isThreadActive = Boolean(paneVisible && paneActive && current && transcript && !forbidden);
   const secondaryReady = useDeferredSecondaryReady(selected, Boolean(current && transcript));
   useEffect(() => {
     if (secondaryReady && editorMarkdown && !deferRichEditor) prewarmMarkdownEditor();
@@ -326,6 +334,7 @@ export function SessionThreadPane({
                   client={api}
                   jump={jump}
                   onJump={jumpTo}
+                  visible={paneVisible}
                   onOpenMention={
                     onPreviewSession
                       ? (mention: ParsedSessionMention) => onPreviewSession(mention.sessionId)
@@ -376,40 +385,17 @@ export function SessionThreadPane({
             </>
           )}
         </SubmissionHandoff>
-      ) : activeHandoff ? (
-        <div className="transcript-shell">
-          <div className="transcript" data-testid="transcript">
-            <div className="reading">
-              <SubmissionPreview
-                requestId={activeHandoff.requestId}
-                text={activeHandoff.text}
-                at={activeHandoff.at}
-                accepted
-                locale={locale}
-                mentions={activeHandoff.mentions?.map((m) => ({
-                  ...m,
-                  title: m.title || m.sessionId,
-                }))}
-                onOpenMention={
-                  onPreviewSession
-                    ? (m: ParsedSessionMention) => onPreviewSession(m.sessionId)
-                    : undefined
-                }
-              />
-            </div>
-          </div>
-        </div>
-      ) : selected && detail.isPending ? (
-        <ThreadSkeleton />
       ) : (
-        <div className="standby" role="status">
-          {selected
-            ? offline
-              ? maintenanceLabel(listed?.device?.maintenance, isEn) ||
-                '原设备已离线，连接后可读取会话。'
-              : '暂时无法打开这段会话。'
-            : '选择一段会话，查看历史和最新进展。'}
-        </div>
+        <SessionThreadFallback
+          activeHandoff={activeHandoff}
+          selected={selected}
+          isPending={detail.isPending}
+          offline={offline}
+          listed={listed}
+          locale={locale}
+          isEn={isEn}
+          onPreviewSession={onPreviewSession}
+        />
       )}
       {renameDialog.dialog}
       {messageActions.overlay}

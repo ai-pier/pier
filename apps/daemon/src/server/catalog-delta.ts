@@ -121,10 +121,14 @@ export async function handleCatalogDeltaRequest(
     }
   }
 
+  const latestRevision = await ctx.events.directoryRevision();
+  const hasMore = page.revision < latestRevision;
   req.log.debug(
     {
       sinceRevision,
       revision: page.revision,
+      latestRevision,
+      hasMore,
       changes: filteredChanges.length,
       projection,
     },
@@ -137,6 +141,7 @@ export async function handleCatalogDeltaRequest(
     revision: page.revision,
     changes: filteredChanges,
     fullSyncRequired: false,
+    ...(hasMore ? { hasMore: true, latestRevision } : {}),
     ...(projection ? { projection } : {}),
     machineId: hostname(),
   };

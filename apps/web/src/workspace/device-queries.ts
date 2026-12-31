@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { useQuery, type QueryClient } from '@tanstack/react-query';
 import type { Session } from '@ai-pier/core';
-import type { PierClient } from '@ai-pier/sdk';
+import type { PierClient, SharedEventStream } from '@ai-pier/sdk';
 
 /** Minimum passive refresh interval when catalog revisions churn without device changes. */
 export const PASSIVE_DEVICE_REFRESH_MIN_INTERVAL_MS = 15_000;
@@ -196,39 +196,40 @@ export function createCatalogDeviceRefreshScheduler(options: {
   };
 }
 
-/** Re-read device lists on real device state changes or coalesced trailing catalog revisions. */
+/**
+ * Re-read device lists ONLY on real device state changes (observed device signature delta
+ * in catalog sessions or explicit `device.status` SSE notifications covering sessionless
+ * devices). Never triggers periodic polling from unrelated session/catalog churn.
+ */
 export function useCatalogRevisionDeviceRefresh(
   cache: QueryClient,
   catalogRevision: number | undefined,
   sessions?: readonly Session[],
-  minIntervalMs: number = PASSIVE_DEVICE_REFRESH_MIN_INTERVAL_MS,
+  eventStream?: Pick<SharedEventStream, 'subscribe'>,
 ): void {
-  const schedulerRef = useRef<
-    | { cache: QueryClient; minIntervalMs: number; scheduler: CatalogDeviceRefreshScheduler }
-    | undefined
-  >(undefined);
-  if (
-    !schedulerRef.current ||
-    schedulerRef.current.cache !== cache ||
-    schedulerRef.current.minIntervalMs !== minIntervalMs
-  ) {
-    schedulerRef.current?.scheduler.dispose();
-    schedulerRef.current = {
-      cache,
-      minIntervalMs,
-      scheduler: createCatalogDeviceRefreshScheduler({
-        minIntervalMs,
-        onRefresh: () => invalidateDeviceQueries(cache),
-      }),
-    };
-  }
+  const prevSignatureRef = useRef<string | undefined>(undefined);
+  const initializedRef = useRef(false);
+
   useEffect(() => {
-    const entry = schedulerRef.current;
-    return () => {
-      entry?.scheduler.dispose();
-    };
-  }, [cache, minIntervalMs]);
+    if (!eventStream) return;
+    return eventStream.subscribe(() => {}, {
+      onDeviceStatus: () => {
+        invalidateDeviceQueries(cache);
+      },
+    });
+  }, [cache, eventStream]);
+
   useEffect(() => {
-    schedulerRef.current?.scheduler.observe(catalogRevision, sessions);
-  }, [cache, catalogRevision, sessions, minIntervalMs]);
+    if (catalogRevision === undefined || sessions === undefined) return;
+    const nextSignature = catalogDeviceSignature(sessions);
+    if (!initializedRef.current) {
+      initializedRef.current = true;
+      prevSignatureRef.current = nextSignature;
+      return;
+    }
+    if (nextSignature !== prevSignatureRef.current) {
+      prevSignatureRef.current = nextSignature;
+      invalidateDeviceQueries(cache);
+    }
+  }, [cache, catalogRevision, sessions]);
 }

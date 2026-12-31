@@ -1,7 +1,8 @@
 import type { FastifyBaseLogger, FastifyReply } from 'fastify';
 
 export const DEFAULT_SSE_SLOW_CONSUMER_TIMEOUT_MS = 15_000;
-export const DEFAULT_SSE_MAX_WRITABLE_BYTES = 2 * 1024 * 1024;
+/** Tight 256 KiB socket write-buffer cap so slow SSE consumers disconnect instead of stalling the shared event loop. */
+export const DEFAULT_SSE_MAX_WRITABLE_BYTES = 256 * 1024;
 export const DEFAULT_SSE_DURABLE_SLICE_MS = 50;
 
 export type SseDisconnectReason =

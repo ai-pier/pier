@@ -45,6 +45,7 @@ export interface SessionThreadPaneProps {
   sidePaneTriggers?: ReactNode;
   sidePanePluginMenu?: SidePanePluginMenuProps;
   paneActive?: boolean;
+  visible?: boolean;
   shortcutsActive?: boolean;
   onActivatePane?(): void;
   readPaneId?: string;

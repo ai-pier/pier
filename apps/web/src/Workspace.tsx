@@ -49,6 +49,7 @@ import { WorkspaceBuiltinPages } from './workspace/WorkspaceBuiltinPages.tsx';
 import { WorkspaceConsolePane } from './workspace/WorkspaceConsolePane.tsx';
 import { WorkspaceDialogs } from './workspace/WorkspaceDialogs.tsx';
 import { WorkspaceSidePane } from './workspace/WorkspaceSidePane.tsx';
+import { buildNewSessionHomeProps } from './thread-window/workspace-pane-props.ts';
 import {
   buildOpenNewSessionSeed,
   newSessionKey,
@@ -86,7 +87,6 @@ export function Workspace({
   const confirmedAdmin = access.ready && access.isAdmin;
   const sendMode = useSendMode();
   const editorMarkdown = useEditorMarkdown();
-  const workspacePermission = useWorkspacePermissionDefault(api, !demo && confirmedAdmin);
   const lifecycle = useMemo(
     () => createPierLifecycle(api, cache, { scope: pierCacheScope }),
     [api, cache],
@@ -112,8 +112,20 @@ export function Workspace({
   const catalog = useQuery(lifecycle.catalogOptions());
   const unauthorized = catalog.error instanceof PierClientError && catalog.error.status === 401;
   const isDemo = Boolean(demo);
-  const { readingCoordinator, dismissals, attentionError, dismissAttention, restoreAttention } =
-    useWorkspaceStateSync({ api, eventStream, demo: isDemo, disconnected, unauthorized });
+  const {
+    principalStateStore,
+    readingCoordinator,
+    dismissals,
+    attentionError,
+    dismissAttention,
+    restoreAttention,
+  } = useWorkspaceStateSync({ api, eventStream, demo: isDemo, disconnected, unauthorized });
+  const workspacePermission = useWorkspacePermissionDefault(api, !demo && confirmedAdmin, {
+    eventStream,
+    workspaceKey: api.baseUrl,
+    principalKey:
+      principalStateStore.getSnapshot().principalId ?? (confirmedAdmin ? 'admin' : 'user'),
+  });
   const refreshCatalog = useMutation({
     mutationFn: () => api.refreshCatalog(),
     onSuccess: () => cache.invalidateQueries({ queryKey: lifecycle.keys.catalog }),
@@ -121,7 +133,12 @@ export function Workspace({
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
 
-  useCatalogRevisionDeviceRefresh(cache, catalogData?.catalog?.revision, catalogData?.sessions);
+  useCatalogRevisionDeviceRefresh(
+    cache,
+    catalogData?.catalog?.revision,
+    catalogData?.sessions,
+    eventStream,
+  );
 
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
     ShowcaseStepSpec['id'] | undefined
@@ -285,34 +302,39 @@ export function Workspace({
     />
   );
 
+  const sharedPaneProps = {
+    api,
+    sendMode: sendMode.mode,
+    onChangeSendMode: sendMode.change,
+    editorMarkdown: editorMarkdown.enabled,
+    theme,
+    lifecycle,
+    toolBodyLoader,
+    catalogData,
+    providerLabels,
+    dismissals,
+    onDismissAttention: dismissAttention,
+    disconnected: disconnected && !duringMaintenance(maintenance),
+    onRefresh: refresh,
+    demo,
+    onShare: demo ? undefined : modals.setShareTarget,
+    onCommands: palette.open,
+    onManageProviders: () => modals.setShowProviders(true),
+    onPreviewSession: openSessionSideTab,
+    onOpenFile: openArtifactTab,
+    onSwitchRuntime: openSwitchRuntimeSeed,
+  };
+
   const sidePaneElement = (
     <WorkspaceSidePane
+      {...sharedPaneProps}
       open={sidePaneOpen}
       entries={sidePaneEntries}
       activeTabId={activeSideTabId}
-      api={api}
       sessions={sessions}
       currentSession={selectedSession}
       locale={locale}
       isEn={isEn}
-      theme={theme}
-      sendMode={sendMode.mode}
-      onChangeSendMode={sendMode.change}
-      editorMarkdown={editorMarkdown.enabled}
-      lifecycle={lifecycle}
-      toolBodyLoader={toolBodyLoader}
-      catalogData={catalogData}
-      providerLabels={providerLabels}
-      dismissals={dismissals}
-      onDismissAttention={dismissAttention}
-      disconnected={disconnected && !duringMaintenance(maintenance)}
-      onRefresh={refresh}
-      demo={demo}
-      onShare={demo ? undefined : modals.setShareTarget}
-      onCommands={palette.open}
-      onManageProviders={() => modals.setShowProviders(true)}
-      onPreviewSession={openSessionSideTab}
-      onOpenFile={openArtifactTab}
       onOpenInConsole={openInConsole}
       workspaceVisible={workspaceVisible}
       activePane={activePane}
@@ -323,7 +345,6 @@ export function Workspace({
       pushOverlayLayer={pushDrawerSheetOverlay}
       onUpdateArtifact={updateArtifactTab}
       onActivateSidePane={() => setActivePane('side-pane')}
-      onSwitchRuntime={openSwitchRuntimeSeed}
     />
   );
 
@@ -338,10 +359,7 @@ export function Workspace({
           state={{
             sessions,
             selectedSessionId: selected,
-            catalogRevision:
-              catalogData?.catalog?.revision !== undefined || manualRefreshEpoch > 0
-                ? (catalogData?.catalog?.revision ?? 0) + manualRefreshEpoch
-                : undefined,
+            catalogRevision: catalogData?.catalog?.revision,
             manualRefreshEpoch,
             newSessionEpoch: creationSeedKey,
             dismissals,
@@ -472,29 +490,12 @@ export function Workspace({
                         creationSeed?.text,
                       )}
                       threadProps={{
-                        api,
-                        sendMode: sendMode.mode,
-                        onChangeSendMode: sendMode.change,
-                        editorMarkdown: editorMarkdown.enabled,
+                        ...sharedPaneProps,
                         deferRichEditor: !workspaceVisible,
-                        theme,
-                        lifecycle,
-                        toolBodyLoader,
                         selected: selected ?? '',
                         catalogSessions: sessions,
-                        catalogData,
-                        providerLabels,
-                        dismissals,
-                        onDismissAttention: dismissAttention,
-                        disconnected: disconnected && !duringMaintenance(maintenance),
-                        onRefresh: refresh,
-                        demo,
-                        onShare: demo ? undefined : modals.setShareTarget,
-                        onCommands: palette.open,
                         onNewChat: newChat,
-                        onManageProviders: () => modals.setShowProviders(true),
-                        onPreviewSession: openSessionSideTab,
-                        onOpenFile: openArtifactTab,
+                        visible: workspaceVisible,
                         paneActive: workspaceVisible && mainShortcutsActive,
                         shortcutsActive: workspaceVisible && mainShortcutsActive,
                         onActivatePane: () => setActivePane('main'),
@@ -506,10 +507,8 @@ export function Workspace({
                           activeTabId: activeSideTabId,
                           onOpenPluginTab: openPluginSideTab,
                         },
-                        onSwitchRuntime: openSwitchRuntimeSeed,
                       }}
-                      newSessionProps={{
-                        mode: 'home',
+                      newSessionProps={buildNewSessionHomeProps({
                         seedNonce: creationSeedKey,
                         client: api,
                         sessions,
@@ -517,21 +516,11 @@ export function Workspace({
                         deferRichEditor: !workspaceVisible,
                         demo: !!demo,
                         initialPreset: creationPreset,
-                        initialDeviceId: creationSeed?.deviceId,
-                        initialAgent: creationSeed?.agent,
-                        preferredAgent: creationSeed?.preferredAgent,
-                        preferredPermissionMode: creationSeed?.preferredPermissionMode,
-                        initialText: creationSeed?.text,
-                        initialPluginData: creationSeed?.pluginData,
-                        standalone: creationSeed?.standalone,
-                        initialCwd: creationSeed?.cwd,
-                        sourceSessionId: creationSeed?.sourceSessionId,
-                        lineageKind: creationSeed?.lineageKind,
-                        preserveForm: creationSeed?.preserveForm,
+                        creationSeed,
                         onManageProviders: () => modals.setShowProviders(true),
                         onOpenSidebar: backToList,
                         onCreated: onSessionCreated,
-                      }}
+                      })}
                     />
                     {sidePaneElement}
                   </div>

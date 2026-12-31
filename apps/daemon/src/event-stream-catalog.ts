@@ -19,6 +19,8 @@ import type { JournalStorage, MaybePromise } from './storage/types.ts';
 export const MAX_SSE_CATALOG_PATCH_BYTES = 32 * 1024;
 /** Maximum number of per-session entries allowed inside a single SSE `catalog.patch` frame. */
 export const MAX_SSE_CATALOG_PATCH_CHANGES = 64;
+/** Raw changelog scan budget so bursts updating <= 64 unique sessions collapse cleanly into SSE patches. */
+const MAX_SSE_CATALOG_PATCH_SCAN_ROWS = 512;
 
 export interface BuildSseCatalogPatchOptions {
   store: EventStorage;
@@ -63,7 +65,7 @@ export async function buildSseCatalogPatch(
   if (toRevision <= fromRevision) return undefined;
 
   await service.refreshOwnershipLedger();
-  const page = await store.catalogChangesSince(fromRevision, MAX_SSE_CATALOG_PATCH_CHANGES);
+  const page = await store.catalogChangesSince(fromRevision, MAX_SSE_CATALOG_PATCH_SCAN_ROWS);
   if (page.fullSyncRequired || page.changes.length === 0) return undefined;
   if (page.revision <= fromRevision || page.changes.length > MAX_SSE_CATALOG_PATCH_CHANGES) {
     return undefined;
@@ -71,6 +73,7 @@ export async function buildSseCatalogPatch(
 
   const filtered: CatalogChangeEntry[] = [];
   let estimatedBytes = 96;
+
   for (const entry of page.changes) {
     const cwd = entry.op === 'upsert' ? entry.session.cwd : (entry.cwd ?? '');
     if (canReceiveEvent && !(await canReceiveEvent(req, entry.sessionId, cwd))) {
@@ -106,6 +109,7 @@ export async function buildSseCatalogPatch(
 
     const entryBytes = Buffer.byteLength(JSON.stringify(compactEntry), 'utf8');
     if (estimatedBytes + entryBytes > MAX_SSE_CATALOG_PATCH_BYTES) {
+      // Exceeds SSE frame budget; fall back to `event: catalog` so SDK fetches full delta via `listDelta`.
       return undefined;
     }
     estimatedBytes += entryBytes;

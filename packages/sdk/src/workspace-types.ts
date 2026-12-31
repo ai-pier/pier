@@ -3,10 +3,13 @@ import type {
   DeviceConnectionError,
   CatalogPatchEvent,
   DeviceMaintenance,
+  DeviceStatusChangedEvent,
   HubUplinkSummary,
   LanExposureStatus,
+  LivePatchEvent,
   PierEvent,
   SuggestedOriginSource,
+  WorkspacePermissionDefaultChangedEvent,
 } from '@ai-pier/core';
 import type {
   CollaborationFilter,
@@ -94,6 +97,12 @@ export interface WorkspacePermissionDefault {
   defaultDispatchPermissionMode: 'full-access' | 'auto' | 'ask' | 'read-only' | null;
 }
 
+export interface WorkspacePermissionDefaultSnapshot extends WorkspacePermissionDefault {
+  revision: number;
+}
+
+export type { DeviceStatusChangedEvent, LivePatchEvent, WorkspacePermissionDefaultChangedEvent };
+
 export interface WorkspaceSearchOptions {
   agent?: Agent;
   deviceId?: string;
@@ -108,6 +117,8 @@ export interface WorkspaceSearchOptions {
 export interface PierReadyMeta {
   /** Authoritative workspace directory revision captured at the SSE ready/reset baseline. */
   catalogRevision?: number;
+  /** Admin-only authoritative permission-default revision captured at the SSE ready/reset baseline. */
+  permissionDefaultRevision?: number;
 }
 
 export interface PierSubscriptionOptions {
@@ -117,6 +128,9 @@ export interface PierSubscriptionOptions {
   onMaintenance?: (notice?: DeviceMaintenance) => void;
   onCatalog?: (revision: number) => void;
   onCatalogPatch?: (patch: CatalogPatchEvent) => void;
+  onPermissionDefaultChanged?: (event: WorkspacePermissionDefaultChangedEvent) => void;
+  onDeviceStatus?: (event: DeviceStatusChangedEvent) => void;
+  onLivePatch?: (patch: LivePatchEvent) => void;
   onPluginEvent?: (event: PierEvent) => void;
   onError?: (message: string, closed: boolean, status?: number) => void;
   /**
