@@ -401,13 +401,17 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     // Single MVCC snapshot reads both committed locks and deferred permission rows atomically so
     // a concurrent drain committing between queries can never create a fail-open read window.
     const res = await executor.query<PermissionLockUnionRow>(
-      `SELECT 'lock' AS kind, session_id, max_permission_mode, locked_at, NULL::text AS deferred_value
-         FROM ${this.tables.sessionPermissionLocks}
-        WHERE session_id = $1
-       UNION ALL
-       SELECT 'deferred' AS kind, NULL::text AS session_id, NULL::text AS max_permission_mode, NULL::text AS locked_at, value AS deferred_value
-         FROM ${this.tables.journalSettings}
-        WHERE key COLLATE "C" >= $2 AND key COLLATE "C" < $3`,
+      `SELECT kind, session_id, max_permission_mode, locked_at, deferred_value
+         FROM (
+           SELECT 'lock' AS kind, session_id, max_permission_mode, locked_at, NULL::text AS deferred_value, ''::text AS sort_key
+             FROM ${this.tables.sessionPermissionLocks}
+            WHERE session_id = $1
+           UNION ALL
+           SELECT 'deferred' AS kind, NULL::text AS session_id, NULL::text AS max_permission_mode, NULL::text AS locked_at, value AS deferred_value, key AS sort_key
+             FROM ${this.tables.journalSettings}
+            WHERE key COLLATE "C" >= $2 AND key COLLATE "C" < $3
+         ) AS combined
+        ORDER BY sort_key COLLATE "C" ASC`,
       [id, start, end],
     );
     return resolveSingleSessionLockFromUnionRows(id, res.rows);
@@ -417,12 +421,16 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     const [start, end] = deferredPermissionAllBounds();
     // Single MVCC snapshot prevents concurrent drain from hiding a ceiling between two queries.
     const res = await this.runner.query<PermissionLockUnionRow>(
-      `SELECT 'lock' AS kind, session_id, max_permission_mode, locked_at, NULL::text AS deferred_value
-         FROM ${this.tables.sessionPermissionLocks}
-       UNION ALL
-       SELECT 'deferred' AS kind, NULL::text AS session_id, NULL::text AS max_permission_mode, NULL::text AS locked_at, value AS deferred_value
-         FROM ${this.tables.journalSettings}
-        WHERE key COLLATE "C" >= $1 AND key COLLATE "C" < $2`,
+      `SELECT kind, session_id, max_permission_mode, locked_at, deferred_value
+         FROM (
+           SELECT 'lock' AS kind, session_id, max_permission_mode, locked_at, NULL::text AS deferred_value, ''::text AS sort_key
+             FROM ${this.tables.sessionPermissionLocks}
+           UNION ALL
+           SELECT 'deferred' AS kind, NULL::text AS session_id, NULL::text AS max_permission_mode, NULL::text AS locked_at, value AS deferred_value, key AS sort_key
+             FROM ${this.tables.journalSettings}
+            WHERE key COLLATE "C" >= $1 AND key COLLATE "C" < $2
+         ) AS combined
+        ORDER BY sort_key COLLATE "C" ASC`,
       [start, end],
     );
     return resolveAllSessionLocksFromUnionRows(res.rows);
