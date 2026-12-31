@@ -154,3 +154,19 @@ export function hasHeldShutdownResource(
   const set = new Set<ShutdownResource>(resources);
   return barrier.snapshotPending().some((item) => set.has(item.resource));
 }
+
+export function bindBrokerReconnectedRefresh(
+  runtimeBroker: { onReconnected?: (listener: () => void) => () => void } | undefined,
+  events: { clearTransientRestartIssues?: () => Promise<number> },
+  observer: { wake(): void },
+  isDraining: () => boolean,
+): (() => void) | undefined {
+  return runtimeBroker?.onReconnected?.(() => {
+    if (isDraining()) return;
+    void Promise.resolve(events.clearTransientRestartIssues?.())
+      .catch(() => undefined)
+      .finally(() => {
+        if (!isDraining()) observer.wake();
+      });
+  });
+}

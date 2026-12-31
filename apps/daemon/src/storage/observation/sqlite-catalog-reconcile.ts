@@ -112,6 +112,9 @@ export function reconcileSqliteCatalog(
         unavailableAgents.add(issue.agent);
       }
     }
+    for (const suppressed of health.suppressedRestartSources) {
+      unavailableAgents.add(suppressed);
+    }
     const healthy = agents.filter((a) => !unavailableAgents.has(a));
     const complete = new Set(
       agents.filter(

@@ -20,6 +20,8 @@ export interface NativeObserverOptions {
   backfillYieldMs?: number;
   /** Maximum idle indexed-catalog scan interval when file-watch observers are active (default 30000ms). */
   idleCatalogIntervalMs?: number;
+  /** Returns true once daemon graceful shutdown/drain has started so interrupted scans never publish. */
+  isShuttingDown?: () => boolean;
 }
 
 /**

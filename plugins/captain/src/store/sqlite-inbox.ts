@@ -5,9 +5,14 @@ import type {
   CaptainInboxState,
   CaptainTriageQueueItem,
   CaptainTriageState,
+  CaptainTriageVerdict,
 } from '../model.ts';
 import type { CreateInboxItemInput } from './contract.ts';
 import { mapInboxRow, mapTriageRow, type RawInboxRow, type RawTriageRow } from './mappers.ts';
+
+function escapeLikeLiteral(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
 
 export class SqliteCaptainInboxRepo {
   private readonly db: DatabaseSync;
@@ -87,7 +92,9 @@ export class SqliteCaptainInboxRepo {
   listInboxItems(filter?: {
     captainId?: string;
     ownerId?: string;
+    sessionId?: string;
     state?: CaptainInboxState;
+    verdict?: CaptainTriageVerdict;
     limit?: number;
   }): CaptainInboxItem[] {
     const clauses: string[] = [];
@@ -100,9 +107,17 @@ export class SqliteCaptainInboxRepo {
       clauses.push('owner_id = ?');
       params.push(filter.ownerId);
     }
+    if (filter?.sessionId) {
+      clauses.push('session_id = ?');
+      params.push(filter.sessionId);
+    }
     if (filter?.state) {
       clauses.push('state = ?');
       params.push(filter.state);
+    }
+    if (filter?.verdict) {
+      clauses.push('verdict = ?');
+      params.push(filter.verdict);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
@@ -111,6 +126,55 @@ export class SqliteCaptainInboxRepo {
       .prepare(`SELECT * FROM captain_inbox ${where} ORDER BY created_at DESC LIMIT ?`)
       .all(...params) as unknown as RawInboxRow[];
     return rows.map(mapInboxRow);
+  }
+
+  listOpenInboxBySession(sessionId: string): CaptainInboxItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM captain_inbox
+         WHERE session_id = ? AND state = 'open'
+         ORDER BY created_at DESC LIMIT 200`,
+      )
+      .all(sessionId) as unknown as RawInboxRow[];
+    return rows.map(mapInboxRow);
+  }
+
+  listOpenInboxByDelegation(delegationId: string): CaptainInboxItem[] {
+    const prefix = `escalation:${escapeLikeLiteral(delegationId)}:%`;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM captain_inbox
+         WHERE state = 'open' AND source_turn_id LIKE ? ESCAPE '\\'
+         ORDER BY created_at DESC LIMIT 200`,
+      )
+      .all(prefix) as unknown as RawInboxRow[];
+    return rows.map(mapInboxRow);
+  }
+
+  resolveInboxExternally(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    patch: {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      triageReason: string;
+    },
+  ): CaptainInboxItem | undefined {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `UPDATE captain_inbox
+         SET state = ?,
+             triage_reason = ?,
+             version = version + 1,
+             updated_at = ?
+         WHERE id = ? AND captain_id = ? AND state = 'open'
+           AND version = ? AND reply_request_id IS NULL`,
+      )
+      .run(patch.state, patch.triageReason, now, id, captainId, expectedVersion);
+    if (Number(res.changes) !== 1) return undefined;
+    this.bumpRevision();
+    return this.getInboxItem(id);
   }
 
   claimInboxReply(

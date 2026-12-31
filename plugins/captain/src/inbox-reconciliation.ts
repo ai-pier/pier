@@ -1,0 +1,498 @@
+import { PierError, type Detail } from '@ai-pier/core';
+import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
+import type { CaptainEventPublisher } from './events.ts';
+import {
+  CAPTAIN_DEFAULT_OWNER_ID,
+  type CaptainInboxItem,
+  type CaptainInboxState,
+} from './model.ts';
+import type { CaptainStore } from './store/contract.ts';
+
+export interface ExternalResolutionDecision {
+  state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+  reason: string;
+}
+
+export interface InboxReconcileSummary {
+  checked: number;
+  resolvedExternally: number;
+  superseded: number;
+  skipped: number;
+}
+
+const DEFAULT_RECONCILE_LIMIT = 200;
+const DEFAULT_RECONCILE_COOLDOWN_MS = 15_000;
+const TERMINAL_DELEGATION_STATUSES = new Set(['completed', 'cancelled']);
+
+export function extractDelegationIdFromSourceTurnId(sourceTurnId: string): string | undefined {
+  if (!sourceTurnId.startsWith('escalation:')) return undefined;
+  const rest = sourceTurnId.slice('escalation:'.length);
+  const sepIdx = rest.lastIndexOf(':');
+  const raw = sepIdx > 0 ? rest.slice(0, sepIdx) : rest;
+  const trimmed = raw.trim();
+  return trimmed && trimmed !== 'matter' ? trimmed : undefined;
+}
+
+function extractSyntheticKey(
+  sourceTurnId: string,
+  prefix: 'approval:' | 'input:',
+): string | undefined {
+  if (!sourceTurnId.startsWith(prefix)) return undefined;
+  const key = sourceTurnId.slice(prefix.length).trim();
+  return key || undefined;
+}
+
+function parseMs(iso: string | undefined): number {
+  if (!iso) return Number.NaN;
+  return Date.parse(iso);
+}
+
+/**
+ * Single authoritative evaluator determining whether an open Captain inbox item
+ * has already been handled in its originating session or superseded by newer
+ * progress/terminal delegation state.
+ *
+ * Shared by real-time event reconciliation and startup/on-demand catch-up.
+ */
+export function evaluateOpenItemExternalResolution(params: {
+  item: CaptainInboxItem;
+  detail?: Detail;
+  delegationStatus?: string;
+}): ExternalResolutionDecision | undefined {
+  const { item, detail, delegationStatus } = params;
+  if (item.state !== 'open' || item.replyRequestId) return undefined;
+
+  // 1. Linked delegation reached a terminal state (`completed` / `cancelled`).
+  if (delegationStatus && TERMINAL_DELEGATION_STATUSES.has(delegationStatus)) {
+    return {
+      state: 'resolved_externally',
+      reason: `auto_close:delegation_${delegationStatus}`,
+    };
+  }
+
+  if (!detail) return undefined;
+
+  // 2. Originating session archived.
+  if (detail.session?.archived === true) {
+    return {
+      state: 'resolved_externally',
+      reason: 'auto_close:origin_session_archived',
+    };
+  }
+
+  const activityState = detail.session?.activity?.state;
+
+  // 3. L0 approval / waiting-input items close once the blocking prompt is cleared.
+  if (item.sourceKind === 'approval' || item.sourceTurnId.startsWith('approval:')) {
+    const key = extractSyntheticKey(item.sourceTurnId, 'approval:');
+    const unresolved = detail.approvals?.filter((a) => !a.outcome) ?? [];
+    const stillWaiting =
+      activityState === 'waiting-approval' &&
+      (unresolved.length === 0 || !key || unresolved.some((a) => a.key === key));
+    if (!stillWaiting && (!key || !unresolved.some((a) => a.key === key))) {
+      return {
+        state: 'resolved_externally',
+        reason: 'auto_close:approval_resolved',
+      };
+    }
+    return undefined;
+  }
+
+  if (item.sourceKind === 'input' || item.sourceTurnId.startsWith('input:')) {
+    const key = extractSyntheticKey(item.sourceTurnId, 'input:');
+    const pending = detail.pendingQuestions ?? [];
+    const stillWaiting =
+      activityState === 'waiting-input' &&
+      (pending.length === 0 || !key || pending.some((q) => q.key === key));
+    if (!stillWaiting && (!key || !pending.some((q) => q.key === key))) {
+      return {
+        state: 'resolved_externally',
+        reason: 'auto_close:input_answered',
+      };
+    }
+    return undefined;
+  }
+
+  const isSyntheticTurn =
+    item.sourceTurnId.startsWith('escalation:') || item.sourceTurnId.startsWith('cursor:');
+  const messages = detail.messages ?? [];
+  const turns = detail.turns ?? [];
+
+  // 4. Exact turn-order check when `sourceTurnId` appears in the recent transcript window.
+  if (!isSyntheticTurn) {
+    let lastSourceMsgIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.turnId === item.sourceTurnId) {
+        lastSourceMsgIdx = i;
+        break;
+      }
+    }
+    if (lastSourceMsgIdx >= 0) {
+      for (let i = lastSourceMsgIdx + 1; i < messages.length; i += 1) {
+        const msg = messages[i];
+        if (!msg || msg.provisional) continue;
+        if (msg.role === 'user') {
+          return {
+            state: 'resolved_externally',
+            reason: 'auto_close:user_replied_in_origin',
+          };
+        }
+        if (msg.turnId && msg.turnId !== item.sourceTurnId) {
+          return {
+            state: 'superseded',
+            reason: 'auto_close:superseded_by_newer_turn',
+          };
+        }
+      }
+    }
+
+    const sourceTurnIdx = turns.findIndex((t) => t.id === item.sourceTurnId);
+    if (sourceTurnIdx >= 0 && sourceTurnIdx < turns.length - 1) {
+      return {
+        state: 'superseded',
+        reason: 'auto_close:superseded_by_newer_turn',
+      };
+    }
+    if (lastSourceMsgIdx >= 0 || sourceTurnIdx >= 0) {
+      // Source turn is still the latest turn in the session with no later user message.
+      return undefined;
+    }
+  }
+
+  // 5. Fallback check when the inbox item predates the recent turn window
+  //    or uses a synthetic turn ID (e.g. `escalation:*` / `cursor:*`).
+  const itemCreatedMs = parseMs(item.createdAt);
+  if (Number.isFinite(itemCreatedMs)) {
+    let sawAnyMessageTimestamp = false;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (!msg || msg.provisional) continue;
+      const msgMs = parseMs(msg.at);
+      if (!Number.isFinite(msgMs)) continue;
+      sawAnyMessageTimestamp = true;
+      if (msgMs <= itemCreatedMs) continue;
+      if (msg.role === 'user') {
+        return {
+          state: 'resolved_externally',
+          reason: 'auto_close:user_replied_in_origin',
+        };
+      }
+      if (!isSyntheticTurn && msg.turnId && msg.turnId !== item.sourceTurnId) {
+        return {
+          state: 'superseded',
+          reason: 'auto_close:superseded_by_newer_turn',
+        };
+      }
+    }
+
+    // Some adapters omit per-message `at` timestamps. If the source turn is no longer
+    // present in the latest non-empty turn window and the session advanced past
+    // `item.createdAt`, treat the older turn card as handled or superseded.
+    const sessionUpdatedMs = parseMs(detail.session?.updatedAt);
+    if (
+      !isSyntheticTurn &&
+      !sawAnyMessageTimestamp &&
+      turns.length > 0 &&
+      Number.isFinite(sessionUpdatedMs) &&
+      sessionUpdatedMs > itemCreatedMs
+    ) {
+      const hasNewerUserMsg = messages.some(
+        (m) => !m.provisional && m.role === 'user' && m.turnId !== item.sourceTurnId,
+      );
+      return hasNewerUserMsg
+        ? { state: 'resolved_externally', reason: 'auto_close:user_replied_in_origin' }
+        : { state: 'superseded', reason: 'auto_close:superseded_by_newer_turn' };
+    }
+  }
+
+  return undefined;
+}
+
+function isPermanentReadFailure(error: unknown): boolean {
+  return (
+    error instanceof PierError &&
+    (error.status === 401 || error.status === 403 || error.status === 404)
+  );
+}
+
+export class CaptainInboxReconciler {
+  private readonly host: PierPluginServerHost;
+  private readonly store: CaptainStore;
+  private readonly events: CaptainEventPublisher;
+  private closed = false;
+  private lastFullReconcileMs = 0;
+  private inflightFullReconcile?: Promise<InboxReconcileSummary>;
+
+  constructor(deps: {
+    host: PierPluginServerHost;
+    store: CaptainStore;
+    events: CaptainEventPublisher;
+  }) {
+    this.host = deps.host;
+    this.store = deps.store;
+    this.events = deps.events;
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  private async resolveSubject(ownerId: string, captainId: string): Promise<PluginSubject> {
+    const persisted = await this.store.getSubject(captainId);
+    if (persisted?.subject) return persisted.subject;
+    return {
+      id: ownerId,
+      role: ownerId === CAPTAIN_DEFAULT_OWNER_ID ? 'admin' : 'user',
+    };
+  }
+
+  private async readSessionDetail(
+    subject: PluginSubject,
+    sessionId: string,
+  ): Promise<Detail | undefined> {
+    try {
+      return await this.host.requestAs<Detail>(subject, {
+        origin: 'automation',
+        method: 'GET',
+        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=4`,
+      });
+    } catch (error) {
+      if (!isPermanentReadFailure(error)) {
+        console.warn(
+          '[pier.captain] Reconciler session read failed; keeping item open:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return undefined;
+    }
+  }
+
+  private async readDelegationStatus(
+    subject: PluginSubject,
+    delegationId: string,
+  ): Promise<string | undefined> {
+    if (this.host.workspace().sessionGroupingPluginId !== 'matters') return undefined;
+    try {
+      const res = await this.host.requestAs<{ status?: string; delegation?: { status?: string } }>(
+        subject,
+        {
+          origin: 'automation',
+          method: 'GET',
+          url: `/api/matters/delegations/${encodeURIComponent(delegationId)}`,
+        },
+      );
+      const status = res?.status ?? res?.delegation?.status;
+      return typeof status === 'string' ? status : undefined;
+    } catch (error) {
+      if (!isPermanentReadFailure(error)) {
+        console.warn(
+          '[pier.captain] Reconciler delegation read failed; keeping item open:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
+      return undefined;
+    }
+  }
+
+  private async applyExternalResolution(
+    item: CaptainInboxItem,
+    decision: ExternalResolutionDecision,
+  ): Promise<boolean> {
+    const updated = await this.store.resolveInboxExternally(item.id, item.captainId, item.version, {
+      state: decision.state,
+      triageReason: decision.reason,
+    });
+    if (!updated) return false;
+    await this.events.emit({
+      type: 'inbox.updated',
+      ownerId: item.ownerId,
+      resourceId: updated.id,
+      sessionId: item.sessionId,
+      payload: {
+        captainId: updated.captainId,
+        itemId: updated.id,
+        matterId: updated.matterId,
+        state: updated.state,
+        triageReason: decision.reason,
+      },
+    });
+    return true;
+  }
+
+  async resolveByDelegationTerminal(
+    delegationId: string,
+    terminalStatus: 'completed' | 'cancelled',
+  ): Promise<number> {
+    const trimmed = delegationId.trim();
+    if (!trimmed) return 0;
+    const openItems = await this.store.listOpenInboxByDelegation(trimmed);
+    let closed = 0;
+    for (const item of openItems) {
+      if (item.replyRequestId) continue;
+      const ok = await this.applyExternalResolution(item, {
+        state: 'resolved_externally',
+        reason: `auto_close:delegation_${terminalStatus}`,
+      });
+      if (ok) closed += 1;
+    }
+    return closed;
+  }
+
+  async supersedeOlderForSession(params: {
+    captainId: string;
+    sessionId: string;
+    excludeSourceTurnId?: string;
+    excludeItemId?: string;
+    reason?: string;
+  }): Promise<number> {
+    const { captainId, sessionId, excludeSourceTurnId, excludeItemId } = params;
+    const reason = params.reason ?? 'auto_close:superseded_by_newer_turn';
+    const openItems = await this.store.listOpenInboxBySession(sessionId);
+    let closed = 0;
+    for (const item of openItems) {
+      if (item.captainId !== captainId) continue;
+      if (item.replyRequestId) continue;
+      if (excludeItemId && item.id === excludeItemId) continue;
+      if (excludeSourceTurnId && item.sourceTurnId === excludeSourceTurnId) continue;
+      // Preserve live approval/input/escalation gates until their own prompt or delegation resolves.
+      if (
+        item.sourceKind === 'approval' ||
+        item.sourceKind === 'input' ||
+        item.sourceKind === 'escalation' ||
+        item.sourceTurnId.startsWith('approval:') ||
+        item.sourceTurnId.startsWith('input:') ||
+        item.sourceTurnId.startsWith('escalation:')
+      ) {
+        continue;
+      }
+      const ok = await this.applyExternalResolution(item, {
+        state: 'superseded',
+        reason,
+      });
+      if (ok) closed += 1;
+    }
+    return closed;
+  }
+
+  async reconcileSessionOpenItems(
+    sessionId: string,
+    prefetchedDetail?: Detail,
+  ): Promise<InboxReconcileSummary> {
+    const summary: InboxReconcileSummary = {
+      checked: 0,
+      resolvedExternally: 0,
+      superseded: 0,
+      skipped: 0,
+    };
+    const openItems = await this.store.listOpenInboxBySession(sessionId);
+    if (!openItems.length) return summary;
+
+    const detailByGroup = new Map<string, Detail | undefined>();
+    const delegationStatusCache = new Map<string, string | undefined>();
+
+    for (const item of openItems) {
+      if (item.replyRequestId) {
+        summary.skipped += 1;
+        continue;
+      }
+      summary.checked += 1;
+      const subject = await this.resolveSubject(item.ownerId, item.captainId);
+      const groupKey = `${subject.id}\0${subject.role}`;
+
+      let detail = prefetchedDetail;
+      if (!detail) {
+        if (detailByGroup.has(groupKey)) {
+          detail = detailByGroup.get(groupKey);
+        } else {
+          detail = await this.readSessionDetail(subject, sessionId);
+          detailByGroup.set(groupKey, detail);
+        }
+      }
+
+      let delegationStatus: string | undefined;
+      const delegationId = extractDelegationIdFromSourceTurnId(item.sourceTurnId);
+      if (delegationId) {
+        const delKey = `${groupKey}\0${delegationId}`;
+        if (delegationStatusCache.has(delKey)) {
+          delegationStatus = delegationStatusCache.get(delKey);
+        } else {
+          delegationStatus = await this.readDelegationStatus(subject, delegationId);
+          delegationStatusCache.set(delKey, delegationStatus);
+        }
+      }
+
+      const decision = evaluateOpenItemExternalResolution({ item, detail, delegationStatus });
+      if (!decision) continue;
+
+      const applied = await this.applyExternalResolution(item, decision);
+      if (!applied) continue;
+      if (decision.state === 'resolved_externally') summary.resolvedExternally += 1;
+      else summary.superseded += 1;
+    }
+
+    return summary;
+  }
+
+  async reconcileAllOpenItems(options?: {
+    limit?: number;
+    ownerId?: string;
+    captainId?: string;
+  }): Promise<InboxReconcileSummary> {
+    const summary: InboxReconcileSummary = {
+      checked: 0,
+      resolvedExternally: 0,
+      superseded: 0,
+      skipped: 0,
+    };
+    const openItems = await this.store.listInboxItems({
+      ...(options?.ownerId && { ownerId: options.ownerId }),
+      ...(options?.captainId && { captainId: options.captainId }),
+      state: 'open',
+      limit: Math.max(1, Math.min(200, options?.limit ?? DEFAULT_RECONCILE_LIMIT)),
+    });
+    if (!openItems.length) {
+      this.lastFullReconcileMs = Date.now();
+      return summary;
+    }
+
+    const sessionIds = [...new Set(openItems.map((i) => i.sessionId))];
+    for (const sessionId of sessionIds) {
+      if (this.closed) break;
+      const part = await this.reconcileSessionOpenItems(sessionId);
+      summary.checked += part.checked;
+      summary.resolvedExternally += part.resolvedExternally;
+      summary.superseded += part.superseded;
+      summary.skipped += part.skipped;
+    }
+
+    if (!this.closed) {
+      this.lastFullReconcileMs = Date.now();
+    }
+    if (summary.resolvedExternally > 0 || summary.superseded > 0) {
+      console.info(
+        '[pier.captain] Reconciled open inbox items against origins:',
+        JSON.stringify(summary),
+      );
+    }
+    return summary;
+  }
+
+  /**
+   * Coalesced, cooldown-bounded on-demand reconciliation for bootstrap/status reads
+   * when open items exist and no full check ran recently.
+   */
+  async ensureRecentlyReconciled(
+    cooldownMs = DEFAULT_RECONCILE_COOLDOWN_MS,
+  ): Promise<InboxReconcileSummary | undefined> {
+    if (this.closed) return undefined;
+    if (this.inflightFullReconcile) return this.inflightFullReconcile;
+    if (Date.now() - this.lastFullReconcileMs < cooldownMs) return undefined;
+    const pending = this.reconcileAllOpenItems().finally(() => {
+      if (this.inflightFullReconcile === pending) {
+        this.inflightFullReconcile = undefined;
+      }
+    });
+    this.inflightFullReconcile = pending;
+    return pending;
+  }
+}

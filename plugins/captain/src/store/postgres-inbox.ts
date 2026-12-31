@@ -5,10 +5,15 @@ import type {
   CaptainInboxState,
   CaptainTriageQueueItem,
   CaptainTriageState,
+  CaptainTriageVerdict,
 } from '../model.ts';
 import type { CreateInboxItemInput } from './contract.ts';
 import { mapInboxRow, mapTriageRow, type RawInboxRow, type RawTriageRow } from './mappers.ts';
 import type { CaptainPgTables } from './migrations.ts';
+
+function escapeLikeLiteral(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
 
 export class PostgresCaptainInboxRepo {
   private readonly db: PluginPostgresDatabaseContext;
@@ -96,7 +101,9 @@ export class PostgresCaptainInboxRepo {
   async listInboxItems(filter?: {
     captainId?: string;
     ownerId?: string;
+    sessionId?: string;
     state?: CaptainInboxState;
+    verdict?: CaptainTriageVerdict;
     limit?: number;
   }): Promise<CaptainInboxItem[]> {
     const clauses: string[] = [];
@@ -109,9 +116,17 @@ export class PostgresCaptainInboxRepo {
       params.push(filter.ownerId);
       clauses.push(`owner_id = $${params.length}`);
     }
+    if (filter?.sessionId) {
+      params.push(filter.sessionId);
+      clauses.push(`session_id = $${params.length}`);
+    }
     if (filter?.state) {
       params.push(filter.state);
       clauses.push(`state = $${params.length}`);
+    }
+    if (filter?.verdict) {
+      params.push(filter.verdict);
+      clauses.push(`verdict = $${params.length}`);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
@@ -121,6 +136,53 @@ export class PostgresCaptainInboxRepo {
       params,
     );
     return res.rows.map(mapInboxRow);
+  }
+
+  async listOpenInboxBySession(sessionId: string): Promise<CaptainInboxItem[]> {
+    const res = await this.db.query<RawInboxRow>(
+      `SELECT * FROM ${this.tables.inbox}
+       WHERE session_id = $1 AND state = 'open'
+       ORDER BY created_at DESC LIMIT 200`,
+      [sessionId],
+    );
+    return res.rows.map(mapInboxRow);
+  }
+
+  async listOpenInboxByDelegation(delegationId: string): Promise<CaptainInboxItem[]> {
+    const prefix = `escalation:${escapeLikeLiteral(delegationId)}:%`;
+    const res = await this.db.query<RawInboxRow>(
+      `SELECT * FROM ${this.tables.inbox}
+       WHERE state = 'open' AND source_turn_id LIKE $1 ESCAPE '\\'
+       ORDER BY created_at DESC LIMIT 200`,
+      [prefix],
+    );
+    return res.rows.map(mapInboxRow);
+  }
+
+  async resolveInboxExternally(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    patch: {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      triageReason: string;
+    },
+  ): Promise<CaptainInboxItem | undefined> {
+    const now = new Date().toISOString();
+    const res = await this.db.query<RawInboxRow>(
+      `UPDATE ${this.tables.inbox}
+       SET state = $1,
+           triage_reason = $2,
+           version = version + 1,
+           updated_at = $3
+       WHERE id = $4 AND captain_id = $5 AND state = 'open'
+         AND version = $6 AND reply_request_id IS NULL
+       RETURNING *`,
+      [patch.state, patch.triageReason, now, id, captainId, expectedVersion],
+    );
+    if (!res.rows[0]) return undefined;
+    await this.bumpRevision();
+    return mapInboxRow(res.rows[0]);
   }
 
   async claimInboxReply(

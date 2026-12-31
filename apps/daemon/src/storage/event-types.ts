@@ -178,6 +178,8 @@ export interface EventStorage {
     options?: CatalogChangeReadOptions,
   ): Promise<CatalogChangeLogPage>;
   sourceHealth?(): Promise<SourceHealthRecord[]>;
+  /** Converge persisted transient daemon-restart / broker-disconnect source issues back to healthy. */
+  clearTransientRestartIssues?(): Promise<number>;
   pendingPage?(request: PendingPageRequest): Promise<PendingSessionEntry[]>;
   pendingSummary?(): Promise<PendingTierSummary>;
   pendingBackgroundSources?(): Promise<string[]>;
@@ -271,6 +273,7 @@ export type EventStoreInput =
         options?: CatalogChangeReadOptions,
       ): MaybePromise<CatalogChangeLogPage>;
       sourceHealth?(): MaybePromise<SourceHealthRecord[]>;
+      clearTransientRestartIssues?(): MaybePromise<number>;
       pendingPage?(request: PendingPageRequest): MaybePromise<PendingSessionEntry[]>;
       pendingSummary?(): MaybePromise<PendingTierSummary>;
       pendingBackgroundSources?(): MaybePromise<string[]>;

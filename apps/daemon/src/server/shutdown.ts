@@ -54,6 +54,7 @@ export function registerServerShutdown(context: ServerContext): void {
     unsubscribeBusEvents,
     unsubscribeBusDirectory,
     unsubscribeBusDeviceStatus,
+    unsubscribeBrokerReconnected,
     unsubscribeDeviceDisconnect,
     unsubscribeWebSessionRevoked,
     closePluginSubscriptions,
@@ -122,6 +123,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'beforeTransport',
     'stop-streams-and-abort',
     () => {
+      observer.beginShutdown();
       sessionQueue.close();
       events.stopStreams?.();
       shutdown.abort();
@@ -394,6 +396,7 @@ export function registerServerShutdown(context: ServerContext): void {
       unsubscribeBusEvents();
       unsubscribeBusDirectory?.();
       unsubscribeBusDeviceStatus?.();
+      unsubscribeBrokerReconnected?.();
       for (const unsubscribe of nativeDiagnostics) unsubscribe();
     },
     80,

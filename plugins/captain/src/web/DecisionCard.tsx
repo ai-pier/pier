@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { cleanMarkdownText } from '../markdown-text.ts';
 import type { CaptainDecisionCard, CaptainDecisionOption } from '../model.ts';
 import { getDecisionSourceLabel, sortDecisionOptions } from './dock-state.ts';
 import type { CaptainCopy } from './i18n.ts';
@@ -42,6 +43,15 @@ export function DecisionCard({
   }, [card.id]);
 
   const orderedOptions = useMemo(() => sortDecisionOptions(card.options), [card.options]);
+  const cleanQuestion = useMemo(() => cleanMarkdownText(card.question), [card.question]);
+  const cleanReason = useMemo(
+    () => (card.whyNeedsUser ? cleanMarkdownText(card.whyNeedsUser) : ''),
+    [card.whyNeedsUser],
+  );
+  const cleanEvidence = useMemo(
+    () => card.evidence.map((line) => cleanMarkdownText(line)).filter(Boolean),
+    [card.evidence],
+  );
   const sourceLabel = getDecisionSourceLabel(card);
   const isUrgent = card.severity === 'urgent';
   const severityLabel =
@@ -141,16 +151,16 @@ export function DecisionCard({
 
       <div className="pier-cap-decision-body">
         <div className="pier-cap-decision-question" data-testid="captain-decision-question">
-          {card.question}
+          {cleanQuestion}
         </div>
 
-        {card.whyNeedsUser ? (
+        {cleanReason ? (
           <div className="pier-cap-decision-reason" data-testid="captain-decision-reason">
-            {card.whyNeedsUser}
+            {cleanReason}
           </div>
         ) : null}
 
-        {card.evidence.length > 0 ? (
+        {cleanEvidence.length > 0 ? (
           <div
             className={`pier-cap-evidence-fold ${evidenceOpen ? 'is-open' : ''}`}
             data-testid="captain-evidence-fold"
@@ -162,12 +172,12 @@ export function DecisionCard({
               aria-expanded={evidenceOpen}
               onClick={() => setEvidenceOpen((open) => !open)}
             >
-              <span>{copy.evidenceTitle(card.evidence.length)}</span>
+              <span>{copy.evidenceTitle(cleanEvidence.length)}</span>
               <span aria-hidden="true">{evidenceOpen ? '▴' : '▾'}</span>
             </button>
             {evidenceOpen ? (
               <ul className="pier-cap-evidence-list" data-testid="captain-evidence-content">
-                {card.evidence.map((line, idx) => (
+                {cleanEvidence.map((line, idx) => (
                   <li key={`${card.id}-ev-${idx}`}>{line}</li>
                 ))}
               </ul>
@@ -216,41 +226,39 @@ export function DecisionCard({
             {error}
           </div>
         ) : null}
+      </div>
 
-        <div className="pier-cap-decision-foot">
-          <div className="pier-cap-foot-actions">
-            <button
-              type="button"
-              className="pier-cap-mini-btn"
-              data-testid="captain-reply-via-composer"
-              disabled={busyKey !== null}
-              onClick={() => onReplyInComposer(card)}
-            >
-              {copy.replyViaComposerBtn}
-            </button>
-            <button
-              type="button"
-              className="pier-cap-mini-btn"
-              data-testid="captain-delegate-btn"
-              disabled={busyKey !== null}
-              onClick={() => void runAction('delegate', () => onDelegate(card))}
-            >
-              {busyKey === 'delegate' ? copy.submittingAction : copy.delegateToCaptainBtn}
-            </button>
-            <button
-              type="button"
-              className="pier-cap-mini-btn is-learn"
-              data-testid="captain-learn-progress-btn"
-              disabled={busyKey !== null}
-              onClick={() => void runAction('learn', () => onLearnProgress(card))}
-            >
-              {busyKey === 'learn' ? copy.submittingAction : copy.learnProgressBtn}
-            </button>
-          </div>
-          <span className="pier-cap-triage-note">
-            {isL0 ? copy.triageNoteL0 : copy.triageNoteL1}
-          </span>
+      <div className="pier-cap-decision-foot" data-testid="captain-decision-foot">
+        <div className="pier-cap-foot-actions">
+          <button
+            type="button"
+            className="pier-cap-mini-btn"
+            data-testid="captain-reply-via-composer"
+            disabled={busyKey !== null}
+            onClick={() => onReplyInComposer(card)}
+          >
+            {copy.replyViaComposerBtn}
+          </button>
+          <button
+            type="button"
+            className="pier-cap-mini-btn"
+            data-testid="captain-delegate-btn"
+            disabled={busyKey !== null}
+            onClick={() => void runAction('delegate', () => onDelegate(card))}
+          >
+            {busyKey === 'delegate' ? copy.submittingAction : copy.delegateToCaptainBtn}
+          </button>
+          <button
+            type="button"
+            className="pier-cap-mini-btn is-learn"
+            data-testid="captain-learn-progress-btn"
+            disabled={busyKey !== null}
+            onClick={() => void runAction('learn', () => onLearnProgress(card))}
+          >
+            {busyKey === 'learn' ? copy.submittingAction : copy.learnProgressBtn}
+          </button>
         </div>
+        <span className="pier-cap-triage-note">{isL0 ? copy.triageNoteL0 : copy.triageNoteL1}</span>
       </div>
     </section>
   );

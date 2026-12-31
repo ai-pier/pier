@@ -414,6 +414,7 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     catalogChangesSince: async (sinceRevision, limit, options) =>
       store.catalogChangesSince(sinceRevision, limit, options),
     sourceHealth: async () => store.sourceHealth(),
+    clearTransientRestartIssues: async () => store.clearTransientRestartIssues(),
     pendingPage: async (request) => store.pendingPage(request),
     pendingSummary: async () => store.pendingSummary(),
     pendingBackgroundSources: async () => store.pendingBackgroundSources(),

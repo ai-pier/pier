@@ -31,6 +31,7 @@ import {
 } from './observer-backfill.ts';
 import { persistedBrokerChanges } from './runtime-broker-proxy.ts';
 import type { EventStorage, EventStoreInput } from './storage/event-types.ts';
+import { partitionCatalogRestartIssues } from './storage/observation/restart-source-issues.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 
 export type { NativeObserverOptions };
@@ -70,6 +71,7 @@ export class NativeObserver {
   private readonly maxHintsBudgetMs: number;
   private readonly collectSessionTimeoutMs: number;
   private readonly backfillYieldMs: number;
+  private readonly isShuttingDown?: () => boolean;
   constructor(
     store: EventStoreInput,
     service: PierService,
@@ -106,6 +108,7 @@ export class NativeObserver {
       options.collectSessionTimeoutMs ?? DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
     );
     this.backfillYieldMs = Math.max(0, options.backfillYieldMs ?? DEFAULT_BACKFILL_YIELD_MS);
+    this.isShuttingDown = options.isShuttingDown;
     this.liveTextScopeGate = new LiveTextScopeGate({
       service,
       log,
@@ -226,8 +229,17 @@ export class NativeObserver {
       );
     }
   }
+  private isStopping(): boolean {
+    return this.closed || Boolean(this.isShuttingDown?.());
+  }
+  /** Synchronously freeze new observer scans and catalog writes before transport/broker detach. */
+  beginShutdown() {
+    this.closed = true;
+    clearTimeout(this.timer);
+    this.timer = undefined;
+  }
   private schedule(delay: number) {
-    if (this.closed || this.scan) return;
+    if (this.isStopping() || this.scan) return;
     // A burst of native frames gets one bounded, trailing snapshot. Never postpone a scheduled read.
     const at = Date.now() + delay;
     if (this.timer && this.scheduledFor <= at) return;
@@ -447,6 +459,7 @@ export class NativeObserver {
     },
     options?: { forceReconcile?: boolean },
   ): Promise<ReadonlySet<string>> {
+    if (this.isStopping()) return new Set();
     const reconcile =
       options?.forceReconcile === true ||
       work.requested > work.completed ||
@@ -455,12 +468,19 @@ export class NativeObserver {
     const started = performance.now();
     const revBefore = await this.store.directoryRevision();
     const { list, excludedIds } = await this.service.localCatalogScan(mode);
+    if (this.isStopping()) return new Set();
     const scanDurationMs = Math.round(performance.now() - started);
-    this.sourceIssues.reconcile(list.issues, mode, scanDurationMs, this.log);
+    const { observedAgents, actionableIssues, allSuppressed, effectiveList } =
+      partitionCatalogRestartIssues(list, this.service.agents);
+    if (allSuppressed) {
+      this.catalogDue = Date.now() + 250;
+      return new Set();
+    }
+    this.sourceIssues.reconcile(actionableIssues, mode, scanDurationMs, this.log);
     await this.store.catalog(
-      list,
+      effectiveList,
       (id, cwd) => this.service.visibleRecord(id, cwd),
-      this.service.agents,
+      observedAgents,
       {
         mode,
         request: work.requested,

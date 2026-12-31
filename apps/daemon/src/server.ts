@@ -85,6 +85,7 @@ import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 import {
+  bindBrokerReconnectedRefresh,
   normalizeAndLogStartupFailures,
   readDefaultServerVersion,
   resolveServerShutdownPhases,
@@ -297,9 +298,18 @@ function createRuntime({
   // Register @fastify/websocket once at root scope so /api/device-link, /api/device-stream,
   // and plugin WebSocket routes share a single HTTP upgrade listener without double-routing.
   app.register(websocket, { options: { maxPayload: maxDeviceFrame } });
-  const observer = new NativeObserver(events, service, app.log);
+  const observer = new NativeObserver(events, service, app.log, undefined, {
+    isShuttingDown: isDraining,
+  });
+  const unsubscribeBrokerReconnected = bindBrokerReconnectedRefresh(
+    runtimeBroker,
+    events,
+    observer,
+    isDraining,
+  );
   app.addHook('onReady', async () => {
     if (ownsEventBus) await eventBus.init();
+    await events.clearTransientRestartIssues?.();
     await service.loadOwnershipLedger();
     const reclassified = await events.alignSourceAgents(service.sourceAgents);
     if (reclassified) app.log.info({ reclassified }, 'pier.sources.reclassified');
@@ -307,9 +317,7 @@ function createRuntime({
       observer.start();
       return;
     }
-    // Cold ownership inventory may enumerate slow external runtimes (up to catalogSourceTimeoutMs).
-    // Never block Fastify's onReady hook or HTTP port binding on it: persisted claims are already
-    // loaded above, direct-ID access authorizes on demand, and directory reads share this promise.
+    // Cold ownership inventory may enumerate slow external runtimes; never block onReady.
     void service.initializeOwnership().then(
       () => {
         if (!shutdown.signal.aborted) observer.start();
@@ -449,6 +457,7 @@ function createRuntime({
     unsubscribeBusEvents,
     unsubscribeBusDirectory,
     unsubscribeBusDeviceStatus,
+    unsubscribeBrokerReconnected,
     observer,
     expected,
     ...internalAuth,

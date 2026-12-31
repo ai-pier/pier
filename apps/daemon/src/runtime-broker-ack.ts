@@ -318,3 +318,32 @@ export function buildBrokerAttachRequest(
     supportsOperationReleased: true,
   };
 }
+
+export function clearBrokerTransientIssues(events: {
+  clearTransientRestartIssues?: () => unknown;
+}): void {
+  const clear = events.clearTransientRestartIssues;
+  if (typeof clear === 'function') void Promise.resolve(clear.call(events)).catch(() => undefined);
+}
+
+export function fanoutBrokerReconnected(
+  events: {
+    clearTransientRestartIssues?: () => unknown;
+    requestCatalog?: () => unknown;
+  },
+  listeners: Iterable<() => void>,
+): void {
+  clearBrokerTransientIssues(events);
+  const req = events.requestCatalog;
+  if (typeof req === 'function') void Promise.resolve(req.call(events)).catch(() => undefined);
+  for (const listener of [...listeners]) {
+    try {
+      listener();
+    } catch (error) {
+      console.warn(
+        '[ai-pier] broker reconnect listener failed:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+}

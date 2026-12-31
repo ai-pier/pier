@@ -64,6 +64,8 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
       WHERE session_id IS NOT NULL AND source_turn_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS idx_captain_digest_owner_recent
       ON captain_digest_archive(owner_id, captain_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_captain_inbox_session_state
+      ON captain_inbox(session_id, state, created_at DESC);
   `);
 }
 
@@ -131,6 +133,23 @@ export async function migrateCaptainPostgresV2(
     await tx.query(
       `INSERT INTO ${tables.migrations} (plugin_id, version, name)
        VALUES ('captain', 2, '002_captain_v2_triage_and_digest')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+
+  await db.transaction(async (tx) => {
+    const appliedV3 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 3`,
+    );
+    if (appliedV3.rows.length > 0) return;
+
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_inbox_session_state
+       ON ${tables.inbox}(session_id, state, created_at DESC)`,
+    );
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 3, '003_captain_v2_inbox_session_state_idx')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });

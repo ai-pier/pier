@@ -36,10 +36,12 @@ import {
 import { createBrokerControl, type RuntimeBrokerControl } from './runtime-broker-control.ts';
 import {
   BrokerEventAckTracker,
+  clearBrokerTransientIssues,
   connectRuntimeBrokerWithRetry,
   decideBrokerReplacement,
   dispatchBrokerCallWithCancel,
   dispatchBrokerNotification,
+  fanoutBrokerReconnected,
   syncBrokerReplacementState,
 } from './runtime-broker-ack.ts';
 import {
@@ -134,6 +136,7 @@ export class RuntimeBrokerClient {
         adoptSocket: async (nextSocket) => {
           await this.adoptSocket(nextSocket);
           this.reconnect.markConnected();
+          this.handleReconnected();
         },
         onAttemptStart: () => {
           releaseReplacementHandoff = this.handoff.acquire();
@@ -237,17 +240,7 @@ export class RuntimeBrokerClient {
   }
 
   private handleReconnected(): void {
-    if (this.detaching) return;
-    const req = this.options.events.requestCatalog;
-    if (typeof req === 'function')
-      void Promise.resolve(req.call(this.options.events)).catch(() => undefined);
-    for (const listener of [...this.reconnectListeners]) {
-      try {
-        listener();
-      } catch {
-        // Isolate listener failures during reconnect fanout.
-      }
-    }
+    if (!this.detaching) fanoutBrokerReconnected(this.options.events, this.reconnectListeners);
   }
 
   private async releaseProviders(): Promise<void> {
@@ -275,13 +268,7 @@ export class RuntimeBrokerClient {
   }
 
   private async snapshot(): Promise<BrokerHost> {
-    const { host, profilesJson } = await buildBrokerHostSnapshot({
-      journal: this.options.journal,
-      providers: this.options.providers,
-      env: this.options.env,
-      expectedRuntimes: this.options.expectedRuntimes,
-      resolveExpectedRuntimes: this.options.resolveExpectedRuntimes,
-    });
+    const { host, profilesJson } = await buildBrokerHostSnapshot(this.options);
     this.profiles = profilesJson;
     return host;
   }
@@ -406,6 +393,7 @@ export class RuntimeBrokerClient {
     const keep = await this.decideReplacement(snapshot, allowInitialShutdown);
     if (!keep) return false;
     this.attached = true;
+    clearBrokerTransientIssues(this.options.events);
     if (this.peer.isClosed && !this.detaching && this.options.relaunch) {
       this.reconnect.markDisconnected({ immediate: true });
     }

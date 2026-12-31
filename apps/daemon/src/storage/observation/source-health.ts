@@ -5,6 +5,20 @@ import {
   type SourceIssue,
   type SourceIssueSeverity,
 } from '@ai-pier/core';
+import {
+  buildEffectiveIssuesFromRecords,
+  isDaemonRestartSourceIssue,
+  isTransientBrokerConnectionIssue,
+  reconcileSuppressedRestartSource,
+} from './restart-source-issues.ts';
+
+export {
+  clearTransientRestartHealthRecords,
+  filterDaemonRestartIssues,
+  isDaemonRestartSourceIssue,
+  isTransientBrokerConnectionIssue,
+  type ClearTransientRestartHealthResult,
+} from './restart-source-issues.ts';
 
 export const DEFAULT_SOURCE_HEALTH_WORKSPACE = 'local';
 export const DEFAULT_SOURCE_HEALTH_DEVICE = 'local';
@@ -71,6 +85,7 @@ export interface ReconcileSourceHealthResult {
   statusChanges: SourceStatusChangePayload[];
   effectiveIssues: SourceIssue[];
   degradedSources: Set<string>;
+  suppressedRestartSources: Set<string>;
   publishedChanged: boolean;
 }
 
@@ -137,22 +152,48 @@ function reconcileSingleSource(
     nowIso: string;
     recoveryThreshold: number;
   },
-): { record: SourceHealthRecord; persistedChanged: boolean; publishedChanged: boolean } {
+): {
+  record: SourceHealthRecord;
+  persistedChanged: boolean;
+  publishedChanged: boolean;
+  suppressedRestart: boolean;
+} {
   const { workspaceId, deviceId, completeScan, scanSeq, nowIso, recoveryThreshold } = params;
 
   if (isSameScanOrder(prior, scanSeq)) {
-    return { record: prior!, persistedChanged: false, publishedChanged: false };
+    return {
+      record: prior!,
+      persistedChanged: false,
+      publishedChanged: false,
+      suppressedRestart: false,
+    };
   }
 
   const nextScanSeq =
     scanSeq > 0 ? Math.max(prior?.lastScanSeq ?? 0, scanSeq) : (prior?.lastScanSeq ?? 0);
 
-  const errorIssues = issuesForSource.filter(
+  const hadRestartIssue = issuesForSource.some((issue) => isDaemonRestartSourceIssue(issue));
+  const actionableIssues = hadRestartIssue
+    ? issuesForSource.filter((issue) => !isDaemonRestartSourceIssue(issue))
+    : issuesForSource;
+
+  const errorIssues = actionableIssues.filter(
     (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
   );
-  const warningIssues = issuesForSource.filter(
+  const warningIssues = actionableIssues.filter(
     (issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'warning',
   );
+
+  // Daemon-shutdown / restart transient interruption: never poison `source_health` as
+  // degraded, and never treat the interrupted scan as a complete scan for pruning.
+  if (hadRestartIssue && errorIssues.length === 0 && warningIssues.length === 0) {
+    return reconcileSuppressedRestartSource(sourceKey, prior, {
+      workspaceId,
+      deviceId,
+      nextScanSeq,
+      nowIso,
+    });
+  }
 
   // Case 1: Error-severity issue -> immediately mark degraded on first failure;
   // consecutive failures update diagnostic counters without flapping published state.
@@ -183,7 +224,12 @@ function reconcileSingleSource(
         lastSucceededAt: prior?.lastSucceededAt ?? null,
         updatedAt: nowIso,
       };
-      return { record, persistedChanged: true, publishedChanged: true };
+      return {
+        record,
+        persistedChanged: true,
+        publishedChanged: true,
+        suppressedRestart: false,
+      };
     }
 
     const categoryShifted = prior.category !== nextCategory;
@@ -202,7 +248,12 @@ function reconcileSingleSource(
       lastFailedAt: nowIso,
       updatedAt: nowIso,
     };
-    return { record, persistedChanged: true, publishedChanged: categoryShifted };
+    return {
+      record,
+      persistedChanged: true,
+      publishedChanged: categoryShifted,
+      suppressedRestart: false,
+    };
   }
 
   // Case 2: Warning-only issue (e.g. partial scan or optional missing CLI).
@@ -224,6 +275,7 @@ function reconcileSingleSource(
           record,
           persistedChanged: nextScanSeq !== prior.lastScanSeq,
           publishedChanged: false,
+          suppressedRestart: false,
         };
       }
       // Permanent warning (e.g. optional tool not installed) replaces transient failure.
@@ -240,7 +292,12 @@ function reconcileSingleSource(
         stateVersion: prior.stateVersion + 1,
         updatedAt: nowIso,
       };
-      return { record, persistedChanged: true, publishedChanged: true };
+      return {
+        record,
+        persistedChanged: true,
+        publishedChanged: true,
+        suppressedRestart: false,
+      };
     }
 
     const warningChanged =
@@ -273,14 +330,47 @@ function reconcileSingleSource(
       record,
       persistedChanged: warningChanged || nextScanSeq !== (prior?.lastScanSeq ?? 0),
       publishedChanged: warningChanged,
+      suppressedRestart: false,
     };
   }
 
   // Case 3: Clean scan with zero issues for this source.
   if (prior?.status === 'degraded') {
+    const priorWasTransientRestart = isTransientBrokerConnectionIssue({
+      code: prior.publishedCode,
+      message: prior.publishedMessage,
+    });
+    if (priorWasTransientRestart) {
+      // Transient broker/restart disconnect recovers immediately on the first healthy observation.
+      const record: SourceHealthRecord = {
+        ...prior,
+        status: 'healthy',
+        category: 'healthy',
+        severity: 'info',
+        publishedCode: '',
+        publishedMessage: '',
+        consecutiveFailures: 0,
+        consecutiveSuccesses: Math.max(1, prior.consecutiveSuccesses + 1),
+        lastScanSeq: nextScanSeq,
+        stateVersion: prior.stateVersion + 1,
+        lastSucceededAt: nowIso,
+        updatedAt: nowIso,
+      };
+      return {
+        record,
+        persistedChanged: true,
+        publishedChanged: true,
+        suppressedRestart: false,
+      };
+    }
     if (!completeScan) {
       // Partial / indexed scans cannot accumulate recovery proof.
-      return { record: prior, persistedChanged: false, publishedChanged: false };
+      return {
+        record: prior,
+        persistedChanged: false,
+        publishedChanged: false,
+        suppressedRestart: false,
+      };
     }
     const nextSuccesses = prior.consecutiveSuccesses + 1;
     if (nextSuccesses < recoveryThreshold) {
@@ -291,7 +381,12 @@ function reconcileSingleSource(
         lastSucceededAt: nowIso,
         updatedAt: nowIso,
       };
-      return { record, persistedChanged: true, publishedChanged: false };
+      return {
+        record,
+        persistedChanged: true,
+        publishedChanged: false,
+        suppressedRestart: false,
+      };
     }
     // Confirmed recovery after `recoveryThreshold` consecutive complete healthy scans.
     const record: SourceHealthRecord = {
@@ -308,7 +403,12 @@ function reconcileSingleSource(
       lastSucceededAt: nowIso,
       updatedAt: nowIso,
     };
-    return { record, persistedChanged: true, publishedChanged: true };
+    return {
+      record,
+      persistedChanged: true,
+      publishedChanged: true,
+      suppressedRestart: false,
+    };
   }
 
   if (prior?.status === 'warning') {
@@ -326,7 +426,12 @@ function reconcileSingleSource(
       lastSucceededAt: nowIso,
       updatedAt: nowIso,
     };
-    return { record, persistedChanged: true, publishedChanged: true };
+    return {
+      record,
+      persistedChanged: true,
+      publishedChanged: true,
+      suppressedRestart: false,
+    };
   }
 
   if (!prior) {
@@ -351,10 +456,20 @@ function reconcileSingleSource(
       lastSucceededAt: nowIso,
       updatedAt: nowIso,
     };
-    return { record, persistedChanged: true, publishedChanged: false };
+    return {
+      record,
+      persistedChanged: true,
+      publishedChanged: false,
+      suppressedRestart: false,
+    };
   }
 
-  return { record: prior, persistedChanged: false, publishedChanged: false };
+  return {
+    record: prior,
+    persistedChanged: false,
+    publishedChanged: false,
+    suppressedRestart: false,
+  };
 }
 
 /**
@@ -393,6 +508,7 @@ export function reconcileSourceHealth(
   const merged = new Map<string, SourceHealthRecord>(existing);
   const changedRecords: SourceHealthRecord[] = [];
   const statusChanges: SourceStatusChangePayload[] = [];
+  const suppressedRestartSources = new Set<string>();
   let publishedChanged = false;
 
   for (const sourceKey of [...touchedSources].sort()) {
@@ -405,7 +521,8 @@ export function reconcileSourceHealth(
       nowIso,
       recoveryThreshold,
     });
-    merged.set(sourceKey, step.record);
+    if (step.suppressedRestart) suppressedRestartSources.add(sourceKey);
+    if (prior || step.persistedChanged) merged.set(sourceKey, step.record);
     if (step.persistedChanged) changedRecords.push(step.record);
     if (step.publishedChanged) {
       publishedChanged = true;
@@ -424,26 +541,7 @@ export function reconcileSourceHealth(
 
   const nextRecords = [...merged.values()].sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
   const degradedSources = new Set<string>();
-  const effectiveIssues: SourceIssue[] = [];
-
-  for (const record of nextRecords) {
-    if (record.status === 'degraded') {
-      degradedSources.add(record.sourceKey);
-      effectiveIssues.push({
-        agent: record.sourceKey,
-        code: record.publishedCode || 'source_unavailable',
-        message: record.publishedMessage || 'Source unavailable',
-        severity: 'error',
-      });
-    } else if (record.status === 'warning') {
-      effectiveIssues.push({
-        agent: record.sourceKey,
-        code: record.publishedCode || 'source_warning',
-        message: record.publishedMessage || 'Source warning',
-        severity: 'warning',
-      });
-    }
-  }
+  const effectiveIssues = buildEffectiveIssuesFromRecords(nextRecords, degradedSources);
 
   return {
     nextRecords,
@@ -451,6 +549,7 @@ export function reconcileSourceHealth(
     statusChanges,
     effectiveIssues,
     degradedSources,
+    suppressedRestartSources,
     publishedChanged,
   };
 }

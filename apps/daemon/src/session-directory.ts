@@ -12,6 +12,7 @@ import type {
   EventStoreInput,
   PublishedCatalogSnapshot,
 } from './storage/event-types.ts';
+import { filterDaemonRestartIssues } from './storage/observation/restart-source-issues.ts';
 import { asEventStorage } from './storage/sqlite.ts';
 
 type PublishedCatalog = PublishedCatalogSnapshot;
@@ -114,6 +115,7 @@ export class SessionDirectory {
     bindingRevision: number | undefined;
     summaryEpoch: number;
     sessions: readonly Session[];
+    issues: readonly SourceIssue[];
   };
   /**
    * In-memory summary populated by `read()`, bound to its exact `directoryRevision`,
@@ -367,10 +369,14 @@ export class SessionDirectory {
       cached.bindingRevision === bindingRevision &&
       cached.summaryEpoch === this.summaryEpoch
     ) {
-      return { ...current, list: { ...current.list, sessions: [...cached.sessions] } };
+      return {
+        ...current,
+        list: { ...current.list, issues: [...cached.issues], sessions: [...cached.sessions] },
+      };
     }
+    const issues = filterDaemonRestartIssues(current.list.issues);
     const unavailable = new Set(
-      current.list.issues
+      issues
         .filter((issue) => normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error')
         .map(({ agent }) => agent),
     );
@@ -393,8 +399,9 @@ export class SessionDirectory {
       bindingRevision,
       summaryEpoch: this.summaryEpoch,
       sessions,
+      issues,
     };
-    return { ...current, list: { ...current.list, sessions: [...sessions] } };
+    return { ...current, list: { ...current.list, issues, sessions: [...sessions] } };
   }
 
   private async executeRead(

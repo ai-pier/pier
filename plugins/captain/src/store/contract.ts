@@ -38,6 +38,13 @@ import type {
   CaptainTurnState,
 } from '../model.ts';
 
+import type {
+  LegacyInboxBackfillOptions,
+  LegacyInboxBackfillResult,
+} from './legacy-inbox-backfill.ts';
+
+export type { LegacyInboxBackfillOptions, LegacyInboxBackfillResult };
+
 export type MaybePromise<T> = T | Promise<T>;
 
 export interface CreateCaptainInput {
@@ -302,9 +309,25 @@ export interface CaptainStore {
   listInboxItems(filter?: {
     captainId?: string;
     ownerId?: string;
+    sessionId?: string;
     state?: CaptainInboxState;
+    verdict?: CaptainTriageVerdict;
     limit?: number;
   }): MaybePromise<CaptainInboxItem[]>;
+  listOpenInboxBySession(sessionId: string): MaybePromise<CaptainInboxItem[]>;
+  listOpenInboxByDelegation(delegationId: string): MaybePromise<CaptainInboxItem[]>;
+  resolveInboxExternally(
+    id: string,
+    captainId: string,
+    expectedVersion: number,
+    patch: {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      triageReason: string;
+    },
+  ): MaybePromise<CaptainInboxItem | undefined>;
+  backfillLegacyUntriagedInbox(
+    options?: LegacyInboxBackfillOptions,
+  ): MaybePromise<LegacyInboxBackfillResult>;
   claimInboxReply(
     id: string,
     captainId: string,
