@@ -21,10 +21,12 @@ import {
   deferredPermissionAllBounds,
   deferredPermissionRangeBounds,
   isPermissionLockContentionError,
-  mergeStrictestPermissionLock,
   parseDeferredPermissionRecord,
+  resolveAllSessionLocksFromUnionRows,
+  resolveSingleSessionLockFromUnionRows,
   runWithLegacyLeaseIsolation,
   type DeferredPermissionRecord,
+  type PermissionLockUnionRow,
 } from './postgres-permission-lock.ts';
 import { runWithActivePgTransaction } from './postgres-tx-context.ts';
 import type {
@@ -53,7 +55,7 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     return active && active.sessionId === sessionId ? active : undefined;
   }
 
-  private async lockSessionPermissionWriteOrder(tx: SqlExecutor, id: string): Promise<void> {
+  protected async lockSessionPermissionWriteOrder(tx: SqlExecutor, id: string): Promise<void> {
     await acquireLegacyIsolatedPermissionLockInTx(tx, this.tables, id);
   }
 
@@ -64,8 +66,8 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
   ): Promise<Array<{ key: string; record: DeferredPermissionRecord }>> {
     const [start, end] = deferredPermissionRangeBounds(sessionId);
     const sql = forUpdate
-      ? `SELECT key, value FROM ${this.tables.journalSettings} WHERE key >= $1 AND key < $2 ORDER BY key ASC FOR UPDATE`
-      : `SELECT key, value FROM ${this.tables.journalSettings} WHERE key >= $1 AND key < $2 ORDER BY key ASC`;
+      ? `SELECT key, value FROM ${this.tables.journalSettings} WHERE key COLLATE "C" >= $1 AND key COLLATE "C" < $2 ORDER BY key COLLATE "C" ASC FOR UPDATE`
+      : `SELECT key, value FROM ${this.tables.journalSettings} WHERE key COLLATE "C" >= $1 AND key COLLATE "C" < $2 ORDER BY key COLLATE "C" ASC`;
     const res = await executor.query<{ key: string; value: string }>(sql, [start, end]);
     const out: Array<{ key: string; record: DeferredPermissionRecord }> = [];
     for (const row of res.rows) {
@@ -395,70 +397,35 @@ export abstract class PostgresJournalSessions extends PostgresJournalAccess {
     const active = this.activePermissionTx(id);
     if (!active) await this.tryDrainDeferredPermissionsNonBlocking(id);
     const executor = active?.tx ?? this.runner;
-    const sql = active
-      ? `SELECT session_id, max_permission_mode, locked_at
-           FROM ${this.tables.sessionPermissionLocks}
-          WHERE session_id = $1
-          FOR SHARE`
-      : `SELECT session_id, max_permission_mode, locked_at
-           FROM ${this.tables.sessionPermissionLocks}
-          WHERE session_id = $1`;
-    const res = await executor.query<{
-      session_id: string;
-      max_permission_mode: string;
-      locked_at: string;
-    }>(sql, [id]);
-    const row = res.rows[0];
-    const committed = row
-      ? {
-          sessionId: row.session_id,
-          maxPermissionMode: row.max_permission_mode,
-          lockedAt: row.locked_at,
-        }
-      : undefined;
-    const deferred = await this.readDeferredSessionPermissions(executor, id, false);
-    if (deferred.length === 0) return committed;
-    return mergeStrictestPermissionLock(
-      id,
-      committed,
-      deferred.map((entry) => entry.record),
+    const [start, end] = deferredPermissionRangeBounds(id);
+    // Single MVCC snapshot reads both committed locks and deferred permission rows atomically so
+    // a concurrent drain committing between queries can never create a fail-open read window.
+    const res = await executor.query<PermissionLockUnionRow>(
+      `SELECT 'lock' AS kind, session_id, max_permission_mode, locked_at, NULL::text AS deferred_value
+         FROM ${this.tables.sessionPermissionLocks}
+        WHERE session_id = $1
+       UNION ALL
+       SELECT 'deferred' AS kind, NULL::text AS session_id, NULL::text AS max_permission_mode, NULL::text AS locked_at, value AS deferred_value
+         FROM ${this.tables.journalSettings}
+        WHERE key COLLATE "C" >= $2 AND key COLLATE "C" < $3`,
+      [id, start, end],
     );
+    return resolveSingleSessionLockFromUnionRows(id, res.rows);
   }
 
   async allSessionPermissionLocks(): Promise<Map<string, SessionPermissionLock>> {
-    const res = await this.runner.query<{
-      session_id: string;
-      max_permission_mode: string;
-      locked_at: string;
-    }>(
-      `SELECT session_id, max_permission_mode, locked_at FROM ${this.tables.sessionPermissionLocks}`,
-    );
-    const out = new Map<string, SessionPermissionLock>();
-    for (const row of res.rows) {
-      out.set(row.session_id, {
-        sessionId: row.session_id,
-        maxPermissionMode: row.max_permission_mode,
-        lockedAt: row.locked_at,
-      });
-    }
     const [start, end] = deferredPermissionAllBounds();
-    const deferredRes = await this.runner.query<{ value: string }>(
-      `SELECT value FROM ${this.tables.journalSettings} WHERE key >= $1 AND key < $2 ORDER BY key ASC`,
+    // Single MVCC snapshot prevents concurrent drain from hiding a ceiling between two queries.
+    const res = await this.runner.query<PermissionLockUnionRow>(
+      `SELECT 'lock' AS kind, session_id, max_permission_mode, locked_at, NULL::text AS deferred_value
+         FROM ${this.tables.sessionPermissionLocks}
+       UNION ALL
+       SELECT 'deferred' AS kind, NULL::text AS session_id, NULL::text AS max_permission_mode, NULL::text AS locked_at, value AS deferred_value
+         FROM ${this.tables.journalSettings}
+        WHERE key COLLATE "C" >= $1 AND key COLLATE "C" < $2`,
       [start, end],
     );
-    const bySession = new Map<string, DeferredPermissionRecord[]>();
-    for (const row of deferredRes.rows) {
-      const record = parseDeferredPermissionRecord(row.value);
-      if (!record?.maxPermissionMode) continue;
-      const list = bySession.get(record.sessionId) ?? [];
-      list.push(record);
-      bySession.set(record.sessionId, list);
-    }
-    for (const [sid, records] of bySession) {
-      const merged = mergeStrictestPermissionLock(sid, out.get(sid), records);
-      if (merged) out.set(sid, merged);
-    }
-    return out;
+    return resolveAllSessionLocksFromUnionRows(res.rows);
   }
 
   async setSessionIsolation(

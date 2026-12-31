@@ -325,17 +325,23 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
     options?: { queueSessionCreated?: boolean; waitTimeoutMs?: number },
   ): Promise<boolean> {
     const key = 'op-meta:' + requestId;
+    const cleanSessionId = sessionId.trim();
     const queueSessionCreated = options?.queueSessionCreated !== false;
     const { changed, queuedCreated } = await runTransactionWithLegacyLeaseRetry(
       this.runner,
       async (tx) => {
+        // Match drainDeferredSessionPermissionsInTx's exact lock order:
+        // 1) session advisory locks + legacy perm-lock fence, 2) deferred-perm row, 3) op-meta row.
+        if (cleanSessionId) {
+          await this.lockSessionPermissionWriteOrder(tx, cleanSessionId);
+          await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
+            deferredPermissionSettingKey(cleanSessionId, requestId),
+          ]);
+        }
         const pending = await tx.query<{ value: string }>(
           `DELETE FROM ${this.tables.journalSettings} WHERE key = $1 RETURNING value`,
           [key],
         );
-        await tx.query(`DELETE FROM ${this.tables.journalSettings} WHERE key = $1`, [
-          deferredPermissionSettingKey(sessionId.trim(), requestId),
-        ]);
         if (!pending.rows.length) return { changed: false, queuedCreated: false };
         const meta = parsePendingSecurity(pending.rows[0].value);
         const queued = await this.applyPendingSessionSecurityInTx(

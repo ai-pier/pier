@@ -84,6 +84,64 @@ export function parseDeferredPermissionRecord(raw: string): DeferredPermissionRe
  * always keeping the strictest ceiling so reads stay fail-closed even while a legacy Hub lease
  * temporarily blocks writing to `session_permission_locks`.
  */
+export type PermissionLockUnionRow = {
+  readonly kind: 'lock' | 'deferred';
+  readonly session_id: string | null;
+  readonly max_permission_mode: string | null;
+  readonly locked_at: string | null;
+  readonly deferred_value: string | null;
+};
+
+export function resolveSingleSessionLockFromUnionRows(
+  sessionId: string,
+  rows: readonly PermissionLockUnionRow[],
+): SessionPermissionLock | undefined {
+  let committed: SessionPermissionLock | undefined;
+  const deferred: DeferredPermissionRecord[] = [];
+  for (const row of rows) {
+    if (row.kind === 'lock' && row.session_id && row.max_permission_mode && row.locked_at) {
+      committed = {
+        sessionId: row.session_id,
+        maxPermissionMode: row.max_permission_mode,
+        lockedAt: row.locked_at,
+      };
+    } else if (row.kind === 'deferred' && row.deferred_value) {
+      const record = parseDeferredPermissionRecord(row.deferred_value);
+      if (record) deferred.push(record);
+    }
+  }
+  return deferred.length === 0
+    ? committed
+    : mergeStrictestPermissionLock(sessionId, committed, deferred);
+}
+
+export function resolveAllSessionLocksFromUnionRows(
+  rows: readonly PermissionLockUnionRow[],
+): Map<string, SessionPermissionLock> {
+  const out = new Map<string, SessionPermissionLock>();
+  const bySession = new Map<string, DeferredPermissionRecord[]>();
+  for (const row of rows) {
+    if (row.kind === 'lock' && row.session_id && row.max_permission_mode && row.locked_at) {
+      out.set(row.session_id, {
+        sessionId: row.session_id,
+        maxPermissionMode: row.max_permission_mode,
+        lockedAt: row.locked_at,
+      });
+    } else if (row.kind === 'deferred' && row.deferred_value) {
+      const record = parseDeferredPermissionRecord(row.deferred_value);
+      if (!record?.maxPermissionMode) continue;
+      const list = bySession.get(record.sessionId) ?? [];
+      list.push(record);
+      bySession.set(record.sessionId, list);
+    }
+  }
+  for (const [sid, records] of bySession) {
+    const merged = mergeStrictestPermissionLock(sid, out.get(sid), records);
+    if (merged) out.set(sid, merged);
+  }
+  return out;
+}
+
 export function mergeStrictestPermissionLock(
   sessionId: string,
   committed: SessionPermissionLock | undefined,
