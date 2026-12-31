@@ -1520,11 +1520,14 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   const page = await browserPage(t);
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
+  await page.setViewportSize({ width: 1440, height: 960 });
   await page.goto(`${base}/?view=plugins#token=${encodeURIComponent(journal.token)}`);
   await page.getByTestId('plugin-matters').getByRole('button', { name: '配置' }).click();
   const panel = page.getByTestId('matter-presets');
-  const single = panel.locator('[data-preset="official:single"]');
-  const provider = panel.getByRole('combobox', { name: /codex.*通道/i });
+  const official = panel.getByRole('region', { name: '官方通用方案' });
+  const mine = panel.getByRole('region', { name: '我的自定义方案' });
+  const single = official.locator('[data-preset="official:single"]');
+  const provider = official.getByRole('combobox', { name: /codex.*通道/i });
   await single.locator('[aria-pressed=true]').waitFor();
   await panel.getByText('当前：默认自动路由').waitFor();
   assert.equal(await panel.locator('.mp-role').count(), 4);
@@ -1568,9 +1571,15 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await panel.locator('[data-live=true]').waitFor();
   const editor = page.locator('.mp-editor');
   const name = editor.locator('.mp-field input').first();
-  await panel.getByRole('button', { name: '新建自定义方案' }).click();
+  await mine.getByRole('button', { name: '新建自定义方案' }).click();
   assert.equal(await name.inputValue(), '');
   assert.equal(await editor.locator('.mp-editor-row').count(), 4);
+  const clipped = await editor
+    .locator('.pier-select-value')
+    .evaluateAll((labels) =>
+      labels.filter((el) => el.scrollWidth > el.clientWidth).map((el) => el.textContent),
+    );
+  assert.deepEqual(clipped, []);
   await editor.getByRole('button', { name: '展开全部 10 岗' }).click();
   assert.deepEqual(
     await editor
@@ -1588,7 +1597,7 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await name.fill('Focus');
   await editor.getByRole('checkbox').uncheck();
   await editor.getByRole('button', { name: '保存方案' }).click();
-  const custom = panel.locator('[data-preset^="custom:"]');
+  const custom = mine.locator('[data-preset^="custom:"]');
   const id = await custom.getAttribute('data-preset');
   await custom.getByRole('button', { name: '编辑方案' }).click();
   await name.fill('Mixed');
@@ -1602,6 +1611,15 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   await editor.getByRole('button', { name: '保存修改' }).click();
   await custom.getByText('Mixed').waitFor();
   assert.equal(await custom.getAttribute('data-preset'), id);
+  // Official provider previews must leave the selected custom snapshot and active settings intact.
+  assert.ok(await provider.isEnabled());
+  await pickPierSelectOption(page, provider, 'native');
+  await single.locator('[title="codex-review"]').first().waitFor();
+  assert.equal(await custom.getAttribute('data-picked'), 'true');
+  await custom.locator('[title="local"]').first().waitFor();
+  await panel.getByRole('button', { name: '应用「Mixed」' }).waitFor();
+  await panel.getByText('当前生效：单运行时极简').waitFor();
+  assert.equal(await panel.locator('select').count(), 0);
   assert.equal(
     (await client.listDispatchPresets()).presets.find((p) => p.id === id)?.profiles.work?.model,
     'agy-review',
@@ -1638,6 +1656,19 @@ test('Web presets apply, snapshot and undo from settings and the mobile command 
   const restored = await client.getExperimentalSettings();
   assert.equal(restored.enabled, false);
   assert.deepEqual(restored.dispatchProfiles, {});
+  // The same preview remains independent when the custom preset is already active.
+  await mine.getByRole('button', { name: 'Mixed', exact: true }).click();
+  await dialog.getByRole('button', { name: '应用「Mixed」' }).click();
+  await dialog.getByText('当前生效：Mixed').waitFor();
+  await single.locator('[title="local"]').first().waitFor();
+  await pickPierSelectOption(page, mobilePicker, 'native');
+  await single.locator('[title="codex-review"]').first().waitFor();
+  assert.equal(await custom.getAttribute('data-picked'), 'true');
+  assert.equal(await custom.getAttribute('data-live'), 'true');
+  assert.equal(
+    (await client.getExperimentalSettings()).dispatchProfiles.coordinator?.provider,
+    'team',
+  );
   assert.deepEqual(errors, []);
 });
 

@@ -72,7 +72,7 @@ function EditorRole({
         ariaLabel={prefix + t('运行时', 'Runtime')}
         value={agent}
         placeholder={agent}
-        options={[{ value: '', label: t('自动选择运行时', 'Auto runtime') }, ...runtimes]}
+        options={[{ value: '', label: t('自动选择', 'Auto runtime') }, ...runtimes]}
         onChange={(a) => onChange(a ? { agent: a } : {})}
       />
       <PierSelect

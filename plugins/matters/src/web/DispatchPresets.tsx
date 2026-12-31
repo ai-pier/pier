@@ -39,7 +39,6 @@ function Sources({
   list,
   official,
   isEn,
-  muted,
   busy,
   providers,
   choose,
@@ -47,7 +46,6 @@ function Sources({
   list: PresetList;
   official: PresetPreview[];
   isEn: boolean;
-  muted: boolean;
   busy: boolean;
   providers: Record<string, string>;
   choose: (agent: string, id: string) => void;
@@ -55,61 +53,38 @@ function Sources({
   const t = (zh: string, en: string) => (isEn ? en : zh);
   const profiles = official.flatMap((p) => Object.values(p.profiles));
   const agents = [...new Set(profiles.flatMap((p) => (p.agent ? [p.agent] : [])))];
-  const refs = new Map(official.flatMap((p) => p.references.map((r) => [r.url, r.date] as const)));
   return (
-    <div className="mp-box mp-sources" data-muted={muted}>
-      <div className="mp-between">
-        <strong>{t('1. 模型来源（用于官方通用方案）', '1. Providers for official presets')}</strong>
-        {!muted &&
-          Array.from(refs, ([url, date]) => (
-            <a key={url} className="mp-link" href={url} target="_blank" rel="noreferrer">
-              {t('选型依据', 'Selection guide')} {date} ↗
-            </a>
-          ))}
-      </div>
-      <small>
-        {muted
-          ? t(
-              '当前选中自定义方案，按保存时的精确通道生效',
-              'Custom presets use the providers saved with each role.',
-            )
-          : t(
-              '切换通道后，下方 4 套官方方案的模型实时更新',
-              'Changing a provider updates all four official presets.',
-            )}
-      </small>
-      <div className="mp-grid">
-        {agents.map((agent) => {
-          const channels = list.channels.filter((c) => c.agent === agent);
-          const label = (channels[0]?.agentLabel ?? agent) + t(' 通道', ' provider');
-          const chosen = providers[agent] ?? '';
-          const matched = profiles.find((p) => p.agent === agent)?.provider;
-          const automatic = channels.find((c) => c.providerId === matched);
-          return (
-            <div key={agent} className="mp-field">
-              <span>{label}</span>
-              <PierSelect
-                ariaLabel={label}
-                value={chosen}
-                placeholder={chosen}
-                disabled={muted || busy || !channels.length}
-                options={[
-                  {
-                    value: '',
-                    label: !channels.length
-                      ? t('缺少运行时', 'Runtime missing')
-                      : t('自动', 'Auto') +
-                        (!chosen && automatic ? ' · ' + providerName(automatic, isEn) : ''),
-                    description: t('沿用已配置通道或设备默认值', 'Use current or device default'),
-                  },
-                  ...providerOptions(channels, isEn),
-                ]}
-                onChange={(id) => choose(agent, id)}
-              />
-            </div>
-          );
-        })}
-      </div>
+    <div className="mp-grid">
+      {agents.map((agent) => {
+        const channels = list.channels.filter((c) => c.agent === agent);
+        const label = (channels[0]?.agentLabel ?? agent) + t(' 通道', ' provider');
+        const chosen = providers[agent] ?? '';
+        const matched = profiles.find((p) => p.agent === agent)?.provider;
+        const automatic = channels.find((c) => c.providerId === matched);
+        return (
+          <div key={agent} className="mp-field">
+            <span>{label}</span>
+            <PierSelect
+              ariaLabel={label}
+              value={chosen}
+              placeholder={chosen}
+              disabled={busy || !channels.length}
+              options={[
+                {
+                  value: '',
+                  label: !channels.length
+                    ? t('缺少运行时', 'Runtime missing')
+                    : t('自动', 'Auto') +
+                      (!chosen && automatic ? ' · ' + providerName(automatic, isEn) : ''),
+                  description: t('沿用已配置通道或设备默认值', 'Use current or device default'),
+                },
+                ...providerOptions(channels, isEn),
+              ]}
+              onChange={(id) => choose(agent, id)}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -154,6 +129,9 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
 
   const official = list?.presets.filter((p) => p.source === 'official') ?? [];
   const custom = list?.presets.filter((p) => p.source === 'custom') ?? [];
+  const officialTitle = t('官方通用方案', 'Official presets');
+  const customTitle = t('我的自定义方案', 'My presets');
+  const refs = new Map(official.flatMap((p) => p.references.map((r) => [r.url, r.date] as const)));
   const active = list?.presets.find((p) => p.id === list.activeId);
   const manual = !!list?.enabled && !active && Object.keys(list.current).length > 0;
   const balanced = official.find((p) => p.tier === 'balanced');
@@ -467,62 +445,87 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
               )}
             </div>
           )}
-          <Sources
-            {...{ list, official, isEn, providers, busy }}
-            muted={selected.source === 'custom'}
-            choose={(agent, id) => {
-              setChoice(selected.id);
-              setNotice('');
-              setLoading(true);
-              const next = { ...providers };
-              if (id) next[agent] = id;
-              else delete next[agent];
-              setProviders(next);
-            }}
-          />
-          <div className="mp-between">
-            <strong>{t('2. 官方通用方案', '2. Official presets')}</strong>
-            <small>
-              {loading
-                ? t('正在更新模型…', 'Updating models…')
-                : t('随上方通道自动匹配档位', 'Models follow the providers above')}
-            </small>
-          </div>
-          <div className="mp-grid">{official.map(card)}</div>
-          <div className="mp-between">
-            <strong>
-              {t('3. 我的自定义方案', '3. My presets')}（{custom.length}）
-            </strong>
-            <small>{t('按岗位自由混搭运行时与通道', 'Mix runtimes and providers by role')}</small>
-          </div>
-          <div className="mp-grid">
-            {custom.map(card)}
-            <button
-              type="button"
-              disabled={locked}
-              className="mp-add"
-              aria-label={t('新建自定义方案', 'New custom preset')}
-              onClick={() =>
-                setEditor({
-                  name: '',
-                  source: t('空白新建', 'Blank preset'),
-                  profiles: {},
-                  apply: false,
-                })
-              }
-            >
-              <span>
-                <Icon name="plus" size={18} />
-              </span>
-              <strong>{t('新建自定义方案', 'New custom preset')}</strong>
+          <section className="mp-group" aria-label={officialTitle}>
+            <header>
+              <div className="mp-between">
+                <h3>{officialTitle}</h3>
+                {Array.from(refs, ([url, date]) => (
+                  <a
+                    key={url}
+                    className="mp-link"
+                    href={url}
+                    title={date}
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    {t('选型依据', 'Selection guide')} ↗
+                  </a>
+                ))}
+              </div>
+              <small>
+                {loading
+                  ? t('正在更新模型…', 'Updating models…')
+                  : t(
+                      '下方 4 套方案会按所选通道自动匹配模型。',
+                      'The four presets below use models from the selected providers.',
+                    )}
+              </small>
+            </header>
+            <Sources
+              {...{ list, official, isEn, providers, busy }}
+              choose={(agent, id) => {
+                setChoice(selected.id);
+                setNotice('');
+                setLoading(true);
+                const next = { ...providers };
+                if (id) next[agent] = id;
+                else delete next[agent];
+                setProviders(next);
+              }}
+            />
+            <div className="mp-grid">{official.map(card)}</div>
+          </section>
+          <section className="mp-group" aria-label={customTitle}>
+            <header>
+              <h3>
+                {customTitle} ({custom.length})
+              </h3>
               <small>
                 {t(
-                  '从空白配置开始，按岗位自由选择运行时与模型',
-                  'Start with automatic routing for every role.',
+                  '每套方案独立保存运行时和通道，可自由混搭 Agy、Codex、Claude 等。',
+                  'Each preset saves its own runtimes and providers. Mix Agy, Codex, Claude and more.',
                 )}
               </small>
-            </button>
-          </div>
+            </header>
+            <div className="mp-grid">
+              {custom.map(card)}
+              <button
+                type="button"
+                disabled={locked}
+                className="mp-add"
+                aria-label={t('新建自定义方案', 'New custom preset')}
+                onClick={() =>
+                  setEditor({
+                    name: '',
+                    source: t('空白新建', 'Blank preset'),
+                    profiles: {},
+                    apply: false,
+                  })
+                }
+              >
+                <span>
+                  <Icon name="plus" size={18} />
+                </span>
+                <strong>{t('新建自定义方案', 'New custom preset')}</strong>
+                <small>
+                  {t(
+                    '从空白配置开始，按岗位自由选择运行时与模型',
+                    'Start with automatic routing for every role.',
+                  )}
+                </small>
+              </button>
+            </div>
+          </section>
           {selected.status !== 'ready' && (
             <div className="mp-error mp-between" role="alert">
               <span>{errors(selected).join(' ')}</span>
