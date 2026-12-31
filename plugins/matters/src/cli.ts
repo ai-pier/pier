@@ -366,7 +366,7 @@ export function registerCli(ctx: PierPluginCliContext) {
     .addOption(
       new Option(
         '--worktree <policy>',
-        'Git 工作副本策略（领航主控派发本机可写任务默认 auto，其余默认 none）',
+        'Git 工作副本策略（开启自动代码副本隔离后，本机可写托管任务默认 auto，其余默认 none）',
       ).choices([...worktreePolicies]),
     )
     .option(

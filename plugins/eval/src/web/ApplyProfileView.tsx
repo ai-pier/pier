@@ -126,11 +126,7 @@ export function ApplyProfileView({
             checked={confirmed}
             onChange={(e) => setConfirmed(e.target.checked)}
           />
-          <span>
-            {isZh
-              ? '我确认应用所选搭配并开启岗位分工。已保存的领航模式也会生效。'
-              : 'I approve applying these profiles, enabling role assignments and activating saved Pilot Mode settings.'}
-          </span>
+          <span>{isZh ? '我确认应用所选搭配。' : 'I approve applying these profiles.'}</span>
         </label>
 
         <button

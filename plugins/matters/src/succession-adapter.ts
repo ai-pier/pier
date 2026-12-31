@@ -529,10 +529,9 @@ export function registerMatterSuccessionHooks(
             contextMode: 'collaborate',
           },
         };
-        const experimental = await store.getExperimentalSettings();
+        const matterSettings = await store.getSettings();
         const pilot =
-          experimental.enabled &&
-          experimental.autoGroupEnabled &&
+          matterSettings.autoGroupEnabled &&
           !deviceId &&
           pierMcp !== 'read' &&
           !isReadOnlyPermissionMode(settings?.permissionMode) &&
@@ -540,11 +539,11 @@ export function registerMatterSuccessionHooks(
         // The creation contributor should add the matter brief only. The handoff
         // carries the same role instruction as a fresh local Pilot chat.
         if (pilot) {
-          dispatchPrompts.set(pluginData, { experimental, briefCoordinator: true });
+          dispatchPrompts.set(pluginData, { matterSettings, briefCoordinator: true });
           pilotEnrollment = {
             cwd,
             hasMcp: supportsPierMcp,
-            version: roleVersion(experimental),
+            version: roleVersion(matterSettings),
           };
         }
 
@@ -555,7 +554,7 @@ export function registerMatterSuccessionHooks(
           text: pilot
             ? formatIntakePrompt(initialPrompt, createReqId, {
                 hasMcp: supportsPierMcp,
-                behavior: experimental.rolePrompts.coordinator,
+                behavior: matterSettings.rolePrompts.coordinator,
               })
             : initialPrompt,
           requestId: createReqId,

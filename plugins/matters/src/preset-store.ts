@@ -1,21 +1,36 @@
 import { createHash } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
-import { profileRoles, type MatterExperimentalSettings } from './model.ts';
+import { z } from 'zod';
+import { matterSettingsSchema, profileRoles, type MatterSettings } from './model.ts';
+import { decodeSettingsJson } from './store-logic.ts';
 
-export type Profiles = MatterExperimentalSettings['dispatchProfiles'];
-export interface PresetLibrary {
-  custom: { id: string; name: string; description?: string; profiles: Profiles }[];
+export type Profiles = MatterSettings['dispatchProfiles'];
+const profiles = matterSettingsSchema.shape.dispatchProfiles;
+export const presetLibrarySchema = z.strictObject({
+  custom: z.array(
+    z.strictObject({
+      id: z.string(),
+      name: z.string(),
+      description: z.string().optional(),
+      profiles,
+    }),
+  ),
   /** Only the explicitly applied preset can be active while its role settings still match. */
-  lastAppliedId?: string;
-  undo?: { enabled: boolean; profiles: Profiles; after: string; lastAppliedId?: string };
-}
+  lastAppliedId: z.string().optional(),
+  undo: z
+    .strictObject({ profiles, after: z.string(), lastAppliedId: z.string().optional() })
+    .optional()
+    .catch(undefined),
+});
+export type PresetLibrary = z.infer<typeof presetLibrarySchema>;
 export interface PresetWrite {
   expected: string;
   library: PresetLibrary;
 }
 
 export function parseLibrary(raw?: string): PresetLibrary {
-  return raw ? JSON.parse(raw) : { custom: [] };
+  const saved = raw && presetLibrarySchema.safeParse(decodeSettingsJson(raw)).data;
+  return saved || { custom: [] };
 }
 
 export function fingerprint(...values: unknown[]) {
@@ -26,12 +41,12 @@ export function snapshot(profiles: Profiles): Profiles {
   return Object.fromEntries(profileRoles.map((role) => [role, profiles[role] ?? {}]));
 }
 
-export function activeVersion(settings: MatterExperimentalSettings) {
-  return fingerprint(settings.enabled, snapshot(settings.dispatchProfiles));
+export function activeVersion(settings: MatterSettings) {
+  return fingerprint(snapshot(settings.dispatchProfiles));
 }
 
 export function assertPresetVersion(
-  current: MatterExperimentalSettings,
+  current: MatterSettings,
   raw: string | undefined,
   write: PresetWrite,
 ) {

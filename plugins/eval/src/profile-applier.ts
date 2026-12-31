@@ -15,7 +15,7 @@ export async function applyRecommendedProfilesToTarget(options: {
   if (options.confirm !== true) {
     throw new PierError(
       'confirmation_required',
-      'Explicit confirmation is required to apply profiles, enable role assignments and activate saved Pilot Mode settings.',
+      'Explicit confirmation is required to apply profiles.',
       400,
     );
   }

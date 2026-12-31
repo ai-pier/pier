@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { formatIntakePrompt, pilotBehavior } from './intake.ts';
-import type { MatterExperimentalSettings, MatterSessionBinding } from './model.ts';
+import type { MatterSettings, MatterSessionBinding } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import type { CoordinatorState } from './store-intake.ts';
 
 type Send = Parameters<Parameters<PierPluginServerHost['registerSendPromptContributor']>[0]>[0];
 
-export function roleVersion(settings: MatterExperimentalSettings) {
+export function roleVersion(settings: MatterSettings) {
   return (
     '2-' +
     createHash('sha256')
@@ -51,7 +51,7 @@ export async function prepareCoordinator(
   store: MattersStoreLike,
   input: Send,
   binding: MatterSessionBinding | undefined,
-  settings: MatterExperimentalSettings,
+  settings: MatterSettings,
 ) {
   const { sessionId, requestId, pierMcp, text } = input;
   const state = await store.getCoordinator(sessionId);

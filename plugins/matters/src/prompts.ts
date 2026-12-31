@@ -4,7 +4,7 @@ import {
   type DispatchMode,
   type MatterDelegation,
   type MatterEnvelopeInfo,
-  type MatterExperimentalSettings,
+  type MatterSettings,
 } from './model.ts';
 import { COORDINATOR_REPLY_SCOPE, coordinatorGuide } from './intake.ts';
 import { formatDoneWhenEnvelopeLine } from './done-when.ts';
@@ -81,7 +81,7 @@ export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> 
 
 export interface DispatchPrompt {
   briefCoordinator?: boolean;
-  experimental: MatterExperimentalSettings;
+  matterSettings: MatterSettings;
   mode?: DispatchMode;
   readOnly?: boolean;
   gitBaseline?: GitBaseline;
@@ -146,14 +146,12 @@ export function collaborationPrompt(
   options: DispatchPrompt,
   mcpReadOnly: boolean,
 ) {
-  const { experimental, mode = 'work', gitBaseline, reviewTarget } = options;
+  const { matterSettings, mode = 'work', gitBaseline, reviewTarget } = options;
   const readOnly = !isExecutionMode(mode) || options.readOnly;
-  if (!experimental.enabled && !readOnly) return formatMatterEnvelope(text, info);
   const role = isExecutionMode(mode) && info.role === 'coordinator' ? 'coordinator' : mode;
   if (options.briefCoordinator && role === 'coordinator' && !readOnly && !mcpReadOnly)
     return formatMatterEnvelope(text, info, { lines: [coordinatorGuide(!!info.hasMcp)] });
-  const behavior =
-    (experimental.enabled && experimental.rolePrompts[role]?.trim()) || DEFAULT_ROLE_PROMPTS[role];
+  const behavior = matterSettings.rolePrompts[role]?.trim() || DEFAULT_ROLE_PROMPTS[role];
   const lines = [
     'mode=' + mode,
     info.hasMcp

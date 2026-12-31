@@ -19,7 +19,7 @@ import type {
   MatterContextFilter,
   MatterContextSnapshot,
   MatterDelegation,
-  MatterExperimentalSettings,
+  MatterSettings,
   MatterIntakeRecord,
   MatterIntakeCandidates,
   MatterIntakeRouteInput,
@@ -180,13 +180,11 @@ export class MattersClient {
       PresetPreview & {
         current: PresetList['current'];
         version: string;
-        currentEnabled: boolean;
-        pilotEnabled: boolean;
       }
     >('POST', '/api/matters/dispatch-presets/preview', input, options);
   }
   applyDispatchPreset(input: PreviewInput & { token: string; confirm: true }) {
-    return this.json<{ applied: boolean; settings: MatterExperimentalSettings }>(
+    return this.json<{ applied: boolean; settings: MatterSettings }>(
       'POST',
       '/api/matters/dispatch-presets/apply',
       input,
@@ -196,19 +194,19 @@ export class MattersClient {
     return this.json<{
       id: string;
       action: CustomInput['action'];
-      settings?: MatterExperimentalSettings;
+      settings?: MatterSettings;
     }>('POST', '/api/matters/dispatch-presets/custom', input);
   }
-  getExperimentalSettings(options: { signal?: AbortSignal } = {}) {
+  getSettings(options: { signal?: AbortSignal } = {}) {
     return this.api.requestJson<
-      MatterExperimentalSettings & { readonly defaultRolePrompts: typeof DEFAULT_ROLE_PROMPTS }
+      MatterSettings & { readonly defaultRolePrompts: typeof DEFAULT_ROLE_PROMPTS }
     >('/api/matters/settings', options);
   }
-  updateExperimentalSettings(
-    patch: Partial<MatterExperimentalSettings> & { expectedSettings?: MatterExperimentalSettings },
+  updateSettings(
+    patch: Partial<MatterSettings> & { expectedSettings?: MatterSettings },
     options: { signal?: AbortSignal } = {},
   ) {
-    return this.json<MatterExperimentalSettings>('PATCH', '/api/matters/settings', patch, options);
+    return this.json<MatterSettings>('PATCH', '/api/matters/settings', patch, options);
   }
   mattersWorkspace(options: { signal?: AbortSignal; compact?: boolean } = {}) {
     const path = options.compact ? '/api/matters/workspace?compact=1' : '/api/matters/workspace';

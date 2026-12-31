@@ -1,11 +1,6 @@
 import { type Command, InvalidArgumentError, Option } from 'commander';
 import type { MattersClient } from './client.ts';
-import {
-  dispatchModes,
-  experimentalSettingsPatch,
-  intakeDecisions,
-  intakeRouteSchema,
-} from './model.ts';
+import { dispatchModes, matterSettingsPatch, intakeDecisions, intakeRouteSchema } from './model.ts';
 
 export function registerMatterOpsCli(
   matterCommand: Command,
@@ -88,7 +83,7 @@ export function registerMatterOpsCli(
     if (op === 'apply')
       cmd
         .requiredOption('--token <token>', '预览返回的 token')
-        .requiredOption('--confirm', '确认切换并开启岗位分工，已保存的领航模式也会生效');
+        .requiredOption('--confirm', '确认应用协作模型搭配');
     cmd.action(async (id, opts) => {
       const input = {
         id,
@@ -138,36 +133,39 @@ export function registerMatterOpsCli(
   }
   matterCommand
     .command('settings')
-    .description('读取或更新事项实验设置（仅管理员）')
-    .addOption(new Option('--experimental <mode>', '实验功能总开关').choices(['on', 'off']))
+    .description('读取或更新事项设置（仅管理员）')
+    .addOption(
+      new Option('--auto-worktree <mode>', '自动隔离本机可写托管任务的 Git 工作副本').choices([
+        'on',
+        'off',
+      ]),
+    )
     .addOption(new Option('--auto-group <mode>', '领航模式').choices(['on', 'off']))
-    .option('--set <json>', '部分更新实验设置，可传 rolePrompts 和 dispatchProfiles')
+    .option('--set <json>', '部分更新事项设置，可传 rolePrompts 和 dispatchProfiles')
     .option(
       '--role-prompts <json>',
       `按角色更新 coordinator / ${dispatchModes.join(' / ')} 行为提示词，空串恢复默认`,
     )
     .action(
       async (opts: {
-        experimental?: string;
+        autoWorktree?: string;
         autoGroup?: string;
         set?: string;
         rolePrompts?: string;
       }) => {
-        const patch = experimentalSettingsPatch.parse(
-          opts.set === undefined ? {} : JSON.parse(opts.set),
-        );
+        const patch = matterSettingsPatch.parse(opts.set === undefined ? {} : JSON.parse(opts.set));
         if (opts.rolePrompts !== undefined) {
-          const { rolePrompts } = experimentalSettingsPatch.parse({
+          const { rolePrompts } = matterSettingsPatch.parse({
             rolePrompts: JSON.parse(opts.rolePrompts),
           });
           patch.rolePrompts = { ...patch.rolePrompts, ...rolePrompts };
         }
-        if (opts.experimental) patch.enabled = opts.experimental === 'on';
+        if (opts.autoWorktree) patch.autoWorktreeEnabled = opts.autoWorktree === 'on';
         if (opts.autoGroup) patch.autoGroupEnabled = opts.autoGroup === 'on';
         output(
           Object.keys(patch).length
-            ? await client().updateExperimentalSettings(patch)
-            : await client().getExperimentalSettings(),
+            ? await client().updateSettings(patch)
+            : await client().getSettings(),
         );
       },
     );

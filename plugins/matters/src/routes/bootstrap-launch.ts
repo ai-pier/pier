@@ -4,7 +4,7 @@ import type {
   BootstrapMatterResult,
   Matter,
   MatterMemoryEntry,
-  MatterExperimentalSettings,
+  MatterSettings,
   WorktreePolicy,
 } from '../model.ts';
 import { buildCoordinatorColdStartPrompt } from '../cold-start.ts';
@@ -19,7 +19,7 @@ export interface BootstrapLaunchTarget {
   deviceId?: string;
   pierMcp?: PierMcpAccess;
   settings?: ReplySettings;
-  experimental: MatterExperimentalSettings;
+  matterSettings: MatterSettings;
 }
 
 export async function launchBootstrapCoordinator(opts: {
@@ -100,7 +100,7 @@ export async function launchBootstrapCoordinator(opts: {
       ...(hintAddon && { coordinatorHintAddon: hintAddon }),
     },
   };
-  dispatchPrompts.set(pluginData, { experimental: launchTarget.experimental });
+  dispatchPrompts.set(pluginData, { matterSettings: launchTarget.matterSettings });
   const receipt = await host.createSession({
     agent: launchTarget.agent,
     cwd: effectiveCwd,

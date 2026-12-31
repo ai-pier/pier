@@ -36,7 +36,7 @@ pier skill install --target all
 | `world`（可选）    | `@ai-pier/plugin-world`    | 模拟经营可视化工作台（赛博工坊 / 阳光田园 / 海上方舟三皮肤 + 原地对话审批浮层 + 通用能力地标联动与无插件双玩法降级 + 未知扩展识别；内置离线包、默认未安装，按需一行秒装 `pier plugin add world` 或对主控说「帮我打开 Pier World」） | `pier world`    | `world_status` 只读 MCP；独立 `pier-world` Skill                                                                                   | 消费 Core 通用只读能力投影（零插件硬编码）；左栏主导航视图（启用后可见，卸载零残留）                                      |
 | `briefing`（可选） | `@ai-pier/plugin-briefing` | 总览收件箱（主控回复防抖分诊队列、优先级过滤规则、AI 统筹排序、内联回复与原会话双向状态同步；内置离线包、默认不开启，按需 `pier plugin add briefing` 安装并在设置开启）                                                             | `pier briefing` | `briefing_*` MCP 工具；独立 `pier-briefing` Skill                                                                                  | 仅在 Hub 激活（`scope: 'hub-only'`）；设置页手动启用后展示左栏「总览」视图                                                |
 
-`matters` 插件提供领航模式、分工预设和角色提示词。实验性增强默认关闭。启用领航模式后，领航主控派发本机可写任务时默认使用 Git Worktree 隔离。
+`matters` 插件提供领航模式、分工预设和角色提示词。领航模式和自动代码副本隔离分别开关，默认均关闭。开启自动隔离后，本机可写托管任务默认使用 Git Worktree。
 
 ## 安装与迁移
 

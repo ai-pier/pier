@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { MattersClient } from '../client.ts';
 import type { PresetList } from '../dispatch-presets.ts';
-import type { MatterExperimentalSettings, ProfileRole } from '../model.ts';
+import type { MatterSettings, ProfileRole } from '../model.ts';
 import { Icon } from './Icon.tsx';
 import {
   allRoles,
@@ -155,7 +155,7 @@ export function PresetEditor({
   device?: string;
   draft: EditorDraft;
   close: () => void;
-  saved: (id: string, settings?: MatterExperimentalSettings) => void;
+  saved: (id: string, settings?: MatterSettings) => void;
 }) {
   const t = (zh: string, en: string) => (isEn ? en : zh);
   const ref = useRef<HTMLDialogElement>(null);

@@ -448,10 +448,10 @@ test(
     );
     await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
-    // P1-01: When Matters Pilot Mode (experimental.enabled + autoGroupEnabled) is enabled,
+    // P1-01: When Matters Pilot Mode (autoGroupEnabled) is enabled,
     // default "Ask Agent" setup MUST force `pluginData.matters = { mode: 'standalone' }` (NOT 'auto'),
     // while manually opening New Chat restores default Pilot Mode (`mode: 'auto'`).
-    await matters.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+    await matters.updateSettings({ autoGroupEnabled: true });
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.goto(`${baseUrl}/?pilot=1#token=${encodeURIComponent(hub.masterToken)}`);
     await page.getByTestId('home-composer').waitFor({ state: 'visible', timeout: 10_000 });
@@ -646,7 +646,7 @@ test(
       { mode: 'auto' },
     );
 
-    await matters.updateExperimentalSettings({ enabled: false, autoGroupEnabled: false });
+    await matters.updateSettings({ autoGroupEnabled: false });
     await page.evaluate((key) => localStorage.removeItem(key), hubDraftKey('home-composer'));
 
     // 3. Settings page at Mobile 390x844 Light -> verify compact PierAssistBar + honest P2-06 preset + capture screenshot

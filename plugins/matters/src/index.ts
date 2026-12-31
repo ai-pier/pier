@@ -137,12 +137,12 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             pierMcp === 'read'
           )
             return;
-          const exp = await store.getExperimentalSettings();
-          if (!exp.enabled || !exp.autoGroupEnabled) return;
-          await store.startIntake(requestId, cwd, roleVersion(exp));
+          const matterSettings = await store.getSettings();
+          if (!matterSettings.autoGroupEnabled) return;
+          await store.startIntake(requestId, cwd, roleVersion(matterSettings));
           return {
             text: formatIntakePrompt(text, requestId, {
-              behavior: exp.rolePrompts.coordinator,
+              behavior: matterSettings.rolePrompts.coordinator,
               hasMcp: supportsPierMcp && (!!pierMcp || automatic(pluginData)),
             }),
             ...(automatic(pluginData) && supportsPierMcp && { pierMcp: pierMcp ?? 'read-write' }),
@@ -300,7 +300,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               targetRole === 'coordinator' ? matterContext.coordinatorHintAddon : undefined,
             hasMcp: !!pierMcp,
           },
-          prompt ?? { experimental: await store.getExperimentalSettings() },
+          prompt ?? { matterSettings: await store.getSettings() },
           pierMcp === 'read',
         );
       });
@@ -361,7 +361,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
               hasMcp: !!pierMcp,
             },
             {
-              experimental: await store.getExperimentalSettings(),
+              matterSettings: await store.getSettings(),
               mode: openSupervised?.dispatchMode,
               briefCoordinator: !!auto,
             },

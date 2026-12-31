@@ -288,7 +288,7 @@ test('Eval applies through the Matters preview and apply routes under the captur
     });
 
   const pinned = { plan: { model: 'manual' }, debug: { model: 'other' } };
-  await settings({ enabled: false, dispatchProfiles: pinned });
+  await settings({ autoWorktreeEnabled: true, dispatchProfiles: pinned });
   const res = await apply();
   assert.equal(res.statusCode, 200, res.body);
   const { applied } = res.json();
@@ -297,7 +297,8 @@ test('Eval applies through the Matters preview and apply routes under the captur
   const entry = { agent: 'codex', provider: 'native', model: 'demo', effort: 'high' };
   assert.deepEqual(applied.appliedProfiles, { work: entry, review: entry });
   const current = await settings();
-  assert.equal(current.enabled, true);
+  assert.equal(current.autoGroupEnabled, false);
+  assert.equal(current.autoWorktreeEnabled, true);
   assert.deepEqual(current.dispatchProfiles, { ...pinned, work: entry, review: entry });
   const profiles = { work: entry, plan: entry, review: entry };
   const input = { profiles, preserveExisting: true };
@@ -339,10 +340,10 @@ test('Eval applies through the Matters preview and apply routes under the captur
   assert.equal(overwrite.applyMode, 'applied_live');
   assert.equal((await settings()).dispatchProfiles.plan.model, 'demo');
   assert.equal(calls.splice(0).length, 2);
-  await settings({ enabled: false });
+  await settings({ autoGroupEnabled: true });
   const identical = (await apply(false)).json().applied;
   assert.equal(identical.applyMode, 'unchanged');
   assert.equal(calls.length, 1);
-  assert.equal((await settings()).enabled, false);
+  assert.equal((await settings()).autoGroupEnabled, true);
   assert.equal(handle.store.listAppliedProfiles().length, 2);
 });

@@ -695,7 +695,7 @@ export function register(host: PierWebPluginHost) {
   const unsubscribe = workspaceQuery.subscribe((result) => {
     if (result.data !== undefined) {
       workspace = result.data;
-      if (workspace.experimental?.enabled && workspace.experimental.autoGroupEnabled) {
+      if (workspace.settings?.autoGroupEnabled) {
         unregisterCompactBadge ??= mount('session.header.compact', compactBadge);
       } else if (unregisterCompactBadge) {
         unregisterCompactBadge();

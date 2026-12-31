@@ -486,13 +486,20 @@ With `@ai-pier/plugin-matters` installed, the MCP server registers Matters tools
 - **Read (`read` / `read-write`)**: `matters_list`, `matter_context`, `matter_intake_candidates`, `matter_context_pack_get`, `matter_native_groups_list`
 - **Write / Orchestrate (`read-write`)**: `matter_bootstrap`, `matter_session_note`, `matter_create`, `matter_memory_upsert`, `matter_memory_delete`, `matter_assign`, `matter_dispatch`, `matter_delegate`, `matter_escalate`, `matter_handover`, `matter_route`, `matter_context_pack_set`, `matter_import_groups`, `matter_learn_habits`
 
+### Independent settings
+
+In Settings → Plugins → Matters, anyone can toggle the parallel tree in the current browser. Administrators can switch Pilot Mode and automatic Git worktree isolation independently. Both default to off and save immediately across the workspace.
+
+- Use `pier matter settings --auto-worktree on` to default writable local delegations (`work`, `general`, `fast`) to `worktree=auto`. Pier creates a worktree from committed code in the main checkout and reuses an existing linked worktree. Override one dispatch with `--worktree none|auto|create`.
+- In Collaboration models and roles, apply a preset immediately, reset all roles to automatic routing or undo the last switch. Switching presets keeps role prompts. The command palette also offers preset switching.
+- Expand **Adjust models and prompts by role** below the presets. Each of the ten rows lets you configure a model and edit its prompt. Use **Save adjustments** to save both. Reset a row and save to clear its model. Blank prompts use built-in guidance. Read-only and protocol rules always apply. Organize-only sessions receive no instructions.
+- Upgrades preserve active profiles, prompts and Pilot Mode, initializing automatic isolation from the previous Pilot setting. For previously disabled configurations, both switches remain off, prompts and active profiles are cleared, and any saved profiles become an inactive backup preset.
+
 ### Pilot Mode
 
-New installations default to off. Turn on both “Role settings and prompts” and “Pilot Mode” in Matters settings or use `pier matter settings --experimental on --auto-group on`. Turning Pilot Mode off keeps manual assignments, ordinary role prompts, delegation and callbacks available.
+Turn on Pilot Mode in Matters settings or use `pier matter settings --auto-group on`. Turning Pilot Mode off keeps manual assignments, ordinary role prompts, delegation and callbacks available.
 
 On supported runtimes, starting a Pilot Mode chat in the web app enables read-write Pier MCP access for cross-device collaboration by default. Without MCP, the lead uses the local Pier CLI. Dispatch presets and role prompts can be configured separately.
-
-Pilot leads default to `worktree=auto` for writable `work` tasks on the local device. From the main Git checkout, Pier creates a worktree from committed code, leaving uncommitted edits behind. In a linked worktree, Pier reuses it. Other leads and all leads with Pilot Mode off default to `none`. Use `--worktree none|auto|create` to override the default for one dispatch.
 
 Once enabled, new local chats started by an administrator through Pier default to the coordinator role. Existing standalone chats, including those created in a native client, stay independent when resumed. Manual assignment remains available. Explicitly independent, organize-only, read-only and delegated sessions keep their existing behavior. Ordinary questions require no matter. Once the user requests a deliverable, query `matter_intake_candidates` with the coordinator entry ID or run `pier matter intake candidates --current` with `PIER_SESSION_ID` set. Use the **returned** `intakeId` with `matter_route`. Give separate deliverables in one message distinct `itemKey` values. Use `join_as_coordinator` to associate or refocus an existing matter, `skip_task` for a one-off operation and `standalone` for explicit opt-out. Pause only the work that needs confirmation.
 

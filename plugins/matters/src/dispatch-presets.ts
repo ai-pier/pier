@@ -15,7 +15,7 @@ import {
   quotaWindowMatchesModel,
 } from '@ai-pier/core/routing';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import { profileRoles, type MatterExperimentalSettings, type ProfileRole } from './model.ts';
+import { profileRoles, type MatterSettings, type ProfileRole } from './model.ts';
 import { activeVersion, fingerprint, type PresetLibrary, type Profiles } from './preset-store.ts';
 
 const modelId = z.string().trim().min(1).max(128);
@@ -36,7 +36,6 @@ type Definition = {
   profiles: Partial<
     Record<ProfileRole, NonNullable<Profiles['work']> & { modelTier?: Strategy['modelTier'] }>
   >;
-  enabled?: boolean;
 };
 export const providerChoices = z.record(
   z.string().regex(agentIdPattern),
@@ -94,15 +93,12 @@ export interface PresetPreview extends Omit<Definition, 'profiles'> {
   status: 'ready' | 'partial' | 'unavailable';
   issues: Issue[];
   references: { url: string; date?: string }[];
-  enabled: boolean;
 }
 export interface PresetList {
   deviceId: string;
   version: string;
   activeId?: string;
   current: Profiles;
-  enabled: boolean;
-  pilotEnabled: boolean;
   channels: (Pick<
     CreateCatalogChannel,
     | 'agent'
@@ -220,7 +216,7 @@ function checkCatalog(host: PierPluginServerHost, request: unknown, device?: str
 export async function previewPresets(
   host: PierPluginServerHost,
   request: unknown,
-  settings: MatterExperimentalSettings,
+  settings: MatterSettings,
   library: PresetLibrary,
   input: PreviewInput,
   listing = false,
@@ -239,7 +235,6 @@ export async function previewPresets(
       id: 'undo',
       source: 'undo',
       name: '撤销上次切换',
-      enabled: library.undo.enabled,
       profiles: library.undo.profiles,
     });
   if (!listing) defs = defs.filter((d) => d.id === (input.id ?? 'preview'));
@@ -333,7 +328,6 @@ export async function previewPresets(
     requested.map(async ({ def, choices }): Promise<PresetPreview> => {
       const profiles: Profiles = {};
       const skippedRoles: ProfileRole[] = [];
-      const enabled = def.enabled ?? true;
       const issues: Issue[] = [];
       const references = new Map<string, string | undefined>();
       const warnings = new Set<string>();
@@ -346,7 +340,7 @@ export async function previewPresets(
         }
         const { modelTier, ...p } = spec;
         profiles[role] = p;
-        if (!enabled || !Object.keys(spec).length) continue;
+        if (!Object.keys(spec).length) continue;
         function issue(message: string, messageEn: string, blocking = true) {
           if (!blocking) {
             const key = [p.agent, p.provider, message].join(':');
@@ -581,7 +575,6 @@ export async function previewPresets(
         def.id,
         Object.entries(choices ?? {}).sort(),
         [...references],
-        enabled,
         profiles,
         issues,
         skippedRoles,
@@ -592,7 +585,6 @@ export async function previewPresets(
         references: Array.from(references, ([url, date]) => ({ url, date })),
         deviceId: catalog.deviceId,
         profiles,
-        enabled,
         changes,
         skippedRoles,
         status,
@@ -604,16 +596,13 @@ export async function previewPresets(
   const projected = results.slice(defs.length);
   const presets = results.slice(0, defs.length).filter((x) => x.source !== 'undo');
   // Saving a snapshot of manual or automatic routing must not activate it.
-  const active =
-    listing && settings.enabled
-      ? presets.find((p) => p.id === library.lastAppliedId && !p.changes.length)
-      : undefined;
+  const active = listing
+    ? presets.find((p) => p.id === library.lastAppliedId && !p.changes.length)
+    : undefined;
   return {
     deviceId: catalog.deviceId,
     activeId: active?.id,
     version,
-    enabled: settings.enabled,
-    pilotEnabled: settings.autoGroupEnabled,
     current,
     channels: channels.map(
       ({ agent, agentLabel, providerId, providerLabel, mode, isDefaultGateway, defaultModel }) => ({

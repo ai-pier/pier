@@ -8,7 +8,6 @@ import {
   prepareWorktree,
 } from '../worktree.ts';
 import { needsConfirmation } from '../grouping.ts';
-import { isPilotCoordinator } from '../coordinator.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
@@ -46,7 +45,7 @@ import {
   type DispatchMatterInput,
   type DispatchFacts,
   type MatterDelegation,
-  type MatterExperimentalSettings,
+  type MatterSettings,
   type MatterSessionRole,
 } from '../model.ts';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
@@ -63,14 +62,13 @@ type SupervisorConfiguration = Awaited<
 >;
 
 export function resolveDispatchProfile(
-  { enabled, dispatchProfiles }: MatterExperimentalSettings,
+  { dispatchProfiles: profiles }: MatterSettings,
   { agent, settings }: Pick<DispatchMatterInput, 'agent' | 'settings'>,
   role: MatterSessionRole,
   mode?: DispatchMode,
 ) {
-  const profiles = enabled ? dispatchProfiles : undefined;
-  const coordinator = role === 'coordinator' ? profiles?.coordinator : undefined;
-  const { agent: presetAgent, ...preset } = coordinator ?? (mode && profiles?.[mode]) ?? {};
+  const coordinator = role === 'coordinator' ? profiles.coordinator : undefined;
+  const { agent: presetAgent, ...preset } = coordinator ?? (mode && profiles[mode]) ?? {};
   if (agent && presetAgent && agent !== presetAgent) {
     return { agent, settings: { ...settings } };
   }
@@ -295,8 +293,8 @@ export function registerDispatchRoute(
       } = req.body;
       const trustedCaller = host.getTrustedCallerSession?.(req);
       const caller = trustedCaller ?? host.getMcpCaller?.(req);
-      const experimental = await store.getExperimentalSettings();
-      const pilotEnabled = experimental.enabled && experimental.autoGroupEnabled;
+      const matterSettings = await store.getSettings();
+      const pilotEnabled = matterSettings.autoGroupEnabled;
       async function checkConfirmation(id: string, creation = false) {
         if (!pilotEnabled) return;
         const first = creation ? await store.getIntake(id) : undefined;
@@ -385,7 +383,7 @@ export function registerDispatchRoute(
       if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
         await checkConfirmation(effectiveSupervisorId);
       const { agent, settings: explicitSettings } = resolveDispatchProfile(
-        experimental,
+        matterSettings,
         req.body,
         childRole,
         mode,
@@ -537,22 +535,12 @@ export function registerDispatchRoute(
         });
         target.settings = { ...target.settings, permissionMode };
       }
-      let worktreePolicy = effectiveSupervisorId ? (req.body.worktree ?? 'none') : 'none';
-      if (
-        pilotEnabled &&
-        effectiveSupervisorId &&
-        !req.body.worktree &&
-        execution &&
-        !readOnly &&
-        !remote
-      ) {
-        const binding = bindings.find((b) => b.sessionId === effectiveSupervisorId);
-        if (
-          binding &&
-          isPilotCoordinator(await store.getCoordinator(effectiveSupervisorId), binding)
-        )
-          worktreePolicy = 'auto';
-      }
+      const worktreePolicy = effectiveSupervisorId
+        ? (req.body.worktree ??
+          (matterSettings.autoWorktreeEnabled && execution && !readOnly && !remote
+            ? 'auto'
+            : 'none'))
+        : 'none';
       if (
         !readOnly &&
         pierMcp &&
@@ -568,7 +556,7 @@ export function registerDispatchRoute(
       );
       const effectivePierMcp = readOnly && mcp ? 'read' : mcp;
       const authorizeDirectory = host.authorizeDirectory?.bind(host);
-      const prompt: DispatchPrompt = { experimental, mode, readOnly };
+      const prompt: DispatchPrompt = { matterSettings, mode, readOnly };
       if (review) {
         const context: NonNullable<DispatchPrompt['reviewTarget']> = { delegation: review };
         if (review.dispatchMode && !isExecutionMode(review.dispatchMode)) {

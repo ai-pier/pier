@@ -172,11 +172,9 @@ export function registerSessionRoutes(
     { schema: { params: sessionIdParams } },
     async (req) => {
       const binding = await readableBinding(req, req.params.sessionId);
-      const settings = await store.getExperimentalSettings();
+      const settings = await store.getSettings();
       const state =
-        settings.enabled &&
-        settings.autoGroupEnabled &&
-        host.getRequestPrincipal(req)?.role === 'admin'
+        settings.autoGroupEnabled && host.getRequestPrincipal(req)?.role === 'admin'
           ? await store.getCoordinator(req.params.sessionId)
           : undefined;
       const info = isPilotCoordinator(state, binding)

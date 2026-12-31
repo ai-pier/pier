@@ -18,15 +18,11 @@ import {
   stalePreview,
   type PresetLibrary,
 } from '../preset-store.ts';
-import { mergeExperimentalSettings } from '../store-logic.ts';
+import { mergeSettings } from '../store-logic.ts';
 import { DEFAULT_ROLE_PROMPTS } from '../prompts.ts';
 import type { FastifyInstance } from 'fastify';
 import { PierError } from '@ai-pier/core';
-import {
-  experimentalSettingsPatch,
-  experimentalSettingsSchema,
-  type MatterExperimentalSettings,
-} from '../model.ts';
+import { matterSettingsPatch, matterSettingsSchema, type MatterSettings } from '../model.ts';
 import type { MatterRouteContext } from './context.ts';
 
 const providerQuery = z
@@ -48,23 +44,29 @@ export function registerSettingsRoutes(
   function assertAdmin(req: unknown) {
     assertNoMatterGrant(req);
     if (host.getRequestPrincipal(req)?.role !== 'admin')
-      throw new PierError('forbidden', '仅管理员可访问事项实验设置。', 403);
+      throw new PierError('forbidden', '仅管理员可访问事项设置。', 403);
   }
 
   api.get('/matters/settings', async (req) => {
     assertAdmin(req);
-    return { ...(await store.getExperimentalSettings()), defaultRolePrompts: DEFAULT_ROLE_PROMPTS };
+    return { ...(await store.getSettings()), defaultRolePrompts: DEFAULT_ROLE_PROMPTS };
   });
   api.patch('/matters/settings', async (req) => {
     assertAdmin(req);
-    const patch = experimentalSettingsPatch
-      .extend({ expectedSettings: experimentalSettingsSchema.optional() })
+    if (req.body && typeof req.body === 'object' && Object.hasOwn(req.body, 'enabled'))
+      throw new PierError(
+        'invalid_request',
+        '事项总开关 enabled 已移除。请分别设置 autoGroupEnabled、autoWorktreeEnabled、dispatchProfiles 或 rolePrompts。',
+        400,
+      );
+    const patch = matterSettingsPatch
+      .extend({ expectedSettings: matterSettingsSchema.optional() })
       .safeParse(req.body);
     if (!patch.success)
-      throw new PierError('invalid_request', '事项实验设置无效，请检查字段和角色提示词长度。', 400);
+      throw new PierError('invalid_request', '事项设置无效，请检查字段和角色提示词长度。', 400);
     const { expectedSettings, ...updates } = patch.data;
     const library = expectedSettings ? await store.getPresetLibrary() : undefined;
-    const settings = await store.updateExperimentalSettings(
+    const settings = await store.updateSettings(
       updates,
       library ? { expected: fingerprint(expectedSettings, library), library } : undefined,
     );
@@ -73,10 +75,7 @@ export function registerSettingsRoutes(
   });
 
   async function readState() {
-    const [settings, library] = await Promise.all([
-      store.getExperimentalSettings(),
-      store.getPresetLibrary(),
-    ]);
+    const [settings, library] = await Promise.all([store.getSettings(), store.getPresetLibrary()]);
     return { settings, library };
   }
 
@@ -119,13 +118,11 @@ export function registerSettingsRoutes(
       ...candidate,
       version: list.version,
       current: list.current,
-      currentEnabled: list.enabled,
-      pilotEnabled: list.pilotEnabled,
     };
   }
 
   function prepareApply(
-    settings: MatterExperimentalSettings,
+    settings: MatterSettings,
     library: PresetLibrary,
     candidate: PresetPreview,
     token: string,
@@ -140,23 +137,22 @@ export function registerSettingsRoutes(
         candidate.issues.find((x) => x.blocking)!.message,
         409,
       );
-    const { enabled, profiles } = candidate;
+    const { profiles } = candidate;
     if (!Object.keys(profiles).length) return;
-    if (!candidate.changes.length && settings.enabled === enabled) {
+    if (!candidate.changes.length) {
       // A different name can select the same settings without consuming undo.
       if (!id || candidate.skippedRoles.length || id === library.lastAppliedId) return;
       library.lastAppliedId = id;
       return {};
     }
-    const patch = { enabled, dispatchProfiles: profiles };
+    const patch = { dispatchProfiles: profiles };
     if (candidate.source === 'undo') {
       library.lastAppliedId = library.undo?.lastAppliedId;
       delete library.undo;
     } else {
       library.undo = {
-        enabled: settings.enabled,
         profiles: snapshot(settings.dispatchProfiles),
-        after: activeVersion(mergeExperimentalSettings(settings, patch)),
+        after: activeVersion(mergeSettings(settings, patch)),
         lastAppliedId: library.lastAppliedId,
       };
       library.lastAppliedId = id;
@@ -173,7 +169,7 @@ export function registerSettingsRoutes(
     const { profiles, skippedRoles } = candidate;
     const patch = prepareApply(settings, library, candidate, body.data.token);
     if (!patch) return { applied: false, profiles, skippedRoles, settings };
-    const saved = await store.updateExperimentalSettings(patch, {
+    const saved = await store.updateSettings(patch, {
       expected: list.version,
       library,
     });
@@ -193,7 +189,7 @@ export function registerSettingsRoutes(
     if (action !== 'save' && !existing)
       throw new PierError('preset_not_found', '自定义搭配不存在。', 404);
     const id = existing?.id ?? 'custom:' + randomUUID();
-    let patch: Partial<MatterExperimentalSettings> = {};
+    let patch: Partial<MatterSettings> = {};
     if (action === 'delete') {
       library.custom = library.custom.filter((x) => x.id !== id);
     } else {
@@ -220,7 +216,7 @@ export function registerSettingsRoutes(
       if (existing) Object.assign(existing, preset);
       else library.custom.push(preset);
     }
-    const saved = await store.updateExperimentalSettings(patch, { expected: version, library });
+    const saved = await store.updateSettings(patch, { expected: version, library });
     host.notifyWorkspaceChange();
     return { id, action, settings: token ? saved : undefined };
   });

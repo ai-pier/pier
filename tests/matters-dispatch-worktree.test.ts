@@ -33,7 +33,6 @@ import {
   MattersClient,
   parseMatterEnvelope,
 } from '../plugins/matters/src/index.ts';
-import { parseExperimentalSettings } from '../plugins/matters/src/store-logic.ts';
 import { resolveReadOnlyDispatchPermissionMode } from '../plugins/matters/src/routes/dispatch.ts';
 
 async function git(cwd: string, ...args: string[]) {
@@ -219,20 +218,15 @@ test('unsupported explicit MCP fails before creating a managed worktree', async 
   await assert.rejects(readdir(worktreeBase), { code: 'ENOENT' });
 });
 
-test('disabled experiments keep ordinary prompts and inheritance, explicit modes are always read-only', async (t) => {
+test('default collaboration uses built-in prompts and inheritance, analysis modes remain read-only', async (t) => {
   const { repo, client, dispatch, launches, lead } = await fixture(t);
-  await client.updateExperimentalSettings({
-    autoGroupEnabled: true,
-    dispatchProfiles: { work: { agent: 'other', provider: 'override' } },
-    rolePrompts: { work: 'ignored' },
-  });
+  const defaults = (await client.getSettings()).defaultRolePrompts;
   const work = await dispatch();
   assert.equal(work.launch.cwd, repo);
   assert.equal(work.delegation.worktreeManaged, false);
   assert.equal(work.launch.agent, 'source');
   assert.deepEqual(work.launch.settings, lead.replySelection);
-  assert.match(work.launch.text, /执行成员/);
-  assert.doesNotMatch(work.launch.text, /ignored/);
+  assert.ok(work.launch.text.includes(defaults.work));
   const before = launches.size;
   for (const mode of ['review', 'plan'] as const) {
     await assert.rejects(dispatch({ agent: 'plain', mode }), {
@@ -262,8 +256,7 @@ test('disabled experiments keep ordinary prompts and inheritance, explicit modes
 
 test('analysis modes use independent presets, stay read-only and supply their report to review', async (t) => {
   const { client, dispatch, repo, sessions, planOnly } = await fixture(t);
-  await client.updateExperimentalSettings({
-    enabled: true,
+  await client.updateSettings({
     dispatchProfiles: { work: { agent: 'other' } },
     rolePrompts: { work: 'Implementation only' },
   });
@@ -293,7 +286,7 @@ test('analysis modes use independent presets, stay read-only and supply their re
       },
     ],
   });
-  await client.updateExperimentalSettings({
+  await client.updateSettings({
     dispatchProfiles: {
       debug: { agent: 'plan-only-full', model: 'gemini-4-neon', effort: 'high' },
     },
@@ -318,7 +311,7 @@ test('analysis modes use independent presets, stay read-only and supply their re
   });
   const review = await dispatch({ mode: 'review', targetDelegationId: debug.delegation.id });
   assert.match(review.launch.text, /Evidence from logs/);
-  await client.updateExperimentalSettings({ enabled: false });
+  await client.updateSettings({ dispatchProfiles: { debug: {} }, rolePrompts: { debug: '' } });
   const disabled = await dispatch({ mode: 'debug' });
   assert.equal(disabled.launch.settings?.effort, 'medium');
   assert.doesNotMatch(disabled.launch.text, /Trace the cause/);
@@ -345,7 +338,7 @@ test('dispatch profiles and custom role instructions preserve protocol and revie
       ],
     })),
   });
-  const defaults = (await client.getExperimentalSettings()).defaultRolePrompts;
+  const defaults = (await client.getSettings()).defaultRolePrompts;
   assert.deepEqual(Object.keys(defaults).sort(), ['coordinator', ...routingStandardRoles].sort());
   assert.doesNotMatch(JSON.stringify(defaults), /reviewRev|findings/);
   await assert.rejects(
@@ -356,8 +349,7 @@ test('dispatch profiles and custom role instructions preserve protocol and revie
     }),
     { status: 400 },
   );
-  await client.updateExperimentalSettings({
-    enabled: true,
+  await client.updateSettings({
     dispatchProfiles: {
       work: { provider: 'custom', model: 'model1', effort: 'high' },
       plan: { agent: 'other', provider: 'alt', model: 'model2' },
@@ -447,7 +439,7 @@ test('dispatch profiles and custom role instructions preserve protocol and revie
       dispatch({ mode: 'review', targetDelegationId: work.delegation.id, ...extra }),
       { code: 'invalid_review_target' },
     );
-  await client.updateExperimentalSettings({ rolePrompts: { work: '   ' } });
+  await client.updateSettings({ rolePrompts: { work: '   ' } });
   assert.ok((await dispatch()).launch.text.includes(defaults.work));
   await client.cancelDelegation(plan.delegation.id);
   await assert.rejects(dispatch({ mode: 'review', targetDelegationId: plan.delegation.id }));
@@ -568,8 +560,7 @@ for (const backend of ['SQLite', 'PGlite']) {
     await t.test(
       'native preset and runtime, provider and model overrides invalidate incompatible settings',
       async () => {
-        await client.updateExperimentalSettings({
-          enabled: true,
+        await client.updateSettings({
           dispatchProfiles: { work: { agent: 'source', provider: 'native' } },
         });
         assert.deepEqual((await dispatch()).launch.settings, {
@@ -588,7 +579,7 @@ for (const backend of ['SQLite', 'PGlite']) {
             },
           ],
         });
-        await client.updateExperimentalSettings({
+        await client.updateSettings({
           dispatchProfiles: {
             work: { agent: 'source', provider: 'proxy', model: 'm', effort: 'high' },
           },
@@ -610,20 +601,20 @@ for (const backend of ['SQLite', 'PGlite']) {
   });
 }
 
-test('retired worktree preference does not reset the other saved settings', () => {
-  const settings = {
-    enabled: true,
-    autoGroupEnabled: false,
-    dispatchProfiles: { review: { model: 'custom' } },
-    rolePrompts: { coordinator: 'Keep this' },
-  };
-  const old = JSON.stringify({ ...settings, autoWorktreeEnabled: true });
-  assert.deepEqual(parseExperimentalSettings(old), settings);
-});
-
-test('only an active Pilot Mode supervisor defaults to automatic worktree isolation', async (t) => {
+test('automatic worktrees are independent of Pilot Mode and respect per-task overrides', async (t) => {
   const { repo, api, input, client, dispatch } = await fixture(t);
-  await client.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  assert.equal((await dispatch()).launch.cwd, repo);
+  await client.updateSettings({ autoWorktreeEnabled: true });
+  assert.equal((await dispatch()).delegation.worktreeManaged, true);
+  assert.equal((await dispatch({ worktree: 'none' })).launch.cwd, repo);
+  const standalone = await client.dispatchMatterSession({
+    ...input,
+    delegate: false,
+    agent: 'source',
+    cwd: repo,
+  });
+  assert.equal(standalone.worktree?.managed, false);
+  await client.updateSettings({ autoGroupEnabled: true, autoWorktreeEnabled: false });
   const entry = randomUUID();
   const { sessionId } = await api.create('source', repo, 'Pilot', entry);
   const { targetMatterId } = await client.routeIntake(entry, {
@@ -631,6 +622,8 @@ test('only an active Pilot Mode supervisor defaults to automatic worktree isolat
     title: 'Pilot',
   });
   const pilot = { matterId: targetMatterId!, supervisorSessionId: sessionId! };
+  assert.equal((await dispatch(pilot)).launch.cwd, repo);
+  await client.updateSettings({ autoWorktreeEnabled: true });
   const inferred = await dispatch({ matterId: pilot.matterId, supervisorSessionId: undefined });
   assert.equal(inferred.delegation.supervisorSessionId, sessionId);
   assert.equal(inferred.delegation.worktreeManaged, true);
@@ -646,17 +639,12 @@ test('only an active Pilot Mode supervisor defaults to automatic worktree isolat
     assert.equal(read.launch.pierMcp, 'read');
   }
   assert.equal((await dispatch({ ...pilot, mode: 'debug' })).launch.cwd, repo);
-  assert.equal((await dispatch()).launch.cwd, repo);
-  await api.send(input.supervisorSessionId, 'Continue manually', randomUUID());
-  assert.equal((await dispatch()).launch.cwd, repo);
-  await client.updateExperimentalSettings({ autoGroupEnabled: false });
+  assert.equal((await dispatch()).delegation.worktreeManaged, true);
+  await client.updateSettings({ autoGroupEnabled: false });
+  assert.equal((await dispatch(pilot)).delegation.worktreeManaged, true);
+  await client.updateSettings({ autoWorktreeEnabled: false });
   assert.equal((await dispatch(pilot)).launch.cwd, repo);
   assert.equal((await dispatch({ ...pilot, worktree: 'create' })).delegation.worktreeManaged, true);
-  await client.updateExperimentalSettings({ autoGroupEnabled: true });
-  const exit = randomUUID();
-  await api.send(pilot.supervisorSessionId, 'Leave Pilot Mode', exit);
-  await client.routeIntake(exit, { decision: 'standalone' });
-  assert.equal((await dispatch(pilot)).launch.cwd, repo);
 });
 
 test('automatic copies isolate committed code, preserve subdirectories, and stay alive while a review uses them', async (t) => {
@@ -804,7 +792,7 @@ test('MCP and CLI expose the same dispatch, role and lifecycle options', async (
     ).stdout;
   await cli('plugin', 'add', resolve('plugins/matters'));
   const command = async (...args: string[]) => JSON.parse(await cli('matter', ...args));
-  await command('settings', '--experimental', 'on', '--role-prompts', '{"review":"Check proof"}');
+  await command('settings', '--role-prompts', '{"review":"Check proof"}');
   const diagnosis = await command(
     'dispatch',
     input.matterId,

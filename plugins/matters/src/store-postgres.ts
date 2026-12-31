@@ -35,7 +35,7 @@ import {
   type InheritedMemoryGroup,
   type Matter,
   type MatterMemoryEntry,
-  type MatterExperimentalSettings,
+  type MatterSettings,
   type MatterSessionBinding,
   type MatterWorkspaceSnapshot,
   type UpdateMatterInput,
@@ -45,8 +45,8 @@ import {
 } from './model.ts';
 import {
   assertArchivable,
-  parseExperimentalSettings,
-  mergeExperimentalSettings,
+  parseSettings,
+  mergeSettings,
   mapBinding,
   mapMatter,
 } from './store-logic.ts';
@@ -607,12 +607,12 @@ export class PostgresMattersStore
     return mapMatter(res.rows[0]);
   }
 
-  async getExperimentalSettings() {
+  async getSettings() {
     this.ensureOpen();
     const { rows } = await this.db.query<{ value: string }>(
-      `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings'`,
+      `SELECT value FROM ${this.tables.settings} WHERE key = 'matters_settings'`,
     );
-    return parseExperimentalSettings(rows[0]?.value);
+    return parseSettings(rows[0]?.value);
   }
 
   async getEventCursor(): Promise<MatterEventCursor | undefined> {
@@ -633,21 +633,18 @@ export class PostgresMattersStore
     return parseLibrary(rows[0]?.value);
   }
 
-  async updateExperimentalSettings(
-    patch: Partial<MatterExperimentalSettings>,
-    write?: PresetWrite,
-  ) {
+  async updateSettings(patch: Partial<MatterSettings>, write?: PresetWrite) {
     this.ensureOpen();
     const settings = await this.db.transaction(async (tx) => {
       await tx.query(
-        `INSERT INTO ${this.tables.settings}(key,value) VALUES ('experimental_settings',$1)
+        `INSERT INTO ${this.tables.settings}(key,value) VALUES ('matters_settings',$1)
         ON CONFLICT(key) DO NOTHING`,
-        [JSON.stringify(parseExperimentalSettings())],
+        [JSON.stringify(parseSettings())],
       );
       const { rows } = await tx.query<{ value: string }>(
-        `SELECT value FROM ${this.tables.settings} WHERE key = 'experimental_settings' FOR UPDATE`,
+        `SELECT value FROM ${this.tables.settings} WHERE key = 'matters_settings' FOR UPDATE`,
       );
-      const current = parseExperimentalSettings(rows[0].value);
+      const current = parseSettings(rows[0].value);
       // All changes, including library-only edits, lock the settings row first.
       if (write) {
         const library = await tx.query<{ value: string }>(
@@ -660,11 +657,10 @@ export class PostgresMattersStore
           [JSON.stringify(write.library)],
         );
       }
-      const merged = mergeExperimentalSettings(current, patch);
-      await tx.query(
-        `UPDATE ${this.tables.settings} SET value=$1 WHERE key='experimental_settings'`,
-        [JSON.stringify(merged)],
-      );
+      const merged = mergeSettings(current, patch);
+      await tx.query(`UPDATE ${this.tables.settings} SET value=$1 WHERE key='matters_settings'`, [
+        JSON.stringify(merged),
+      ]);
       return merged;
     });
     this.touch();

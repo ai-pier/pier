@@ -25,7 +25,7 @@ Official optional evaluation workbench plugin for AI Pier.
 
 Review the selected tier with `pier eval report <runId> --json`. A dry run produces synthetic scores. Applying a tier can still change real workspace settings. Only a completed live run can recommend a coordinator, and the model must have passed a coordinator scenario with no hard violations.
 
-**Use `--confirm` only with explicit consent to apply the profiles, enable Matters experimental enhancements if needed and proceed when login status cannot be verified.** The same consent applies to the web checkbox and MCP `confirm: true`. Check the relevant accounts first.
+**Use `--confirm` only with explicit consent to apply the profiles and proceed when login status cannot be verified.** The same consent applies to the web checkbox and MCP `confirm: true`. Check the relevant accounts first.
 
 ```sh
 pier eval apply <runId> --tier cost_efficient --confirm

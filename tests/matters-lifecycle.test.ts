@@ -205,7 +205,7 @@ for (const backend of ['SQLite', 'PGlite']) {
       'recovery retires expired empty intake but preserves unknown delivery',
       async (ctx) => {
         const f = await callbackFixture(ctx, open);
-        await f.store.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+        await f.store.updateSettings({ autoGroupEnabled: true });
         const grouping = new Grouping(f.store, f.host as ConstructorParameters<typeof Grouping>[1]);
         ctx.after(() => grouping.close());
         const missing = randomUUID();

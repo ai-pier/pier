@@ -53,24 +53,21 @@ async function runSymmetricStoreContract(
 ) {
   const { store, close } = await create();
   try {
-    const expected = fingerprint(
-      await store.getExperimentalSettings(),
-      await store.getPresetLibrary(),
-    );
+    const expected = fingerprint(await store.getSettings(), await store.getPresetLibrary());
     const library = {
       custom: [{ id: 'example', name: 'Example', profiles: { work: { agent: 'codex' } } }],
     };
-    const settings = await store.updateExperimentalSettings(
+    const settings = await store.updateSettings(
       { dispatchProfiles: { coordinator: { agent: 'codex' } } },
       { expected, library },
     );
     await assert.rejects(
       async () =>
-        store.updateExperimentalSettings({ enabled: true }, { expected, library: { custom: [] } }),
+        store.updateSettings({ autoWorktreeEnabled: true }, { expected, library: { custom: [] } }),
       { code: 'preset_changed' },
     );
     assert.deepEqual(await store.getPresetLibrary(), library);
-    assert.deepEqual(await store.getExperimentalSettings(), settings);
+    assert.deepEqual(await store.getSettings(), settings);
 
     // 1. Create matter with callbackBatchWindowMs & contextPacks
     const created = await store.createMatter({

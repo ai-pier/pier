@@ -191,11 +191,7 @@ export async function registerEvalServer(
         );
       }
       if (body.confirm !== true) {
-        throw new PierError(
-          'confirmation_required',
-          'Set confirm: true to apply profiles, enable role assignments and activate saved Pilot Mode settings.',
-          400,
-        );
+        throw new PierError('confirmation_required', 'Set confirm: true to apply profiles.', 400);
       }
       const applied = await engine.applyRecommendedProfile({
         ownerId: principal.id,

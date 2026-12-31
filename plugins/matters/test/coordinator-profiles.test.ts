@@ -91,8 +91,7 @@ async function fixture(t: TestContext) {
   const baseUrl = await server.listen({ host: '127.0.0.1', port: 0 });
   const api = new PierClient({ baseUrl, token: journal.token });
   const client = new MattersClient(api);
-  await client.updateExperimentalSettings({
-    enabled: true,
+  await client.updateSettings({
     dispatchProfiles: { coordinator, work },
   });
   return { api, client, dir, launches, baseUrl, token: journal.token };
@@ -159,7 +158,7 @@ test('CLI, MCP and HTTP apply profiles only to new coordinators', async (t) => {
   });
   assert.equal(launches.length, count);
 
-  await client.updateExperimentalSettings({ enabled: false });
+  await client.updateSettings({ dispatchProfiles: { coordinator: {} } });
   await client.bootstrapMatter({ ...input, fallbackAgent: 'other' });
   assert.deepEqual(launches.at(-1), { agent: 'other', pierMcp: undefined });
   await client.bootstrapMatter(input);
@@ -249,12 +248,12 @@ test('child coordinators retain mode permissions, overrides and mode fallback', 
   assert.deepEqual(launches.at(-1), other);
   await client.dispatchMatterSession({ ...input, childRole: 'member', role: 'coordinator' });
   assert.deepEqual(launches.at(-1), { ...work, permissionMode: 'full-access', pierMcp: undefined });
-  await client.updateExperimentalSettings({
+  await client.updateSettings({
     dispatchProfiles: { coordinator: { agent: 'other' } },
   });
   await client.dispatchMatterSession(input);
   assert.deepEqual(launches.at(-1), other);
-  await client.updateExperimentalSettings({
+  await client.updateSettings({
     dispatchProfiles: { coordinator: {}, fast: coordinator },
   });
   await client.dispatchMatterSession({ ...input, mode: 'fast' });

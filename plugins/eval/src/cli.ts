@@ -259,11 +259,7 @@ export function registerCli(ctx: PierPluginCliContext): void {
     .command('apply <runId>')
     .description('Preview and apply recommendations through Matters, or export JSON without it')
     .option('--tier <tier>', 'cost_efficient | high_performance', 'cost_efficient')
-    .option(
-      '--confirm',
-      'Approve applying profiles, enabling role assignments and activating saved Pilot Mode settings',
-      false,
-    )
+    .option('--confirm', 'Approve applying profiles', false)
     .option(
       '--overwrite',
       'Allow overwriting existing custom roles (default preserves existing)',

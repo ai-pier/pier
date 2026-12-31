@@ -478,12 +478,20 @@ MCP 使用 `matter_preset_list`、`matter_preset_preview` 查看，`matter_prese
 - **只读（`read` / `read-write`）**：`matters_list`、`matter_context`、`matter_intake_candidates`、`matter_context_pack_get`、`matter_native_groups_list`
 - **读写编排（`read-write`）**：`matter_bootstrap`、`matter_session_note`、`matter_create`、`matter_memory_upsert`、`matter_memory_delete`、`matter_assign`、`matter_dispatch`、`matter_delegate`、`matter_escalate`、`matter_handover`、`matter_route`、`matter_context_pack_set`、`matter_import_groups`、`matter_learn_habits`
 
+### 独立设置
+
+在「设置 → 插件 → Matters → 配置」中，每位用户都可以切换并行事项层级树，偏好仅保存在当前浏览器。管理员切换领航模式或自动代码副本隔离时，工作区立即保存对应开关。两项默认均关闭。
+
+- 用 `pier matter settings --auto-worktree on` 启用自动代码副本隔离。本机可写托管任务（`work`、`general`、`fast`）默认使用 `worktree=auto`。在 Git 主工作区，Pier 从已提交的代码创建独立工作树。已在独立工作树中则复用。单次派发可用 `--worktree none|auto|create` 覆盖默认值。
+- 在「协作模型与岗位配置」中应用搭配会立即切换模型，也可以一键「恢复全部自动路由」或撤销上次切换。切换搭配会保留角色提示词。命令面板提供同样的搭配快捷入口。
+- 展开区块底部的「按岗位微调模型与提示词」，可以在同一行调整每个岗位的模型和提示词。10 个岗位共用「保存微调」。单行恢复默认后保存即可清空该岗位的模型指定。提示词留空使用内置规范，只读限制和协作协议始终生效。仅整理的会话不注入指令。
+- 升级时，旧配置已启用的工作区沿用原领航、模型和提示词设置，自动隔离初值跟随升级前的领航状态。旧配置已停用的工作区保持两项关闭，清空生效模型和提示词，非空模型配置保存在未激活的「已停用配置备份」卡片中。
+
 ### 领航模式（Pilot Mode）
 
-新配置默认关闭。在 Matters 设置里同时启用「岗位分工与提示词」和「领航模式」，或执行 `pier matter settings --experimental on --auto-group on`。关闭领航模式时，手动绑定、原有角色提示、派发和托管回调照常工作。已有事项和原生历史会保留。
+在 Matters 设置中启用「领航模式」，或执行 `pier matter settings --auto-group on`。关闭领航模式时，手动绑定、原有角色提示、派发和托管回调照常工作。已有事项和原生历史会保留。
 
 - 网页端新建领航会话时，支持 Pier MCP 的运行时默认开启跨设备协作读写权限。未挂载 MCP 时，主控通过本机 Pier CLI 协作。协作模型搭配和角色提示词可单独配置。
-- 领航主控派发本机可写的 `work` 任务时，默认使用 `worktree=auto`。在 Git 主工作区，Pier 从已提交的代码创建独立工作树，不带入未提交的改动。如果当前目录已在独立工作树中，Pier 会复用它。普通主控或关闭领航模式时默认使用 `none`。单次派发可用 `--worktree none|auto|create` 覆盖默认值。
 - 开启后，本机管理员通过 Pier 新建的普通对话默认担任主控。已有独立会话和原生客户端创建的独立会话在续聊时保持独立，仍可手动指定为事项主控。明确独立、仅整理、只读、受派发和代理消息不触发自动接入。
 - 主控先回答问题。确认独立交付目标后，通过 `matter_intake_candidates` 或 `pier matter intake candidates --current` 查询候选。CLI 的 `--current` 读取 `PIER_SESSION_ID`，也可以传入指引中的入口 ID。使用**候选返回的本次 intakeId** 调用 `matter_route`。同一条消息里有多个独立需求时，用不同的 `itemKey` 或 `--item-key`。
 - 用 `join_as_coordinator` 加入或切回某个事项。后台回调按托管单处理。遇到 `waiting_user_confirmation` 只暂停对应需求。`skip_task` 只忽略本次操作，`standalone` 表示该会话退出领航模式。

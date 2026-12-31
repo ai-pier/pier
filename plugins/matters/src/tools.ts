@@ -634,7 +634,7 @@ export const matterTools: PluginAgentToolDefinition[] = [
       [
         'apply',
         applyInput,
-        '管理员确认预览后原样传回 id 或 profiles、providers、设备及 token。会开启岗位分工，已保存的领航模式也会生效。',
+        '管理员确认预览后原样传回 id 或 profiles、providers、设备及 token。仅更新指定角色的模型配置。',
       ],
       [
         'custom',

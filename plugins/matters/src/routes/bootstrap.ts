@@ -17,7 +17,7 @@ import {
   type BootstrapMatterInput,
   type BootstrapMatterMemoryInput,
   type BootstrapMatterResult,
-  type MatterExperimentalSettings,
+  type MatterSettings,
   type MatterMemoryEntry,
   type MatterPolicyInput,
   type UpsertMatterMemoryInput,
@@ -407,7 +407,7 @@ export function registerBootstrapRoute(
             agent: Agent;
             cwd: string;
             deviceId?: string;
-            experimental: MatterExperimentalSettings;
+            matterSettings: MatterSettings;
             settings?: ReplySettings;
             pierMcp?: PierMcpAccess;
           }
@@ -417,7 +417,7 @@ export function registerBootstrapRoute(
         if (!cwd) {
           throw new PierError('invalid_request', '启动新主控会话时请指定工作目录 cwd。', 400);
         }
-        const experimental = await store.getExperimentalSettings();
+        const matterSettings = await store.getSettings();
         const overrides: ReplySettings = {
           ...rawSettings,
           ...(provider !== undefined && { provider }),
@@ -426,7 +426,7 @@ export function registerBootstrapRoute(
           ...(permissionMode !== undefined && { permissionMode }),
         };
         const { agent, settings } = resolveDispatchProfile(
-          experimental,
+          matterSettings,
           { agent: rawAgent, settings: overrides },
           'coordinator',
         );
@@ -451,7 +451,7 @@ export function registerBootstrapRoute(
         launchTarget = {
           agent: targetAgent,
           cwd,
-          experimental,
+          matterSettings,
           ...(deviceId && { deviceId }),
           ...(Object.keys(settings).length && { settings }),
           ...(effectivePierMcp && { pierMcp: effectivePierMcp }),

@@ -39,7 +39,7 @@ import type {
   DelegationInput,
   DispatchMode,
   DispatchFacts,
-  MatterExperimentalSettings,
+  MatterSettings,
   MatterProjectRoot,
   MatterIntakeRecord,
   DelegationStatus,
@@ -367,12 +367,9 @@ export interface MattersStoreLike {
   readonly coordinatorRevision: number;
   init?(): MaybePromise<void>;
   close(): MaybePromise<void>;
-  getExperimentalSettings(): MaybePromise<MatterExperimentalSettings>;
+  getSettings(): MaybePromise<MatterSettings>;
   getPresetLibrary(): MaybePromise<PresetLibrary>;
-  updateExperimentalSettings(
-    patch: Partial<MatterExperimentalSettings>,
-    write?: PresetWrite,
-  ): MaybePromise<MatterExperimentalSettings>;
+  updateSettings(patch: Partial<MatterSettings>, write?: PresetWrite): MaybePromise<MatterSettings>;
   getEventCursor?(): MaybePromise<MatterEventCursor | undefined>;
   saveEventCursor?(cursor: MatterEventCursor): MaybePromise<void>;
   listDelegationInputs(id: string): MaybePromise<DelegationInput[]>;

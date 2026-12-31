@@ -151,9 +151,9 @@ test('GET /api/matters/workspace caches by revision, serves ETag 304, and invali
   assert.equal(snapshotCalls, 2);
   assert.equal(r4.json<MatterWorkspaceSnapshot>().matters.length, 2);
 
-  // Updating experimental settings also invalidates admin ETag
+  // Updating Matters settings also invalidates admin ETag
   const etag2 = r4.headers.etag as string;
-  store.updateExperimentalSettings({ enabled: true });
+  store.updateSettings({ autoWorktreeEnabled: true });
   const r5 = await app.inject({
     method: 'GET',
     url: '/api/matters/workspace',
@@ -161,9 +161,9 @@ test('GET /api/matters/workspace caches by revision, serves ETag 304, and invali
   });
   assert.equal(r5.statusCode, 200);
   assert.notEqual(r5.headers.etag, etag2);
-  assert.equal(r5.json<MatterWorkspaceSnapshot>().experimental?.enabled, true);
+  assert.equal(r5.json<MatterWorkspaceSnapshot>().settings?.autoWorktreeEnabled, true);
 
-  store.updateExperimentalSettings({ autoGroupEnabled: true });
+  store.updateSettings({ autoGroupEnabled: true });
   const pilot = { sessionId: 'pilot', entryId: 'entry', cwd: dir, version: 'v1' };
   let scans = 0;
   const unbound = store.unboundCoordinators.bind(store);
@@ -198,7 +198,7 @@ test('multi-tenant workspace cache and ETag strictly isolate admin vs regular us
   store.assignSession(mA.id, { sessionId: 'sess-a', role: 'coordinator' });
   store.assignSession(mB.id, { sessionId: 'sess-b', role: 'coordinator' });
 
-  store.updateExperimentalSettings({ enabled: true, autoGroupEnabled: true });
+  store.updateSettings({ autoGroupEnabled: true });
   store.putCoordinator({ sessionId: 'private', entryId: 'entry', cwd: dir, version: 'v1' });
   let allowUserASeeB = false;
 
@@ -265,7 +265,7 @@ test('multi-tenant workspace cache and ETag strictly isolate admin vs regular us
     userABody.bindings.map((b) => b.sessionId),
     ['sess-a'],
   );
-  assert.equal(userABody.experimental, undefined);
+  assert.equal(userABody.settings, undefined);
   assert.equal(userABody.unboundCoordinatorIds, undefined);
 
   // User A repeating with their own ETag gets 304

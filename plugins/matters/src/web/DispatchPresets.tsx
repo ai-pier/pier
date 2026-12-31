@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { PierWebState } from '@ai-pier/core/plugin';
 import type { MattersClient } from '../client.ts';
 import type { PresetPreview, PresetList } from '../dispatch-presets.ts';
-import type { MatterExperimentalSettings, ProfileRole } from '../model.ts';
+import type { MatterSettings, ProfileRole } from '../model.ts';
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import { Icon } from './Icon.tsx';
 import { PresetEditor, type EditorDraft } from './PresetEditor.tsx';
@@ -27,7 +27,9 @@ type Props = {
   devices?: PierWebState['devices'];
   disabled?: boolean;
   dirty?: boolean;
-  onApplied: (settings: MatterExperimentalSettings) => void;
+  settingsRevision?: number;
+  renderAdjustments?: (activeName?: string) => ReactNode;
+  onApplied: (settings: MatterSettings) => void;
 };
 const summaryRows = [
   ['coordinator', 'plan', '主控 / 规划', 'Lead / Plan'],
@@ -89,7 +91,16 @@ function Sources({
   );
 }
 
-export function DispatchPresets({ client, isEn, devices, dirty, disabled, onApplied }: Props) {
+export function DispatchPresets({
+  client,
+  isEn,
+  devices,
+  dirty,
+  disabled,
+  settingsRevision,
+  renderAdjustments,
+  onApplied,
+}: Props) {
   const [device, setDevice] = useState('');
   const [list, setList] = useState<PresetList>();
   const [choice, setChoice] = useState('');
@@ -125,7 +136,9 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
         }
       });
     return () => controller.abort();
-  }, [client, device, providers, revision]);
+  }, [client, device, providers, revision, settingsRevision]);
+
+  useEffect(() => setNotice(''), [settingsRevision]);
 
   const official = list?.presets.filter((p) => p.source === 'official') ?? [];
   const custom = list?.presets.filter((p) => p.source === 'custom') ?? [];
@@ -133,7 +146,8 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
   const customTitle = t('我的自定义方案', 'My presets');
   const refs = new Map(official.flatMap((p) => p.references.map((r) => [r.url, r.date] as const)));
   const active = list?.presets.find((p) => p.id === list.activeId);
-  const manual = !!list?.enabled && !active && Object.keys(list.current).length > 0;
+  const hasProfiles = !!list && Object.keys(list.current).length > 0;
+  const manual = !active && hasProfiles;
   const balanced = official.find((p) => p.tier === 'balanced');
   const selected =
     list?.presets.find((p) => p.id === choice) ??
@@ -145,7 +159,7 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
   const live = (p: PresetPreview) => active?.id === p.id && !p.changes.length;
   const model = (p?: Profile) => (p?.model ? shortModel(p.model) : t('自动选择', 'Automatic'));
   const channel = (p?: Profile) => profileChannel(p ?? {}, list!.channels, isEn);
-  function finished(id: string, settings?: MatterExperimentalSettings) {
+  function finished(id: string, settings?: MatterSettings) {
     setEditor(undefined);
     setChoice(id);
     setDiff(false);
@@ -166,19 +180,37 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
     reload((n) => n + 1);
     anchor.current?.scrollIntoView({ block: 'start' });
   }
-  async function apply(p: PresetPreview) {
-    if (locked || p.status !== 'ready') return;
+  async function apply(p: PresetPreview | 'automatic') {
+    if (!list || locked || (p !== 'automatic' && p.status !== 'ready')) return;
     setBusy(true);
     setError('');
     try {
-      const result = await client.applyDispatchPreset({
-        id: p.id,
-        providers: p.providers,
-        deviceId: device || undefined,
-        token: p.token,
-        confirm: true,
-      });
-      finished(p.source === 'undo' ? '' : p.id, result.settings);
+      const deviceId = device || undefined;
+      if (p === 'automatic') {
+        const profiles = Object.fromEntries(allRoles.map((role) => [role, {}]));
+        const { token, version } = await client.previewDispatchPreset({ profiles, deviceId });
+        if (version !== list.version)
+          throw new Error(
+            t('配置已变化，请重新检测。', 'Settings changed. Recheck before resetting.'),
+          );
+        const result = await client.applyDispatchPreset({
+          profiles,
+          deviceId,
+          token,
+          confirm: true,
+        });
+        finished('', result.settings);
+        setNotice(t('已恢复全部自动路由。', 'All roles use automatic routing.'));
+      } else {
+        const result = await client.applyDispatchPreset({
+          id: p.id,
+          providers: p.providers,
+          deviceId,
+          token: p.token,
+          confirm: true,
+        });
+        finished(p.source === 'undo' ? '' : p.id, result.settings);
+      }
     } catch (e) {
       setError((e as Error).message);
       anchor.current?.scrollIntoView({ block: 'start' });
@@ -359,7 +391,11 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
     >
       <div className="mp-head">
         <div>
-          <strong>{t('协作模型搭配', 'Collaboration models')}</strong>
+          <strong>
+            {renderAdjustments
+              ? t('协作模型与岗位配置', 'Collaboration models and roles')
+              : t('协作模型搭配', 'Collaboration models')}
+          </strong>
           <p>
             {t(
               '决定后续新建事项的主控与子会话各自用什么模型。已有会话和普通聊天不变。',
@@ -421,7 +457,7 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
       {!list && loading && <span role="status">{t('正在读取模型…', 'Loading models…')}</span>}
       {list && selected && (
         <>
-          {(notice || list.undo) && (
+          {(notice || list.undo || hasProfiles) && (
             <div className="mp-notice mp-between" role="status">
               <span>
                 {notice ||
@@ -430,6 +466,16 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
                     'New tasks will use the active assignments.',
                   )}
               </span>
+              {hasProfiles && (
+                <button
+                  type="button"
+                  className="mp-link"
+                  disabled={locked}
+                  onClick={() => void apply('automatic')}
+                >
+                  {t('恢复全部自动路由', 'Reset all to automatic routing')}
+                </button>
+              )}
               {list.undo && (
                 <button
                   type="button"
@@ -625,14 +671,7 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
                 </button>
               )}
             </div>
-            <small>
-              {!list.enabled
-                ? t('首次应用将自动开启协作岗位分工', 'Applying enables role assignments.')
-                : t('切换方案后可撤销上一步', 'You can undo the last switch.')}
-              {!list.enabled &&
-                list.pilotEnabled &&
-                t('，已保存的领航模式也会生效', ' Saved Pilot Mode will also apply.')}
-            </small>
+            <small>{t('切换方案后可撤销上一步', 'You can undo the last switch.')}</small>
           </div>
           {editor && (
             <PresetEditor
@@ -645,6 +684,7 @@ export function DispatchPresets({ client, isEn, devices, dirty, disabled, onAppl
           )}
         </>
       )}
+      {renderAdjustments?.(active && name(active))}
     </section>
   );
 }

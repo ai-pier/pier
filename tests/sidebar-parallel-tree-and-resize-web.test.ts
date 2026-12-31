@@ -334,7 +334,7 @@ test('Matters local parallel-tree switch defaults OFF, toggles ON cleanly, rende
       status: 403,
       contentType: 'application/json',
       body: JSON.stringify({
-        error: { code: 'forbidden', message: '仅管理员可访问事项实验设置。' },
+        error: { code: 'forbidden', message: '仅管理员可访问事项设置。' },
       }),
     });
   });

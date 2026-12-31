@@ -71,14 +71,14 @@ const profile = z
   })
   .optional();
 const prompt = z.string().max(4000).optional();
-export const experimentalSettingsSchema = z.strictObject({
-  enabled: z.boolean(),
+export const matterSettingsSchema = z.strictObject({
   autoGroupEnabled: z.boolean(),
+  autoWorktreeEnabled: z.boolean(),
   dispatchProfiles: z.partialRecord(z.enum(profileRoles), profile),
   rolePrompts: z.partialRecord(z.enum(profileRoles), prompt),
 });
-export type MatterExperimentalSettings = z.infer<typeof experimentalSettingsSchema>;
-export const experimentalSettingsPatch = experimentalSettingsSchema.partial();
+export type MatterSettings = z.infer<typeof matterSettingsSchema>;
+export const matterSettingsPatch = matterSettingsSchema.partial();
 
 export interface DelegationInput {
   requestId: string;
@@ -639,7 +639,7 @@ export type MatterIntakeResult = MatterIntakeRecord & {
 };
 
 export interface MatterWorkspaceSnapshot {
-  experimental?: MatterExperimentalSettings;
+  settings?: MatterSettings;
   intakes?: MatterIntakeRecord[];
   unboundCoordinatorIds?: string[];
   /** Visible in the catalog while a dispatch is still waiting for its native receipt. */
@@ -915,9 +915,6 @@ export function formatMatterEnvelope(
         ? '沉淀背景记忆：matter_memory_upsert 共享决策；回调后 session_read 验收、matter_delegate(status="completed") 收口、matter_session_note 记摘要（workState="done" 勿用于主控会话）；拍板用 matter_escalate。'
         : '用 pier matter memory 记决策，pier matter note 写摘要（--state done 勿用于主控会话）；遇阻塞说明。',
     );
-    if (info.coordinatorHintAddon?.trim()) {
-      lines.push(cleanInline(info.coordinatorHintAddon, 80));
-    }
   } else if (info.hasMcp) {
     lines.push(
       '[hint] 你处于事项协作模式（执行成员）：需要项目背景或已定决策时调用 matter_context 按需读取继承记忆；若发现与组内约束冲突或遇到无法自主决定的阻塞问题，明确说明卡点与选项等待主控或用户决策。',
@@ -926,6 +923,9 @@ export function formatMatterEnvelope(
     lines.push(
       `[hint] 你处于事项协作模式（执行成员，当前未挂载 Pier MCP）：需要项目背景或已定决策时可用 \`pier matter show ${info.matterId}\` 按需读取继承记忆；推进当前目标时如发现与既有背景冲突或遇到阻塞/需拍板问题，请明确说明卡点与建议选项。`,
     );
+  }
+  if (info.role === 'coordinator' && info.coordinatorHintAddon?.trim()) {
+    lines.push(cleanInline(info.coordinatorHintAddon, 80));
   }
   const body = lines.join('\n').replace(/<\/?pier-matter>/gi, (tag) => '&lt;' + tag.slice(1));
   const block = `${MATTER_OPEN}\n${body}\n${MATTER_CLOSE}`;

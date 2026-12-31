@@ -462,7 +462,7 @@ test('workspace preset switching verifies the device, preserves other roles and 
   const partial = initial.presets.find((p) => p.id === 'official:balanced')!;
   assert.equal(partial.status, 'partial');
   await assert.rejects(apply(partial), /claude/i);
-  assert.equal((await list()).enabled, false);
+  assert.deepEqual((await list()).current, {});
   await runCli([
     'matter',
     'settings',
@@ -486,13 +486,12 @@ test('workspace preset switching verifies the device, preserves other roles and 
   const edit = (await preset('preview', '--profiles', profiles)) as typeof single;
   await preset('apply', '--profiles', profiles, '--token', edit.token, '--confirm');
   const changed = await list();
-  assert.equal(changed.enabled, true);
+  assert.ok(!('enabled' in changed) && !('pilotEnabled' in changed));
   assert.equal(changed.current.work?.model, 'local');
   assert.equal(changed.current.review, undefined);
   assert.deepEqual(changed.current.plan, before.current.plan);
   await apply(changed.undo!);
   const restored = await list();
-  assert.equal(restored.enabled, false);
   assert.deepEqual(restored.current, before.current);
   assert.equal(restored.undo, undefined);
   await apply(restored.presets.find((p) => p.id === single.id)!);
@@ -548,7 +547,7 @@ test('custom snapshots replace all roles, while metadata edits keep the saved ro
   const client = new MattersClient(sdkClient);
   const preset = (...args: string[]) => runCli(['matter', 'preset', ...args]);
   const current = { review: { agent: 'codex' } };
-  await client.updateExperimentalSettings({ dispatchProfiles: current });
+  await client.updateSettings({ dispatchProfiles: current });
   const { version } = await client.listDispatchPresets();
   const { id } = (await preset('save', 'Blank', '--profiles', '{}', '--version', version)) as {
     id: string;
@@ -584,14 +583,14 @@ test('custom snapshots replace all roles, while metadata edits keep the saved ro
   assert.equal(after.description, undefined);
   assert.deepEqual(after.profiles, edited.profiles);
   assert.deepEqual(after.current, current);
-  assert.equal(after.currentEnabled, false);
+  assert.ok(!('currentEnabled' in after) && !('enabled' in after) && !('pilotEnabled' in after));
 });
 
 test('saving and applying a custom preset validates the snapshot before either write', async (t) => {
   const { sdkClient } = await createCliServerFixture(t);
   const client = new MattersClient(sdkClient);
   const current = { review: { agent: 'codex' } };
-  await client.updateExperimentalSettings({ dispatchProfiles: current });
+  await client.updateSettings({ dispatchProfiles: current });
   const { deviceId, version } = await client.listDispatchPresets();
   const work = { agent: 'codex', provider: 'native', model: 'local' };
   const profiles = { ...Object.fromEntries(profileRoles.map((role) => [role, {}])), work };
@@ -624,14 +623,14 @@ test('saving and applying a custom preset validates the snapshot before either w
   const applied = await client.listDispatchPresets();
   assert.equal(applied.activeId, saved.id);
   assert.equal(applied.presets.find((p) => p.id === saved.id)?.name, 'Updated');
-  assert.equal(applied.enabled, true);
+  assert.equal(saved.settings?.autoGroupEnabled, false);
   const undo = await client.applyDispatchPreset({
     id: 'undo',
     token: applied.undo!.token,
     confirm: true,
   });
   assert.deepEqual(undo.settings.dispatchProfiles, current);
-  assert.equal(undo.settings.enabled, false);
+  assert.equal(undo.settings.autoGroupEnabled, false);
   assert.deepEqual((await client.previewDispatchPreset({ id: saved.id })).profiles, profiles);
 });
 

@@ -8,7 +8,7 @@ import type {
   QuotaTarget,
 } from '@ai-pier/core';
 import { previewPresets, type PreviewInput } from '../src/dispatch-presets.ts';
-import { parseExperimentalSettings } from '../src/store-logic.ts';
+import { parseSettings } from '../src/store-logic.ts';
 
 test('preview validates inferred targets, keyless extensions, image input, controls and scoped quota', async () => {
   const deviceId = 'node';
@@ -60,15 +60,8 @@ test('preview validates inferred targets, keyless extensions, image input, contr
     },
   } as unknown as PierPluginServerHost;
   const preview = async (profiles: PreviewInput['profiles']) =>
-    (
-      await previewPresets(
-        host,
-        {},
-        parseExperimentalSettings(),
-        { custom: [] },
-        { profiles, deviceId },
-      )
-    ).presets[0]!;
+    (await previewPresets(host, {}, parseSettings(), { custom: [] }, { profiles, deviceId }))
+      .presets[0]!;
   const profile = { agent, provider, model: 'team/small', effort: 'low' };
   const good = await preview({ work: profile, plan: profile });
   assert.equal(good.status, 'ready');
@@ -180,7 +173,7 @@ test('official strategies resolve provider tiers on the target device without ov
       return models;
     },
   } as unknown as PierPluginServerHost;
-  const settings = parseExperimentalSettings();
+  const settings = parseSettings();
   const preview = async (input: PreviewInput = {}) =>
     (
       await previewPresets(

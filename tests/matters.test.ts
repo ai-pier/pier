@@ -52,6 +52,7 @@ import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import {
   createMattersPlugin,
+  DEFAULT_ROLE_PROMPTS,
   MattersStore,
   RecursiveDelegationEngine,
   dispatchTarget,
@@ -372,7 +373,7 @@ test('SQLite upgrade preserves existing delegations, defaults new fields and fai
     INSERT INTO matter_settings (key,value) VALUES ('experimental_settings','{"enabled":true,"rolePrompts":false}')`);
   const upgraded = new MattersStore(dir);
   try {
-    assert.equal(upgraded.getExperimentalSettings().enabled, false);
+    assert.equal(upgraded.getSettings().autoWorktreeEnabled, false);
     assert.equal(upgraded.requireDelegation(task.id).inputRev, 1);
     assert.deepEqual(
       {
@@ -674,7 +675,7 @@ test(
       ['acp-flags'],
     );
 
-    // 4. Organize-only session creation gets ZERO <pier-matter>; collaborate gets compact pointer ONLY
+    // 4. Organize-only session creation gets ZERO <pier-matter>; collaborate gets role instructions and memory keys
     const organizeCreated = await clientCustom.create(
       'codex',
       dirCustom,
@@ -771,7 +772,7 @@ test(
     assert.match(firstCollabMsg, /<pier-matter>/);
     assert.match(firstCollabMsg, /role=coordinator/);
     assert.match(firstCollabMsg, /memory_keys=architecture/);
-    assert.match(firstCollabMsg, /主控会话/);
+    assert.ok(firstCollabMsg.includes(DEFAULT_ROLE_PROMPTS.coordinator));
     assert.equal(parseMatterEnvelope(firstCollabMsg).text, '帮我统筹一下接下来的需求');
 
     rootDetail = await clientCustomApi.getMatter(root.id);
@@ -803,6 +804,7 @@ test(
     const afterRoleChange = existingRec.received.at(-1)!;
     assert.match(afterRoleChange, /<pier-matter>/);
     assert.match(afterRoleChange, /role=member/);
+    assert.ok(afterRoleChange.includes(DEFAULT_ROLE_PROMPTS.work));
     assert.equal(parseMatterEnvelope(afterRoleChange).text, '现在切回执行成员');
   },
 );
@@ -1308,35 +1310,39 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
   const deferredMatterNames = (
     (deferredMatterSearch.structuredContent?.tools ?? []) as Array<{ name: string }>
   ).map((tool) => tool.name);
-  assert.equal(deferredMatterNames.length, 24);
-  for (const deferredName of [
-    'matter_templates',
-    'matter_intake_candidates',
-    'matter_route',
-    'matter_update',
-    'matter_unassign',
-    'matter_handover',
-    'matter_progress',
-    'matter_distill_submit',
-    'matter_context_pack_get',
-    'matter_context_pack_set',
-    'matter_native_groups_list',
-    'matter_import_groups',
-    'matter_learn_habits',
-    'matter_directory_list',
-    'matter_directory_register',
-    'matter_directory_call',
-    'matter_directory_calls',
-    'matter_global_memory_list',
-    'matter_global_memory_get',
-    'matter_global_memory_upsert',
-    'matter_global_memory_delete',
-    'matter_bootstrap',
-    'matter_create',
-    'matter_memory_delete',
-  ]) {
-    assert.ok(deferredMatterNames.includes(deferredName), `missing deferred tool ${deferredName}`);
-  }
+  assert.deepEqual(
+    deferredMatterNames.sort(),
+    [
+      'matter_preset_list',
+      'matter_preset_preview',
+      'matter_preset_apply',
+      'matter_preset_custom',
+      'matter_templates',
+      'matter_intake_candidates',
+      'matter_route',
+      'matter_update',
+      'matter_unassign',
+      'matter_handover',
+      'matter_progress',
+      'matter_distill_submit',
+      'matter_context_pack_get',
+      'matter_context_pack_set',
+      'matter_native_groups_list',
+      'matter_import_groups',
+      'matter_learn_habits',
+      'matter_directory_list',
+      'matter_directory_register',
+      'matter_directory_call',
+      'matter_directory_calls',
+      'matter_global_memory_list',
+      'matter_global_memory_get',
+      'matter_global_memory_upsert',
+      'matter_global_memory_delete',
+      'matter_bootstrap',
+      'matter_create',
+      'matter_memory_delete',
+    ].sort(),
+  );
   await execFileAsync(
     process.execPath,
     [cliEntry, 'plugin', 'add', fileURLToPath(new URL('../plugins/matters/', import.meta.url))],
@@ -1496,17 +1502,17 @@ test('Stdio MCP Matter tools & pier matter CLI end-to-end', { timeout: 45_000 },
     JSON.parse(
       (await execFileAsync(process.execPath, [cliEntry, 'matter', ...args], { env })).stdout,
     );
-  assert.equal((await cli('settings')).enabled, false);
+  assert.equal((await cli('settings')).autoWorktreeEnabled, false);
   const settings = await cli(
     'settings',
-    '--experimental',
+    '--auto-worktree',
     'on',
     '--auto-group',
     'off',
     '--set',
     '{"rolePrompts":{"plan":"Plan"}}',
   );
-  assert.equal(settings.enabled, true);
+  assert.equal(settings.autoWorktreeEnabled, true);
   assert.equal(settings.autoGroupEnabled, false);
   assert.equal(settings.rolePrompts.plan, 'Plan');
   assert.equal((await cli('show', cliMatter.id)).members[0].contextMode, 'collaborate');

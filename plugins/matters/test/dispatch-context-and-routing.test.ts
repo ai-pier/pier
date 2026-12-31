@@ -193,8 +193,7 @@ test('dispatch forwards role/risk/needs/budget to resolveOrchestratedChildRoute 
     });
     assert.equal(h.allowedCalls[1]?.role, 'review');
 
-    h.store.updateExperimentalSettings({
-      enabled: true,
+    h.store.updateSettings({
       dispatchProfiles: { work: { agent: 'codex', model: 'work-only' } },
     });
     for (const mode of ['debug', 'visual', 'triage', 'architecture', 'fast', 'general']) {
