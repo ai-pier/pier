@@ -81,10 +81,10 @@ export function Workspace({
   const { locale, isEn } = useLocale();
   const cache = useQueryClient();
   const access = useWorkspaceAccess(api);
-  const principalRole = access.ready
+  const principalRole: 'admin' | 'user' | undefined = access.ready
     ? access.isAdmin
-      ? ('admin' as const)
-      : ('user' as const)
+      ? 'admin'
+      : 'user'
     : undefined;
   const isAdmin = principalRole !== 'user';
   const confirmedAdmin = access.ready && access.isAdmin;
@@ -114,7 +114,6 @@ export function Workspace({
   });
   const catalog = useQuery(lifecycle.catalogOptions());
   const unauthorized = catalog.error instanceof PierClientError && catalog.error.status === 401;
-  const isDemo = Boolean(demo);
   const {
     principalStateStore,
     readingCoordinator,
@@ -122,7 +121,7 @@ export function Workspace({
     attentionError,
     dismissAttention,
     restoreAttention,
-  } = useWorkspaceStateSync({ api, eventStream, demo: isDemo, disconnected, unauthorized });
+  } = useWorkspaceStateSync({ api, eventStream, demo: Boolean(demo), disconnected, unauthorized });
   const workspacePermission = useWorkspacePermissionDefault(api, !demo && confirmedAdmin, {
     eventStream,
     workspaceKey: api.baseUrl,
@@ -135,14 +134,12 @@ export function Workspace({
   });
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
-
   useCatalogRevisionDeviceRefresh(
     cache,
     catalogData?.catalog?.revision,
     catalogData?.sessions,
     eventStream,
   );
-
   const [activeShowcaseStepOverride, setActiveShowcaseStepOverride] = useState<
     ShowcaseStepSpec['id'] | undefined
   >(undefined);

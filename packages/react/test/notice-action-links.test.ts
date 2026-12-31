@@ -231,7 +231,10 @@ test('Notice failure card renders with zero horizontal overflow at 390px in ligh
   assert.ok(address && typeof address === 'object');
   const baseUrl = `http://127.0.0.1:${address.port}`;
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE || undefined,
+  });
   t.after(() => browser.close());
 
   for (const theme of ['light', 'dark'] as const) {

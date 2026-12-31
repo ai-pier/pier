@@ -654,6 +654,13 @@ test(
         );
       }
 
+      // Zero POST requests of any kind may fire while the daemon is down on the maintenance page.
+      assert.deepEqual(
+        postUrlsDuringRecovery,
+        [],
+        `${sc.name}: maintenance outage must issue 0 POST requests`,
+      );
+
       // Restart daemon on the SAME port -> maintenance page auto-recovers with ZERO clicks!
       const recoverStart = performance.now();
       instance = await startInstance();
@@ -662,15 +669,19 @@ test(
       assert.ok(recoverElapsedMs < 12_000, `${sc.name}: recovery took ${recoverElapsedMs}ms`);
 
       // Verify draft persistence, deep link preserved, and ZERO business POST replays!
+      // Exclude only the idempotent PWA HttpOnly cookie session refresh on recovered cold boot.
       assert.equal(
         await page.evaluate(() => localStorage.getItem('ai-pier.wave8.draft-check')),
         'keep-my-draft-text',
       );
       assert.ok(page.url().includes('view=plugins'), `${sc.name}: deep link query must survive`);
+      const businessPostUrls = postUrlsDuringRecovery.filter(
+        (url) => new URL(url).pathname !== '/api/access/session/refresh',
+      );
       assert.deepEqual(
-        postUrlsDuringRecovery,
+        businessPostUrls,
         [],
-        `${sc.name}: recovery must never replay POST writes`,
+        `${sc.name}: recovery must never replay business POST writes`,
       );
 
       await context.close();

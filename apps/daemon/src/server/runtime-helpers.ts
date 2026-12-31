@@ -1,8 +1,10 @@
 import { channel } from 'node:diagnostics_channel';
 import { readFileSync } from 'node:fs';
 import type { FastifyBaseLogger } from 'fastify';
+import type { ReadinessCheck, ShutdownBarrier } from '../lifecycle/index.ts';
 import { formatPluginRemediationHint, type PluginLoadFailure } from '../plugins.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from '../runtime-load.ts';
+import { ShutdownPhases } from '../shutdown-phases.ts';
 
 export function readDefaultServerVersion(fromUrl: string): string {
   for (const rel of ['../../../package.json', '../../../../package.json', '../package.json']) {
@@ -91,4 +93,29 @@ export function normalizeAndLogStartupFailures(
     );
   }
   return { startupPluginFailures, startupRuntimeFailures };
+}
+
+export function resolveServerShutdownPhases(options: {
+  log: FastifyBaseLogger;
+  shutdownPhases?: ShutdownPhases;
+  shutdownBarrier?: ShutdownBarrier;
+  drainTimeoutMs?: number;
+  readinessChecks?: readonly ReadinessCheck[];
+}): ShutdownPhases {
+  const phases =
+    options.shutdownPhases ??
+    new ShutdownPhases({
+      barrier: options.shutdownBarrier,
+      drainTimeoutMs: options.drainTimeoutMs,
+      onError({ phase, name, error }) {
+        options.log.warn(
+          { phase, hook: name, error: error instanceof Error ? error.message : String(error) },
+          'pier.shutdown.hook_failed',
+        );
+      },
+    });
+  for (const check of options.readinessChecks ?? []) {
+    phases.registerReadinessCheck(check);
+  }
+  return phases;
 }

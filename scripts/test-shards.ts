@@ -20,6 +20,7 @@ export const TEST_FILE_PATTERNS: readonly string[] = [
   'apps/*/test/*.test.{ts,mjs}',
   'packages/*/test/*.test.{ts,mjs}',
   'plugins/*/test/*.test.{ts,mjs}',
+  'plugins/*/tests/*.test.{ts,mjs}',
 ];
 
 /**

@@ -31,7 +31,7 @@ export interface HostSessionMountOptions {
   aboveComposerContainer?: PierWebContainer | null;
   headerExtraContainer?: PierWebContainer | null;
   composerPlaceholder?: string;
-  /** Optional intercept hook for direct-to-matter replies. Return `{ handled: true }` to intercept normal session send. */
+  /** Optional intercept hook for hosted session replies. Return `{ handled: true }` to intercept normal session send. */
   onBeforeSend?: HostSessionBeforeSendHandler;
 }
 

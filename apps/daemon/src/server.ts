@@ -83,11 +83,11 @@ import { RoutingService } from './routing/service.ts';
 import { createServerSessionQueue, type SessionQueueManager } from './session-queue-manager.ts';
 import { SqliteRoutingPreferenceStore } from './routing/preference-store.ts';
 import { PostgresRoutingPreferenceStore } from './routing/preference-store-postgres.ts';
-import { ShutdownPhases } from './shutdown-phases.ts';
 import { formatRuntimeRemediationHint, type RuntimeLoadFailure } from './runtime-load.ts';
 import {
   normalizeAndLogStartupFailures,
   readDefaultServerVersion,
+  resolveServerShutdownPhases,
   subscribeNativeDiagnostics,
 } from './server/runtime-helpers.ts';
 
@@ -129,7 +129,11 @@ function createRuntime({
   version,
   isShuttingDown,
   onPreClose,
+  onAfterDrain,
   shutdownPhases: shutdownPhasesInput,
+  shutdownBarrier,
+  readinessChecks,
+  drainTimeoutMs,
   publicBasePath,
   trustForwardedPrefix,
 }: ServerDependencies) {
@@ -176,16 +180,13 @@ function createRuntime({
   const ownsEventBus = !eventBusInput && !storage?.eventBus;
   const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
   const shutdown = new AbortController();
-  const shutdownPhases =
-    shutdownPhasesInput ??
-    new ShutdownPhases({
-      onError({ phase, name, error }) {
-        app.log.warn(
-          { phase, hook: name, error: error instanceof Error ? error.message : String(error) },
-          'pier.shutdown.hook_failed',
-        );
-      },
-    });
+  const shutdownPhases = resolveServerShutdownPhases({
+    log: app.log,
+    shutdownPhases: shutdownPhasesInput,
+    shutdownBarrier,
+    drainTimeoutMs,
+    readinessChecks,
+  });
   const isDraining = () =>
     shutdownPhases.draining || shutdown.signal.aborted || Boolean(isShuttingDown?.());
   const sessionSummaryProjector = createSessionSummaryProjector({
@@ -411,6 +412,7 @@ function createRuntime({
     isShuttingDown,
     isDraining,
     onPreClose,
+    onAfterDrain,
     shutdownPhases,
     quotaStore,
     quotaExhaustions: quotaExhaustionState.store,

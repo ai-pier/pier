@@ -3,20 +3,14 @@
   flex-direction: column;
   gap: 8px;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--border, rgba(17, 24, 39, 0.1));
-  background: var(--surface-subtle, #f7f7f8);
-  color: var(--text-primary, #111827);
+  border-bottom: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
   font-size: 13px;
   line-height: 1.45;
   box-sizing: border-box;
   width: 100%;
   max-width: 100%;
-}
-
-[data-theme='dark'] .pier-maintenance-banner {
-  background: var(--surface-subtle, #1c212c);
-  color: var(--text-primary, #f3f4f6);
-  border-bottom-color: var(--border, rgba(255, 255, 255, 0.12));
 }
 
 .pier-maintenance-banner__row {
@@ -41,7 +35,7 @@
 
 .pier-maintenance-banner__btn {
   appearance: none;
-  border: 1px solid var(--border, rgba(17, 24, 39, 0.15));
+  border: 1px solid var(--border-strong);
   background: transparent;
   color: inherit;
   border-radius: 8px;
@@ -60,10 +54,6 @@
 .pier-maintenance-banner__diag {
   margin: 0;
   font-size: 12px;
-  color: var(--text-muted, #6b7280);
+  color: var(--ink-muted);
   overflow-wrap: anywhere;
-}
-
-[data-theme='dark'] .pier-maintenance-banner__diag {
-  color: var(--text-muted, #9ca3af);
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
   isBlockingSessionActivity,
   isDismissibleAttention,
@@ -12,7 +12,6 @@ import { ActivityBadge } from './ActivityBadge.tsx';
 import { AdaptiveSurface } from './AdaptiveSurface.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
-import { pushOverlay } from './mobile/useMobileNavStack.ts';
 import { HeaderPlugins } from './thread-header/HeaderPlugins.tsx';
 import { OutlineList, type OutlineProps } from './thread-header/OutlineList.tsx';
 import { SessionHeaderIdentity } from './thread-header/SessionHeaderIdentity.tsx';
@@ -20,6 +19,7 @@ import type { SessionInfoProps } from './thread-header/SessionInfoList.tsx';
 import { SessionMenu } from './thread-header/SessionMenu.tsx';
 import { useInlinePlugins } from './thread-header/useInlinePlugins.ts';
 import { useHeaderDensity } from './thread-header/useHeaderDensity.ts';
+import { useToolsDialogOverlay } from './thread-header/useToolsDialogOverlay.ts';
 import { ExternalElementSlot } from './workspace/ExternalElementSlot.tsx';
 
 type HeaderProps = OutlineProps &
@@ -75,26 +75,7 @@ export function ThreadHeader({
     setSurface((prev) => (prev?.view === view ? undefined : { anchor, view }));
   }
 
-  // The tools component owns its native dialog. Mirror its actual open lifetime in history.
-  useEffect(() => {
-    const root = header.current;
-    if (!mobile || !root) return;
-    let release: (() => void) | undefined;
-    function toolsChanged(event: Event) {
-      const dialog = event.target;
-      if (!(dialog instanceof HTMLDialogElement) || !dialog.matches('.pier-sp-tools-sheet')) return;
-      if (dialog.open) release = pushOverlay('tools', () => dialog.close());
-      else {
-        release?.();
-        release = undefined;
-      }
-    }
-    root.addEventListener('toggle', toolsChanged, true);
-    return () => {
-      root.removeEventListener('toggle', toolsChanged, true);
-      release?.();
-    };
-  }, [mobile, header]);
+  useToolsDialogOverlay(header, mobile);
 
   const title = session?.title || (isEn ? 'Untitled session' : '未命名会话');
   const menuLabel = isEn ? 'Session menu' : '会话菜单';

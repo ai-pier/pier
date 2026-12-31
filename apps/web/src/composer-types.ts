@@ -38,7 +38,7 @@ export interface ComposerProps {
   externalForkRequestSeq?: number;
   /** Optional plugin-owned DOM element mounted directly above the composer input card. */
   aboveComposerContainer?: HTMLElement | null;
-  /** Optional placeholder override for hosted session portals (e.g., direct-to-matter reply mode). */
+  /** Optional placeholder override for hosted session portals (e.g., plugin-intercepted reply mode). */
   composerPlaceholder?: string;
   /** Optional send intercept hook for hosted session portals. */
   onBeforeSend?: HostSessionBeforeSendHandler;

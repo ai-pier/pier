@@ -122,7 +122,7 @@ test('C3 local JSON & PG atomic permission-default revision, admin-only SSE, and
 
   // 3. Daemon HTTP & SSE: admin-only event + ready revision; non-admin & share receive 0 leaks; catalog_log_floor unchanged
   const srvDir = join(root, 'srv');
-  mkdirSync(srvDir, { recursive: true });
+  mkdirSync(srvDir, { recursive: true, mode: 0o700 });
   const now = new Date(Date.UTC(2026, 11, 20, 9, 0, 0)).toISOString();
   const s1: NativeSession = {
     nativeId: 'perm-s1',
@@ -573,6 +573,10 @@ test(
       0,
       'real PUT synced via SSE event must trigger 0 extra GET /api/workspace/permission-default',
     );
+
+    // C5: Bring tab1 to the foreground (tab2 was opened after tab1 in the same context)
+    // so rAF runs at full 60Hz rather than Chromium's 1Hz background-tab throttle.
+    await tab1.bringToFront();
 
     // C5: Rapid session switch A (slow 320ms) -> B -> C (40ms apart), assert 0 stale A flash frames!
     await tab1.evaluate((targetId) => {

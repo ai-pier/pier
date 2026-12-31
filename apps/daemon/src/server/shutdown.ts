@@ -23,6 +23,7 @@ export function registerServerShutdown(context: ServerContext): void {
     shutdown,
     shutdownPhases,
     onPreClose,
+    onAfterDrain,
     events,
     ownsEvents,
     sessionSearch,
@@ -237,6 +238,17 @@ export function registerServerShutdown(context: ServerContext): void {
     },
     25,
   );
+
+  if (onAfterDrain) {
+    shutdownPhases.register(
+      'afterTransport',
+      'on-after-drain',
+      async () => {
+        await onAfterDrain();
+      },
+      30,
+    );
+  }
 
   shutdownPhases.register(
     'afterTransport',
