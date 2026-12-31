@@ -1,5 +1,6 @@
+import { manualClaimResult } from './claim-plan.ts';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
@@ -11,10 +12,13 @@ import {
   type CronRunStatus,
 } from './model.ts';
 import {
+  jobUpdateColumns,
   rowToCronJob,
   rowToCronRun,
   type ClaimDueOccurrenceInput,
   type ClaimDueOccurrenceResult,
+  type ClaimManualRunInput,
+  type ClaimManualRunResult,
   type CronJobRow,
   type CronRunRow,
   type InsertJobRecord,
@@ -26,7 +30,7 @@ import {
   type UpdateJobRecord,
 } from './store-types.ts';
 import {
-  claimDueOccurrenceSqlite,
+  claimRunSqlite,
   initCronSqliteSchema,
   rebindEnabledJobsForSessionsSqlite,
   settleRunningRunSqlite,
@@ -48,22 +52,16 @@ export function resolveCronDataDir(stateDir: string, overrideDir?: string): stri
   if (overrideDir) {
     const dir = resolve(overrideDir);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Ignore platforms without POSIX chmod
-    }
+    if (process.platform !== 'win32') chmodSync(dir, 0o700);
     return dir;
   }
   const pluginDataRoot = resolve(stateDir, 'plugin-data');
   const dir = resolve(pluginDataRoot, 'cron');
   mkdirSync(pluginDataRoot, { recursive: true, mode: 0o700 });
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
+  if (process.platform !== 'win32') {
     chmodSync(pluginDataRoot, 0o700);
     chmodSync(dir, 0o700);
-  } catch {
-    // Ignore platforms without POSIX chmod
   }
   return dir;
 }
@@ -83,13 +81,14 @@ export class CronStore {
   }
 
   private ensurePrivateFileMode(): void {
-    for (const candidate of [this.file, `${this.file}-wal`, `${this.file}-shm`]) {
-      if (existsSync(candidate)) {
-        try {
-          chmodSync(candidate, 0o600);
-        } catch {
-          // Ignore platforms without POSIX chmod
-        }
+    if (process.platform === 'win32') return;
+    chmodSync(this.file, 0o600);
+    for (const suffix of ['-wal', '-shm']) {
+      try {
+        chmodSync(this.file + suffix, 0o600);
+      } catch (err) {
+        // SQLite can remove these sidecars when another connection closes.
+        if (!(err instanceof Error && 'code' in err && err.code === 'ENOENT')) throw err;
       }
     }
   }
@@ -255,50 +254,12 @@ export class CronStore {
 
   updateJob(id: string, input: UpdateJobRecord): CronJob {
     this.ensureOpen();
+    const columns = jobUpdateColumns(input);
+    const sets = columns.map(([key]) => `${key} = ?`);
+    const params = columns.map(([, value]) => (typeof value === 'boolean' ? Number(value) : value));
     const res = this.db
-      .prepare(
-        `UPDATE cron_jobs
-         SET name = ?,
-             enabled = ?,
-             kind = ?,
-             cron_expr = ?,
-             run_at = ?,
-             timezone = ?,
-             target_mode = ?,
-             session_id = ?,
-             agent = ?,
-             cwd = ?,
-             device_id = ?,
-             prompt = ?,
-             permission_mode = ?,
-             max_runs = ?,
-             misfire_policy = ?,
-             next_run_at = ?,
-             retry_count = COALESCE(?, retry_count),
-             updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(
-        input.name,
-        input.enabled ? 1 : 0,
-        input.kind,
-        input.cron,
-        input.runAt,
-        input.timezone,
-        input.targetMode,
-        input.sessionId,
-        input.agent,
-        input.cwd,
-        input.deviceId,
-        input.prompt,
-        input.permissionMode,
-        input.maxRuns,
-        input.misfirePolicy,
-        input.nextRunAt,
-        input.retryCount ?? null,
-        input.nowIso,
-        id,
-      );
+      .prepare(`UPDATE cron_jobs SET ${sets.join(', ')} WHERE id = ?`)
+      .run(...params, id);
     if (Number(res.changes) === 0) {
       throw new PierError('cron_job_not_found', `Cron job "${id}" was not found.`, 404);
     }
@@ -369,7 +330,12 @@ export class CronStore {
 
   claimDueOccurrence(input: ClaimDueOccurrenceInput): ClaimDueOccurrenceResult {
     this.ensureOpen();
-    return claimDueOccurrenceSqlite(this.db, input);
+    return claimRunSqlite(this.db, input);
+  }
+
+  claimManualRun(input: ClaimManualRunInput): ClaimManualRunResult {
+    this.ensureOpen();
+    return manualClaimResult(claimRunSqlite(this.db, input));
   }
 
   settleRunningRun(input: SettleRunningRunInput): SettleRunningRunResult {

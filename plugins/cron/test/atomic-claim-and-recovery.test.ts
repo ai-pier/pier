@@ -199,17 +199,17 @@ test('E18 (SQLite): atomic claim, crash recovery via journal without loss or dup
 
   await runAtomicClaimAndCrashRecoverySuite('sqlite', async () => new CronStore(dir));
 
-  // Verify inFlightJobs is ALWAYS released even if insertRun throws inside executeJob.
+  // Verify inFlightJobs is ALWAYS released even if claimManualRun throws inside executeManualRun.
   const store = new CronStore(dir);
   t.after(() => store.close());
   let shouldThrow = true;
   const throwingStore: CronStoreLike = Object.assign(Object.create(store), {
-    insertRun: (input: Parameters<CronStore['insertRun']>[0]) => {
+    claimManualRun: (input: Parameters<CronStore['claimManualRun']>[0]) => {
       if (shouldThrow) {
         shouldThrow = false;
         throw new Error('simulated_db_lock_failure');
       }
-      return store.insertRun(input);
+      return store.claimManualRun(input);
     },
   });
   const engine = new CronEngine(throwingStore, makeCronHost(), {
@@ -412,6 +412,7 @@ test('R1 P1-3 (PGlite): concurrent normal settlement and startup recovery on max
   const [settleA, recoverB] = await Promise.all([
     store1.settleRunningRun({
       runId: claimed.run.id,
+      delivered: true,
       status: 'succeeded',
       sessionId: 'codex.src.target',
       requestId: opId,

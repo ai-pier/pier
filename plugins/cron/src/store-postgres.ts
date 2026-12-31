@@ -1,10 +1,11 @@
+import { manualClaimResult } from './claim-plan.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { cronLimits, type CronJob, type CronJobsListQuery, type CronRun } from './model.ts';
 import {
   advisoryLockKey,
-  claimDueOccurrencePostgres,
+  claimRunPostgres,
   CRON_RUN_COLUMNS,
   migratePostgresCronSchema,
   rebindEnabledJobsForSessionsPostgres,
@@ -12,10 +13,13 @@ import {
   type PostgresCronTables,
 } from './store-postgres-ops.ts';
 import {
+  jobUpdateColumns,
   rowToCronJob,
   rowToCronRun,
   type ClaimDueOccurrenceInput,
   type ClaimDueOccurrenceResult,
+  type ClaimManualRunInput,
+  type ClaimManualRunResult,
   type CronJobRow,
   type CronJobRuntimePatch,
   type CronRunFinishPatch,
@@ -236,49 +240,15 @@ export class PostgresCronStore implements CronStoreLike {
 
   async updateJob(id: string, input: UpdateJobRecord): Promise<CronJob> {
     this.ensureOpen();
+    const columns = jobUpdateColumns(input);
+    const sets = columns.map(([key], index) => `${key} = $${index + 1}`);
+    const params = columns.map(([, value]) => value);
     const res = await this.db.query<CronJobRow>(
       `UPDATE ${this.tables.jobsTable}
-          SET name = $1,
-              enabled = $2,
-              kind = $3,
-              cron_expr = $4,
-              run_at = $5,
-              timezone = $6,
-              target_mode = $7,
-              session_id = $8,
-              agent = $9,
-              cwd = $10,
-              device_id = $11,
-              prompt = $12,
-              permission_mode = $13,
-              max_runs = $14,
-              misfire_policy = $15,
-              next_run_at = $16,
-              retry_count = COALESCE($17::integer, retry_count),
-              updated_at = $18
-        WHERE id = $19
+          SET ${sets.join(', ')}
+        WHERE id = $${params.length + 1}
        RETURNING *`,
-      [
-        input.name,
-        input.enabled,
-        input.kind,
-        input.cron,
-        input.runAt,
-        input.timezone,
-        input.targetMode,
-        input.sessionId,
-        input.agent,
-        input.cwd,
-        input.deviceId,
-        input.prompt,
-        input.permissionMode,
-        input.maxRuns,
-        input.misfirePolicy,
-        input.nextRunAt,
-        input.retryCount ?? null,
-        input.nowIso,
-        id,
-      ],
+      [...params, id],
     );
     if (!res.rows[0]) {
       throw new PierError('cron_job_not_found', `Cron job "${id}" was not found.`, 404);
@@ -344,7 +314,12 @@ export class PostgresCronStore implements CronStoreLike {
 
   async claimDueOccurrence(input: ClaimDueOccurrenceInput): Promise<ClaimDueOccurrenceResult> {
     this.ensureOpen();
-    return claimDueOccurrencePostgres(this.db, this.tables, input);
+    return claimRunPostgres(this.db, this.tables, input);
+  }
+
+  async claimManualRun(input: ClaimManualRunInput): Promise<ClaimManualRunResult> {
+    this.ensureOpen();
+    return manualClaimResult(await claimRunPostgres(this.db, this.tables, input));
   }
 
   async settleRunningRun(input: SettleRunningRunInput): Promise<SettleRunningRunResult> {

@@ -676,7 +676,11 @@ test('concurrent close() calls share one closePromise and wait until in-flight r
     },
   } as unknown as Parameters<typeof registerCronHandoverRebind>[0]['store'];
 
-  const harness = createEventHost(dir);
+  const harness = createEventHost(dir, {
+    onPluginEvent: () => () => {
+      throw new Error('unsubscribe failed');
+    },
+  });
   const handle = registerCronHandoverRebind({ store: delayedStore, host: harness.host });
   const inFlight = handle.handleEvent(makeHandoverEvent({ eventId: 'evt-slow' }));
   await rebindStarted;
@@ -697,4 +701,8 @@ test('concurrent close() calls share one closePromise and wait until in-flight r
   releaseRebind();
   await Promise.all([c1, c2, inFlight]);
   assert.equal(rebindFinished, true);
+  assert.equal(
+    harness.logs.filter((l) => l.msg === 'pier.cron.handover_unsubscribe_failed').length,
+    1,
+  );
 });

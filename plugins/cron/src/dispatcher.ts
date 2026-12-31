@@ -1,13 +1,17 @@
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { CronJob, CronRun, CronRunPayloadSnapshot } from './model.ts';
-import { isRetryableBusyError, type OnceBusyRetryPolicy } from './retry-policy.ts';
+import {
+  deliveredTurnResult,
+  isRetryableBusyError,
+  type OnceBusyRetryPolicy,
+} from './retry-policy.ts';
 import {
   cronErrorCodeOf,
   cronErrorMessageOf,
   validateCronPermissionMode,
 } from './spec-normalizer.ts';
-import type { CronStoreLike } from './store-types.ts';
+import type { CronStoreLike, SettleRunningRunInput } from './store-types.ts';
 
 export interface CronRunDispatcherDeps {
   readonly store: CronStoreLike;
@@ -78,11 +82,14 @@ export async function dispatchCronRun(
   const { job, run, payload, requestId, startMs } = input;
   const trigger = run.trigger;
 
+  let resolvedSessionId = run.sessionId;
+  let sendingToExisting = false;
+  let result: Pick<
+    SettleRunningRunInput,
+    'status' | 'error' | 'delivered' | 'incrementRunCount' | 'onceBusyRetry'
+  >;
+  let errorCode = 'runtime_turn_failed';
   try {
-    let resolvedSessionId: string | null = null;
-    const resolvedRequestId: string = requestId;
-    let turnFailed = false;
-
     if (payload.targetMode === 'existing-session') {
       if (!payload.sessionId) {
         throw new PierError('invalid_request', 'Job is missing target sessionId.', 400);
@@ -99,12 +106,13 @@ export async function dispatchCronRun(
         );
       }
 
+      sendingToExisting = true;
       const receipt = await host.sendSystemMessage(payload.sessionId, payload.prompt, requestId, {
         steerIfBusy: true,
         sender: { kind: 'cron', label: job.name },
       });
       resolvedSessionId = receipt.sessionId ?? payload.sessionId;
-      turnFailed = receipt.turnStatus === 'failed';
+      result = deliveredTurnResult(receipt.turnStatus === 'failed');
     } else {
       if (!payload.agent || !payload.cwd) {
         throw new PierError(
@@ -129,130 +137,73 @@ export async function dispatchCronRun(
         ...(safePermissionMode ? { settings: { permissionMode: safePermissionMode } } : {}),
       });
       resolvedSessionId = receipt.sessionId ?? null;
-      turnFailed = receipt.turnStatus === 'failed';
+      result = deliveredTurnResult(receipt.turnStatus === 'failed');
     }
-
-    if (turnFailed) {
-      throw new PierError(
-        'runtime_turn_failed',
-        'Prompt delivered, but target runtime reported a failed turn.',
-        502,
-      );
-    }
-
-    const finishMs = now();
-    const finishIso = new Date(finishMs).toISOString();
-    const durationMs = Math.max(0, finishMs - startMs);
-
-    if (store.isClosed()) {
-      return {
-        job,
-        run: {
-          ...run,
-          status: 'succeeded',
-          sessionId: resolvedSessionId,
-          requestId: resolvedRequestId,
-          finishedAt: finishIso,
-          durationMs,
-        },
-      };
-    }
-
-    const settlement = await store.settleRunningRun({
-      runId: run.id,
-      status: 'succeeded',
-      sessionId: resolvedSessionId,
-      requestId: resolvedRequestId,
-      finishedAt: finishIso,
-      durationMs,
-      error: null,
-      incrementRunCount: true,
-      ...(trigger === 'schedule' && job.kind === 'once'
-        ? { onceLifecycle: 'finalize' as const }
-        : {}),
-      resetRetryCount: true,
-    });
-    const finishedRun = settlement.run ?? run;
-    const updatedJob = settlement.job ?? job;
-    if (settlement.settled) {
-      emitCronRunEvent(host, 'job.succeeded', updatedJob, finishedRun);
-      host.notifyWorkspaceChange();
-    }
-    return { job: updatedJob, run: finishedRun };
   } catch (err) {
-    const finishMs = now();
-    const finishIso = new Date(finishMs).toISOString();
-    const durationMs = Math.max(0, finishMs - startMs);
-    const errorMsg = cronErrorMessageOf(err);
-    const errorCode = cronErrorCodeOf(err);
-
-    const retryableBusy =
-      job.kind === 'once' && payload.targetMode === 'existing-session' && isRetryableBusyError(err);
-    const canRetryOnceBusy = trigger === 'schedule' && retryableBusy;
-    const preserveRetryingManualBusy = trigger === 'manual' && retryableBusy && job.retryCount > 0;
-
-    if (store.isClosed()) {
-      host.log('warn', 'pier.cron.run_failed', {
-        jobId: job.id,
-        runId: run.id,
-        trigger,
-        code: errorCode,
-      });
-      return {
-        job,
-        run: {
-          ...run,
-          status: 'failed',
-          finishedAt: finishIso,
-          durationMs,
-          error: errorMsg,
-        },
-      };
-    }
-
-    const settlement = await store.settleRunningRun({
-      runId: run.id,
+    errorCode = cronErrorCodeOf(err);
+    const error = cronErrorMessageOf(err);
+    const busy = sendingToExisting && job.kind === 'once' && isRetryableBusyError(err);
+    result = {
       status: 'failed',
-      finishedAt: finishIso,
-      durationMs,
-      error: errorMsg,
-      incrementRunCount: !preserveRetryingManualBusy,
-      ...(canRetryOnceBusy
-        ? {
-            onceLifecycle: 'retry_or_abort' as const,
-            onceBusyRetry: {
-              ...onceBusyRetryPolicy,
-              rawError: errorMsg,
-            },
-          }
-        : trigger === 'schedule' && job.kind === 'once'
-          ? { onceLifecycle: 'finalize' as const }
-          : {}),
-    });
-    const failedRun = settlement.run ?? run;
-    const updatedJob = settlement.job ?? job;
-    if (settlement.retryScheduled) {
-      host.log('info', 'pier.cron.once_busy_retry_scheduled', {
-        jobId: job.id,
-        runId: run.id,
-        code: errorCode,
-        retryCount: updatedJob.retryCount,
-        nextRunAt: updatedJob.nextRunAt,
-      });
-    } else {
-      host.log('warn', 'pier.cron.run_failed', {
-        jobId: job.id,
-        runId: run.id,
-        trigger,
-        code: errorCode,
-      });
-    }
-    if (settlement.settled) {
-      emitCronRunEvent(host, 'job.failed', updatedJob, failedRun, {
-        retryScheduled: settlement.retryScheduled,
-      });
-      host.notifyWorkspaceChange();
-    }
-    return { job: updatedJob, run: failedRun };
+      error,
+      delivered: false,
+      incrementRunCount: true,
+      ...(busy ? { onceBusyRetry: { ...onceBusyRetryPolicy, rawError: error } } : {}),
+    };
   }
+
+  // A storage or notification error after a receipt must never be reclassified
+  // as a pre-delivery rejection or lead to a second settlement attempt.
+  const finishMs = now();
+  const timing = {
+    finishedAt: new Date(finishMs).toISOString(),
+    durationMs: Math.max(0, finishMs - startMs),
+  };
+  const failure = { jobId: job.id, runId: run.id, trigger, code: errorCode };
+  if (store.isClosed()) {
+    if (result.status === 'failed') host.log('warn', 'pier.cron.run_failed', failure);
+    return {
+      job,
+      run: {
+        ...run,
+        ...timing,
+        status: result.status,
+        sessionId: resolvedSessionId,
+        requestId,
+        error: result.error,
+      },
+    };
+  }
+
+  const settlement = await store.settleRunningRun({
+    runId: run.id,
+    sessionId: resolvedSessionId,
+    requestId,
+    ...timing,
+    ...result,
+  });
+  const finishedRun = settlement.run ?? run;
+  const updatedJob = settlement.job ?? job;
+  if (settlement.retryScheduled) {
+    host.log('info', 'pier.cron.once_busy_retry_scheduled', {
+      ...failure,
+      retryCount: updatedJob.retryCount,
+      nextRunAt: updatedJob.nextRunAt,
+    });
+  } else if (result.status === 'failed') {
+    host.log('warn', 'pier.cron.run_failed', failure);
+  }
+  if (settlement.settled) {
+    emitCronRunEvent(
+      host,
+      result.status === 'failed' ? 'job.failed' : 'job.succeeded',
+      updatedJob,
+      finishedRun,
+      {
+        retryScheduled: settlement.retryScheduled,
+      },
+    );
+    host.notifyWorkspaceChange();
+  }
+  return { job: updatedJob, run: finishedRun };
 }

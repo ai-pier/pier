@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import { dispatchCronRun, emitCronRunEvent } from './dispatcher.ts';
 import type {
@@ -8,7 +9,6 @@ import type {
   CronPluginOptions,
   CronRun,
   CronRunPayloadSnapshot,
-  CronRunTrigger,
   UpdateCronJobInput,
 } from './model.ts';
 import { recoverRunningCronRuns } from './recovery.ts';
@@ -20,7 +20,7 @@ import {
 } from './retry-policy.ts';
 import { computeNextRunAt } from './schedule.ts';
 import { cronErrorMessageOf, normalizeCronJobSpec } from './spec-normalizer.ts';
-import { getCronRunPayload, snapshotJobPayload, type CronStoreLike } from './store-types.ts';
+import { getCronRunPayload, type CronStoreLike } from './store-types.ts';
 
 const DEFAULT_MISFIRE_GRACE_MS = 60_000;
 const DEFAULT_MAX_TIMER_SLICE_MS = 3_600_000;
@@ -46,6 +46,7 @@ export class CronEngine {
   private readonly onceBusyRetryPolicy: OnceBusyRetryPolicy;
 
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private timerGeneration = 0;
   private scheduledForMs: number | null = null;
   private started = false;
   private closed = false;
@@ -125,11 +126,13 @@ export class CronEngine {
   }
 
   armTimer(): Promise<void> {
+    // A pending database read may complete after a newer armTimer() call.
+    const generation = ++this.timerGeneration;
     this.clearTimer();
     if (this.closed || !this.started || this.store.isClosed()) return Promise.resolve();
     const apply = (earliest: CronJob | undefined) => {
       if (this.closed || !this.started || this.store.isClosed()) return;
-      if (!earliest || !earliest.nextRunAt) return;
+      if (generation !== this.timerGeneration || !earliest?.nextRunAt) return;
       const targetMs = Date.parse(earliest.nextRunAt);
       if (!Number.isFinite(targetMs)) return;
       const rawDelay = targetMs - this.now();
@@ -150,7 +153,7 @@ export class CronEngine {
   }
 
   async createJob(input: CreateCronJobInput, ownerId: string | null = null): Promise<CronJob> {
-    const normalized = await normalizeCronJobSpec(
+    const { spec: normalized } = await normalizeCronJobSpec(
       {
         host: this.host,
         now: this.now,
@@ -174,7 +177,6 @@ export class CronEngine {
         misfirePolicy: input.misfirePolicy ?? this.defaultMisfirePolicy,
         runCount: 0,
       },
-      { requireFutureRunAt: true },
     );
 
     const job = await this.store.insertJob({
@@ -192,14 +194,7 @@ export class CronEngine {
     const nextTargetMode = patch.targetMode ?? existing.targetMode;
     const nextEnabled = patch.enabled ?? existing.enabled;
 
-    const scheduleChanged =
-      patch.kind !== undefined ||
-      patch.cron !== undefined ||
-      patch.runAt !== undefined ||
-      patch.timezone !== undefined ||
-      (patch.enabled === true && !existing.enabled);
-
-    const normalized = await normalizeCronJobSpec(
+    const { spec: normalized, scheduleChanged } = await normalizeCronJobSpec(
       {
         host: this.host,
         now: this.now,
@@ -249,19 +244,19 @@ export class CronEngine {
         misfirePolicy: patch.misfirePolicy ?? existing.misfirePolicy,
         runCount: existing.runCount,
       },
-      { requireFutureRunAt: scheduleChanged },
+      existing,
     );
 
-    const preservedNextRunAt =
-      !scheduleChanged && nextEnabled && existing.nextRunAt
-        ? existing.nextRunAt
-        : normalized.nextRunAt;
-    const resetRetryCount = scheduleChanged || !nextEnabled;
-
+    // Omit unchanged schedule columns from SQL. A concurrent claim, settlement or
+    // reschedule may have changed them since requireJob(), including to NULL.
+    const { enabled, kind, cron, runAt, timezone, nextRunAt, ...fields } = normalized;
     const updated = await this.store.updateJob(id, {
-      ...normalized,
-      nextRunAt: preservedNextRunAt,
-      ...(resetRetryCount ? { retryCount: 0 } : {}),
+      ...fields,
+      ...(scheduleChanged
+        ? { enabled, kind, cron, runAt, timezone, nextRunAt, retryCount: 0 }
+        : timezone !== existing.timezone
+          ? { timezone }
+          : {}),
     });
     await this.armTimer();
     this.host.notifyWorkspaceChange();
@@ -279,8 +274,7 @@ export class CronEngine {
 
   /** Manually execute a job right now and wait for the dispatch attempt to settle. */
   async runJobNow(id: string): Promise<{ job: CronJob; run: CronRun }> {
-    const job = await this.store.requireJob(id);
-    return this.executeJob(job, 'manual');
+    return this.executeManualRun(id);
   }
 
   /** Check due jobs at `now()` and dispatch any eligible ones. Exposed for deterministic testing. */
@@ -385,15 +379,23 @@ export class CronEngine {
           continue;
         }
 
-        if (skipError) {
+        if (claim.run.status !== 'running') {
           if (ownedToken) this.releaseJobSlot(job.id, ownedToken);
-          emitCronRunEvent(this.host, 'job.skipped', claim.job, claim.run);
+          if (claim.run.status === 'skipped') {
+            emitCronRunEvent(this.host, 'job.skipped', claim.job, claim.run);
+          } else if (claim.run.status === 'failed') {
+            emitCronRunEvent(this.host, 'job.failed', claim.job, claim.run);
+          }
           this.host.notifyWorkspaceChange();
           continue;
         }
 
         // Consume the exact authoritative snapshot persisted inside claimDueOccurrence.
-        const authoritativePayload = getCronRunPayload(claim.run) ?? snapshotJobPayload(claim.job);
+        const authoritativePayload = getCronRunPayload(claim.run);
+        if (!authoritativePayload) {
+          if (ownedToken) this.releaseJobSlot(job.id, ownedToken);
+          throw new Error('Missing scheduled claim payload');
+        }
         // Launch execution non-blocking so one slow runtime never stalls other scheduled jobs.
         this.launchClaimedExecution(claim.job, claim.run, authoritativePayload, ownedToken!);
       }
@@ -433,72 +435,41 @@ export class CronEngine {
     };
   }
 
-  private async executeJob(
-    job: CronJob,
-    trigger: CronRunTrigger,
-  ): Promise<{ job: CronJob; run: CronRun }> {
+  private async executeManualRun(jobId: string): Promise<{ job: CronJob; run: CronRun }> {
     const startMs = this.now();
     const startIso = new Date(startMs).toISOString();
 
-    // Per-job reentrancy guard with ownership token: never overlap concurrent runs.
-    const token = this.tryAcquireJobSlot(job.id);
-    if (!token) {
-      const error = 'Skipped: previous run is still in progress';
-      const skippedRun = await this.store.insertRun({
-        jobId: job.id,
-        trigger,
-        status: 'skipped',
-        sessionId: job.sessionId,
-        requestId: null,
-        startedAt: startIso,
-        finishedAt: startIso,
-        durationMs: 0,
-        error,
-      });
-      const updated =
-        (await this.store.updateJobRuntimeState(job.id, {
-          lastRunAt: startIso,
-          lastStatus: 'skipped',
-          lastError: error,
-          updatedAt: startIso,
-        })) ?? job;
-      emitCronRunEvent(this.host, 'job.skipped', updated, skippedRun);
-      this.host.notifyWorkspaceChange();
-      return { job: updated, run: skippedRun };
-    }
-
+    // Per-process reentrancy guard before DB claim so a same-process tick() that
+    // acquired the slot prior to its async DB round-trip cannot overlap with manual run.
+    const token = this.tryAcquireJobSlot(jobId);
     try {
       const requestId = randomUUID();
-      const payload = snapshotJobPayload(job);
-      const run = await this.store.insertRun({
-        jobId: job.id,
-        trigger,
-        status: 'running',
-        sessionId: payload.targetMode === 'existing-session' ? payload.sessionId : null,
-        requestId,
-        payload,
+      const claim = await this.store.claimManualRun({
+        jobId,
+        localOverlap: !token,
+        operationId: requestId,
         startedAt: startIso,
-        finishedAt: null,
-        durationMs: null,
-        error: null,
       });
+      if (!claim.claimed) {
+        if (claim.reason === 'not_found') {
+          throw new PierError('cron_job_not_found', `Cron job "${jobId}" was not found.`, 404);
+        }
+        emitCronRunEvent(this.host, 'job.skipped', claim.job, claim.run);
+        this.host.notifyWorkspaceChange();
+        return { job: claim.job, run: claim.run };
+      }
 
-      await this.store.updateJobRuntimeState(job.id, {
-        lastRunAt: startIso,
-        lastStatus: 'running',
-        lastError: null,
-        updatedAt: startIso,
-      });
-
+      const payload = getCronRunPayload(claim.run);
+      if (!payload) throw new Error('Missing manual claim payload');
       return await dispatchCronRun(this.dispatcherDeps(), {
-        job,
-        run,
+        job: claim.job,
+        run: claim.run,
         payload,
         requestId,
         startMs,
       });
     } finally {
-      this.releaseJobSlot(job.id, token);
+      if (token) this.releaseJobSlot(jobId, token);
       if (!this.closed && !this.store.isClosed()) {
         await this.armTimer();
       }

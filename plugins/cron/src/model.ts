@@ -65,6 +65,11 @@ export interface CronRunPayloadSnapshot {
   deviceId: string | null;
   prompt: string;
   permissionMode: string | null;
+  /**
+   * Original pending/retrying `nextRunAt` atomically held by a manual one-shot claim
+   * so confirmed pre-delivery busy rejections can restore the pending schedule safely.
+   */
+  heldNextRunAt?: string | null;
 }
 
 export interface CronRun {

@@ -7,6 +7,7 @@ import {
   cronMisfirePolicies,
   cronTargetModes,
   type CreateCronJobInput,
+  type CronJob,
   type CronMisfirePolicy,
 } from './model.ts';
 import { truncateCronError } from './retry-policy.ts';
@@ -123,7 +124,7 @@ export async function normalizeCronJobSpec(
     allowElevatedPermissionModes: boolean;
   },
   input: NormalizeCronJobSpecInput,
-  options: { requireFutureRunAt: boolean },
+  existing?: CronJob,
 ) {
   const name = input.name.trim();
   if (!name || name.length > cronLimits.maxNameChars) {
@@ -205,7 +206,11 @@ export async function normalizeCronJobSpec(
     } catch (err) {
       throw new PierError(cronErrorCodeOf(err), cronErrorMessageOf(err), 400);
     }
-    if (input.enabled && options.requireFutureRunAt && Date.parse(runAt) <= nowMs) {
+    if (
+      input.enabled &&
+      (!existing?.enabled || existing.runAt !== runAt) &&
+      Date.parse(runAt) <= nowMs
+    ) {
       throw new PierError(
         'invalid_run_at',
         'One-shot job runAt must be in the future when enabled.',
@@ -292,41 +297,53 @@ export async function normalizeCronJobSpec(
     );
   }
 
-  let nextRunAt: string | null;
+  // Compare canonical values once, including when the editor posts the full form.
+  const scheduleChanged =
+    !existing ||
+    input.enabled !== existing.enabled ||
+    input.kind !== existing.kind ||
+    cron !== existing.cron ||
+    runAt !== existing.runAt ||
+    (input.kind === 'cron' && timezone !== existing.timezone);
+  let nextRunAt: string | null = null;
   try {
-    nextRunAt = computeNextRunAt(
-      {
-        enabled: input.enabled,
-        kind: input.kind,
-        cron,
-        runAt,
-        timezone,
-        maxRuns,
-        runCount: input.runCount,
-      },
-      nowMs,
-    );
+    if (scheduleChanged)
+      nextRunAt = computeNextRunAt(
+        {
+          enabled: input.enabled,
+          kind: input.kind,
+          cron,
+          runAt,
+          timezone,
+          maxRuns,
+          runCount: input.runCount,
+        },
+        nowMs,
+      );
   } catch (err) {
     throw new PierError(cronErrorCodeOf(err), cronErrorMessageOf(err), 400);
   }
 
   return {
-    name,
-    enabled: input.enabled,
-    kind: input.kind,
-    cron,
-    runAt,
-    timezone,
-    targetMode: input.targetMode,
-    sessionId,
-    agent,
-    cwd,
-    deviceId,
-    prompt,
-    permissionMode,
-    maxRuns,
-    misfirePolicy: input.misfirePolicy,
-    nextRunAt,
-    nowIso: new Date(nowMs).toISOString(),
+    scheduleChanged,
+    spec: {
+      name,
+      enabled: input.enabled,
+      kind: input.kind,
+      cron,
+      runAt,
+      timezone,
+      targetMode: input.targetMode,
+      sessionId,
+      agent,
+      cwd,
+      deviceId,
+      prompt,
+      permissionMode,
+      maxRuns,
+      misfirePolicy: input.misfirePolicy,
+      nextRunAt,
+      nowIso: new Date(nowMs).toISOString(),
+    },
   };
 }

@@ -83,6 +83,7 @@ export function parseCronRunPayload(raw: string | null | undefined): CronRunPayl
     if (obj.targetMode !== 'existing-session' && obj.targetMode !== 'new-session') return null;
     if (typeof obj.prompt !== 'string') return null;
     const optStr = (v: unknown) => (typeof v === 'string' ? v : null);
+    const heldNextRunAt = typeof obj.heldNextRunAt === 'string' ? obj.heldNextRunAt : undefined;
     return {
       targetMode: obj.targetMode,
       sessionId: optStr(obj.sessionId),
@@ -91,6 +92,7 @@ export function parseCronRunPayload(raw: string | null | undefined): CronRunPayl
       deviceId: optStr(obj.deviceId),
       prompt: obj.prompt,
       permissionMode: optStr(obj.permissionMode),
+      ...(heldNextRunAt !== undefined ? { heldNextRunAt } : {}),
     };
   } catch {
     return null;
@@ -186,11 +188,12 @@ export interface InsertJobRecord {
 
 export interface UpdateJobRecord {
   name: string;
-  enabled: boolean;
-  kind: CronJobKind;
-  cron: string | null;
-  runAt: string | null;
-  timezone: string;
+  /** Omit (`undefined`) to preserve the database's current `enabled` state atomically. */
+  enabled?: boolean;
+  kind?: CronJobKind;
+  cron?: string | null;
+  runAt?: string | null;
+  timezone?: string;
   targetMode: CronTargetMode;
   sessionId: string | null;
   agent: string | null;
@@ -200,9 +203,37 @@ export interface UpdateJobRecord {
   permissionMode: string | null;
   maxRuns: number | null;
   misfirePolicy: CronMisfirePolicy;
-  nextRunAt: string | null;
+  /** Omit (`undefined`) to preserve the database's current `next_run_at` atomically (including `NULL`). */
+  nextRunAt?: string | null;
   retryCount?: number;
   nowIso: string;
+}
+
+/** Only fixed column names can reach SQL. Omission and explicit NULL are distinct. */
+export function jobUpdateColumns(input: UpdateJobRecord) {
+  const columns = {
+    name: input.name,
+    enabled: input.enabled,
+    kind: input.kind,
+    cron_expr: input.cron,
+    run_at: input.runAt,
+    timezone: input.timezone,
+    target_mode: input.targetMode,
+    session_id: input.sessionId,
+    agent: input.agent,
+    cwd: input.cwd,
+    device_id: input.deviceId,
+    prompt: input.prompt,
+    permission_mode: input.permissionMode,
+    max_runs: input.maxRuns,
+    misfire_policy: input.misfirePolicy,
+    next_run_at: input.nextRunAt,
+    retry_count: input.retryCount,
+    updated_at: input.nowIso,
+  } satisfies Partial<CronJobRow>;
+  return Object.entries(columns).filter(
+    (entry): entry is [string, string | number | boolean | null] => entry[1] !== undefined,
+  );
 }
 
 export interface InsertRunRecord {
@@ -263,6 +294,19 @@ export type ClaimDueOccurrenceResult =
   | { claimed: true; job: CronJob; run: CronRun }
   | { claimed: false };
 
+export interface ClaimManualRunInput {
+  /** A local tick may own the slot before its transaction starts. */
+  localOverlap?: boolean;
+  jobId: string;
+  operationId: string;
+  startedAt: string;
+}
+
+export type ClaimManualRunResult =
+  | { claimed: true; job: CronJob; run: CronRun }
+  | { claimed: false; reason: 'not_found' }
+  | { claimed: false; reason: 'in_flight'; job: CronJob; run: CronRun };
+
 export interface OnceBusyRetrySpec {
   maxAttempts: number;
   baseDelayMs: number;
@@ -280,16 +324,9 @@ export interface SettleRunningRunInput {
   durationMs: number;
   error: string | null;
   incrementRunCount: boolean;
-  /**
-   * Lifecycle transition for one-shot (`once`) scheduled runs:
-   * - `'finalize'`: disable the one-shot job if it has not been concurrently rescheduled.
-   * - `'retry_or_abort'`: evaluate `onceBusyRetry` against the locked latest job row and either
-   *   keep `enabled=true` with bounded backoff `nextRunAt` + incremented `retryCount`, or abort.
-   */
-  onceLifecycle?: 'finalize' | 'retry_or_abort';
-  /** Reset `retry_count = 0` on settlement (used when delivery succeeds). */
-  resetRetryCount?: boolean;
-  /** Required when `onceLifecycle === 'retry_or_abort'`. */
+  /** A receipt confirms delivery even when the target turn failed. */
+  delivered: boolean;
+  /** Only set for a confirmed pre-delivery busy rejection. */
   onceBusyRetry?: OnceBusyRetrySpec;
 }
 
@@ -326,6 +363,7 @@ export interface CronStoreLike {
   rebindEnabledJobsForSessions(input: RebindSessionJobsInput): MaybePromise<ReboundCronJob[]>;
   deleteJob(id: string): MaybePromise<boolean>;
   claimDueOccurrence(input: ClaimDueOccurrenceInput): MaybePromise<ClaimDueOccurrenceResult>;
+  claimManualRun(input: ClaimManualRunInput): MaybePromise<ClaimManualRunResult>;
   settleRunningRun(input: SettleRunningRunInput): MaybePromise<SettleRunningRunResult>;
   listRunningRuns(): MaybePromise<CronRun[]>;
   insertRun(input: InsertRunRecord): MaybePromise<CronRun>;

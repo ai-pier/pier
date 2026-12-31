@@ -1,12 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
-import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import { createHash } from 'node:crypto';
+import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import { cronLimits } from './model.ts';
+import { planRunClaim, type ClaimInput } from './claim-plan.ts';
 import { computeJobSettlementPlan } from './retry-policy.ts';
 import {
   rowToCronJob,
   rowToCronRun,
-  snapshotJobPayload,
-  type ClaimDueOccurrenceInput,
   type ClaimDueOccurrenceResult,
   type CronJobRow,
   type CronRunRow,
@@ -162,112 +161,77 @@ export async function migratePostgresCronSchema(
   });
 }
 
-/**
- * Atomically claim a due occurrence `(jobId, scheduledAt)` across concurrent
- * scheduler instances in one PostgreSQL transaction using CAS on `(id, enabled, next_run_at)`
- * plus a unique partial index on `(job_id, scheduled_at)`.
- */
-export async function claimDueOccurrencePostgres(
+async function trimRetainedRunsPostgres(
+  tx: PluginSqlExecutor,
+  tables: PostgresCronTables,
+  jobId: string,
+): Promise<void> {
+  await tx.query(
+    `DELETE FROM ${tables.runsTable}
+      WHERE job_id = $1
+        AND status <> 'running'
+        AND seq NOT IN (
+          SELECT seq FROM ${tables.runsTable}
+           WHERE job_id = $1
+           ORDER BY started_at DESC, seq DESC
+           LIMIT $2
+        )`,
+    [jobId, cronLimits.maxRunsRetainedPerJob],
+  );
+}
+
+/** All triggers serialize on the same job row, including across processes. */
+export async function claimRunPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresCronTables,
-  input: ClaimDueOccurrenceInput,
+  input: ClaimInput,
 ): Promise<ClaimDueOccurrenceResult> {
-  class DuplicateOccurrenceError extends Error {}
-  try {
-    return await db.transaction<ClaimDueOccurrenceResult>(async (tx) => {
-      const incRunCount = input.incrementRunCount ? 1 : 0;
-      const updated = await tx.query<CronJobRow>(
-        `UPDATE ${tables.jobsTable}
-            SET enabled = $1,
-                next_run_at = $2,
-                run_count = run_count + $3,
-                last_run_at = $4,
-                last_status = $5,
-                last_error = $6,
-                updated_at = $7
-          WHERE id = $8 AND enabled = TRUE AND next_run_at = $9
-         RETURNING *`,
-        [
-          input.nextEnabled,
-          input.nextRunAt,
-          incRunCount,
-          input.startedAt,
-          input.status,
-          input.error,
-          input.startedAt,
-          input.jobId,
-          input.scheduledAt,
-        ],
-      );
-      if (!updated.rows[0]) {
-        return { claimed: false };
-      }
+  return db.transaction<ClaimDueOccurrenceResult>(async (tx) => {
+    const locked = await tx.query<CronJobRow>(
+      `SELECT * FROM ${tables.jobsTable} WHERE id = $1 FOR UPDATE`,
+      [input.jobId],
+    );
+    if (!locked.rows[0]) return { claimed: false };
 
-      // Derive immutable sessionId & payload_json directly from the row-locked
-      // RETURNING job row so concurrent rebind/edit changes are never overwritten
-      // by a stale scan-time snapshot.
-      const claimedJob = rowToCronJob(updated.rows[0]);
-      const runId = randomUUID();
-      const resolvedSessionId =
-        input.status !== 'running' || claimedJob.targetMode === 'existing-session'
-          ? claimedJob.sessionId
-          : null;
-      const resolvedPayload =
-        input.status === 'running'
-          ? input.payload === null
-            ? null
-            : snapshotJobPayload(claimedJob)
-          : null;
-      const payloadJson = resolvedPayload ? JSON.stringify(resolvedPayload) : null;
-      const inserted = await tx.query<CronRunRow>(
-        `INSERT INTO ${tables.runsTable} (
-          id, job_id, trigger, status, session_id, request_id,
-          scheduled_at, payload_json, started_at, finished_at, duration_ms, error
-        ) VALUES ($1, $2, 'schedule', $3, $4, $5, $6, $7, $8, $9, $10, $11)
-        ON CONFLICT (job_id, scheduled_at) WHERE scheduled_at IS NOT NULL DO NOTHING
-        RETURNING ${CRON_RUN_COLUMNS}`,
-        [
-          runId,
-          input.jobId,
-          input.status,
-          resolvedSessionId,
-          input.operationId,
-          input.scheduledAt,
-          payloadJson,
-          input.startedAt,
-          input.finishedAt,
-          input.durationMs,
-          input.error,
-        ],
-      );
-      if (!inserted.rows[0]) {
-        throw new DuplicateOccurrenceError();
-      }
+    // Use a fresh statement after the lock to see the preceding owner's committed run.
+    const active = await tx.query<{ present: number }>(
+      `SELECT 1 AS present FROM ${tables.runsTable} WHERE job_id = $1 AND status = 'running' LIMIT 1`,
+      [input.jobId],
+    );
+    const plan = planRunClaim(rowToCronJob(locked.rows[0]), input, active.rows.length > 0);
+    if (!plan) return { claimed: false };
 
-      await tx.query(
-        `DELETE FROM ${tables.runsTable}
-          WHERE job_id = $1
-            AND seq NOT IN (
-              SELECT seq FROM ${tables.runsTable}
-               WHERE job_id = $1
-               ORDER BY started_at DESC, seq DESC
-               LIMIT $2
-            )`,
-        [input.jobId, cronLimits.maxRunsRetainedPerJob],
-      );
-
-      return {
-        claimed: true,
-        job: claimedJob,
-        run: rowToCronRun(inserted.rows[0]),
-      };
-    });
-  } catch (err) {
-    if (err instanceof DuplicateOccurrenceError) {
-      return { claimed: false };
-    }
-    throw err;
-  }
+    const inserted = await tx.query<CronRunRow>(
+      `INSERT INTO ${tables.runsTable} (${CRON_RUN_COLUMNS})
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+       ON CONFLICT (job_id, scheduled_at) WHERE scheduled_at IS NOT NULL DO NOTHING
+       RETURNING ${CRON_RUN_COLUMNS}`,
+      plan.runValues,
+    );
+    if (!inserted.rows[0]) return { claimed: false };
+    const updated = await tx.query<CronJobRow>(
+      `UPDATE ${tables.jobsTable}
+          SET enabled = $1, next_run_at = $2, run_count = run_count + $3,
+              last_run_at = $4, last_status = $5, last_error = $6, updated_at = $4
+        WHERE id = $7 RETURNING *`,
+      [
+        plan.enabled,
+        plan.nextRunAt,
+        plan.increment,
+        input.startedAt,
+        plan.status,
+        plan.error,
+        input.jobId,
+      ],
+    );
+    if (!updated.rows[0]) throw new Error('Locked cron job disappeared during claim');
+    await trimRetainedRunsPostgres(tx, tables, input.jobId);
+    return {
+      claimed: true,
+      job: rowToCronJob(updated.rows[0]),
+      run: rowToCronRun(inserted.rows[0]),
+    };
+  });
 }
 
 /**

@@ -3,6 +3,7 @@ import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { CronJob, CronRun, CronRunPayloadSnapshot } from './model.ts';
 import {
   DEFAULT_ONCE_BUSY_RETRY_POLICY,
+  deliveredTurnResult,
   formatOnceRetryWindowExpiredError,
   isOnceRetryWindowExpired,
   isRetryableBusyErrorCode,
@@ -62,7 +63,7 @@ export async function recoverRunningCronRuns(
 
   for (const run of runningRuns) {
     const elapsedMs = durationSince(run.startedAt, nowMs);
-    const finalizeOnce = run.trigger === 'schedule' ? ('finalize' as const) : undefined;
+    const payload = getCronRunPayload(run);
 
     if (!run.requestId || typeof host.readOperation !== 'function') {
       const settled = await store.settleRunningRun({
@@ -71,8 +72,8 @@ export async function recoverRunningCronRuns(
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error: 'Interrupted by daemon restart',
+        delivered: false,
         incrementRunCount: false,
-        onceLifecycle: finalizeOnce,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -90,30 +91,21 @@ export async function recoverRunningCronRuns(
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        delivered: false,
         incrementRunCount: false,
-        onceLifecycle: finalizeOnce,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
     }
 
     if (op?.state === 'completed' && op.receipt) {
-      const turnFailed = op.receipt.turnStatus === 'failed';
-      const status = turnFailed ? 'failed' : 'succeeded';
-      const error = turnFailed
-        ? 'Prompt delivered, but target runtime reported a failed turn.'
-        : null;
       const settled = await store.settleRunningRun({
         runId: run.id,
-        status,
+        ...deliveredTurnResult(op.receipt.turnStatus === 'failed'),
         sessionId: op.receipt.sessionId ?? run.sessionId,
         requestId: run.requestId,
         finishedAt: nowIso,
         durationMs: elapsedMs,
-        error,
-        incrementRunCount: true,
-        onceLifecycle: finalizeOnce,
-        resetRetryCount: !turnFailed,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -121,32 +113,19 @@ export async function recoverRunningCronRuns(
 
     if (op?.state === 'failed') {
       const error = op.error?.message || op.error?.code || 'Failed before daemon restart';
-      const job = await store.getJob(run.jobId);
-      const payload = getCronRunPayload(run);
-      const targetMode = payload?.targetMode ?? job?.targetMode;
-      const canRetryOnceBusy =
-        Boolean(job) &&
-        job!.kind === 'once' &&
-        run.trigger === 'schedule' &&
+      const targetMode = payload?.targetMode ?? (await store.getJob(run.jobId))?.targetMode;
+      const busy =
         targetMode === 'existing-session' &&
         isRetryableBusyErrorCode(op.error?.code, op.error?.details);
-
       const settled = await store.settleRunningRun({
         runId: run.id,
         status: 'failed',
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        delivered: false,
         incrementRunCount: true,
-        ...(canRetryOnceBusy
-          ? {
-              onceLifecycle: 'retry_or_abort' as const,
-              onceBusyRetry: {
-                ...retryPolicy,
-                rawError: error,
-              },
-            }
-          : { onceLifecycle: finalizeOnce }),
+        ...(busy ? { onceBusyRetry: { ...retryPolicy, rawError: error } } : {}),
       });
       if (settled.settled) reconciledCount += 1;
       continue;
@@ -169,16 +148,17 @@ export async function recoverRunningCronRuns(
         finishedAt: nowIso,
         durationMs: elapsedMs,
         error,
+        delivered: false,
         incrementRunCount: false,
-        onceLifecycle: finalizeOnce,
       });
       if (settled.settled) reconciledCount += 1;
       continue;
     }
 
-    // op === undefined: crashed AFTER atomic claimDueOccurrence and BEFORE reaching journal.
-    const job = await store.getJob(run.jobId);
-    if (job && run.trigger === 'schedule') {
+    // Only scheduled claims can resume from their original operation ID.
+    // A missing manual journal entry does not establish a busy rejection.
+    const job = run.trigger === 'schedule' ? await store.getJob(run.jobId) : undefined;
+    if (job) {
       const graceAnchor = run.scheduledAt ?? run.startedAt;
       const isOnceRetry = job.kind === 'once' && job.retryCount > 0;
 
@@ -190,8 +170,8 @@ export async function recoverRunningCronRuns(
             finishedAt: nowIso,
             durationMs: elapsedMs,
             error: formatOnceRetryWindowExpiredError(job.retryCount),
+            delivered: false,
             incrementRunCount: true,
-            onceLifecycle: 'finalize',
           });
           if (settled.settled) reconciledCount += 1;
           continue;
@@ -206,15 +186,14 @@ export async function recoverRunningCronRuns(
             finishedAt: nowIso,
             durationMs: 0,
             error,
+            delivered: false,
             incrementRunCount: false,
-            onceLifecycle: 'finalize',
           });
           if (settled.settled) reconciledCount += 1;
           continue;
         }
       }
 
-      const payload = getCronRunPayload(run);
       if (!payload) {
         // Legacy running row without immutable payload snapshot: refuse to re-send using mutated job fields.
         const settled = await store.settleRunningRun({
@@ -223,8 +202,8 @@ export async function recoverRunningCronRuns(
           finishedAt: nowIso,
           durationMs: elapsedMs,
           error: 'Interrupted by daemon restart (missing immutable run payload snapshot)',
+          delivered: false,
           incrementRunCount: false,
-          onceLifecycle: 'finalize',
         });
         if (settled.settled) reconciledCount += 1;
         continue;
@@ -240,8 +219,8 @@ export async function recoverRunningCronRuns(
       finishedAt: nowIso,
       durationMs: elapsedMs,
       error: 'Interrupted by daemon restart',
+      delivered: false,
       incrementRunCount: false,
-      onceLifecycle: finalizeOnce,
     });
     if (settled.settled) reconciledCount += 1;
   }

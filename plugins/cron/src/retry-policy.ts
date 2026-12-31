@@ -6,7 +6,11 @@ import {
   type CronRun,
   type CronRunStatus,
 } from './model.ts';
-import type { OnceBusyRetrySpec, SettleRunningRunInput } from './store-types.ts';
+import {
+  getCronRunPayload,
+  type OnceBusyRetrySpec,
+  type SettleRunningRunInput,
+} from './store-types.ts';
 
 export const DEFAULT_ONCE_BUSY_RETRY_MAX_ATTEMPTS = 16;
 export const DEFAULT_ONCE_BUSY_RETRY_BASE_DELAY_MS = 15_000;
@@ -212,6 +216,16 @@ export function evaluateOnceBusyRetry(input: {
   };
 }
 
+/** The receipt, independent of the turn outcome, proves delivery. */
+export function deliveredTurnResult(turnFailed: boolean) {
+  return {
+    delivered: true,
+    status: turnFailed ? ('failed' as const) : ('succeeded' as const),
+    error: turnFailed ? 'Prompt delivered, but target runtime reported a failed turn.' : null,
+    incrementRunCount: true,
+  };
+}
+
 export interface JobSettlementPlan {
   readonly runError: string | null;
   readonly nextRunCount: number;
@@ -230,10 +244,32 @@ export interface JobSettlementPlan {
  */
 export function computeJobSettlementPlan(
   job: CronJob,
-  run: Pick<CronRun, 'trigger' | 'scheduledAt' | 'startedAt'>,
+  run: CronRun,
   input: SettleRunningRunInput,
 ): JobSettlementPlan {
-  if (input.onceLifecycle === 'retry_or_abort' && input.onceBusyRetry) {
+  const heldNextRunAt = getCronRunPayload(run)?.heldNextRunAt ?? null;
+
+  const once = job.kind === 'once';
+  const manual = run.trigger === 'manual';
+  // Manual rows created before atomic claims left their retry in next_run_at.
+  const legacyRetry = manual && once && heldNextRunAt === null && job.retryCount > 0;
+  const busy = !input.delivered && input.onceBusyRetry;
+  if (manual && busy && (heldNextRunAt !== null || legacyRetry)) {
+    // A pause, new schedule or kind change made during dispatch takes priority.
+    const restore = once && job.enabled && job.nextRunAt === null;
+    return {
+      runError: input.error,
+      nextRunCount: job.runCount,
+      nextRetryCount: job.retryCount,
+      nextEnabled: job.enabled,
+      nextRunAt: restore ? heldNextRunAt : job.nextRunAt,
+      lastStatus: input.status,
+      lastError: input.error,
+      retryScheduled: false,
+    };
+  }
+
+  if (!manual && busy) {
     // Only reschedule when the job is still an active, un-rescheduled one-shot job;
     // respect concurrent pause/reschedule/kind changes made while the attempt was in flight.
     if (job.kind === 'once' && job.enabled && job.nextRunAt === null) {
@@ -243,7 +279,7 @@ export function computeJobSettlementPlan(
         job,
         run,
         finishedAtMs,
-        spec: input.onceBusyRetry,
+        spec: busy,
       });
 
       if (decision.action === 'retry') {
@@ -290,20 +326,9 @@ export function computeJobSettlementPlan(
 
   const nextRunCount = input.incrementRunCount ? job.runCount + 1 : job.runCount;
   const reachedMax = input.incrementRunCount && job.maxRuns !== null && nextRunCount >= job.maxRuns;
-
-  // Manual delivery succeeding while a one-shot job is waiting to retry satisfies the
-  // pending one-shot occurrence and cancels remaining scheduled retries to prevent duplicates.
-  const manualDeliveredRetryingOnce =
-    run.trigger === 'manual' &&
-    job.kind === 'once' &&
-    job.retryCount > 0 &&
-    input.status === 'succeeded';
-
-  const finalizeUnrescheduledOnce =
-    input.onceLifecycle === 'finalize' && job.kind === 'once' && job.nextRunAt === null;
-
-  const shouldDisable = reachedMax || finalizeUnrescheduledOnce || manualDeliveredRetryingOnce;
-  const nextRetryCount = input.resetRetryCount || manualDeliveredRetryingOnce ? 0 : job.retryCount;
+  const finalizeOnce = once && job.nextRunAt === null && (!manual || heldNextRunAt !== null);
+  const shouldDisable = reachedMax || finalizeOnce || legacyRetry;
+  const nextRetryCount = input.delivered ? 0 : job.retryCount;
 
   return {
     runError: input.error,

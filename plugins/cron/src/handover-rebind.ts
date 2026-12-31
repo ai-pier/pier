@@ -224,7 +224,7 @@ export function registerCronHandoverRebind(
         try {
           unsub?.();
         } catch {
-          /* ignore cleanup errors */
+          host.log('warn', 'pier.cron.handover_unsubscribe_failed', {});
         }
         closePromise = queue.then(() => {
           seenEventIds.clear();
