@@ -98,8 +98,8 @@ async function runAtomicClaimAndCrashRecoverySuite(
 
   // Simulate atomic claim committing right before daemon crash (no journal entry written).
   nowMs = Date.parse('2026-12-27T10:05:00.000Z');
-  const store2 = await createStore();
-  const claimed = await store2.claimDueOccurrence({
+  const crashedStore2 = await createStore();
+  const claimed = await crashedStore2.claimDueOccurrence({
     jobId: onceJob.id,
     scheduledAt: '2026-12-27T10:05:00.000Z',
     nextRunAt: null,
@@ -125,6 +125,8 @@ async function runAtomicClaimAndCrashRecoverySuite(
       return receipt;
     },
   });
+  await crashedStore2.close();
+  const store2 = await createStore();
   const engine2 = new CronEngine(store2, hostAfterCrash1, { now: () => nowMs + 1000 });
   await engine2.start();
   await engine2.waitForIdle();
@@ -151,10 +153,10 @@ async function runAtomicClaimAndCrashRecoverySuite(
   });
   await engine3.close();
 
-  const store4 = await createStore();
+  const crashedStore4 = await createStore();
   const scheduledAt = periodicJob.nextRunAt!;
   const opAlreadySent = 'op-already-in-journal';
-  const claim2 = await store4.claimDueOccurrence({
+  const claim2 = await crashedStore4.claimDueOccurrence({
     jobId: periodicJob.id,
     scheduledAt,
     nextRunAt: '2026-12-27T10:15:00.000Z',
@@ -177,6 +179,8 @@ async function runAtomicClaimAndCrashRecoverySuite(
   });
 
   const sendsBeforeRestart = sentRequests.length;
+  await crashedStore4.close();
+  const store4 = await createStore();
   const engine4 = new CronEngine(store4, hostAfterCrash1, {
     now: () => Date.parse(scheduledAt) + 2000,
   });
@@ -243,7 +247,6 @@ test('E18 (SQLite): atomic claim, crash recovery via journal without loss or dup
 
 test('E18 (PGlite): dual concurrent CronEngine schedulers claim due occurrence strictly once + crash recovery parity', async (t) => {
   const pg = new PGlite();
-  t.after(() => pg.close());
 
   const dbCtx = makePgliteContext(pg, 'cron_e18');
   const openPgStore = async () => {
@@ -274,6 +277,7 @@ test('E18 (PGlite): dual concurrent CronEngine schedulers claim due occurrence s
     await engineA.close();
     await engineB.close();
   });
+  t.after(() => pg.close());
 
   const job = await engineA.createJob({
     name: 'Dual PG Contention Once',
@@ -500,9 +504,9 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
     });
     await engine1.close();
 
-    const store2 = await backend.open();
+    const crashedStore2 = await backend.open();
     // Claim Job A with original snapshot, then mutate Job A's sessionId & prompt before restart!
-    const claimA = await store2.claimDueOccurrence({
+    const claimA = await crashedStore2.claimDueOccurrence({
       jobId: jobA.id,
       scheduledAt: '2026-12-27T17:05:00.000Z',
       nextRunAt: null,
@@ -518,7 +522,7 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
     });
     assert.equal(claimA.claimed, true);
     assert.equal(claimA.run.scheduledAt, '2026-12-27T17:05:00.000Z');
-    await store2.updateJob(jobA.id, {
+    await crashedStore2.updateJob(jobA.id, {
       name: jobA.name,
       enabled: false,
       kind: jobA.kind,
@@ -539,7 +543,7 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
     });
 
     // Claim Job B WITHOUT payload snapshot (simulating pre-migration legacy running row)
-    const claimB = await store2.claimDueOccurrence({
+    const claimB = await crashedStore2.claimDueOccurrence({
       jobId: jobB.id,
       scheduledAt: '2026-12-27T17:06:00.000Z',
       nextRunAt: null,
@@ -556,7 +560,7 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
     assert.equal(claimB.claimed, true);
 
     // Claim Job C at +59s after scheduledAt
-    const claimC = await store2.claimDueOccurrence({
+    const claimC = await crashedStore2.claimDueOccurrence({
       jobId: jobC.id,
       scheduledAt: '2026-12-27T17:10:00.000Z',
       nextRunAt: null,
@@ -610,7 +614,7 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
     // or verify Job A with run-once / within grace: let's set now = 17:11:01 and test C's grace,
     // while giving Job A a dedicated recovery window below.
     // Update Job A misfirePolicy to 'run-once' so it resumes at 17:11:01 using its ORIGINAL snapshot!
-    await store2.updateJob(jobA.id, {
+    await crashedStore2.updateJob(jobA.id, {
       name: jobA.name,
       enabled: false,
       kind: jobA.kind,
@@ -629,7 +633,7 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
       nextRunAt: null,
       nowIso: '2026-12-27T17:05:03.000Z',
     });
-    await store2.updateJob(jobB.id, {
+    await crashedStore2.updateJob(jobB.id, {
       name: jobB.name,
       enabled: false,
       kind: jobB.kind,
@@ -649,6 +653,8 @@ test('R1 P1-4 & P2-2: recovery uses immutable persisted run payload snapshot, re
       nowIso: '2026-12-27T17:06:02.000Z',
     });
 
+    await crashedStore2.close();
+    const store2 = await backend.open();
     const engineRestart = new CronEngine(store2, restartHost, {
       now: () => Date.parse('2026-12-27T17:11:01.000Z'),
       misfireGraceMs: 60_000,

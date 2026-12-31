@@ -1,3 +1,4 @@
+import { RUN_LEASE_MS, SQLITE_NOW_MS } from './run-lease.ts';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { cronLimits, type CronJob, type CronRun } from './model.ts';
 import { planRunClaim, type ClaimInput } from './claim-plan.ts';
@@ -89,23 +90,38 @@ export function initCronSqliteSchema(db: DatabaseSync): void {
       ON cron_runs(job_id, started_at DESC);
   `);
 
-  const jobColumns = db.prepare('PRAGMA table_info(cron_jobs)').all() as Array<{ name: string }>;
-  if (!jobColumns.some((col) => col.name === 'retry_count')) {
-    db.exec('ALTER TABLE cron_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
-  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const jobColumns = db.prepare('PRAGMA table_info(cron_jobs)').all() as Array<{ name: string }>;
+    if (!jobColumns.some((col) => col.name === 'retry_count')) {
+      db.exec('ALTER TABLE cron_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0');
+    }
 
-  const runColumns = db.prepare('PRAGMA table_info(cron_runs)').all() as Array<{ name: string }>;
-  if (!runColumns.some((col) => col.name === 'scheduled_at')) {
-    db.exec('ALTER TABLE cron_runs ADD COLUMN scheduled_at TEXT');
+    const runColumns = db.prepare('PRAGMA table_info(cron_runs)').all() as Array<{ name: string }>;
+    if (!runColumns.some((col) => col.name === 'scheduled_at')) {
+      db.exec('ALTER TABLE cron_runs ADD COLUMN scheduled_at TEXT');
+    }
+    if (!runColumns.some((col) => col.name === 'payload_json')) {
+      db.exec('ALTER TABLE cron_runs ADD COLUMN payload_json TEXT');
+    }
+    if (!runColumns.some((col) => col.name === 'lease_owner')) {
+      db.exec('ALTER TABLE cron_runs ADD COLUMN lease_owner TEXT');
+    }
+    if (!runColumns.some((col) => col.name === 'lease_until')) {
+      db.exec('ALTER TABLE cron_runs ADD COLUMN lease_until INTEGER');
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_cron_runs_active
+        ON cron_runs(lease_owner) WHERE status = 'running';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_runs_job_scheduled_unique
+        ON cron_runs(job_id, scheduled_at)
+        WHERE scheduled_at IS NOT NULL;
+      COMMIT;
+    `);
+  } catch (err) {
+    if (db.isTransaction) db.exec('ROLLBACK');
+    throw err;
   }
-  if (!runColumns.some((col) => col.name === 'payload_json')) {
-    db.exec('ALTER TABLE cron_runs ADD COLUMN payload_json TEXT');
-  }
-  db.exec(`
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_cron_runs_job_scheduled_unique
-      ON cron_runs(job_id, scheduled_at)
-      WHERE scheduled_at IS NOT NULL;
-  `);
 }
 
 export function rebindEnabledJobsForSessionsSqlite(
@@ -174,7 +190,11 @@ function trimRetainedRunsSqlite(db: DatabaseSync, jobId: string): void {
 }
 
 /** BEGIN IMMEDIATE serializes both triggers before reading the job and its runs. */
-export function claimRunSqlite(db: DatabaseSync, input: ClaimInput): ClaimDueOccurrenceResult {
+export function claimRunSqlite(
+  db: DatabaseSync,
+  input: ClaimInput,
+  owner: string,
+): ClaimDueOccurrenceResult {
   db.exec('BEGIN IMMEDIATE');
   try {
     const job = getJobRow(db, input.jobId);
@@ -185,7 +205,7 @@ export function claimRunSqlite(db: DatabaseSync, input: ClaimInput): ClaimDueOcc
     const active = db
       .prepare(`SELECT 1 FROM cron_runs WHERE job_id = ? AND status = 'running' LIMIT 1`)
       .get(input.jobId);
-    const plan = planRunClaim(job, input, active !== undefined);
+    const plan = planRunClaim(job, input, active !== undefined, owner);
     if (!plan) {
       db.exec('ROLLBACK');
       return { claimed: false };
@@ -195,8 +215,9 @@ export function claimRunSqlite(db: DatabaseSync, input: ClaimInput): ClaimDueOcc
       .prepare(
         `INSERT INTO cron_runs (
         id, job_id, trigger, status, session_id, request_id,
-        scheduled_at, payload_json, started_at, finished_at, duration_ms, error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        scheduled_at, payload_json, started_at, finished_at, duration_ms, error, lease_owner, lease_until
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?13,
+          CASE WHEN ?13 IS NOT NULL THEN ${SQLITE_NOW_MS} + ${RUN_LEASE_MS} END)
       ON CONFLICT (job_id, scheduled_at) WHERE scheduled_at IS NOT NULL DO NOTHING
       RETURNING *`,
       )
@@ -241,6 +262,7 @@ export function claimRunSqlite(db: DatabaseSync, input: ClaimInput): ClaimDueOcc
 export function settleRunningRunSqlite(
   db: DatabaseSync,
   input: SettleRunningRunInput,
+  owner: string,
 ): SettleRunningRunResult {
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -263,8 +285,9 @@ export function settleRunningRunSqlite(
              request_id = COALESCE(?, request_id),
              finished_at = ?,
              duration_ms = ?,
-             error = ?
-         WHERE id = ? AND status = 'running'`,
+             error = ?, lease_owner = NULL, lease_until = NULL
+         WHERE id = ? AND status = 'running'
+           AND lease_owner = ? AND lease_until > ${SQLITE_NOW_MS}`,
       )
       .run(
         input.status,
@@ -274,6 +297,7 @@ export function settleRunningRunSqlite(
         input.durationMs,
         runError,
         input.runId,
+        owner,
       );
 
     if (Number(res.changes) !== 1) {

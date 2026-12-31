@@ -1,3 +1,4 @@
+import { RUN_LEASE_MS, SQLITE_NOW_MS, type RecoveryCandidate } from './run-lease.ts';
 import { manualClaimResult } from './claim-plan.ts';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
@@ -70,6 +71,7 @@ export class CronStore {
   readonly dataDir: string;
   readonly file: string;
   private readonly db: DatabaseSync;
+  private readonly leaseOwner = randomUUID();
   private closed = false;
 
   constructor(stateDir: string, options?: { dataDir?: string }) {
@@ -99,7 +101,7 @@ export class CronStore {
     }
   }
 
-  /** Reconcile any stale running entries left behind by an unclean process exit. */
+  /** Legacy unleased rows only. Claimed runs require journal-aware recovery. */
   recoverStaleRuns(nowIso: string): number {
     this.ensureOpen();
     const res = this.db
@@ -109,7 +111,7 @@ export class CronStore {
              finished_at = COALESCE(finished_at, ?),
              duration_ms = COALESCE(duration_ms, 0),
              error = COALESCE(error, 'Interrupted by daemon restart')
-         WHERE status = 'running'`,
+         WHERE status = 'running' AND lease_owner IS NULL`,
       )
       .run(nowIso);
     this.db
@@ -119,7 +121,9 @@ export class CronStore {
              last_error = COALESCE(last_error, 'Interrupted by daemon restart'),
              enabled = CASE WHEN kind = 'once' AND next_run_at IS NULL THEN 0 ELSE enabled END,
              updated_at = ?
-         WHERE last_status = 'running'`,
+         WHERE last_status = 'running' AND NOT EXISTS (
+           SELECT 1 FROM cron_runs WHERE job_id = cron_jobs.id AND status = 'running'
+         )`,
       )
       .run(nowIso);
     return Number(res.changes);
@@ -330,17 +334,51 @@ export class CronStore {
 
   claimDueOccurrence(input: ClaimDueOccurrenceInput): ClaimDueOccurrenceResult {
     this.ensureOpen();
-    return claimRunSqlite(this.db, input);
+    return claimRunSqlite(this.db, input, this.leaseOwner);
   }
 
   claimManualRun(input: ClaimManualRunInput): ClaimManualRunResult {
     this.ensureOpen();
-    return manualClaimResult(claimRunSqlite(this.db, input));
+    return manualClaimResult(claimRunSqlite(this.db, input, this.leaseOwner));
   }
 
   settleRunningRun(input: SettleRunningRunInput): SettleRunningRunResult {
     this.ensureOpen();
-    return settleRunningRunSqlite(this.db, input);
+    return settleRunningRunSqlite(this.db, input, this.leaseOwner);
+  }
+
+  listRecoveryCandidates(): RecoveryCandidate[] {
+    this.ensureOpen();
+    return this.db
+      .prepare(
+        `SELECT id, job_id, lease_until - ${SQLITE_NOW_MS} AS wait_ms FROM cron_runs
+       WHERE status = 'running' ORDER BY started_at, rowid`,
+      )
+      .all() as unknown as RecoveryCandidate[];
+  }
+
+  claimOrphanRun(runId: string): CronRun | undefined {
+    this.ensureOpen();
+    const row = this.db
+      .prepare(
+        `UPDATE cron_runs SET lease_owner = ?, lease_until = ${SQLITE_NOW_MS} + ${RUN_LEASE_MS}
+       WHERE id = ? AND status = 'running'
+         AND (lease_owner IS NULL OR lease_until <= ${SQLITE_NOW_MS})
+       RETURNING *`,
+      )
+      .get(this.leaseOwner, runId) as unknown as CronRunRow | undefined;
+    return row ? rowToRun(row) : undefined;
+  }
+
+  renewRunLease(runId: string): boolean {
+    this.ensureOpen();
+    const result = this.db
+      .prepare(
+        `UPDATE cron_runs SET lease_until = ${SQLITE_NOW_MS} + ${RUN_LEASE_MS}
+       WHERE id = ? AND status = 'running' AND lease_owner = ? AND lease_until > ${SQLITE_NOW_MS}`,
+      )
+      .run(runId, this.leaseOwner);
+    return Number(result.changes) === 1;
   }
 
   listRunningRuns(): CronRun[] {
@@ -386,7 +424,7 @@ export class CronStore {
       .prepare(
         `DELETE FROM cron_runs
          WHERE job_id = ?
-           AND rowid NOT IN (
+           AND status <> 'running' AND rowid NOT IN (
              SELECT rowid FROM cron_runs
              WHERE job_id = ?
              ORDER BY started_at DESC, rowid DESC
@@ -410,7 +448,7 @@ export class CronStore {
     },
   ): CronRun | undefined {
     this.ensureOpen();
-    this.db
+    const result = this.db
       .prepare(
         `UPDATE cron_runs
          SET status = ?,
@@ -419,7 +457,7 @@ export class CronStore {
              finished_at = ?,
              duration_ms = ?,
              error = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'running' AND lease_owner IS NULL`,
       )
       .run(
         patch.status,
@@ -430,7 +468,7 @@ export class CronStore {
         patch.error,
         runId,
       );
-    return this.getRun(runId);
+    return Number(result.changes) === 1 ? this.getRun(runId) : undefined;
   }
 
   getRun(id: string): CronRun | undefined {
@@ -462,6 +500,15 @@ export class CronStore {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    this.db.close();
+    try {
+      this.db
+        .prepare(
+          `UPDATE cron_runs SET lease_until = 0
+        WHERE status = 'running' AND lease_owner = ?`,
+        )
+        .run(this.leaseOwner);
+    } finally {
+      this.db.close();
+    }
   }
 }

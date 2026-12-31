@@ -1,3 +1,4 @@
+import { POSTGRES_NOW_MS, RUN_LEASE_MS } from './run-lease.ts';
 import { createHash } from 'node:crypto';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import { cronLimits } from './model.ts';
@@ -158,6 +159,19 @@ export async function migratePostgresCronSchema(
          ON CONFLICT (plugin_id, version) DO NOTHING`,
       );
     }
+
+    const appliedV5 = await tx.query(
+      `SELECT version FROM ${tables.migrationsTable} WHERE plugin_id = 'cron' AND version = 5`,
+    );
+    if (appliedV5.rows.length === 0) {
+      await tx.query(`ALTER TABLE ${tables.runsTable}
+        ADD COLUMN IF NOT EXISTS lease_owner TEXT,
+        ADD COLUMN IF NOT EXISTS lease_until BIGINT`);
+      await tx.query(`CREATE INDEX IF NOT EXISTS idx_pier_cron_runs_active
+        ON ${tables.runsTable} (lease_owner) WHERE status = 'running'`);
+      await tx.query(`INSERT INTO ${tables.migrationsTable} (plugin_id, version, name)
+        VALUES ('cron', 5, '005_cron_run_lease')`);
+    }
   });
 }
 
@@ -185,6 +199,7 @@ export async function claimRunPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresCronTables,
   input: ClaimInput,
+  owner: string,
 ): Promise<ClaimDueOccurrenceResult> {
   return db.transaction<ClaimDueOccurrenceResult>(async (tx) => {
     const locked = await tx.query<CronJobRow>(
@@ -198,12 +213,13 @@ export async function claimRunPostgres(
       `SELECT 1 AS present FROM ${tables.runsTable} WHERE job_id = $1 AND status = 'running' LIMIT 1`,
       [input.jobId],
     );
-    const plan = planRunClaim(rowToCronJob(locked.rows[0]), input, active.rows.length > 0);
+    const plan = planRunClaim(rowToCronJob(locked.rows[0]), input, active.rows.length > 0, owner);
     if (!plan) return { claimed: false };
 
     const inserted = await tx.query<CronRunRow>(
-      `INSERT INTO ${tables.runsTable} (${CRON_RUN_COLUMNS})
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+      `INSERT INTO ${tables.runsTable} (${CRON_RUN_COLUMNS}, lease_owner, lease_until)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+         CASE WHEN $13::text IS NOT NULL THEN ${POSTGRES_NOW_MS} + ${RUN_LEASE_MS} END)
        ON CONFLICT (job_id, scheduled_at) WHERE scheduled_at IS NOT NULL DO NOTHING
        RETURNING ${CRON_RUN_COLUMNS}`,
       plan.runValues,
@@ -245,6 +261,7 @@ export async function settleRunningRunPostgres(
   db: PluginPostgresDatabaseContext,
   tables: PostgresCronTables,
   input: SettleRunningRunInput,
+  owner: string,
 ): Promise<SettleRunningRunResult> {
   return db.transaction(async (tx) => {
     const refRes = await tx.query<{ job_id: string }>(
@@ -281,8 +298,9 @@ export async function settleRunningRunPostgres(
               request_id = COALESCE($3, request_id),
               finished_at = $4,
               duration_ms = $5,
-              error = $6
+              error = $6, lease_owner = NULL, lease_until = NULL
         WHERE id = $7 AND status = 'running'
+          AND lease_owner = $8 AND lease_until > ${POSTGRES_NOW_MS}
        RETURNING ${CRON_RUN_COLUMNS}`,
       [
         input.status,
@@ -292,6 +310,7 @@ export async function settleRunningRunPostgres(
         input.durationMs,
         runError,
         input.runId,
+        owner,
       ],
     );
 

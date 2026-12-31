@@ -1,3 +1,4 @@
+import { RUN_LEASE_MS, POSTGRES_NOW_MS, type RecoveryCandidate } from './run-lease.ts';
 import { manualClaimResult } from './claim-plan.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
@@ -52,6 +53,7 @@ export class PostgresCronStore implements CronStoreLike {
   private readonly db: PluginPostgresDatabaseContext;
   private readonly tables: PostgresCronTables;
   private initialized = false;
+  private readonly leaseOwner = randomUUID();
   private closed = false;
 
   constructor(db: PluginPostgresDatabaseContext) {
@@ -83,6 +85,7 @@ export class PostgresCronStore implements CronStoreLike {
     this.initialized = true;
   }
 
+  /** Legacy unleased rows only. Claimed runs require journal-aware recovery. */
   async recoverStaleRuns(nowIso: string): Promise<number> {
     this.ensureOpen();
     return this.db.transaction(async (tx) => {
@@ -92,7 +95,7 @@ export class PostgresCronStore implements CronStoreLike {
                 finished_at = COALESCE(finished_at, $1),
                 duration_ms = COALESCE(duration_ms, 0),
                 error = COALESCE(error, 'Interrupted by daemon restart')
-          WHERE status = 'running'`,
+          WHERE status = 'running' AND lease_owner IS NULL`,
         [nowIso],
       );
       await tx.query(
@@ -101,7 +104,9 @@ export class PostgresCronStore implements CronStoreLike {
                 last_error = COALESCE(last_error, 'Interrupted by daemon restart'),
                 enabled = CASE WHEN kind = 'once' AND next_run_at IS NULL THEN FALSE ELSE enabled END,
                 updated_at = $1
-          WHERE last_status = 'running'`,
+          WHERE last_status = 'running' AND NOT EXISTS (
+            SELECT 1 FROM ${this.tables.runsTable} WHERE job_id = ${this.tables.jobsTable}.id AND status = 'running'
+          )`,
         [nowIso],
       );
       return res.rowCount ?? 0;
@@ -314,17 +319,50 @@ export class PostgresCronStore implements CronStoreLike {
 
   async claimDueOccurrence(input: ClaimDueOccurrenceInput): Promise<ClaimDueOccurrenceResult> {
     this.ensureOpen();
-    return claimRunPostgres(this.db, this.tables, input);
+    return claimRunPostgres(this.db, this.tables, input, this.leaseOwner);
   }
 
   async claimManualRun(input: ClaimManualRunInput): Promise<ClaimManualRunResult> {
     this.ensureOpen();
-    return manualClaimResult(await claimRunPostgres(this.db, this.tables, input));
+    return manualClaimResult(await claimRunPostgres(this.db, this.tables, input, this.leaseOwner));
   }
 
   async settleRunningRun(input: SettleRunningRunInput): Promise<SettleRunningRunResult> {
     this.ensureOpen();
-    return settleRunningRunPostgres(this.db, this.tables, input);
+    return settleRunningRunPostgres(this.db, this.tables, input, this.leaseOwner);
+  }
+
+  async listRecoveryCandidates(): Promise<readonly RecoveryCandidate[]> {
+    this.ensureOpen();
+    const result = await this.db.query<RecoveryCandidate>(
+      `SELECT id, job_id, lease_until - ${POSTGRES_NOW_MS} AS wait_ms FROM ${this.tables.runsTable}
+       WHERE status = 'running' ORDER BY started_at, seq`,
+    );
+    return result.rows;
+  }
+
+  async claimOrphanRun(runId: string): Promise<CronRun | undefined> {
+    this.ensureOpen();
+    const result = await this.db.query<CronRunRow>(
+      `UPDATE ${this.tables.runsTable}
+       SET lease_owner = $1, lease_until = ${POSTGRES_NOW_MS} + ${RUN_LEASE_MS}
+       WHERE id = $2 AND status = 'running'
+         AND (lease_owner IS NULL OR lease_until <= ${POSTGRES_NOW_MS})
+       RETURNING ${CRON_RUN_COLUMNS}`,
+      [this.leaseOwner, runId],
+    );
+    return result.rows[0] ? rowToCronRun(result.rows[0]) : undefined;
+  }
+
+  async renewRunLease(runId: string): Promise<boolean> {
+    this.ensureOpen();
+    const result = await this.db.query(
+      `UPDATE ${this.tables.runsTable} SET lease_until = ${POSTGRES_NOW_MS} + ${RUN_LEASE_MS}
+       WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND lease_until > ${POSTGRES_NOW_MS}
+       RETURNING id`,
+      [runId, this.leaseOwner],
+    );
+    return result.rows.length === 1;
   }
 
   async listRunningRuns(): Promise<CronRun[]> {
@@ -367,7 +405,7 @@ export class PostgresCronStore implements CronStoreLike {
       await tx.query(
         `DELETE FROM ${this.tables.runsTable}
           WHERE job_id = $1
-            AND seq NOT IN (
+            AND status <> 'running' AND seq NOT IN (
               SELECT seq FROM ${this.tables.runsTable}
                WHERE job_id = $1
                ORDER BY started_at DESC, seq DESC
@@ -389,7 +427,7 @@ export class PostgresCronStore implements CronStoreLike {
               finished_at = $4,
               duration_ms = $5,
               error = $6
-        WHERE id = $7
+        WHERE id = $7 AND status = 'running' AND lease_owner IS NULL
        RETURNING ${CRON_RUN_COLUMNS}`,
       [
         patch.status,
@@ -437,6 +475,14 @@ export class PostgresCronStore implements CronStoreLike {
   }
 
   async close(): Promise<void> {
+    if (this.closed) return;
     this.closed = true;
+    if (this.initialized) {
+      await this.db.query(
+        `UPDATE ${this.tables.runsTable} SET lease_until = 0
+        WHERE status = 'running' AND lease_owner = $1`,
+        [this.leaseOwner],
+      );
+    }
   }
 }

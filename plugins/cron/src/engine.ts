@@ -46,13 +46,14 @@ export class CronEngine {
   private readonly onceBusyRetryPolicy: OnceBusyRetryPolicy;
 
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private recoveryTimer: ReturnType<typeof setTimeout> | undefined;
   private timerGeneration = 0;
   private scheduledForMs: number | null = null;
   private started = false;
   private closed = false;
   private ticking = false;
   private readonly inFlightJobs = new Map<string, symbol>();
-  private readonly activeExecutions = new Set<Promise<void>>();
+  private readonly activeExecutions = new Set<Promise<unknown>>();
 
   constructor(store: CronStoreLike, host: PierPluginServerHost, options: CronPluginOptions = {}) {
     this.store = store;
@@ -74,21 +75,41 @@ export class CronEngine {
   async start(): Promise<void> {
     if (this.closed || this.started) return;
     this.started = true;
-    const { reconciledCount, runsToResume } = await recoverRunningCronRuns({
+    await this.recover();
+  }
+
+  private async recover(): Promise<void> {
+    const { reconciledCount, nextCheckMs } = await recoverRunningCronRuns({
       store: this.store,
       host: this.host,
       now: this.now,
       misfireGraceMs: this.misfireGraceMs,
       onceBusyRetryPolicy: this.onceBusyRetryPolicy,
+      isExecuting: (jobId) => this.inFlightJobs.has(jobId),
+      onResume: ({ job, run, payload }) => {
+        if (this.closed || this.store.isClosed()) return false;
+        const token = this.tryAcquireJobSlot(job.id);
+        if (!token) return false;
+        this.launchClaimedExecution(job, run, payload, token);
+        return true;
+      },
     });
     if (reconciledCount > 0) {
       this.host.log('warn', 'pier.cron.recovered_stale_runs', { count: reconciledCount });
     }
-    for (const { job, run, payload } of runsToResume) {
-      if (this.closed || this.store.isClosed()) break;
-      const token = this.tryAcquireJobSlot(job.id);
-      if (!token) continue;
-      this.launchClaimedExecution(job, run, payload, token);
+    // A restart can precede lease expiry even with no remaining scheduled jobs.
+    if (nextCheckMs !== null && !this.closed) {
+      this.recoveryTimer = setTimeout(
+        () => {
+          this.recoveryTimer = undefined;
+          const recovery = this.recover()
+            .catch(() => this.host.log('warn', 'pier.cron.recovery_failed', {}))
+            .finally(() => this.activeExecutions.delete(recovery));
+          this.activeExecutions.add(recovery);
+        },
+        Math.max(100, nextCheckMs),
+      );
+      this.recoveryTimer.unref();
     }
     await this.armTimer();
   }
@@ -274,7 +295,14 @@ export class CronEngine {
 
   /** Manually execute a job right now and wait for the dispatch attempt to settle. */
   async runJobNow(id: string): Promise<{ job: CronJob; run: CronRun }> {
-    return this.executeManualRun(id);
+    if (this.closed) throw new PierError('cron_store_closed', 'Cron engine is closed.', 500);
+    const execution = this.executeManualRun(id);
+    this.activeExecutions.add(execution);
+    try {
+      return await execution;
+    } finally {
+      this.activeExecutions.delete(execution);
+    }
   }
 
   /** Check due jobs at `now()` and dispatch any eligible ones. Exposed for deterministic testing. */
@@ -512,6 +540,7 @@ export class CronEngine {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    clearTimeout(this.recoveryTimer);
     this.clearTimer();
     if (this.activeExecutions.size > 0) {
       await Promise.allSettled([...this.activeExecutions]);

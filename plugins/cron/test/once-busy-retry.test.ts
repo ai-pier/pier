@@ -558,9 +558,9 @@ test('cross-restart persistence: survives restart past misfireGraceMs within ret
     });
     await engine2.close();
 
-    const store3 = await backend.open();
+    const crashedStore3 = await backend.open();
     const busyOpId = `op-journal-busy-${backend.label}`;
-    const claimB = await store3.claimDueOccurrence({
+    const claimB = await crashedStore3.claimDueOccurrence({
       jobId: jobB.id,
       scheduledAt: '2026-12-31T13:10:00.000Z',
       nextRunAt: null,
@@ -585,6 +585,8 @@ test('cross-restart persistence: survives restart past misfireGraceMs within ret
     });
 
     nowMs = Date.parse('2026-12-31T13:10:02.000Z');
+    await crashedStore3.close();
+    const store3 = await backend.open();
     const engine3 = new CronEngine(store3, makeHost(), {
       now: () => nowMs,
       onceBusyRetryMaxAttempts: 4,
@@ -623,9 +625,9 @@ test('cross-restart persistence: survives restart past misfireGraceMs within ret
     });
     await engine3.close();
 
-    const store4 = await backend.open();
+    const crashedStore4 = await backend.open();
     const doneOpId = `op-journal-done-${backend.label}`;
-    const claimC = await store4.claimDueOccurrence({
+    const claimC = await crashedStore4.claimDueOccurrence({
       jobId: jobC.id,
       scheduledAt: '2026-12-31T13:20:00.000Z',
       nextRunAt: null,
@@ -647,6 +649,8 @@ test('cross-restart persistence: survives restart past misfireGraceMs within ret
 
     const sendsBeforeC = sentRequests.length;
     nowMs = Date.parse('2026-12-31T13:20:03.000Z');
+    await crashedStore4.close();
+    const store4 = await backend.open();
     const engine4 = new CronEngine(store4, makeHost(), { now: () => nowMs });
     await engine4.start();
     await engine4.waitForIdle();
@@ -796,7 +800,6 @@ test('concurrent user edits (pause/reschedule), manual delivery while retrying, 
 
   // 4. Dual concurrent PG schedulers racing on a busy retry occurrence send strictly once
   const pg = new PGlite();
-  t.after(() => pg.close());
   const dbCtx = makePgliteContext(pg, 'cron_dual_pg_retry');
   const storeA = new PostgresCronStore(dbCtx);
   const storeB = new PostgresCronStore(dbCtx);
@@ -832,6 +835,7 @@ test('concurrent user edits (pause/reschedule), manual delivery while retrying, 
     await engineA.close();
     await engineB.close();
   });
+  t.after(() => pg.close());
 
   const dualJob = await engineA.createJob({
     name: 'Dual PG retry contention',

@@ -1,3 +1,4 @@
+import { keepRunLease, RunLeaseError, verifyRunLease } from './run-lease.ts';
 import { PierError } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { CronJob, CronRun, CronRunPayloadSnapshot } from './model.ts';
@@ -78,6 +79,18 @@ export async function dispatchCronRun(
     startMs: number;
   },
 ): Promise<{ job: CronJob; run: CronRun }> {
+  const stop = keepRunLease(deps.store, deps.host, input.run.id);
+  try {
+    return await executeRun(deps, input);
+  } finally {
+    stop();
+  }
+}
+
+async function executeRun(
+  deps: CronRunDispatcherDeps,
+  input: Parameters<typeof dispatchCronRun>[1],
+) {
   const { store, host, now, allowElevatedPermissionModes, onceBusyRetryPolicy } = deps;
   const { job, run, payload, requestId, startMs } = input;
   const trigger = run.trigger;
@@ -106,6 +119,8 @@ export async function dispatchCronRun(
         );
       }
 
+      // Catalog/permission checks may outlive a lease. Fence the side effect itself.
+      await verifyRunLease(store, run.id);
       sendingToExisting = true;
       const receipt = await host.sendSystemMessage(payload.sessionId, payload.prompt, requestId, {
         steerIfBusy: true,
@@ -128,6 +143,7 @@ export async function dispatchCronRun(
         payload.deviceId,
         payload.permissionMode,
       );
+      await verifyRunLease(store, run.id);
       const receipt = await host.createSession({
         ...(payload.deviceId ? { deviceId: payload.deviceId } : {}),
         agent: payload.agent,
@@ -140,6 +156,7 @@ export async function dispatchCronRun(
       result = deliveredTurnResult(receipt.turnStatus === 'failed');
     }
   } catch (err) {
+    if (err instanceof RunLeaseError) throw err;
     errorCode = cronErrorCodeOf(err);
     const error = cronErrorMessageOf(err);
     const busy = sendingToExisting && job.kind === 'once' && isRetryableBusyError(err);

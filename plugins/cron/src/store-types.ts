@@ -1,3 +1,4 @@
+import type { RecoveryCandidate } from './run-lease.ts';
 import type {
   CronJob,
   CronJobKind,
@@ -365,6 +366,9 @@ export interface CronStoreLike {
   claimDueOccurrence(input: ClaimDueOccurrenceInput): MaybePromise<ClaimDueOccurrenceResult>;
   claimManualRun(input: ClaimManualRunInput): MaybePromise<ClaimManualRunResult>;
   settleRunningRun(input: SettleRunningRunInput): MaybePromise<SettleRunningRunResult>;
+  listRecoveryCandidates(): MaybePromise<readonly RecoveryCandidate[]>;
+  claimOrphanRun(runId: string): MaybePromise<CronRun | undefined>;
+  renewRunLease(runId: string): MaybePromise<boolean>;
   listRunningRuns(): MaybePromise<CronRun[]>;
   insertRun(input: InsertRunRecord): MaybePromise<CronRun>;
   finishRun(runId: string, patch: CronRunFinishPatch): MaybePromise<CronRun | undefined>;

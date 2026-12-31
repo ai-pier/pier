@@ -11,7 +11,7 @@ import {
 export type ClaimInput = ClaimDueOccurrenceInput | ClaimManualRunInput;
 
 /** Both backends call this only after locking the job and checking its active runs. */
-export function planRunClaim(job: CronJob, input: ClaimInput, running: boolean) {
+export function planRunClaim(job: CronJob, input: ClaimInput, running: boolean, owner: string) {
   const due = 'scheduledAt' in input ? input : undefined;
   if (due && (!job.enabled || job.nextRunAt !== due.scheduledAt)) return;
   const overlap = running || ('localOverlap' in input && input.localOverlap);
@@ -44,6 +44,7 @@ export function planRunClaim(job: CronJob, input: ClaimInput, running: boolean) 
       overlap ? input.startedAt : (due?.finishedAt ?? null),
       overlap ? 0 : (due?.durationMs ?? null),
       error,
+      status === 'running' ? owner : null,
     ],
   };
 }

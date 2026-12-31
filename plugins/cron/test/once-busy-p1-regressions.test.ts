@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { PierError } from '@ai-pier/core';
@@ -13,7 +14,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { editorPatch, toDatetimeLocalValue } from '../src/web/editor-form.ts';
 import { CronEngine } from '../src/engine.ts';
-import { CronStore } from '../src/store.ts';
+import { CronStore, cronDatabaseFile, resolveCronDataDir } from '../src/store.ts';
 import { PostgresCronStore } from '../src/store-postgres.ts';
 import type { CronStoreLike } from '../src/store-types.ts';
 
@@ -87,16 +88,39 @@ async function openDualBackends(
   t: test.TestContext,
   prefix: string,
   schema: string,
-): Promise<Array<{ label: string; open: () => Promise<CronStoreLike> }>> {
+): Promise<
+  Array<{
+    label: string;
+    open: () => Promise<CronStoreLike>;
+    setLeaseDeadline: (runId: string, deadline: number) => Promise<void>;
+  }>
+> {
   const dir = mkdtempSync(join(tmpdir(), `pier-cron-${prefix}-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const pg = new PGlite();
   t.after(() => pg.close());
   const dbCtx = makePgliteContext(pg, schema);
   return [
-    { label: 'sqlite', open: async () => new CronStore(dir) },
+    {
+      label: 'sqlite',
+      open: async () => new CronStore(dir),
+      async setLeaseDeadline(id, deadline) {
+        const db = new DatabaseSync(join(resolveCronDataDir(dir), cronDatabaseFile));
+        try {
+          db.prepare('UPDATE cron_runs SET lease_until = ? WHERE id = ?').run(deadline, id);
+        } finally {
+          db.close();
+        }
+      },
+    },
     {
       label: 'pglite',
+      async setLeaseDeadline(id, deadline) {
+        await pg.query(`UPDATE "${schema}".pier_cron_runs SET lease_until = $1 WHERE id = $2`, [
+          deadline,
+          id,
+        ]);
+      },
       open: async () => {
         const store = new PostgresCronStore(dbCtx);
         await store.init();
@@ -649,5 +673,241 @@ test('P1-2: post-receipt storage failure cannot be reclassified as busy or settl
     assert.equal((await fresh.requireJob(job.id)).enabled, false);
     assert.equal(operations.size, 1);
     await recovered.close();
+  }
+});
+
+test('SQLite & PGlite: startup leaves a manual claim before journal submission with its live owner', async (t) => {
+  for (const backend of await openDualBackends(t, 'live-owner', 'cron_live_owner')) {
+    const storeA = await backend.open();
+    let now = dueMs - 60_000;
+    const catalog = pausePoint();
+    let block = false;
+    let busy = true;
+    let attempts = 0;
+    const delivered: string[] = [];
+    const host = makeCronHost({
+      onListSessions: async () => {
+        if (block) await catalog.wait();
+      },
+      onSend: async (sessionId, _prompt, requestId) => {
+        attempts++;
+        if (busy) throw new PierError('session_busy', 'Busy', 409);
+        delivered.push(requestId);
+        return { nativeId: 'target', sessionId };
+      },
+    });
+    const a = new CronEngine(storeA, host, { now: () => now });
+    await a.start();
+    const job = await a.createJob(once);
+    now = dueMs;
+    await a.tick();
+    await a.waitForIdle();
+    assert.equal((await storeA.requireJob(job.id)).nextRunAt, retryAt);
+    now += 1_000;
+    block = true;
+    const manual = a.runJobNow(job.id);
+    await catalog.entered;
+    const storeB = await backend.open();
+    let lookups = 0;
+    const otherHost = makeCronHost();
+    otherHost.readOperation = async () => {
+      lookups++;
+      return undefined;
+    };
+    const b = new CronEngine(storeB, otherHost, { now: () => now });
+    try {
+      const [run] = await storeB.listRunningRuns();
+      assert.equal(run.trigger, 'manual');
+      assert.equal((await storeB.requireJob(job.id)).nextRunAt, null);
+      await b.start();
+      assert.equal((await storeB.getRun(run.id))?.status, 'running', backend.label);
+      assert.equal(lookups, 0);
+      assert.equal(await storeB.renewRunLease(run.id), false);
+      assert.equal(await storeB.claimOrphanRun(run.id), undefined);
+      assert.equal(await storeB.recoverStaleRuns(once.runAt), 0);
+      const rejected = await storeB.finishRun(run.id, {
+        status: 'failed',
+        durationMs: 0,
+        finishedAt: once.runAt,
+        error: 'Foreign owner',
+      });
+      assert.equal(rejected, undefined);
+      assert.equal((await storeB.requireJob(job.id)).enabled, true);
+      assert.equal(attempts, 1);
+      block = false;
+      catalog.release();
+      const result = await manual;
+      assert.equal(result.run.status, 'failed');
+      assert.equal(result.job.nextRunAt, retryAt);
+      assert.equal(result.job.retryCount, 1);
+      assert.equal(result.job.runCount, 0);
+      busy = false;
+      now = Date.parse(retryAt);
+      await a.tick();
+      await a.waitForIdle();
+      await b.tick();
+      await b.waitForIdle();
+      const final = await storeB.requireJob(job.id);
+      assert.equal(attempts, 3);
+      assert.equal(delivered.length, 1);
+      assert.equal(final.runCount, 1);
+      assert.equal(final.retryCount, 0);
+      assert.equal(final.lastStatus, 'succeeded');
+      assert.equal(final.enabled, false);
+    } finally {
+      catalog.release();
+      await manual;
+      await a.close();
+      await b.close();
+    }
+  }
+});
+
+test('SQLite & PGlite: restart before lease expiry reclaims a crashed run without another startup', async (t) => {
+  for (const backend of await openDualBackends(t, 'orphan', 'cron_orphan')) {
+    const original = await backend.open();
+    const engine = new CronEngine(original, makeCronHost(), { now: () => dueMs - 60_000 });
+    const job = await engine.createJob(once);
+    await original.updateJobRuntimeState(job.id, {
+      retryCount: 1,
+      updatedAt: once.runAt,
+      nextRunAt: retryAt,
+    });
+    // Simulate process death directly after commit. No close, heartbeat or in-memory handoff.
+    const claim = await original.claimManualRun({
+      jobId: job.id,
+      operationId: 'orphan-busy',
+      startedAt: once.runAt,
+    });
+    assert.ok(claim.claimed);
+    const fresh = await backend.open();
+    const journal = pausePoint();
+    let lookups = 0;
+    const host = makeCronHost();
+    host.readOperation = async (requestId) => {
+      lookups++;
+      await journal.wait();
+      return {
+        state: 'failed',
+        sessionId: once.sessionId,
+        requestId,
+        error: { code: 'session_busy', message: 'Busy', status: 409 },
+      };
+    };
+    const restarted = new CronEngine(fresh, host, { now: () => dueMs + 1_000 });
+    try {
+      // Shorten the persisted lease to avoid sleeping for a full production lease.
+      await backend.setLeaseDeadline(claim.run.id, Date.now() + 500);
+      await restarted.start();
+      assert.equal(lookups, 0);
+      assert.equal((await fresh.getRun(claim.run.id))?.status, 'running');
+      assert.equal(restarted.diagnostics().scheduledForMs, null);
+      await t.waitFor(() => assert.equal(lookups, 1), { timeout: 5_000 });
+      assert.equal(await original.renewRunLease(claim.run.id), false);
+      const stale = await original.settleRunningRun({
+        runId: claim.run.id,
+        status: 'failed',
+        delivered: false,
+        incrementRunCount: false,
+        finishedAt: once.runAt,
+        durationMs: 0,
+        error: 'Stale owner',
+      });
+      assert.equal(stale.settled, false);
+      journal.release();
+      await restarted.waitForIdle();
+      const restored = await fresh.requireJob(job.id);
+      assert.equal(restored.enabled, true);
+      assert.equal(restored.nextRunAt, retryAt);
+      assert.equal(restored.retryCount, 1);
+      assert.equal(restored.runCount, 0);
+      assert.equal(restarted.diagnostics().scheduledForMs, Date.parse(retryAt));
+    } finally {
+      journal.release();
+      await restarted.close();
+      await engine.close();
+    }
+  }
+});
+
+test('SQLite & PGlite: an expired dispatcher cannot send after orphan recovery', async (t) => {
+  for (const backend of await openDualBackends(t, 'fenced', 'cron_fenced')) {
+    const original = await backend.open();
+    const catalog = pausePoint();
+    let block = false;
+    let sends = 0;
+    const host = makeCronHost({
+      onListSessions: async () => {
+        if (block) await catalog.wait();
+      },
+      onSend: async (sessionId) => {
+        sends++;
+        return { nativeId: 'target', sessionId };
+      },
+    });
+    const now = () => dueMs - 60_000;
+    const a = new CronEngine(original, host, { now });
+    await a.start();
+    const job = await a.createJob(once);
+    block = true;
+    const pending = a.runJobNow(job.id);
+    await catalog.entered;
+    const [run] = await original.listRunningRuns();
+    const fresh = await backend.open();
+    const b = new CronEngine(fresh, makeCronHost(), { now });
+    try {
+      await backend.setLeaseDeadline(run.id, 0);
+      assert.equal(await original.renewRunLease(run.id), false);
+      await b.start();
+      assert.equal((await fresh.getRun(run.id))?.status, 'failed');
+      assert.equal((await fresh.requireJob(job.id)).enabled, false);
+      catalog.release();
+      await assert.rejects(pending, /lease lost/);
+      assert.equal(sends, 0);
+    } finally {
+      catalog.release();
+      await a.close();
+      await b.close();
+    }
+  }
+});
+
+test('the active dispatcher renews its lease while the catalog is blocked and stops at settlement', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pier-cron-heartbeat-'));
+  const store = new CronStore(dir);
+  const catalog = pausePoint();
+  let block = false;
+  const engine = new CronEngine(
+    store,
+    makeCronHost({
+      onListSessions: async () => {
+        if (block) await catalog.wait();
+      },
+    }),
+    { now: () => dueMs - 60_000 },
+  );
+  const job = await engine.createJob(once);
+  const renew = t.mock.method(store, 'renewRunLease');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  block = true;
+  const manual = engine.runJobNow(job.id);
+  try {
+    await catalog.entered;
+    const [run] = store.listRunningRuns();
+    t.mock.timers.tick(10_000);
+    await Promise.resolve();
+    assert.deepEqual(renew.mock.calls[0]?.arguments, [run.id]);
+    assert.equal(renew.mock.calls[0]?.result, true);
+    t.mock.timers.tick(10_000);
+    assert.equal(renew.mock.callCount(), 2);
+    catalog.release();
+    assert.equal((await manual).run.status, 'succeeded');
+    const renewals = renew.mock.callCount();
+    t.mock.timers.tick(60_000);
+    assert.equal(renew.mock.callCount(), renewals);
+  } finally {
+    catalog.release();
+    await engine.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
