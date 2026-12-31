@@ -350,6 +350,14 @@ test('P1-5: startCaptain rejects path traversal IDs with 0 mkdir and 0 DB writes
   }
 });
 
+function createSignal() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 async function runInboxClaimRecoverySuite(backend: 'sqlite' | 'postgres') {
   const dir = await mkdtemp(join(tmpdir(), `pier-captain-p1-6-${backend}-`));
   const pglite = backend === 'postgres' ? new PGlite() : undefined;
@@ -420,14 +428,14 @@ async function runInboxClaimRecoverySuite(backend: 'sqlite' | 'postgres') {
     let failNextRequestAs: 'none' | 'not_delivered' | 'delivered_after_throw' | 'in_flight' =
       'not_delivered';
     let deliveredCount = 0;
-    const dispatchEntered = Promise.withResolvers<void>();
-    const resumeDispatch = Promise.withResolvers<void>();
+    const dispatchEntered = createSignal();
+    const resumeDispatch = createSignal();
     const firstRequestId = randomUUID();
     let dispatchEntries = 0;
     const rejectedId = randomUUID();
     const unknownId = randomUUID();
-    const receiptRecorded = Promise.withResolvers<void>();
-    const returnReceipt = Promise.withResolvers<void>();
+    const receiptRecorded = createSignal();
+    const returnReceipt = createSignal();
 
     const host = makeMinimalHost({
       stateDir: dir,
