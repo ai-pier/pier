@@ -22,6 +22,7 @@ import { resolveSendNowIfBusy, resolveSteerIfBusy } from './message-send-now.ts'
 const SYSTEM_MESSAGE_SENDER_KINDS = new Set<string>(['cron', 'plugin', 'system']);
 
 export interface SystemCallbackSendOptions {
+  logicalTarget?: string;
   images?: readonly ReplyImage[];
   queueIfBusy?: boolean;
   sendNowIfBusy?: boolean;
@@ -150,6 +151,7 @@ export function createSystemCallbackSender({
           sessionId,
           requestId,
           payload: {
+            logicalTarget: options?.logicalTarget,
             text,
             ...(images?.length && { images: [...images] }),
             ...(effectiveSettings && { settings: effectiveSettings }),

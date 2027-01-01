@@ -1,3 +1,4 @@
+import { readPostgresJournalToken } from './postgres-journal-token.ts';
 import { deliverClaimedOperation } from '../journal.ts';
 import type { BrokerBindingMutation } from '../runtime-broker-protocol.ts';
 import {
@@ -140,13 +141,7 @@ export class PostgresJournalStorage extends PostgresJournalSessions implements J
       `INSERT INTO ${this.tables.journalSettings} (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING`,
       [accessTokenKey, generateOpaqueToken()],
     );
-    const tokenRes = await this.runner.query<{ value: string }>(
-      `SELECT value FROM ${this.tables.journalSettings} WHERE key = $1`,
-      [accessTokenKey],
-    );
-    const token = tokenRes.rows[0]?.value;
-    if (!token) throw new Error('Failed to load stored master access token from PostgreSQL');
-    this._token = token;
+    this._token = await readPostgresJournalToken(this.runner, this.tables.journalSettings);
 
     await this.initializePassword();
     await this.preloadRuntimeMaps();

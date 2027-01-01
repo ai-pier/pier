@@ -243,6 +243,7 @@ export async function sanitizeLocalProxyEffort(input: {
 }
 
 export function buildQueueEnqueueInput(input: {
+  logicalTarget?: string;
   sessionId: string;
   requestId: string;
   envelopeText: string;
@@ -276,6 +277,7 @@ export function buildQueueEnqueueInput(input: {
     ...(input.principal?.role === 'user' && { ownerId: input.principal.id }),
     ...(legacyDigest !== undefined && { legacyDigest }),
     payload: {
+      logicalTarget: input.logicalTarget,
       text: input.envelopeText,
       submissionId: input.requestId,
       ...(input.principal?.id && { principalId: input.principal.id }),
@@ -302,6 +304,8 @@ export function createServerSessionQueue(
     | 'journal'
     | 'events'
     | 'eventBus'
+    | 'sessionGroups'
+    | 'authorizePrincipalSession'
     | 'directory'
     | 'providerStore'
     | 'enforceMessagePermissionCeiling'
@@ -318,6 +322,20 @@ export function createServerSessionQueue(
 ): SessionQueueManager {
   return new SessionQueueManager({
     store: hooks.journal.sessionQueue,
+    async resolveQueuedTarget(row) {
+      const target = await hooks.sessionGroups.resolveTarget(
+        row.payload.logicalTarget ?? row.sessionId,
+      );
+      if (row.ownerId) {
+        await hooks.authorizePrincipalSession(
+          { id: row.ownerId, role: 'user' },
+          'reply',
+          target.resolvedSessionId,
+        );
+      }
+      await hooks.sessionGroups.assertWritableSessionMember(target.resolvedSessionId);
+      return target;
+    },
     service: hooks.service,
     hub: hooks.hub,
     journal: hooks.journal,

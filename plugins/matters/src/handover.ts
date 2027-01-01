@@ -1,3 +1,6 @@
+import { callbackAttempt } from './callback-attempt.ts';
+import { callback } from './callback-state.ts';
+import { findCommittedCallbackMessage, UNCONFIRMED_HISTORY_TURNS } from './callback-reconcile.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
@@ -136,6 +139,40 @@ async function sendNotificationFailOpen(
   }
 }
 
+// A supervisor may have received the callback while its HTTP acknowledgement is still in flight.
+// Read once per outgoing supervisor and compare the same attempt again inside the store transaction.
+async function acceptedCallbacks(
+  { store, host }: CoordinatorHandoverDeps,
+  matterId: string,
+  input: HandoverCoordinatorInput,
+) {
+  const supervisors = input.fromSessionId
+    ? [input.fromSessionId]
+    : (await store.listBindings(matterId))
+        .filter((b) => b.role === 'coordinator' && b.sessionId !== input.toSessionId)
+        .map((b) => b.sessionId);
+  const accepted = new Set<string>();
+  for (const supervisorSessionId of supervisors) {
+    const pending = await store.listDelegations({ supervisorSessionId, onlyCallbacks: true });
+    const attempts = pending.flatMap((d) => {
+      const delivery = callback(d).delivery;
+      return delivery?.phase === 'sending' ||
+        delivery?.phase === 'unconfirmed' ||
+        (delivery?.phase === 'delivered' && !delivery.nativeAccepted)
+        ? [delivery.requestId]
+        : [];
+    });
+    if (!attempts.length) continue;
+    const pendingById = new Map(attempts.map((id) => [id, callbackAttempt(store, id)]));
+    const detail = await host.readSession(supervisorSessionId, UNCONFIRMED_HISTORY_TURNS);
+    for (const [id, pending] of pendingById) {
+      if (detail && findCommittedCallbackMessage(detail, id)) accepted.add(id);
+      else if (pending && (await pending)) accepted.add(id);
+    }
+  }
+  return accepted;
+}
+
 export async function executeCoordinatorHandover(
   deps: CoordinatorHandoverDeps,
   matterId: string,
@@ -144,6 +181,7 @@ export async function executeCoordinatorHandover(
   const { store, host, wake } = deps;
   const matter = await store.requireMatter(matterId);
   const storeResult = await store.handoverCoordinator(matterId, {
+    acceptedCallbackRequests: await acceptedCallbacks(deps, matterId, input),
     toSessionId: input.toSessionId,
     ...(input.fromSessionId !== undefined && { fromSessionId: input.fromSessionId }),
   });

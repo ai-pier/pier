@@ -416,6 +416,7 @@ export async function evaluateDutyRecovery(
 
 export class StandbyRecoveryDriver {
   private readonly ctx: StandbyEngineContext;
+  private unsubscribeGroup?: () => void;
   private timerHandle: unknown;
   private closed = false;
   private processing: Promise<void> | undefined;
@@ -423,6 +424,42 @@ export class StandbyRecoveryDriver {
 
   constructor(ctx: StandbyEngineContext) {
     this.ctx = ctx;
+  }
+
+  // Core owns membership. A user can switch or dissolve the group while this plugin is absent.
+  async reconcileGroups(): Promise<void> {
+    const { host, store, now } = this.ctx;
+    const groups = host.sessionGroups;
+    if (!groups) return;
+    const reconcile = async (duty: StandbyDuty) => {
+      if (!duty.groupId || (duty.status !== 'on_duty' && duty.status !== 'origin_recovered'))
+        return;
+      const current = await groups.getByGroupId(duty.groupId);
+      if (current?.activeSessionId === duty.standbySessionId) return;
+      const updatedAt = new Date(now()).toISOString();
+      const returned = current?.activeSessionId === duty.originSessionId;
+      await store.updateDuty(
+        duty.id,
+        {
+          updatedAt,
+          status: returned ? 'returned' : 'cancelled',
+          ...(returned && { returnedAt: updatedAt }),
+          lastReason: '会话组已手动切换或解散',
+          nextRecoveryCheckAt: null,
+        },
+        { status: duty.status, standbySessionId: duty.standbySessionId, updatedAt: duty.updatedAt },
+      );
+    };
+    for (const duty of await store.listActiveGroupDuties()) await reconcile(duty);
+    this.unsubscribeGroup?.();
+    this.unsubscribeGroup = host.registerSessionGroupSwitchHook?.({
+      onSwitched: async ({ groupId, fromSessionId }) => {
+        const duty = await store.getActiveDutyBySession(fromSessionId);
+        if (duty?.groupId !== groupId || duty.status === 'switching') return;
+        await reconcile(duty);
+        await this.scheduleNext();
+      },
+    });
   }
 
   private clearTimer(): void {
@@ -523,6 +560,7 @@ export class StandbyRecoveryDriver {
   }
 
   close(): void {
+    this.unsubscribeGroup?.();
     this.closed = true;
     this.scheduleSeq += 1;
     this.clearTimer();

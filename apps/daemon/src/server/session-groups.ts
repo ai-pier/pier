@@ -1,3 +1,4 @@
+import { detachGroupMember } from './group-promotion.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
@@ -103,7 +104,6 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
     checkPrincipalSession,
     authorizePrincipalSession,
     notifySessionCreated,
-    directory,
   } = ctx;
 
   function assertNotShareGrant(req: FastifyRequest) {
@@ -478,7 +478,12 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
 
   api.delete<{
     Params: { groupId: string; sessionId: string };
-    Querystring: { promoteSessionId?: string; strictPromote?: string; reason?: string };
+    Querystring: {
+      expectedRevision?: string;
+      promoteSessionId?: string;
+      strictPromote?: string;
+      reason?: string;
+    };
   }>(
     '/session-groups/:groupId/members/:sessionId',
     {
@@ -488,6 +493,7 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
           type: 'object',
           additionalProperties: false,
           properties: {
+            expectedRevision: { type: 'string', pattern: '^[1-9][0-9]{0,14}$' },
             promoteSessionId: { type: 'string', minLength: 1, maxLength: 200 },
             strictPromote: { enum: ['true', 'false', '1', '0'] },
             reason: { type: 'string', maxLength: 240 },
@@ -504,32 +510,12 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       await authorizeSessionForAction(req, 'reply', existing.activeSessionId);
       await authorizeSessionForAction(req, 'reply', req.params.sessionId);
 
-      // Prefer healthy online non-archived members when auto-promoting after detaching active.
-      let preferredCandidateIds: string[] | undefined;
-      if (existing.activeSessionId === req.params.sessionId && !req.query.promoteSessionId) {
-        try {
-          const catalog = await directory.read();
-          const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
-          preferredCandidateIds = existing.memberSessionIds.filter((sid) => {
-            if (sid === req.params.sessionId) return false;
-            const meta = byId.get(sid);
-            if (!meta) return false;
-            if (meta.archived) return false;
-            if (meta.device && !meta.device.online) return false;
-            return meta.activity.state !== 'failed';
-          });
-        } catch {
-          /* fall back to orderIndex recency */
-        }
-      }
-
-      const result = await sessionGroups.detachMember(req.params.groupId, req.params.sessionId, {
-        ...(req.query.promoteSessionId && { promoteSessionId: req.query.promoteSessionId }),
-        ...(req.query.strictPromote === 'true' || req.query.strictPromote === '1'
-          ? { strictPromote: true }
-          : {}),
-        ...(req.query.reason && { reason: req.query.reason }),
-        ...(preferredCandidateIds?.length ? { preferredCandidateIds } : {}),
+      const result = await detachGroupMember(ctx, req, existing, req.params.sessionId, {
+        ...req.query,
+        expectedRevision: req.query.expectedRevision
+          ? Number(req.query.expectedRevision)
+          : undefined,
+        strictPromote: req.query.strictPromote === 'true' || req.query.strictPromote === '1',
       });
       await events.notifyDirectoryChange();
       return result;

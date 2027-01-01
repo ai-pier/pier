@@ -93,6 +93,7 @@ export class StandbyEngine {
 
   async start(): Promise<RecoverPendingSwitchesResult> {
     const recovered = await this.recoverPendingSwitches();
+    await this.recovery.reconcileGroups();
     await this.recovery.scheduleNext();
     return recovered;
   }

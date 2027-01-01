@@ -273,6 +273,14 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     return res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
   }
 
+  async listActiveGroupDuties(): Promise<StandbyDuty[]> {
+    const res = await this.db.query<DutyRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.dutiesTable}
+       WHERE group_id IS NOT NULL AND status IN ('on_duty','origin_recovered')`,
+    );
+    return res.rows.map(mapDutyRow);
+  }
+
   async listPendingRecoveryDuties(): Promise<StandbyDuty[]> {
     const res = await this.db.query<DutyRow & Record<string, unknown>>(
       `SELECT * FROM ${this.dutiesTable}

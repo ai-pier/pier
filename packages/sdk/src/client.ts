@@ -22,6 +22,7 @@ import {
   switchSessionGroupRequest,
   type AddSessionGroupMemberInput,
   type CreateSessionGroupInput,
+  type DetachMemberOptions,
   type SwitchSessionGroupInput,
 } from './session-groups.ts';
 import {
@@ -166,16 +167,7 @@ export class PierClient extends WorkspaceClient {
     return switchSessionGroupRequest(this.boundRequest, groupId, input, options);
   }
   /** Detach a member from a logical session group into a standalone session. */
-  detachSessionGroupMember(
-    groupId: string,
-    sessionId: string,
-    options: {
-      promoteSessionId?: string;
-      strictPromote?: boolean;
-      reason?: string;
-      signal?: AbortSignal;
-    } = {},
-  ) {
+  detachSessionGroupMember(groupId: string, sessionId: string, options: DetachMemberOptions = {}) {
     return detachSessionGroupMemberRequest(this.boundRequest, groupId, sessionId, options);
   }
 

@@ -1,3 +1,4 @@
+import { runCallbackAttempt } from './callback-attempt.ts';
 import { randomUUID } from 'node:crypto';
 import { PierError, type Detail, type Receipt, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginOperationRecord } from '@ai-pier/core/plugin';
@@ -383,6 +384,18 @@ export class CallbackDelivery {
         })),
         { requestId: reqId, supervisorHasMcp },
       );
+    return runCallbackAttempt(this.store, requestId, () =>
+      this.deliverClaimed(supervisor, selected, requestId, formatEnvelope, replayPayloadText),
+    );
+  }
+
+  private async deliverClaimed(
+    supervisor: string,
+    selected: CallbackCandidate[],
+    requestId: string,
+    formatEnvelope: (items: readonly MatterDelegation[], requestId: string) => string,
+    replayPayloadText?: string,
+  ) {
     const batch = await this.store.claimCallbacks({
       supervisor,
       requestId,

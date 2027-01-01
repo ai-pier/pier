@@ -93,6 +93,7 @@ export function SessionGroupSwitcher({
     setErrorText('');
     try {
       const result = await client.detachSessionGroupMember(group.groupId, memberId, {
+        expectedRevision: group.revision,
         reason: 'user_detach',
       });
       cache.setQueryData<{ groups: SessionGroup[] }>(SESSION_GROUPS_QUERY_KEY, (prev) => {

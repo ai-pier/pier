@@ -13,6 +13,7 @@ import {
   type SessionGroupSwitchHook,
   type SessionGroupSwitchInput,
 } from '@ai-pier/core';
+import { annotateRedirectReceipt } from '../session-target-redirect.ts';
 import type { SessionGroupStorage } from '../storage/session-groups-types.ts';
 
 export interface ResolvedLogicalTarget {
@@ -44,12 +45,15 @@ export interface SessionGroupServiceDeps {
 export function annotateLogicalTargetReceipt(
   receipt: Receipt,
   resolved: ResolvedLogicalTarget,
+  targetId = resolved.resolvedSessionId,
 ): Receipt {
-  if (!resolved.isLogical) return receipt;
+  if (receipt.replayedFromQueue && receipt.resolvedSessionId) return receipt;
+  const annotated = annotateRedirectReceipt(receipt, resolved.resolvedSessionId, targetId);
+  if (!resolved.isLogical) return annotated;
   return {
-    ...receipt,
-    sessionId: receipt.sessionId ?? resolved.resolvedSessionId,
-    resolvedSessionId: resolved.resolvedSessionId,
+    ...annotated,
+    sessionId: receipt.sessionId ?? targetId,
+    resolvedSessionId: targetId,
     ...(resolved.groupId ? { groupId: resolved.groupId } : {}),
     ...(resolved.logicalTarget ? { logicalTarget: resolved.logicalTarget } : {}),
   };
@@ -135,6 +139,7 @@ export class SessionGroupService implements SessionGroupHostService {
     const trimmed = rawTarget.trim();
     const parsed = parseLogicalTarget(trimmed);
     if (!parsed) {
+      if (trimmed.includes(':')) throw new PierError('invalid_request', '逻辑地址格式无效。', 400);
       return { resolvedSessionId: trimmed, isLogical: false };
     }
 
@@ -393,7 +398,7 @@ export class SessionGroupService implements SessionGroupHostService {
   async detachMember(
     groupId: string,
     sessionId: string,
-    options?: SessionGroupDetachInput & { preferredCandidateIds?: readonly string[] },
+    options?: SessionGroupDetachInput,
   ): Promise<SessionGroupDetachResult> {
     let promotionInfo:
       | { previousGroup: SessionGroup; fromSessionId: string; toSessionId: string }
@@ -429,18 +434,6 @@ export class SessionGroupService implements SessionGroupHostService {
       this.onGroupUpdated?.(result.group);
     }
     return result;
-  }
-
-  async handleSessionArchived(
-    sessionId: string,
-    preferredCandidateIds?: readonly string[],
-  ): Promise<SessionGroupDetachResult | undefined> {
-    const group = await this.storage.getBySessionId(sessionId);
-    if (!group) return undefined;
-    return this.detachMember(group.groupId, sessionId, {
-      reason: 'member_archived',
-      preferredCandidateIds,
-    });
   }
 
   asHostService(): SessionGroupHostService {

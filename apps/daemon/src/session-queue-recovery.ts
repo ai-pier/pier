@@ -1,7 +1,7 @@
 import { PierError, type Detail, type Operation } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import { parseRemote, type DeviceHub } from './device-hub.ts';
-import { isDetailReadyForDrain } from './session-queue-dispatch.ts';
+import { isDetailReadyForDrain, type QueuedDispatchDeps } from './session-queue-dispatch.ts';
 import type { SessionDirectory } from './session-directory.ts';
 import type { EventSessionScope, EventStorage } from './storage/event-types.ts';
 import type { JournalStorage, ReconciledOperationEvent } from './storage/types.ts';
@@ -214,9 +214,28 @@ export async function notifySessionQueueChanged(
 }
 
 export async function probeSessionReadyForDrain(
-  deps: { journal: JournalStorage; service: PierService },
+  deps: {
+    journal: JournalStorage;
+    service: PierService;
+    store?: SessionQueueStore;
+    resolveQueuedTarget?: QueuedDispatchDeps['resolveQueuedTarget'];
+  },
   sessionId: string,
 ): Promise<{ ready: boolean; detail?: Detail }> {
+  // The original session owns FIFO order, while the current recipient owns readiness.
+  if (deps.store && deps.resolveQueuedTarget) {
+    const [head] = await deps.store.listActive(sessionId, true);
+    if (!head || head.status !== 'queued') return { ready: false };
+    if (head.payload.logicalTarget) {
+      try {
+        sessionId = (await deps.resolveQueuedTarget(head)).resolvedSessionId;
+      } catch (error) {
+        // Dispatch records permanent resolution / authorization failures against the claimed row.
+        if (error instanceof PierError && error.status < 500) return { ready: true };
+        throw error;
+      }
+    }
+  }
   if (await deps.journal.hasActiveSend?.(sessionId)) return { ready: false };
   try {
     const detail = await deps.service.read(sessionId, {

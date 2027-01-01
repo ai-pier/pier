@@ -60,6 +60,7 @@ const deliverySchema = z.object({
   pendingTargetSessionId: z.string().min(1).optional(),
   pendingPayloadText: z.string().min(1).optional(),
   replayRequestId: z.boolean().optional(),
+  nativeAccepted: z.boolean().optional(),
 });
 export type Delivery = z.infer<typeof deliverySchema>;
 

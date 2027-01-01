@@ -1,3 +1,4 @@
+import { detachGroupMember } from './group-promotion.ts';
 import { hostname } from 'node:os';
 import { buildDiscoveryResponse, writeDiscovery } from '../agent-routes.ts';
 import { AdminCatalogCache, writeCachedAdminDiscovery } from './admin-catalog-cache.ts';
@@ -36,9 +37,8 @@ import {
 } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
-export function registerCatalogRoutes(
-  api: FastifyInstance,
-  {
+export function registerCatalogRoutes(api: FastifyInstance, ctx: ServerContext) {
+  const {
     service,
     hub,
     journal,
@@ -57,8 +57,7 @@ export function registerCatalogRoutes(
     filterCatalogForPrincipal,
     authorizePrincipalSession,
     sessionGroups,
-  }: ServerContext,
-) {
+  } = ctx;
   bindCatalogProjectionDeps(events, { hub, journal, sessionSummaryProjector });
   const promptsCache = new SessionPromptsCache(events);
   api.addHook('onClose', async () => {
@@ -416,30 +415,12 @@ export function registerCatalogRoutes(
         } else {
           await resolveSessionForRename(sessionId);
         }
-        const archived = await journal.setSessionArchived(sessionId, req.body.archived, scope);
-        if (archived) {
-          let preferredHealthyIds: string[] | undefined;
-          try {
-            const existingGroup = await sessionGroups.getBySessionId(sessionId);
-            if (existingGroup && existingGroup.activeSessionId === sessionId) {
-              const catalog = await directory.read();
-              const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
-              preferredHealthyIds = existingGroup.memberSessionIds.filter((sid) => {
-                if (sid === sessionId) return false;
-                const meta = byId.get(sid);
-                return Boolean(
-                  meta &&
-                  !meta.archived &&
-                  (!meta.device || meta.device.online) &&
-                  meta.activity.state !== 'failed',
-                );
-              });
-            }
-          } catch {
-            /* fall back to orderIndex recency */
-          }
-          await sessionGroups.handleSessionArchived(sessionId, preferredHealthyIds);
+        if (req.body.archived) {
+          const group = await sessionGroups.getBySessionId(sessionId);
+          if (group)
+            await detachGroupMember(ctx, req, group, sessionId, { reason: 'member_archived' });
         }
+        const archived = await journal.setSessionArchived(sessionId, req.body.archived, scope);
         await events.notifyDirectoryChange();
         return { sessionId, archived };
       }

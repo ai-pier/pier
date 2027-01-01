@@ -270,6 +270,18 @@ try {
       }
     }
   }
+  if (
+    process.env.PIER_DATABASE_URL?.trim() &&
+    firstArg !== 'serve' &&
+    firstArg !== runtimeBrokerCommand &&
+    !(firstArg === 'mcp' && process.env.PIER_MCP_SESSION_CREDENTIAL)
+  ) {
+    program.hook('preAction', async () => {
+      const { openPostgresPier } = await import('./storage/postgres-local.ts');
+      const pgClient = await openPostgresPier(process.env);
+      openLocalPierFn = () => pgClient;
+    });
+  }
   // Ensure root and every registered Core/plugin subcommand accept `--json` idempotently.
   attachIdempotentJsonOption(program);
   // Always parse with Node argv layout (`[execPath, scriptPath, ...args]`) so running

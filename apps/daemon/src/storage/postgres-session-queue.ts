@@ -76,17 +76,11 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
       const existingRaw = await this.findRawByRequestId(tx, input.requestId);
       if (existingRaw) {
         const existing = mapSessionQueueRow(existingRaw);
-        assertExistingQueueRowMatches(
-          existing,
-          input.sessionId,
-          input.payload.digest,
-          input.legacyDigest,
-          input.payload.settings,
-        );
+        assertExistingQueueRowMatches(existing, input);
         const position =
           existing.status === 'delivered'
             ? 0
-            : await this.computePosition(tx, input.sessionId, existing.seq);
+            : await this.computePosition(tx, existing.sessionId, existing.seq);
         return { row: existing, position, deduplicated: true };
       }
 
@@ -140,11 +134,11 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
           throw new PierError('request_conflict', '这个请求标识已用于另一次操作。', 409);
         }
         const existing = mapSessionQueueRow(raced);
-        assertExistingQueueRowMatches(existing, input.sessionId, input.payload.digest);
+        assertExistingQueueRowMatches(existing, input);
         const position =
           existing.status === 'delivered'
             ? 0
-            : await this.computePosition(tx, input.sessionId, existing.seq);
+            : await this.computePosition(tx, existing.sessionId, existing.seq);
         return { row: existing, position, deduplicated: true };
       }
 
@@ -156,12 +150,12 @@ export class PostgresSessionQueueStore implements SessionQueueStore {
     });
   }
 
-  async listActive(sessionId: string): Promise<StoredQueuedMessageRow[]> {
+  async listActive(sessionId: string, headOnly = false): Promise<StoredQueuedMessageRow[]> {
     const res = await this.runner.query<RawSessionQueueRow & Record<string, unknown>>(
       `SELECT ${QUEUE_COLS}
        FROM ${this.tables.sessionMessageQueue}
        WHERE session_id = $1 AND status IN ('queued', 'dispatching')
-       ORDER BY seq ASC`,
+       ORDER BY seq ASC${headOnly ? ' LIMIT 1' : ''}`,
       [sessionId],
     );
     return res.rows.map(mapSessionQueueRow);

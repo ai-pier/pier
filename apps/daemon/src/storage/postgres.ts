@@ -93,7 +93,7 @@ export function normalizePgSslOption(ssl: PgSslOption | undefined): PoolConfig['
   };
 }
 
-function buildPoolConfig(options: PostgresStorageOptions): PoolConfig {
+export function buildPoolConfig(options: PostgresStorageOptions): PoolConfig {
   const ssl = normalizePgSslOption(options.ssl);
   const base: PoolConfig = {
     max: options.max ?? 10,

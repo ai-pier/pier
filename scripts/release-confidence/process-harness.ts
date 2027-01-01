@@ -94,16 +94,15 @@ export interface SpawnIsolatedDaemonOptions {
   projectDir: string;
   port?: number;
   runtimeConfig?: string;
+  postgres?: {
+    entryScript: string;
+    databaseUrl: string;
+    schema: string;
+    readToken: () => Promise<string>;
+  };
   logLevel?: string;
   readyTimeoutMs?: number;
-  onSpawned?: (handle: {
-    pid: number;
-    stopGracefully(timeoutMs?: number): Promise<{
-      code: number | null;
-      signal: NodeJS.Signals | null;
-      elapsedMs: number;
-    }>;
-  }) => void;
+  onSpawned?: (handle: Pick<SpawnedPierDaemon, 'pid' | 'stopGracefully'>) => void;
 }
 
 export interface SpawnedPierDaemon {
@@ -148,17 +147,22 @@ export async function spawnIsolatedPierServe(
     PIER_CODEX_ENDPOINT: 'unix://' + join(options.stateDir, 'inactive-codex.sock'),
     PIER_LOG_LEVEL: options.logLevel ?? 'warn',
   };
-  if (options.runtimeConfig) {
-    env.PIER_RUNTIME_CONFIG = options.runtimeConfig;
-  } else {
-    delete env.PIER_RUNTIME_CONFIG;
+  if (options.runtimeConfig) env.PIER_RUNTIME_CONFIG = options.runtimeConfig;
+  else delete env.PIER_RUNTIME_CONFIG;
+  delete env.PIER_DATABASE_URL;
+  delete env.PIER_DATABASE_SCHEMA;
+  delete env.PIER_DATABASE_SSL;
+  if (options.postgres) {
+    env.PIER_DATABASE_URL = options.postgres.databaseUrl;
+    env.PIER_DATABASE_SCHEMA = options.postgres.schema;
   }
   delete env.PIER_PLUGINS;
   delete env.PIER_PLUGINS_CONFIG;
   delete env.PIER_PUBLIC_CERT;
   delete env.PIER_TOKEN;
 
-  const cliEntry = resolve(options.repoRoot, 'apps/daemon/src/cli.ts');
+  const cliEntry =
+    options.postgres?.entryScript ?? resolve(options.repoRoot, 'apps/daemon/src/cli.ts');
   const stdoutChunks: string[] = [];
   const stderrChunks: string[] = [];
   const startAt = Date.now();
@@ -184,7 +188,11 @@ export async function spawnIsolatedPierServe(
     }
     const result = await Promise.race([
       exited.then(([code, signal]) => ({ code, signal, timedOut: false })),
-      delay(timeoutMs).then(() => ({ code: null, signal: null, timedOut: true })),
+      delay(timeoutMs, undefined, { ref: false }).then(() => ({
+        code: null,
+        signal: null,
+        timedOut: true,
+      })),
     ]);
     if (result.timedOut && child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL');
@@ -198,6 +206,7 @@ export async function spawnIsolatedPierServe(
   options.onSpawned?.({ pid: child.pid ?? 0, stopGracefully });
 
   const baseUrl = `http://127.0.0.1:${port}`;
+  let token: string;
   try {
     await waitForCondition(
       async () => {
@@ -216,15 +225,18 @@ export async function spawnIsolatedPierServe(
       `pier serve ready on ${baseUrl}`,
       options.readyTimeoutMs ?? 30_000,
     );
+    if (options.postgres) token = await options.postgres.readToken();
+    else {
+      const journal = new SendJournal(options.stateDir);
+      token = journal.token;
+      journal.close();
+    }
   } catch (error) {
-    await stopGracefully(5_000).catch(() => undefined);
+    await stopGracefully(5_000);
     throw error;
   }
 
   const startupMs = Date.now() - startAt;
-  const journal = new SendJournal(options.stateDir);
-  const token = journal.token;
-  journal.close();
 
   const stderrErrorCount = () => {
     const text = stderrChunks.join('');

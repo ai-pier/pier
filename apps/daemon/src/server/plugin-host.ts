@@ -15,7 +15,6 @@ import { createPluginRequests } from './plugin-requests.ts';
 import { createPluginSubscriptions } from './plugin-subscriptions.ts';
 import { buildSystemSendShuttingDownError } from './system-callback-send.ts';
 import {
-  annotateRedirectReceipt,
   createSessionSuccessionRegistry,
   prependSessionRedirectNotice,
 } from '../session-target-redirect.ts';
@@ -371,6 +370,7 @@ export function createPluginHost(context: RoutingContext) {
         {
           ...options,
           sessionQueue,
+          logicalTarget: resolvedLogical.logicalTarget,
           beforeSend: (effectiveSettings) =>
             routingService.assertSessionMessageAllowed(
               undefined,
@@ -379,13 +379,7 @@ export function createPluginHost(context: RoutingContext) {
             ),
         },
       );
-      const withRedirect = redirected
-        ? annotateRedirectReceipt(receipt, resolvedBaseId, effectiveSessionId)
-        : receipt;
-      return annotateLogicalTargetReceipt(withRedirect, {
-        ...resolvedLogical,
-        resolvedSessionId: effectiveSessionId,
-      });
+      return annotateLogicalTargetReceipt(receipt, resolvedLogical, effectiveSessionId);
     },
     sessionGroups: sessionGroups.asHostService(),
     log(level, msg, fields) {

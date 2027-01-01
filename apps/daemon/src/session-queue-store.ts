@@ -68,15 +68,11 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
       const existingRaw = this.findRawByRequestId(input.requestId);
       if (existingRaw) {
         const existing = mapSessionQueueRow(existingRaw);
-        assertExistingQueueRowMatches(
-          existing,
-          input.sessionId,
-          input.payload.digest,
-          input.legacyDigest,
-          input.payload.settings,
-        );
+        assertExistingQueueRowMatches(existing, input);
         const position =
-          existing.status === 'delivered' ? 0 : this.computePosition(input.sessionId, existing.seq);
+          existing.status === 'delivered'
+            ? 0
+            : this.computePosition(existing.sessionId, existing.seq);
         return { row: existing, position, deduplicated: true };
       }
 
@@ -144,14 +140,14 @@ export class SqliteSessionQueueStore implements SessionQueueStore {
     });
   }
 
-  async listActive(sessionId: string): Promise<StoredQueuedMessageRow[]> {
+  async listActive(sessionId: string, headOnly = false): Promise<StoredQueuedMessageRow[]> {
     const rows = this.db
       .prepare(
         `SELECT id, session_id, request_id, owner_id, seq, payload_json, status,
                 error_code, error_message, created_at, updated_at
          FROM session_message_queue
          WHERE session_id = ? AND status IN ('queued', 'dispatching')
-         ORDER BY seq ASC`,
+         ORDER BY seq ASC${headOnly ? ' LIMIT 1' : ''}`,
       )
       .all(sessionId) as unknown as RawSessionQueueRow[];
     return rows.map(mapSessionQueueRow);

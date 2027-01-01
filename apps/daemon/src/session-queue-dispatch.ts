@@ -11,6 +11,10 @@ import {
 } from '@ai-pier/core';
 import type { PierService } from '@ai-pier/core/service';
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
+import {
+  annotateLogicalTargetReceipt,
+  type ResolvedLogicalTarget,
+} from './session-groups/logical-target.ts';
 import { parseRemote, type DeviceHub } from './device-hub.ts';
 import { dispatchRemoteMessage } from './federated-send.ts';
 import { FederatedService } from './federated-service.ts';
@@ -38,6 +42,7 @@ import {
 import { applyQueueCountToSession, projectSessionQueue } from './server/queue-projection.ts';
 
 export interface QueuedDispatchDeps {
+  resolveQueuedTarget?(row: StoredQueuedMessageRow): Promise<ResolvedLogicalTarget>;
   store: SessionQueueStore;
   service: PierService;
   hub?: DeviceHub;
@@ -169,7 +174,8 @@ export async function dispatchQueuedRow(
   options?: DispatchQueuedRowOptions,
 ): Promise<Receipt | undefined> {
   const { store } = deps;
-  const { sessionId, payload } = row;
+  const { payload } = row;
+  let sessionId = row.sessionId;
   const requestId = options?.requestIdOverride ?? row.requestId;
   const attemptGuard = {
     attemptOperationId: requestId,
@@ -182,7 +188,6 @@ export async function dispatchQueuedRow(
     ...(principalId && { principalId }),
   };
   const delivery = options?.delivery;
-  const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
 
   let startedHumanLifecycle = false;
   const beginHumanLifecycle = () => {
@@ -200,6 +205,25 @@ export async function dispatchQueuedRow(
   };
 
   try {
+    const target = await deps.resolveQueuedTarget?.(row);
+    if (payload.logicalTarget && !target?.isLogical) {
+      throw new PierError('logical_target_not_found', '无法解析排队消息的逻辑目标。', 404);
+    }
+    if (target && target.resolvedSessionId !== sessionId) {
+      if (options?.rethrowOnFailure || delivery) {
+        throw new PierError('session_group_inactive_member', '立即发送的会话已不再活跃。', 409);
+      }
+      sessionId = target.resolvedSessionId;
+      if (probedDetail?.session.id !== sessionId)
+        probedDetail = await deps.service.read(sessionId, {
+          recentTurns: 1,
+          toolBodies: 'on-demand',
+        });
+      if (!isDetailReadyForDrain(probedDetail))
+        throw new PierError('session_in_use', '目标会话忙碌。', 409);
+    }
+    if (probedDetail?.session.id !== sessionId) probedDetail = undefined;
+    const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
     const enforced = await deps.enforceMessagePermissionCeiling(
       sessionId,
       payload.settings,
@@ -356,6 +380,7 @@ export async function dispatchQueuedRow(
       );
     }
 
+    if (target) receipt = annotateLogicalTargetReceipt(receipt, target);
     const markedDelivered = await store.markDelivered(row.id, receipt, attemptGuard, {
       allowUpgradeFromUnknownFailed: true,
     });
@@ -400,7 +425,7 @@ export async function dispatchQueuedRow(
         // Best-effort unarchive after delivery.
       }
     }
-    await deps.notifyQueueChanged(sessionId);
+    await deps.notifyQueueChanged(row.sessionId);
     deps.log.info(
       {
         sessionId,
@@ -411,8 +436,8 @@ export async function dispatchQueuedRow(
       },
       'pier.queue.delivered',
     );
-    if (await store.hasActive(sessionId)) {
-      deps.scheduleDrain(sessionId, 120);
+    if (await store.hasActive(row.sessionId)) {
+      deps.scheduleDrain(row.sessionId, 120);
     }
     return receipt;
   } catch (error) {
@@ -420,8 +445,8 @@ export async function dispatchQueuedRow(
     if (error instanceof BrokerDetachedError) return undefined;
     if (isTransientDrainError(error)) {
       await store.requeue(row.id, attemptGuard);
-      await deps.notifyQueueChanged(sessionId);
-      deps.scheduleDrain(sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
+      await deps.notifyQueueChanged(row.sessionId);
+      deps.scheduleDrain(row.sessionId, TRANSIENT_REQUEUE_BACKOFF_MS);
       return undefined;
     }
     const code = error instanceof PierError ? error.code : 'delivery_unknown';
@@ -437,13 +462,13 @@ export async function dispatchQueuedRow(
         deliveryUnknown: code === 'delivery_unknown',
       });
     }
-    await deps.notifyQueueChanged(sessionId);
+    await deps.notifyQueueChanged(row.sessionId);
     deps.log.warn(
       { sessionId, queuedId: row.id, operationId: requestId, code },
       'pier.queue.dispatch_failed',
     );
-    if (await store.hasActive(sessionId)) {
-      deps.scheduleDrain(sessionId, 120);
+    if (await store.hasActive(row.sessionId)) {
+      deps.scheduleDrain(row.sessionId, 120);
     }
     return undefined;
   }

@@ -30,7 +30,6 @@ import {
 } from './message-queue-helpers.ts';
 import { resolveSendNowIfBusy, type MessageRouteBody } from './message-send-now.ts';
 import { resolvePreClaimOwner } from './pre-claim-inflight.ts';
-import { annotateRedirectReceipt } from '../session-target-redirect.ts';
 import { annotateLogicalTargetReceipt } from '../session-groups/logical-target.ts';
 import { params, messageBody } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
@@ -110,39 +109,30 @@ export function registerMessageRoutes(
         await authorizePrincipalSession(principal, 'mention', resolvedFrom.resolvedSessionId, req);
       }
       const isHumanSend = !peer && req.body.actor !== 'agent' && !internal && !isAutomation;
-      const rawParamId = req.params.id;
-      const resolvedLogical = await sessionGroups.resolveTarget(rawParamId);
+      const resolvedLogical = await sessionGroups.resolveTarget(req.params.id);
       const requestedSessionId = resolvedLogical.resolvedSessionId;
       if (resolvedLogical.isLogical) {
         if (replyMode === 'send-back' && fromSessionId === requestedSessionId)
           throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
         if (principal?.role === 'user')
           await authorizePrincipalSession(principal, 'reply', requestedSessionId, req);
-      }
+      } else
+        await sessionGroups.assertWritableSessionMember(requestedSessionId, {
+          skipGroupActiveCheck: skipGroupActiveCheck === true,
+        });
       const redirectedTarget = !isHumanSend
         ? await successionRegistry.resolveSessionTarget(requestedSessionId)
         : undefined;
       const targetSessionId = redirectedTarget?.targetSessionId ?? requestedSessionId;
       if (redirectedTarget) {
+        await sessionGroups.assertWritableSessionMember(targetSessionId);
         if (replyMode === 'send-back' && fromSessionId === targetSessionId)
           throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
         if (principal?.role === 'user')
           await authorizePrincipalSession(principal, 'reply', targetSessionId, req);
       }
-      if (!resolvedLogical.isLogical) {
-        await sessionGroups.assertWritableSessionMember(targetSessionId, {
-          skipGroupActiveCheck: skipGroupActiveCheck === true,
-        });
-      }
-      const annotateDeliveryReceipt = (receipt: Receipt): Receipt => {
-        const withRedirect = redirectedTarget
-          ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
-          : receipt;
-        return annotateLogicalTargetReceipt(withRedirect, {
-          ...resolvedLogical,
-          resolvedSessionId: targetSessionId,
-        });
-      };
+      const annotateDeliveryReceipt = (receipt: Receipt) =>
+        annotateLogicalTargetReceipt(receipt, resolvedLogical, targetSessionId);
       if ((delivery || queueIfBusy === true || sendNowIfBusy === true) && shareGrants.has(req))
         throw new PierError('share_scope_denied', '分享链接不支持引导、排队或打断发送。', 403);
       if (sendNowIfBusy === true && delivery?.mode === 'queue')
@@ -307,6 +297,7 @@ export function registerMessageRoutes(
             );
           }
           const enqueueInput = buildQueueEnqueueInput({
+            logicalTarget: resolvedLogical.logicalTarget,
             sessionId: targetSessionId,
             requestId,
             envelopeText: preparedText,

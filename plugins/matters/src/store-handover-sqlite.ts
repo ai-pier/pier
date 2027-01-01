@@ -359,7 +359,12 @@ export function handoverCoordinatorSqlite(
       if (blocked) releasedSet.add(blocked);
       const autoWake =
         autoWakeByMatter.get(delegation.matterId) ?? matter.policy.autoWakeSupervisors;
-      const next = transferDelegationState(delegation, autoWake, now);
+      const next = transferDelegationState(
+        delegation,
+        autoWake,
+        now,
+        input.acceptedCallbackRequests,
+      );
       const updatedRow = transferStmt.get(
         toSessionId,
         next.status,
@@ -368,7 +373,7 @@ export function handoverCoordinatorSqlite(
         next.pendingCallback ? 1 : 0,
         next.pendingSince,
         callback(delegation).revision + 1,
-        encodePreservingChildOnly(delegation),
+        next.callbackJson ?? encodePreservingChildOnly(delegation),
         now,
         delegation.id,
       ) as unknown as DelegationRow;

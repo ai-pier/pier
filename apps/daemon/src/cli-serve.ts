@@ -44,6 +44,7 @@ import {
 } from './server/runtime-helpers.ts';
 import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
+import type { HubDatabaseOptions } from './storage/types.ts';
 import { createHubStorage } from './storage/factory.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
 import { startMcpSchemaCachePruner, type McpSchemaCachePrunerHandle } from './mcp-cache-pruner.ts';
@@ -55,6 +56,7 @@ import { listenForWindowsShutdown } from './windows-shutdown.ts';
 import type { DaemonCliConfig } from './cli-program.ts';
 
 export interface RunServeCommandOptions {
+  database?: HubDatabaseOptions;
   config: DaemonCliConfig;
   daemonOptions: { stateDir: string; port: number; host: string };
   cliVersion: string;
@@ -66,6 +68,7 @@ export interface RunServeCommandOptions {
 }
 
 export async function runServeCommand({
+  database,
   config,
   daemonOptions,
   cliVersion,
@@ -77,7 +80,7 @@ export async function runServeCommand({
 }: RunServeCommandOptions): Promise<void> {
   const managedLogFile = process.env.PIER_LOG_FILE?.trim() || undefined;
   delete process.env.PIER_LOG_FILE;
-  const storage = createHubStorage({ stateDir: config.state, env: process.env });
+  const storage = createHubStorage({ stateDir: config.state, env: process.env, database });
   await storage.init();
   let ownership: SqliteSessionOwnershipStore | undefined;
   let brokerClient: RuntimeBrokerClient | undefined;

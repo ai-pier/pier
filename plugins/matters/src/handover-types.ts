@@ -88,6 +88,8 @@ export type HandoverCoordinatorInput = {
 };
 
 export interface StoreHandoverCoordinatorInput {
+  /** Native acknowledgements keyed by the durable delivery attempt, never by supervisor alone. */
+  acceptedCallbackRequests?: ReadonlySet<string>;
   /** Internal lineage replay can transfer another link after the focused one. */
   preserveFocus?: boolean;
   toSessionId: string;

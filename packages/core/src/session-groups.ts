@@ -143,6 +143,7 @@ export interface SessionGroupSwitchInput {
 }
 
 export interface SessionGroupDetachInput {
+  readonly expectedRevision?: number;
   readonly promoteSessionId?: string;
   readonly strictPromote?: boolean;
   readonly reason?: string;

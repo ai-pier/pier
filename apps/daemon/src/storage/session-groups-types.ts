@@ -32,7 +32,6 @@ export interface SessionGroupSwitchStorageResult {
 }
 
 export interface SessionGroupDetachStorageOptions extends SessionGroupDetachInput {
-  readonly preferredCandidateIds?: readonly string[];
   readonly beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
 }
 
@@ -106,15 +105,8 @@ export function normalizeGroupRequestId(raw?: string): string | undefined {
 
 export function selectFallbackPromotionMember(
   remaining: readonly SessionGroupMember[],
-  preferredCandidateIds?: readonly string[],
 ): string | undefined {
   if (remaining.length === 0) return undefined;
-  if (preferredCandidateIds?.length) {
-    const remainingSet = new Set(remaining.map((m) => m.sessionId));
-    for (const candidate of preferredCandidateIds) {
-      if (remainingSet.has(candidate)) return candidate;
-    }
-  }
   // Prefer the most recently joined member (highest orderIndex, then latest joinedAt).
   const sorted = [...remaining].sort((a, b) => {
     if (a.orderIndex !== b.orderIndex) return b.orderIndex - a.orderIndex;

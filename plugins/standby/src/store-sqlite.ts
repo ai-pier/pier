@@ -257,6 +257,16 @@ export class SqliteStandbyStore implements StandbyStoreLike {
     return row ? mapDutyRow(row) : undefined;
   }
 
+  listActiveGroupDuties(): StandbyDuty[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM standby_duties
+         WHERE group_id IS NOT NULL AND status IN ('on_duty','origin_recovered')`,
+      )
+      .all() as unknown as DutyRow[];
+    return rows.map(mapDutyRow);
+  }
+
   listPendingRecoveryDuties(): StandbyDuty[] {
     const rows = this.db
       .prepare(

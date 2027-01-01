@@ -24,6 +24,8 @@ export const sessionQueueStatuses = [
 export type SessionQueueStatus = (typeof sessionQueueStatuses)[number];
 
 export interface StoredQueuedMessagePayload {
+  /** Stable address supplied by the sender. The row session owns FIFO order only. */
+  logicalTarget?: string;
   text: string;
   images?: ReplyImage[];
   /** Explicit client-supplied settings (never transient daemon-inherited modes). */
@@ -115,7 +117,7 @@ export interface SessionQueueStore {
   /** True when multiple daemon instances may share the same queue table (e.g. PostgreSQL). */
   readonly sharedMultiInstance?: boolean;
   enqueue(input: EnqueueSessionMessageInput): Promise<EnqueueSessionMessageResult>;
-  listActive(sessionId: string): Promise<StoredQueuedMessageRow[]>;
+  listActive(sessionId: string, headOnly?: boolean): Promise<StoredQueuedMessageRow[]>;
   activeCounts?(): Promise<Map<string, number>>;
   listQueuedSessionIds(): Promise<string[]>;
   listDispatching(): Promise<StoredQueuedMessageRow[]>;
@@ -288,6 +290,7 @@ export function parseQueuePayload(raw: string): StoredQueuedMessagePayload {
         ? parsed.activeRequestId
         : undefined;
   return {
+    ...(typeof parsed.logicalTarget === 'string' && { logicalTarget: parsed.logicalTarget }),
     text: typeof parsed.text === 'string' ? parsed.text : '',
     ...(Array.isArray(parsed.images) && parsed.images.length > 0 && { images: parsed.images }),
     ...(parsed.settings && { settings: parsed.settings }),
@@ -334,11 +337,13 @@ export function mapSessionQueueRow(row: RawSessionQueueRow): StoredQueuedMessage
 
 export function assertExistingQueueRowMatches(
   existing: StoredQueuedMessageRow,
-  sessionId: string,
-  digest: string,
-  legacyDigest?: string,
-  incomingSettings?: ReplySettings,
+  input: EnqueueSessionMessageInput,
 ): void {
+  const {
+    sessionId,
+    legacyDigest,
+    payload: { digest, settings: incomingSettings, logicalTarget },
+  } = input;
   const legacyAllowed =
     legacyDigest !== undefined &&
     !existing.payload.settings?.serviceTier &&
@@ -346,7 +351,11 @@ export function assertExistingQueueRowMatches(
   const digestMatches =
     existing.payload.digest === digest ||
     (legacyAllowed && existing.payload.digest === legacyDigest);
-  if (existing.sessionId !== sessionId || !digestMatches) {
+  const sameAddress =
+    logicalTarget !== undefined
+      ? existing.payload.logicalTarget === logicalTarget
+      : existing.payload.logicalTarget === undefined && existing.sessionId === sessionId;
+  if (!sameAddress || !digestMatches) {
     throw new PierError('request_conflict', '这个请求标识已用于另一次操作。', 409);
   }
   if (existing.status === 'cancelled') {

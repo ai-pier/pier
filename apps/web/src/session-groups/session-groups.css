@@ -56,7 +56,7 @@
 }
 
 .sg-pill-count {
-  color: var(--ink-muted);
+  color: var(--ink-secondary);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   flex: none;
@@ -457,7 +457,8 @@
 
 @media (max-width: 760px) {
   .sg-pill {
-    height: 28px;
+    height: 44px;
+    margin-block: -8px;
     max-width: 116px;
     padding: 0 6px;
     gap: 4px;
@@ -473,8 +474,16 @@
   .sg-menu-head .sg-menu-title {
     display: none;
   }
+  .sg-add-footer .sg-btn,
+  .sg-add-tab,
+  .sg-add-trigger,
+  .sg-link-item,
+  .sg-readonly-actions .sg-btn,
   .sg-member-actions .sg-btn {
-    height: 32px;
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .sg-member-actions .sg-btn {
     padding: 0 11px;
     font-size: 12px;
   }

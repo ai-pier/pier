@@ -87,6 +87,7 @@ export interface StandbyStoreLike {
   getActiveDutyByMatter(
     matterId: string,
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
+  listActiveGroupDuties(): StandbyDuty[] | Promise<StandbyDuty[]>;
   listPendingRecoveryDuties(): StandbyDuty[] | Promise<StandbyDuty[]>;
   getLatestStandaloneRedirect(
     fromSessionId: string,

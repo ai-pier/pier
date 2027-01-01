@@ -33,6 +33,7 @@ import {
 } from './session-queue-types.ts';
 import {
   dispatchQueuedRow,
+  type QueuedDispatchDeps,
   extractNativeIdFromSessionId,
   isBusyActivityState,
   isDetailQueueable,
@@ -58,6 +59,7 @@ const HISTORY_PRUNE_INTERVAL_MS = 60 * 60 * 1_000;
 const HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 
 export interface SessionQueueManagerDeps {
+  resolveQueuedTarget?: QueuedDispatchDeps['resolveQueuedTarget'];
   store?: SessionQueueStore;
   service: PierService;
   hub?: DeviceHub;
@@ -253,7 +255,7 @@ export class SessionQueueManager {
     }
 
     if (!options?.skipAutoDrain) {
-      this.activeQueuedSessions.add(input.sessionId);
+      this.activeQueuedSessions.add(result.row.sessionId);
       this.syncBackstopTimer();
     }
 
@@ -327,6 +329,7 @@ export class SessionQueueManager {
     return {
       store,
       service: this.deps.service,
+      resolveQueuedTarget: this.deps.resolveQueuedTarget,
       hub: this.deps.hub,
       journal: this.deps.journal,
       events: this.deps.events,

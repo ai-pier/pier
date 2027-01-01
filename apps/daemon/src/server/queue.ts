@@ -25,7 +25,14 @@ const sendNowBodySchema = z
 
 export function registerQueueRoutes(
   api: FastifyInstance,
-  { service, sessionQueue, shareGrants, principals, verifyShareableSession }: ServerContext,
+  {
+    service,
+    sessionGroups,
+    sessionQueue,
+    shareGrants,
+    principals,
+    verifyShareableSession,
+  }: ServerContext,
 ) {
   api.get<{ Params: { id: string } }>(
     '/sessions/:id/queue',
@@ -101,6 +108,7 @@ export function registerQueueRoutes(
       }
       const { id: sessionId, queuedId } = req.params;
       await verifyShareableSession(sessionId);
+      await sessionGroups.assertWritableSessionMember(sessionId);
       const parsedBody = sendNowBodySchema.safeParse(req.body ?? undefined);
       if (!parsedBody.success) {
         throw new PierError('invalid_request', '立即发送意图参数格式无效。', 400);

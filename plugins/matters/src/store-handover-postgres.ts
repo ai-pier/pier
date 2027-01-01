@@ -332,7 +332,12 @@ export async function handoverCoordinatorPostgres(
       if (blocked) releasedSet.add(blocked);
       const autoWake =
         autoWakeByMatter.get(delegation.matterId) ?? matter.policy.autoWakeSupervisors;
-      const next = transferDelegationState(delegation, autoWake, now);
+      const next = transferDelegationState(
+        delegation,
+        autoWake,
+        now,
+        input.acceptedCallbackRequests,
+      );
       const res = await tx.query<DelegationRow>(
         `UPDATE ${tables.delegations}
             SET supervisor_session_id = $1,
@@ -354,7 +359,7 @@ export async function handoverCoordinatorPostgres(
           next.pendingCallback,
           next.pendingSince,
           callback(delegation).revision + 1,
-          encodePreservingChildOnly(delegation),
+          next.callbackJson ?? encodePreservingChildOnly(delegation),
           now,
           delegation.id,
         ],

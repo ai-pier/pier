@@ -169,7 +169,16 @@ export function assertSwitchActivePreconditions(
       },
     );
   }
-  if (options?.expectedRevision !== undefined && current.revision !== options.expectedRevision) {
+  assertGroupRevision(current, cleanGroupId, options?.expectedRevision);
+  return current;
+}
+
+function assertGroupRevision(
+  current: SessionGroup,
+  cleanGroupId: string,
+  expectedRevision?: number,
+) {
+  if (expectedRevision !== undefined && current.revision !== expectedRevision) {
     throw new PierError(
       'session_group_conflict',
       '逻辑会话组版本已更新，请刷新后重试。',
@@ -182,7 +191,6 @@ export function assertSwitchActivePreconditions(
       },
     );
   }
-  return current;
 }
 
 export function planDetachTransition(
@@ -208,6 +216,7 @@ export function planDetachTransition(
       { groupId: cleanGroupId, sessionId },
     );
   }
+  assertGroupRevision(current, cleanGroupId, options?.expectedRevision);
   const remaining = current.members.filter((m) => m.sessionId !== sessionId);
   const isDetachingActive = current.activeSessionId === sessionId;
   let promotedSessionId: string | undefined;
@@ -240,7 +249,7 @@ export function planDetachTransition(
         },
       );
     } else {
-      promotedSessionId = selectFallbackPromotionMember(remaining, options?.preferredCandidateIds);
+      promotedSessionId = selectFallbackPromotionMember(remaining);
     }
   }
 

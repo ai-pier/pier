@@ -1,5 +1,6 @@
 import type {
   SessionGroup,
+  SessionGroupDetachInput,
   SessionGroupDetachResult,
   SessionGroupListResponse,
 } from '@ai-pier/core';
@@ -121,18 +122,17 @@ export function switchSessionGroupRequest(
   );
 }
 
+export type DetachMemberOptions = SessionGroupDetachInput & { signal?: AbortSignal };
+
 export function detachSessionGroupMemberRequest(
   request: RequestJson,
   groupId: string,
   sessionId: string,
-  options: {
-    promoteSessionId?: string;
-    strictPromote?: boolean;
-    reason?: string;
-    signal?: AbortSignal;
-  } = {},
+  options: DetachMemberOptions = {},
 ) {
   const params = new URLSearchParams();
+  if (options.expectedRevision !== undefined)
+    params.set('expectedRevision', String(options.expectedRevision));
   if (options.promoteSessionId) params.set('promoteSessionId', options.promoteSessionId);
   if (options.strictPromote) params.set('strictPromote', 'true');
   if (options.reason) params.set('reason', options.reason);
