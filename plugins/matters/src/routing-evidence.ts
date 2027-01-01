@@ -1,8 +1,13 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
-import type { Session } from '@ai-pier/core';
+import {
+  isBlockingSessionActivity,
+  isLiveRunningActivity,
+  type Activity,
+  type Session,
+} from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
-import type { Matter } from './model.ts';
+import type { Matter, MatterDelegation } from './model.ts';
 import { isSessionGroupProtected } from './session-protection.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
@@ -22,6 +27,8 @@ export interface MatterRoutingCandidate {
   status: RoutingCandidateStatus;
   duplicateInProgress: boolean;
   activeSessionStates: RoutingActiveSessionState[];
+  activeChildCount: number;
+  coordinatorWaitingCount: number;
 }
 
 export interface MatterRoutingEvidenceQuery {
@@ -39,7 +46,33 @@ export interface MatterRoutingEvidenceResponse {
   candidates: MatterRoutingCandidate[];
 }
 
-const ACTIVE_DUPLICATE_STATES = new Set<string>(['running', 'waiting-approval', 'waiting-input']);
+function countLiveWaitingItems(activity: Activity | undefined): number {
+  if (!isLiveRunningActivity(activity) || !activity?.waiting?.length) return 0;
+  let total = 0;
+  for (const item of activity.waiting) {
+    const count = item.count === undefined ? 1 : Math.floor(item.count);
+    if (Number.isFinite(count) && count > 0) total += count;
+  }
+  return total;
+}
+
+function effectiveRoutingActiveState(
+  session: Session,
+): RoutingActiveSessionState['state'] | undefined {
+  if (session.activity.state === 'waiting-approval' || session.activity.state === 'waiting-input') {
+    return session.activity.state;
+  }
+  if (isLiveRunningActivity(session.activity)) {
+    return 'running';
+  }
+  return undefined;
+}
+
+function coordinatorActivityStatus(session: Session): RoutingCandidateStatus {
+  if (isBlockingSessionActivity(session.activity)) return 'waiting';
+  if (isLiveRunningActivity(session.activity)) return 'running';
+  return 'idle';
+}
 
 function singleLineSummary(raw: string | undefined, maxChars = 140): string {
   if (!raw) return '';
@@ -84,13 +117,6 @@ function matchesQueryScore(matter: Matter, query: string): number {
     else if (summary.includes(token)) score += 15;
   }
   return score;
-}
-
-function coordinatorActivityStatus(session: Session): RoutingCandidateStatus {
-  const state = session.activity.state;
-  if (state === 'running') return 'running';
-  if (state === 'waiting-approval' || state === 'waiting-input') return 'waiting';
-  return 'idle';
 }
 
 export async function collectMatterRoutingEvidence(params: {
@@ -168,8 +194,17 @@ export async function collectMatterRoutingEvidence(params: {
   });
 
   // (6) Coordinator validity & (7) Duplicate-in-progress evidence
-  const liveSessions = (await host.listSessionsForRequest(req)).sessions;
-  const liveById = new Map(liveSessions.map((s) => [s.id, s]));
+  const [liveSessionList, openDelegations] = await Promise.all([
+    host.listSessionsForRequest(req),
+    store.listDelegations({ onlyOpen: true }),
+  ]);
+  const liveById = new Map(liveSessionList.sessions.map((s) => [s.id, s]));
+  const openDelegationsByMatter = new Map<string, MatterDelegation[]>();
+  for (const del of openDelegations) {
+    const list = openDelegationsByMatter.get(del.matterId);
+    if (list) list.push(del);
+    else openDelegationsByMatter.set(del.matterId, [del]);
+  }
 
   const candidates: MatterRoutingCandidate[] = [];
   for (const { matter } of scored) {
@@ -177,6 +212,8 @@ export async function collectMatterRoutingEvidence(params: {
     const members = await store.listIntakeMembers(matter.id);
     const validCoordinators: Session[] = [];
     const activeSessionStates: RoutingActiveSessionState[] = [];
+    const seenActiveSessionIds = new Set<string>();
+    const runningChildSessionIds = new Set<string>();
 
     for (const member of members) {
       if (member.workState !== 'active') continue;
@@ -187,19 +224,46 @@ export async function collectMatterRoutingEvidence(params: {
       if (member.role === 'coordinator') {
         validCoordinators.push(session);
       }
-      if (ACTIVE_DUPLICATE_STATES.has(session.activity.state)) {
+      const effectiveState = effectiveRoutingActiveState(session);
+      if (effectiveState && !seenActiveSessionIds.has(session.id)) {
+        seenActiveSessionIds.add(session.id);
         activeSessionStates.push({
           sessionId: session.id,
-          state: session.activity.state as RoutingActiveSessionState['state'],
+          state: effectiveState,
         });
+      }
+      if (member.role !== 'coordinator' && effectiveState === 'running') {
+        runningChildSessionIds.add(session.id);
+      }
+    }
+
+    for (const del of openDelegationsByMatter.get(matter.id) ?? []) {
+      const child = liveById.get(del.childSessionId);
+      if (!child || child.visibility === 'hidden' || child.device?.online === false) continue;
+      if (await isSessionGroupProtected(host, del.childSessionId)) continue;
+      const effectiveState = effectiveRoutingActiveState(child);
+      if (effectiveState && !seenActiveSessionIds.has(child.id)) {
+        seenActiveSessionIds.add(child.id);
+        activeSessionStates.push({
+          sessionId: child.id,
+          state: effectiveState,
+        });
+      }
+      if (effectiveState === 'running') {
+        runningChildSessionIds.add(child.id);
       }
     }
 
     let activeCoordinatorSessionId: string | null = null;
     let status: RoutingCandidateStatus = 'unavailable';
+    let coordinatorWaitingCount = 0;
     if (validCoordinators.length === 1) {
-      activeCoordinatorSessionId = validCoordinators[0]!.id;
-      status = coordinatorActivityStatus(validCoordinators[0]!);
+      const coord = validCoordinators[0]!;
+      activeCoordinatorSessionId = coord.id;
+      runningChildSessionIds.delete(coord.id);
+      const coordStatus = coordinatorActivityStatus(coord);
+      coordinatorWaitingCount = countLiveWaitingItems(coord.activity);
+      status = coordStatus === 'idle' && runningChildSessionIds.size > 0 ? 'running' : coordStatus;
     } else if (validCoordinators.length > 1) {
       // Never pick array[0] silently when multiple valid coordinators exist.
       activeCoordinatorSessionId = null;
@@ -215,6 +279,8 @@ export async function collectMatterRoutingEvidence(params: {
       status,
       duplicateInProgress: activeSessionStates.length > 0,
       activeSessionStates: activeSessionStates.slice(0, 4),
+      activeChildCount: runningChildSessionIds.size,
+      coordinatorWaitingCount,
     });
   }
 

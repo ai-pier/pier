@@ -54,6 +54,11 @@ export interface CaptainCopy {
   // Running & Digest Trays
   runningHeading: (count: number) => string;
   runningEmpty: string;
+  runningEmptyWithManaged: (managedCount: number) => string;
+  runningLeadActive: string;
+  runningLeadWaiting: (count: number) => string;
+  runningChildrenActive: (count: number) => string;
+  runningExtraChildren: (count: number) => string;
   stateRunning: string;
   stateWaiting: string;
   stateIdle: string;
@@ -191,7 +196,15 @@ const ZH: CaptainCopy = {
   routeChipClose: '切回与船长对话',
 
   runningHeading: (n) => `后台运行中 · ${n} 个事项`,
-  runningEmpty: '当前没有运行中的纳管事项。',
+  runningEmpty: '当前没有后台运行中的事项。',
+  runningEmptyWithManaged: (managedCount) =>
+    managedCount > 0
+      ? `当前没有后台运行中的事项 · 共纳管 ${managedCount} 个事项`
+      : '当前没有后台运行中的事项。',
+  runningLeadActive: '主控执行中',
+  runningLeadWaiting: (n) => `等待 ${n} 个子任务`,
+  runningChildrenActive: (n) => `${n} 个子任务运行中`,
+  runningExtraChildren: (n) => `+${n} 子任务`,
   stateRunning: '运行中',
   stateWaiting: '等待中',
   stateIdle: '空闲',
@@ -330,8 +343,16 @@ const EN: CaptainCopy = {
   routeChipPrefix: 'Replying directly to',
   routeChipClose: 'Switch back to Captain',
 
-  runningHeading: (n) => `Running in background · ${n} matters`,
-  runningEmpty: 'No active managed matters right now.',
+  runningHeading: (n) => `Running in background · ${n} ${n === 1 ? 'matter' : 'matters'}`,
+  runningEmpty: 'No matters running in background right now.',
+  runningEmptyWithManaged: (managedCount) =>
+    managedCount > 0
+      ? `No matters running in background · ${managedCount} managed`
+      : 'No matters running in background right now.',
+  runningLeadActive: 'Lead running',
+  runningLeadWaiting: (n) => `Waiting ${n} ${n === 1 ? 'subtask' : 'subtasks'}`,
+  runningChildrenActive: (n) => `${n} ${n === 1 ? 'subtask' : 'subtasks'} running`,
+  runningExtraChildren: (n) => `+${n} ${n === 1 ? 'subtask' : 'subtasks'}`,
   stateRunning: 'Running',
   stateWaiting: 'Waiting',
   stateIdle: 'Idle',

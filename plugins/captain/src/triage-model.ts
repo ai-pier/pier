@@ -67,11 +67,20 @@ export interface CaptainDigestEntry {
   createdAt: string;
 }
 
+export type CaptainRunningMatterActivityKind =
+  | 'lead_running'
+  | 'lead_waiting_subtasks'
+  | 'children_running';
+
 export interface CaptainRunningMatterSummary {
   matterId: string;
   title: string;
   coordinatorSessionId?: string;
   state: 'running' | 'waiting' | 'idle';
+  activityKind?: CaptainRunningMatterActivityKind;
+  waitingCount?: number;
+  runningDelegationCount?: number;
+  activeChildCount?: number;
   summary?: string;
   updatedAt: string;
 }

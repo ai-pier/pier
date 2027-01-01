@@ -89,6 +89,16 @@
   color: var(--cap-text-secondary);
 }
 
+.pier-cap-tray-pill.is-running {
+  background: var(--cap-green-soft);
+  color: var(--cap-green);
+}
+
+.pier-cap-tray-pill.is-subtask {
+  background: var(--cap-blue-tint);
+  color: var(--cap-blue-ink);
+}
+
 /* Single-Line 30px Persona Capsule Strip */
 .pier-cap-capsule-row {
   display: flex;

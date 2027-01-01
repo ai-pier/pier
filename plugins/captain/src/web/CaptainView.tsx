@@ -482,6 +482,7 @@ export function CaptainView({
               newArrivedCount={dockState.newArrivedCount}
               digestVisited={digestVisited}
               decisions={state.decisions}
+              managedMatterCount={state.managedMatterCount}
               runningMatters={state.runningMatters}
               digest={state.digest}
               choices={state.choices}

@@ -4,13 +4,43 @@ import type { CaptainCopy } from './i18n.ts';
 
 export interface RunningTrayPanelProps {
   matters: readonly CaptainRunningMatterSummary[];
+  managedMatterCount: number;
   copy: CaptainCopy;
   onCollapse: () => void;
   onPreviewSession: (sessionId: string) => void;
 }
 
+function resolveRunningMatterBadge(
+  matter: CaptainRunningMatterSummary,
+  copy: CaptainCopy,
+): { primary: string; secondary?: string } {
+  const waitingCount = matter.waitingCount ?? 0;
+  const activeChildCount = matter.activeChildCount ?? 0;
+  if (matter.activityKind === 'lead_waiting_subtasks' && waitingCount > 0) {
+    return {
+      primary: copy.runningLeadWaiting(waitingCount),
+      ...(activeChildCount > 0 && { secondary: copy.runningExtraChildren(activeChildCount) }),
+    };
+  }
+  if (matter.activityKind === 'children_running' && activeChildCount > 0) {
+    return {
+      primary: copy.runningChildrenActive(activeChildCount),
+    };
+  }
+  if (matter.state === 'running') {
+    return {
+      primary: copy.runningLeadActive,
+      ...(activeChildCount > 0 && { secondary: copy.runningExtraChildren(activeChildCount) }),
+    };
+  }
+  return {
+    primary: matter.state === 'waiting' ? copy.stateWaiting : copy.stateIdle,
+  };
+}
+
 export function RunningTrayPanel({
   matters,
+  managedMatterCount,
   copy,
   onCollapse,
   onPreviewSession,
@@ -42,7 +72,7 @@ export function RunningTrayPanel({
       <div className="pier-cap-tray-list">
         {matters.length === 0 ? (
           <div className="pier-cap-tray-empty" data-testid="captain-running-empty">
-            {copy.runningEmpty}
+            {copy.runningEmptyWithManaged(managedMatterCount)}
           </div>
         ) : (
           matters.map((matter) => {
@@ -52,24 +82,33 @@ export function RunningTrayPanel({
                 : matter.state === 'waiting'
                   ? 'is-amber'
                   : 'is-muted';
-            const stateLabel =
-              matter.state === 'running'
-                ? copy.stateRunning
-                : matter.state === 'waiting'
-                  ? copy.stateWaiting
-                  : copy.stateIdle;
+            const badge = resolveRunningMatterBadge(matter, copy);
 
             return (
               <div
                 key={matter.matterId}
                 className="pier-cap-tray-row"
                 data-testid={`captain-running-row-${matter.matterId}`}
+                data-activity-kind={matter.activityKind ?? 'lead_running'}
               >
                 <div className="pier-cap-tray-row-main">
                   <div className="pier-cap-tray-row-title">
                     <span className={`pier-cap-dot ${dotClass}`} />
                     <span className="pier-cap-tray-title-text">{matter.title}</span>
-                    <span className="pier-cap-tray-pill">{stateLabel}</span>
+                    <span
+                      className={`pier-cap-tray-pill ${matter.state === 'running' ? 'is-running' : ''}`}
+                      data-testid={`captain-running-state-${matter.matterId}`}
+                    >
+                      {badge.primary}
+                    </span>
+                    {badge.secondary ? (
+                      <span
+                        className="pier-cap-tray-pill is-subtask"
+                        data-testid={`captain-running-subtask-${matter.matterId}`}
+                      >
+                        {badge.secondary}
+                      </span>
+                    ) : null}
                   </div>
                   {matter.summary ? (
                     <div className="pier-cap-tray-row-sub">{cleanMarkdownText(matter.summary)}</div>

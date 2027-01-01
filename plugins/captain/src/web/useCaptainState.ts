@@ -88,6 +88,16 @@ const CAPTAIN_CHOICE_EVENTS = new Set([
   'plugin.captain.choice.resolved',
 ]);
 
+const ACTIVITY_BOOTSTRAP_EVENTS = new Set([
+  'session.activity',
+  'session.created',
+  'session.deleted',
+  'turn.started',
+  'turn.completed',
+  'turn.failed',
+  'turn.interrupted',
+]);
+
 export function useCaptainState({
   client,
   visible,
@@ -283,12 +293,32 @@ export function useCaptainState({
 
   // Real-time SSE delta subscription (zero setInterval polling).
   useEffect(() => {
-    const handleEvent = (event: PierEvent) => {
-      if (!CAPTAIN_BOOTSTRAP_EVENTS.has(event.type)) return;
-      scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type));
+    const handlePluginEvent = (event: PierEvent) => {
+      if (CAPTAIN_BOOTSTRAP_EVENTS.has(event.type)) {
+        scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type));
+        return;
+      }
+      if (event.type.startsWith('plugin.matters.')) {
+        scheduleBootstrapRefresh(false);
+      }
     };
-    const unsubPlugin = onPluginEvent?.('*', handleEvent);
-    const unsubHost = !unsubPlugin ? onEvent?.(handleEvent) : undefined;
+    const unsubPlugin = onPluginEvent?.('*', handlePluginEvent);
+    const handleHostEvent = (event: PierEvent) => {
+      if (!unsubPlugin) {
+        if (CAPTAIN_BOOTSTRAP_EVENTS.has(event.type)) {
+          scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type));
+          return;
+        }
+        if (event.type.startsWith('plugin.matters.')) {
+          scheduleBootstrapRefresh(false);
+          return;
+        }
+      }
+      if (ACTIVITY_BOOTSTRAP_EVENTS.has(event.type)) {
+        scheduleBootstrapRefresh(false);
+      }
+    };
+    const unsubHost = onEvent?.(handleHostEvent);
     return () => {
       unsubPlugin?.();
       unsubHost?.();

@@ -28,6 +28,7 @@ export interface CaptainComposerDockProps {
   newArrivedCount: number;
   digestVisited: boolean;
   decisions: readonly CaptainDecisionCard[];
+  managedMatterCount: number;
   runningMatters: readonly CaptainRunningMatterSummary[];
   digest: CaptainBootstrapDigest;
   choices: readonly CaptainChoiceRecord[];
@@ -53,6 +54,7 @@ export function CaptainComposerDock({
   newArrivedCount,
   digestVisited,
   decisions,
+  managedMatterCount,
   runningMatters,
   digest,
   choices,
@@ -75,7 +77,7 @@ export function CaptainComposerDock({
 
   const hasUrgent = decisions.some((d) => d.severity === 'urgent');
   const activeRunningCount = runningMatters.filter((m) => m.state === 'running').length;
-  const runningBadgeCount = activeRunningCount > 0 ? activeRunningCount : runningMatters.length;
+  const runningBadgeCount = activeRunningCount;
   const showDigestBlueDot = digest.needsLook && !digestVisited;
 
   const handleStepDecision = (delta: -1 | 1) => {
@@ -140,6 +142,7 @@ export function CaptainComposerDock({
       {activePanel === 'running' ? (
         <RunningTrayPanel
           matters={runningMatters}
+          managedMatterCount={managedMatterCount}
           copy={copy}
           onCollapse={onClosePanels}
           onPreviewSession={onPreviewSession}
@@ -197,7 +200,8 @@ export function CaptainComposerDock({
             onClick={() => onTogglePanel('running')}
           >
             <span
-              className={activeRunningCount > 0 ? 'pier-cap-pulse-dot' : 'pier-cap-dot is-muted'}
+              className={runningBadgeCount > 0 ? 'pier-cap-pulse-dot' : 'pier-cap-dot is-muted'}
+              data-testid="captain-running-dot"
             />
             <span>{copy.capsuleRunning}</span>
             <span className="pier-cap-capsule-count" data-testid="captain-capsule-running-count">

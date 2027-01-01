@@ -14,6 +14,8 @@ export interface MattersRoutingCandidate {
     sessionId: string;
     state: 'running' | 'waiting-approval' | 'waiting-input';
   }>;
+  activeChildCount?: number;
+  coordinatorWaitingCount?: number;
 }
 
 export interface MattersRoutingEvidenceResponse {

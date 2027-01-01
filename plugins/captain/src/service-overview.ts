@@ -1,10 +1,10 @@
-import { PierError, compareIsoTimestamps, type Session, type SessionList } from '@ai-pier/core';
-import type {
-  PierPluginServerHost,
-  PluginSubject,
-  SessionTopologyInfo,
-} from '@ai-pier/core/plugin';
-import type { CaptainInstance } from './model.ts';
+import { compareIsoTimestamps } from '@ai-pier/core';
+import {
+  countActiveChildSessionsForMatter,
+  loadCaptainOverviewState,
+  warnOverviewFailClosed,
+  type OverviewCallerContext,
+} from './overview-state.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 import {
   CAPTAIN_OVERVIEW_MATTERS_DEFAULT_LIMIT,
@@ -12,143 +12,22 @@ import {
   CAPTAIN_OVERVIEW_RUNTIME_DEFAULT_LIMIT,
   DEFAULT_CAPTAIN_RUNTIME_STATES,
   OVERVIEW_LOCAL_DEVICE_ID,
-  collectOverviewRawAncestors,
   compareOverviewDevices,
   compareOverviewMatters,
   compareOverviewRuntimeSessions,
   createEmptyStateCounts,
   indexOverviewPrimaryBindings,
   pickOverviewActiveLead,
+  resolveEffectiveActivityState,
   resolveOverviewDeviceId,
   resolveOverviewLiveActivity,
+  resolveOverviewWaitingCount,
 } from './schemas-overview.ts';
 import type * as O from './schemas-overview.ts';
-import { evaluateCaptainScope, type ScopeDecision } from './scope.ts';
+import { evaluateCaptainScope } from './scope.ts';
 import type { CaptainService } from './service.ts';
 
-export interface OverviewCallerContext {
-  captain: CaptainInstance;
-  subject: PluginSubject;
-  request?: unknown;
-}
-
-interface LoadedOverviewState {
-  mattersEnabled: boolean;
-  workspace: O.OverviewWorkspaceSnapshot;
-  matterById: Map<string, O.OverviewWorkspaceMatter>;
-  topology: ReadonlyMap<string, SessionTopologyInfo>;
-  sessions: Session[];
-  sessionsById: Map<string, Session>;
-  captainSessionIds: Set<string>;
-  rawAncestorsByMatter: Map<string, string[]>;
-  scopeByMatter: Map<string, ScopeDecision>;
-  visibleMatterIds: Set<string>;
-  leadCandidatesByMatter: Map<string, Set<string>>;
-  openInboxCountByMatter: Map<string, number>;
-  totalOpenInboxCount: number;
-  activeDelegations: O.OverviewWorkspaceDelegation[];
-  activeDelegationCountByMatter: Map<string, number>;
-}
-
-const TERMINAL_DELEGATION_STATUSES = new Set(['completed', 'cancelled']);
-
-function addLeadCandidate(map: Map<string, Set<string>>, matterId: string, sessionId: string) {
-  const set = map.get(matterId);
-  if (set) set.add(sessionId);
-  else map.set(matterId, new Set([sessionId]));
-}
-
-function warnFailClosed(scope: string, error: unknown): void {
-  console.warn(
-    `[pier.captain] Overview ${scope} failed; failing closed:`,
-    error instanceof Error ? error.message : String(error),
-  );
-}
-
-async function fetchVisibleSessions(
-  host: PierPluginServerHost,
-  ctx: OverviewCallerContext,
-): Promise<Session[]> {
-  try {
-    const list: SessionList =
-      ctx.request !== undefined
-        ? await host.listSessionsForRequest(ctx.request)
-        : await host.requestAs<SessionList>(ctx.subject, {
-            origin: 'automation',
-            method: 'GET',
-            url: '/api/sessions',
-          });
-    const sessions = Array.isArray(list?.sessions) ? list.sessions : [];
-    if (ctx.subject.role === 'admin') return sessions;
-    const authorized: Session[] = [];
-    for (const s of sessions) {
-      const ok =
-        ctx.request !== undefined
-          ? await Promise.resolve(host.authorizeSession(ctx.request, 'read', s.id)).catch((err) => {
-              warnFailClosed('session ACL check', err);
-              return false;
-            })
-          : await host
-              .requestAs(ctx.subject, {
-                origin: 'automation',
-                method: 'GET',
-                url: `/api/sessions/${encodeURIComponent(s.id)}?turns=1`,
-              })
-              .then(() => true)
-              .catch((err) => {
-                if (!(err instanceof PierError && (err.status === 403 || err.status === 404))) {
-                  warnFailClosed('mcp session ACL check', err);
-                }
-                return false;
-              });
-      if (ok) authorized.push(s);
-    }
-    return authorized;
-  } catch (error) {
-    warnFailClosed('session catalog lookup', error);
-    return [];
-  }
-}
-
-async function fetchSessionTopology(
-  host: PierPluginServerHost,
-  ctx: OverviewCallerContext,
-): Promise<ReadonlyMap<string, SessionTopologyInfo>> {
-  if (typeof host.readSessionTopology !== 'function') return new Map();
-  try {
-    return await host.readSessionTopology(
-      ctx.request !== undefined
-        ? { request: ctx.request }
-        : { principal: { id: ctx.subject.id, role: ctx.subject.role } },
-    );
-  } catch (error) {
-    warnFailClosed('topology lookup', error);
-    return new Map();
-  }
-}
-
-async function fetchMattersWorkspace(
-  host: PierPluginServerHost,
-  subject: PluginSubject,
-  mattersEnabled: boolean,
-): Promise<O.OverviewWorkspaceSnapshot> {
-  if (!mattersEnabled) return { matters: [], bindings: [], delegations: [] };
-  try {
-    const raw = await host.requestAs<Partial<O.OverviewWorkspaceSnapshot>>(subject, {
-      origin: 'automation',
-      method: 'GET',
-      url: '/api/matters/workspace?compact=1',
-    });
-    return {
-      matters: Array.isArray(raw?.matters) ? raw.matters : [],
-      bindings: Array.isArray(raw?.bindings) ? raw.bindings : [],
-      delegations: Array.isArray(raw?.delegations) ? raw.delegations : [],
-    };
-  } catch (error) {
-    warnFailClosed('matters workspace lookup', error);
-    return { matters: [], bindings: [], delegations: [] };
-  }
-}
+export type { OverviewCallerContext } from './overview-state.ts';
 
 export class CaptainOverviewService {
   private readonly service: CaptainService;
@@ -157,122 +36,11 @@ export class CaptainOverviewService {
     this.service = service;
   }
 
-  private async loadState(ctx: OverviewCallerContext): Promise<LoadedOverviewState> {
-    if (ctx.captain.scopeCorrupted) {
-      throw new PierError('captain_scope_corrupted', '船长作用域配置损坏，无法查询态势概览。', 409);
-    }
-    const { host, store } = this.service;
-    const mattersEnabled = host.workspace().sessionGroupingPluginId === 'matters';
-    const [topology, sessions, workspace, openInboxCounts, captainSessionIdList] =
-      await Promise.all([
-        fetchSessionTopology(host, ctx),
-        fetchVisibleSessions(host, ctx),
-        fetchMattersWorkspace(host, ctx.subject, mattersEnabled),
-        store.countOpenActionableInboxBySession({
-          captainId: ctx.captain.id,
-          ownerId: ctx.captain.ownerId,
-        }),
-        store.listAllCaptainSessionIds(),
-      ]);
-
-    const sessionsById = new Map(sessions.map((s) => [s.id, s]));
-    const captainSessionIds = new Set(captainSessionIdList);
-    if (ctx.captain.sessionId) captainSessionIds.add(ctx.captain.sessionId);
-
-    const matterById = new Map(workspace.matters.map((m) => [m.id, m]));
-    const topologyAncestors = new Map<string, readonly string[]>();
-    const leadCandidatesByMatter = new Map<string, Set<string>>();
-
-    for (const [sessionId, info] of topology.entries()) {
-      if (!info.groupId) continue;
-      if (info.ancestorGroupIds?.length && !topologyAncestors.has(info.groupId)) {
-        topologyAncestors.set(info.groupId, info.ancestorGroupIds);
-      }
-      if (info.role === 'lead') addLeadCandidate(leadCandidatesByMatter, info.groupId, sessionId);
-    }
-    for (const b of workspace.bindings) {
-      if (b.role === 'coordinator' && b.focused !== false && b.workState !== 'archived') {
-        addLeadCandidate(leadCandidatesByMatter, b.matterId, b.sessionId);
-      }
-    }
-
-    const rawAncestorsByMatter = new Map<string, string[]>();
-    const scopeByMatter = new Map<string, ScopeDecision>();
-    const visibleMatterIds = new Set<string>();
-    for (const m of workspace.matters) {
-      const ancestors = collectOverviewRawAncestors(m.id, matterById, topologyAncestors);
-      rawAncestorsByMatter.set(m.id, ancestors);
-      const decision = evaluateCaptainScope(
-        ctx.captain.scope,
-        m.id,
-        ancestors,
-        ctx.captain.scopeCorrupted,
-      );
-      scopeByMatter.set(m.id, decision);
-      if (decision.visibleDownstream && !decision.isolated && decision.inScope) {
-        visibleMatterIds.add(m.id);
-      }
-    }
-
-    const openInboxCountByMatter = new Map<string, number>();
-    let totalOpenInboxCount = 0;
-    for (const row of openInboxCounts) {
-      const d = scopeByMatter.get(row.matterId);
-      if (
-        row.count <= 0 ||
-        !d ||
-        d.isolated ||
-        d.muted ||
-        !visibleMatterIds.has(row.matterId) ||
-        !sessionsById.has(row.sessionId)
-      ) {
-        continue;
-      }
-      openInboxCountByMatter.set(
-        row.matterId,
-        (openInboxCountByMatter.get(row.matterId) ?? 0) + row.count,
-      );
-      totalOpenInboxCount += row.count;
-    }
-
-    const activeDelegations: O.OverviewWorkspaceDelegation[] = [];
-    const activeDelegationCountByMatter = new Map<string, number>();
-    for (const del of workspace.delegations) {
-      if (TERMINAL_DELEGATION_STATUSES.has(del.status) || !visibleMatterIds.has(del.matterId)) {
-        continue;
-      }
-      if (ctx.subject.role !== 'admin' && !sessionsById.has(del.childSessionId)) continue;
-      activeDelegations.push(del);
-      activeDelegationCountByMatter.set(
-        del.matterId,
-        (activeDelegationCountByMatter.get(del.matterId) ?? 0) + 1,
-      );
-    }
-
-    return {
-      mattersEnabled,
-      workspace,
-      matterById,
-      topology,
-      sessions,
-      sessionsById,
-      captainSessionIds,
-      rawAncestorsByMatter,
-      scopeByMatter,
-      visibleMatterIds,
-      leadCandidatesByMatter,
-      openInboxCountByMatter,
-      totalOpenInboxCount,
-      activeDelegations,
-      activeDelegationCountByMatter,
-    };
-  }
-
   async getMattersOverview(
     ctx: OverviewCallerContext,
     input: O.CaptainMattersOverviewInput,
   ): Promise<O.CaptainMattersOverviewResponse> {
-    const state = await this.loadState(ctx);
+    const state = await loadCaptainOverviewState(this.service, ctx);
     const eligible: O.OverviewWorkspaceMatter[] = [];
     const eligibleIds = new Set<string>();
     for (const matter of state.workspace.matters) {
@@ -317,6 +85,7 @@ export class CaptainOverviewService {
         state.leadCandidatesByMatter.get(matter.id),
         state.sessionsById,
       );
+      const leadSession = lead.sessionId ? state.sessionsById.get(lead.sessionId) : undefined;
       allItems.push({
         matterId: matter.id,
         title,
@@ -327,8 +96,11 @@ export class CaptainOverviewService {
         muted: Boolean(state.scopeByMatter.get(matter.id)?.muted),
         activeLeadSessionId: lead.sessionId,
         leadActivity: lead.activity,
+        leadWaitingCount: resolveOverviewWaitingCount(leadSession),
         openInboxCount: state.openInboxCountByMatter.get(matter.id) ?? 0,
         activeDelegationCount: state.activeDelegationCountByMatter.get(matter.id) ?? 0,
+        runningDelegationCount: state.runningDelegationCountByMatter.get(matter.id) ?? 0,
+        activeChildCount: countActiveChildSessionsForMatter(state, matter.id, lead.sessionId),
         updatedAt: matter.updatedAt,
       });
     }
@@ -350,7 +122,7 @@ export class CaptainOverviewService {
     ctx: OverviewCallerContext,
     input: O.CaptainRuntimeOverviewInput,
   ): Promise<O.CaptainRuntimeOverviewResponse> {
-    const state = await this.loadState(ctx);
+    const state = await loadCaptainOverviewState(this.service, ctx);
     const activeStates = new Set<O.CaptainRuntimeActivityState>(
       input.states ?? DEFAULT_CAPTAIN_RUNTIME_STATES,
     );
@@ -378,7 +150,9 @@ export class CaptainOverviewService {
       if (input.deviceId && deviceId !== input.deviceId) continue;
 
       totalScopedSessions += 1;
-      const actState = session.activity.state;
+      const rawActState = session.activity.state;
+      const actState = resolveEffectiveActivityState(session.activity);
+      const waitingCount = resolveOverviewWaitingCount(session);
       byState[actState] += 1;
       let dev = deviceMap.get(deviceId);
       if (!dev) {
@@ -421,6 +195,8 @@ export class CaptainOverviewService {
         matterTitle: rawMatterTitle ? sanitizeProjectionText(rawMatterTitle, 120, 'Matter') : null,
         role,
         activityState: actState,
+        ...(rawActState !== actState && { rawActivityState: rawActState }),
+        waitingCount,
         activeTool: session.activity.activeTool
           ? sanitizeProjectionText(session.activity.activeTool, 64, '') || null
           : null,
@@ -489,7 +265,7 @@ export class CaptainOverviewService {
     input: O.CaptainRoutesListInput,
   ): Promise<O.CaptainRoutesOverviewResponse> {
     const [state, rawRoutes] = await Promise.all([
-      this.loadState(ctx),
+      loadCaptainOverviewState(this.service, ctx),
       this.service.store.listRoutes({
         captainId: ctx.captain.id,
         ...(input.state && { states: [input.state] }),
@@ -506,7 +282,7 @@ export class CaptainOverviewService {
       const pending = Promise.resolve(
         this.service.host.authorizeSession(ctx.request, 'read', sessionId),
       ).catch((err) => {
-        warnFailClosed('route session ACL check', err);
+        warnOverviewFailClosed('route session ACL check', err);
         return false;
       });
       aclCache.set(sessionId, pending);

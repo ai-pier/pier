@@ -289,7 +289,11 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     );
     assert.equal(bootAfterRoutine.body.digest.entries.length, 3);
     assert.equal(bootAfterRoutine.body.managedMatterCount, 2);
-    assert.ok(bootAfterRoutine.body.runningMatters.length >= 2);
+    assert.equal(
+      bootAfterRoutine.body.runningMatters.length,
+      0,
+      'idle managed matters must never be reported as runningMatters',
+    );
     assert.equal(bootAfterRoutine.body.captain?.id, 'cap-v2');
 
     // Verify ETag / If-None-Match 304 behavior

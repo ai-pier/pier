@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { compareIsoTimestamps, type Activity, type Session } from '@ai-pier/core';
+import {
+  compareIsoTimestamps,
+  isLiveRunningActivity,
+  type Activity,
+  type Session,
+} from '@ai-pier/core';
 import type { CaptainRouteAction, CaptainRouteState } from './model.ts';
 
 export const CAPTAIN_OVERVIEW_MATTERS_DEFAULT_LIMIT = 50;
@@ -102,8 +107,11 @@ export interface CaptainMatterOverviewItem {
   muted: boolean;
   activeLeadSessionId: string | null;
   leadActivity: CaptainLeadActivityState;
+  leadWaitingCount: number;
   openInboxCount: number;
   activeDelegationCount: number;
+  runningDelegationCount: number;
+  activeChildCount: number;
   updatedAt: string;
 }
 
@@ -156,6 +164,8 @@ export interface CaptainRuntimeSessionItem {
   matterTitle: string | null;
   role: CaptainRuntimeSessionRole;
   activityState: Activity['state'];
+  rawActivityState?: Activity['state'];
+  waitingCount: number;
   activeTool: string | null;
   lastFailureDetail: string | null;
   updatedAt: string;
@@ -257,6 +267,7 @@ export interface OverviewWorkspaceMatter {
   id: string;
   parentId: string | null;
   title: string;
+  summary?: string;
   status: 'active' | 'archived';
   updatedAt: string;
 }
@@ -311,7 +322,14 @@ export function computeMatterActivityScore(item: CaptainMatterOverviewItem): num
   ) {
     return 3;
   }
-  if (item.leadActivity === 'running' || item.activeDelegationCount > 0) return 2;
+  if (
+    item.leadActivity === 'running' ||
+    item.runningDelegationCount > 0 ||
+    item.activeChildCount > 0 ||
+    item.activeDelegationCount > 0
+  ) {
+    return 2;
+  }
   return item.activeLeadSessionId !== null ? 1 : 0;
 }
 
@@ -322,10 +340,32 @@ export function resolveOverviewDeviceId(session: Session | undefined, fallback?:
   return session?.device?.id ?? fallback ?? OVERVIEW_LOCAL_DEVICE_ID;
 }
 
+export function countActivityWaits(activity: Activity | undefined): number {
+  if (!isLiveRunningActivity(activity) || !activity?.waiting?.length) return 0;
+  let total = 0;
+  for (const item of activity.waiting) {
+    const count = item.count === undefined ? 1 : Math.floor(item.count);
+    if (Number.isFinite(count) && count > 0) total += count;
+  }
+  return total;
+}
+
+export function resolveEffectiveActivityState(activity: Activity | undefined): Activity['state'] {
+  if (!activity) return 'unknown';
+  if (isLiveRunningActivity(activity)) return 'running';
+  return activity.state;
+}
+
 export function resolveOverviewLiveActivity(
   session: Session | undefined,
 ): CaptainLeadActivityState {
-  return !session || session.device?.online === false ? 'offline' : session.activity.state;
+  if (!session || session.device?.online === false) return 'offline';
+  return resolveEffectiveActivityState(session.activity);
+}
+
+export function resolveOverviewWaitingCount(session: Session | undefined): number {
+  if (!session || session.device?.online === false) return 0;
+  return countActivityWaits(session.activity);
 }
 
 export function collectOverviewRawAncestors(
@@ -358,7 +398,7 @@ export function pickOverviewActiveLead(
   const visible: Session[] = [];
   for (const id of candidateIds) {
     const s = sessionsById.get(id);
-    if (s) visible.push(s);
+    if (s && s.visibility !== 'hidden') visible.push(s);
   }
   if (!visible.length) return { sessionId: null, activity: 'offline' };
   visible.sort((a, b) => {

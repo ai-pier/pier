@@ -18,7 +18,7 @@ import type {
   CaptainRunningMatterSummary,
 } from '../model.ts';
 import { cleanMarkdownText } from '../markdown-text.ts';
-import { sanitizeProjectionText } from '../redaction.ts';
+import { buildCaptainRunningMattersSummary, loadCaptainOverviewState } from '../overview-state.ts';
 import { evaluateCaptainScope } from '../scope.ts';
 import type { CaptainService } from '../service.ts';
 import { inboxItemToDecisionCard, isActionableOpenDecision } from '../triage-pipeline.ts';
@@ -112,65 +112,23 @@ async function buildRunningMattersAndCount(params: {
   }
 
   const subject = captureRecoverableSubject(service.host, req);
-  let candidates: Awaited<
-    ReturnType<CaptainService['matters']['queryRoutingEvidence']>
-  >['candidates'] = [];
   try {
-    const evidence = await service.matters.queryRoutingEvidence({
-      subject,
-      scope: captain.scope,
-      limit: 20,
-    });
-    candidates = evidence.candidates;
+    const overviewState = await loadCaptainOverviewState(
+      service,
+      { captain, subject, request: req },
+      { includeOpenInboxCounts: false },
+    );
+    if (!overviewState.workspaceLoaded) {
+      return { managedMatterCount: scopedAuthorizedCount, runningMatters: [] };
+    }
+    return buildCaptainRunningMattersSummary(overviewState);
   } catch (error) {
     console.warn(
-      '[pier.captain] Bootstrap matters evidence degraded:',
+      '[pier.captain] Bootstrap running-matters overview degraded:',
       error instanceof Error ? error.message : String(error),
     );
     return { managedMatterCount: scopedAuthorizedCount, runningMatters: [] };
   }
-
-  const runningMatters: CaptainRunningMatterSummary[] = [];
-  for (const cand of candidates) {
-    const ancestors = acl.ancestorIdsByMatter.get(cand.matterId) ?? [];
-    const scopeDecision = evaluateCaptainScope(
-      captain.scope,
-      cand.matterId,
-      ancestors,
-      captain.scopeCorrupted,
-    );
-    if (!scopeDecision.visibleDownstream) continue;
-    if (acl.topologyAvailable && !acl.authorizedMatterIds.has(cand.matterId)) continue;
-
-    let coordinatorSessionId: string | undefined;
-    if (
-      cand.activeCoordinatorSessionId &&
-      (await acl.canReadSession(cand.activeCoordinatorSessionId))
-    ) {
-      coordinatorSessionId = cand.activeCoordinatorSessionId;
-    }
-
-    const state: 'running' | 'waiting' | 'idle' =
-      cand.status === 'running' ? 'running' : cand.status === 'waiting' ? 'waiting' : 'idle';
-    const summary = sanitizeProjectionText(cand.summary, 160, '');
-    runningMatters.push({
-      matterId: cand.matterId,
-      title: sanitizeProjectionText(cand.title, 80, cand.matterId),
-      ...(coordinatorSessionId && { coordinatorSessionId }),
-      state,
-      ...(summary && { summary }),
-      updatedAt: captain.updatedAt,
-    });
-  }
-
-  const stateRank = (s: 'running' | 'waiting' | 'idle'): number =>
-    s === 'running' ? 0 : s === 'waiting' ? 1 : 2;
-  runningMatters.sort((a, b) => stateRank(a.state) - stateRank(b.state));
-
-  return {
-    managedMatterCount: Math.max(scopedAuthorizedCount, runningMatters.length),
-    runningMatters,
-  };
 }
 
 export function registerCaptainBootstrapRoutes(
