@@ -789,6 +789,41 @@ test('T1.4 (SQLite): non-humanSend system operations broadcast metadata-only Plu
   // Verify non-humanSend system messages NEVER trigger humanSendLifecycle listeners.
   assert.equal(humanEvents.length, 0);
 
+  // Verify real pluginHost.readOperation() preserves `kind` for both message and non-message operations.
+  const readCompletedMsg = await pluginHost.readOperation(completedReqId);
+  assert.equal(readCompletedMsg?.requestId, completedReqId);
+  assert.equal(readCompletedMsg?.sessionId, sessionId);
+  assert.equal(readCompletedMsg?.kind, 'message');
+  assert.equal(readCompletedMsg?.state, 'completed');
+
+  const interruptReqId = randomUUID();
+  await journal.dispatch(
+    sessionId,
+    'interrupt-turn-1',
+    interruptReqId,
+    async () => ({ nativeId: native.nativeId, sessionId }),
+    { cwd: dir, kind: 'interrupt' },
+  );
+  const readInterrupt = await pluginHost.readOperation(interruptReqId);
+  assert.equal(readInterrupt?.requestId, interruptReqId);
+  assert.equal(readInterrupt?.sessionId, sessionId);
+  assert.equal(readInterrupt?.kind, 'interrupt');
+  assert.equal(readInterrupt?.state, 'completed');
+
+  const forkReqId = randomUUID();
+  await journal.dispatch(
+    sessionId,
+    'fork-session-1',
+    forkReqId,
+    async () => ({ nativeId: native.nativeId, sessionId }),
+    { cwd: dir, kind: 'fork' },
+  );
+  const readFork = await pluginHost.readOperation(forkReqId);
+  assert.equal(readFork?.requestId, forkReqId);
+  assert.equal(readFork?.kind, 'fork');
+  assert.equal(readFork?.state, 'completed');
+  assert.equal(await pluginHost.readOperation(randomUUID()), undefined);
+
   // Verify unsubscribe stops further delivery.
   unsubscribeReconciled?.();
   const afterUnsubReqId = randomUUID();
@@ -974,4 +1009,23 @@ test('T1.4 (PostgreSQL): PostgresJournalStorage symmetrically forwards completed
   assert.equal(serialized.includes('SECRET_PG_'), false);
   assert.equal(serialized.includes(pgStorage.journal.token), false);
   assert.equal(humanEvents.length, 0);
+
+  // Verify real pluginHost.readOperation() symmetrically preserves `kind` on PostgreSQL too.
+  const readPgMsg = await pluginHost.readOperation(completedReqId);
+  assert.equal(readPgMsg?.kind, 'message');
+  assert.equal(readPgMsg?.state, 'completed');
+
+  const pgInterruptReqId = randomUUID();
+  await pgStorage.journal.dispatch(
+    sessionId,
+    'pg-interrupt-turn-1',
+    pgInterruptReqId,
+    async () => ({ nativeId: native.nativeId, sessionId }),
+    { cwd: dir, kind: 'interrupt' },
+  );
+  const readPgInterrupt = await pluginHost.readOperation(pgInterruptReqId);
+  assert.equal(readPgInterrupt?.requestId, pgInterruptReqId);
+  assert.equal(readPgInterrupt?.kind, 'interrupt');
+  assert.equal(readPgInterrupt?.state, 'completed');
+  assert.equal(await pluginHost.readOperation(randomUUID()), undefined);
 });

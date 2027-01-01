@@ -2243,7 +2243,148 @@ async function runCr01AuthoritativeParentAlertContractSuite(backend: 'sqlite' | 
       assert.equal(ev.payload?.deferredToParentSessionId, leadB);
     }
 
-    // Scenario C: `parentAlertHandled: true, parentAlertMatterId: B`, but a dedicated Captain ONLY
+    // Scenario C (P1-01): While `cap-all` manages BOTH B and C (`parentWinner.id === winner.id`),
+    // even when live event AND cold-start `/api/attention` claim
+    // `parentAlertHandled: true, parentAlertMatterId: B, parentAlertSessionId: leadB`,
+    // if routing-evidence reports `status: 'unavailable', coordinatorCount: 0`
+    // (`hasActiveCoordinator: false`) OR a mismatched active coordinator session ID,
+    // Captain MUST NOT suppress and MUST create `open` decision cards on BOTH live & attention!
+    activeMatterCandidates = [
+      ...activeMatterCandidates.filter((c) => c.matterId !== matterB),
+      {
+        matterId: matterB,
+        title: '直属父B',
+        activeCoordinatorSessionId: null,
+        coordinatorCount: 0,
+        status: 'unavailable',
+      },
+    ];
+    attentionItems = [
+      {
+        id: 'plugin:matters:delegation:del-p101-unavail-attn',
+        source: 'matters',
+        reason: 'needs-human',
+        severity: 'urgent',
+        title: '孙事项C: 路由证据显示父B无活跃主控（冷启动）',
+        summary: '父B主控会话已消失，不可静默压制',
+        sessionId: workerC,
+        resourceId: 'del-p101-unavail-attn',
+        parentResourceId: matterC,
+        at: new Date().toISOString(),
+        dismissible: false,
+        metadata: {
+          matterId: matterC,
+          matterTitle: '孙事项C',
+          delegationId: 'del-p101-unavail-attn',
+          supervisorSessionId: leadC,
+          childSessionId: workerC,
+          escalationRevision: 1,
+          parentAlertHandled: true,
+          parentAlertMatterId: matterB,
+          parentAlertSessionId: leadB,
+        },
+      },
+    ];
+    await collector.handleEvent({
+      cursor: 103,
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      agent: 'codex',
+      pluginId: 'matters',
+      resourceId: 'del-p101-unavail-live',
+      sessionId: workerC,
+      observedAt: new Date().toISOString(),
+      payload: {
+        matterId: matterC,
+        matterTitle: '孙事项C',
+        delegationId: 'del-p101-unavail-live',
+        supervisorSessionId: leadC,
+        childSessionId: workerC,
+        escalationRevision: 1,
+        goal: '路由证据显示父B无活跃主控（实时）',
+        reason: '父B原生主控会话消失，必须降级开卡',
+        parentAlertHandled: true,
+        parentAlertMatterId: matterB,
+        parentAlertSessionId: leadB,
+      },
+    });
+    const catchupP101 = await collector.reconcilePendingEscalationsFromAttention();
+    assert.equal(catchupP101.created, 1);
+
+    const openP101 = await store.listInboxItems({ captainId: 'cap-all', states: ['open'] });
+    assert.equal(
+      openP101.length,
+      2,
+      `${backend}: P1-01 unavailable routing-evidence must create open cards for BOTH live and /api/attention`,
+    );
+    assert.deepEqual(
+      new Set(openP101.map((i) => i.sourceTurnId)),
+      new Set([
+        buildEscalationSourceTurnId('del-p101-unavail-live', 1),
+        buildEscalationSourceTurnId('del-p101-unavail-attn', 1),
+      ]),
+    );
+
+    // Mismatched coordinator session ID (`activeCoordinatorSessionId !== parentAlertSessionId`)
+    // also degrades to an open card instead of silently suppressing.
+    activeMatterCandidates = [
+      ...activeMatterCandidates.filter((c) => c.matterId !== matterB),
+      {
+        matterId: matterB,
+        title: '直属父B',
+        activeCoordinatorSessionId: 'codex.src.lead-b-replaced',
+        coordinatorCount: 1,
+        status: 'idle',
+      },
+    ];
+    await collector.handleEvent({
+      cursor: 104,
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      agent: 'codex',
+      pluginId: 'matters',
+      resourceId: 'del-p101-session-mismatch',
+      sessionId: workerC,
+      observedAt: new Date().toISOString(),
+      payload: {
+        matterId: matterC,
+        matterTitle: '孙事项C',
+        delegationId: 'del-p101-session-mismatch',
+        supervisorSessionId: leadC,
+        childSessionId: workerC,
+        escalationRevision: 1,
+        goal: '父主控会话已切换不匹配',
+        reason: '声称目标与当前活跃主控不一致，需开卡兜底',
+        parentAlertHandled: true,
+        parentAlertMatterId: matterB,
+        parentAlertSessionId: leadB,
+      },
+    });
+    const openAfterMismatch = await store.listInboxItems({
+      captainId: 'cap-all',
+      states: ['open'],
+    });
+    assert.equal(
+      openAfterMismatch.some(
+        (i) => i.sourceTurnId === buildEscalationSourceTurnId('del-p101-session-mismatch', 1),
+      ),
+      true,
+      `${backend}: mismatched parentAlertSessionId must degrade to open card`,
+    );
+
+    // Restore healthy live coordinator on B before testing out-of-scope Captain degradation.
+    activeMatterCandidates = [
+      ...activeMatterCandidates.filter((c) => c.matterId !== matterB),
+      {
+        matterId: matterB,
+        title: '直属父B',
+        activeCoordinatorSessionId: leadB,
+        coordinatorCount: 1,
+        status: 'idle',
+      },
+    ];
+
+    // Scenario D: `parentAlertHandled: true, parentAlertMatterId: B`, but a dedicated Captain ONLY
     // manages C (parent B is outside its scope) -> MUST explicitly degrade into open inbox!
     await store.createCaptain({
       workspaceId,
@@ -2262,7 +2403,7 @@ async function runCr01AuthoritativeParentAlertContractSuite(backend: 'sqlite' | 
       },
     });
     await collector.handleEvent({
-      cursor: 103,
+      cursor: 105,
       type: 'plugin.matters.delegation.escalated',
       source: 'plugin',
       agent: 'codex',

@@ -7,7 +7,10 @@ import type {
 } from '@ai-pier/core/plugin';
 import { isExplicitlySettledMember, pickPreferredDelegation } from './delegation-precedence.ts';
 import type { Matter, MatterDelegation } from './model.ts';
-import { resolveParentAlertHandling } from './parent-escalation-format.ts';
+import {
+  createParentCoordinatorLivenessChecker,
+  resolveParentAlertHandling,
+} from './parent-escalation-format.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 async function canReadMatter(
@@ -38,7 +41,8 @@ async function canReadMatter(
  * respecting multi-tenant Matter resource authorization.
  */
 export function createMatterAttentionProvider(
-  host: Pick<PierPluginServerHost, 'authorizeResource'>,
+  host: Pick<PierPluginServerHost, 'authorizeResource'> &
+    Partial<Pick<PierPluginServerHost, 'listSessions' | 'log'>>,
   store: MattersStoreLike,
 ): PluginAttentionProvider {
   return async (ctx) => {
@@ -46,6 +50,7 @@ export function createMatterAttentionProvider(
     const filterSet = ctx.sessionIds !== undefined ? new Set(ctx.sessionIds) : undefined;
     const matterCache = new Map<string, Matter | undefined>();
     const accessCache = new Map<string, boolean>();
+    const isSessionLive = createParentCoordinatorLivenessChecker(host);
     const items: AttentionItem[] = [];
     for (const delegation of needingHuman) {
       if (filterSet && !filterSet.has(delegation.childSessionId)) {
@@ -60,7 +65,10 @@ export function createMatterAttentionProvider(
       }
       if (!matter) continue;
       if (!(await canReadMatter(host, ctx, matter, accessCache))) continue;
-      const parentAlertFact = await resolveParentAlertHandling(store, delegation);
+      const parentAlertFact = await resolveParentAlertHandling(store, delegation, {
+        isSessionLive,
+        host,
+      });
       items.push({
         id: `plugin:matters:delegation:${delegation.id}`,
         source: 'matters',

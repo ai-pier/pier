@@ -64,7 +64,9 @@ export async function emitTransition(
   const matter = await store.getMatter(d.matterId);
   const { payload, ...ids } = delegationMetadata(d);
   const parentAlertFact =
-    type === 'delegation.escalated' ? await resolveParentAlertHandling(store, d) : undefined;
+    type === 'delegation.escalated'
+      ? await resolveParentAlertHandling(store, d, { host })
+      : undefined;
   host.emitPluginEvent({
     type,
     ...ids,

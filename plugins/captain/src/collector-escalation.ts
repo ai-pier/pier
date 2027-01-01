@@ -120,18 +120,24 @@ export class CollectorEscalationHandler {
         return { deferred: false };
       }
 
+      const claimedSessionId = params.ctx.parentAlertSessionId?.trim() || undefined;
       const verified = await this.reader.readActiveManagedMatters(params.winnerSubject, [
         parentMatterId,
       ]);
       if (verified !== undefined) {
         const evidence = verified.get(parentMatterId);
-        if (!evidence) {
+        if (!evidence || evidence.hasActiveCoordinator !== true) {
+          return { deferred: false };
+        }
+        if (
+          claimedSessionId &&
+          evidence.activeCoordinatorSessionId &&
+          evidence.activeCoordinatorSessionId !== claimedSessionId
+        ) {
           return { deferred: false };
         }
         const parentLeadSessionId =
-          params.ctx.parentAlertSessionId ??
-          evidence.activeCoordinatorSessionId ??
-          topoLeadSessionId;
+          evidence.activeCoordinatorSessionId ?? claimedSessionId ?? topoLeadSessionId;
         return {
           deferred: true,
           parentMatterId,
@@ -143,7 +149,7 @@ export class CollectorEscalationHandler {
       if (!topoSeen) {
         return { deferred: false };
       }
-      const parentLeadSessionId = params.ctx.parentAlertSessionId ?? topoLeadSessionId;
+      const parentLeadSessionId = claimedSessionId ?? topoLeadSessionId;
       return {
         deferred: true,
         parentMatterId,

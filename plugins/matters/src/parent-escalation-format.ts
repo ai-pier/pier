@@ -1,3 +1,5 @@
+import { PierError, type Session } from '@ai-pier/core';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   delegationEscalationAlertedRevision,
   delegationEscalationAlertState,
@@ -63,6 +65,82 @@ export type ParentAlertHandlingFact =
       parentAlertHandled: false;
     };
 
+export type ParentTargetStoreLike = Pick<MattersStoreLike, 'getMatter' | 'listBindings'>;
+
+export interface ParentAlertLivenessHost {
+  listSessions?: PierPluginServerHost['listSessions'];
+  log?: PierPluginServerHost['log'];
+}
+
+export interface ResolveParentAlertHandlingOptions {
+  /**
+   * Optional single-source-of-truth native session liveness check (returns `true` only
+   * when the parent coordinator session exists in the catalog and is neither archived
+   * nor hidden). When omitted, falls back to `host.listSessions()` if provided.
+   */
+  isSessionLive?: (sessionId: string) => boolean | Promise<boolean>;
+  /**
+   * Optional plugin host used to query `listSessions()` when `isSessionLive` is omitted
+   * and to emit structured warning logs on liveness lookup failures.
+   */
+  host?: ParentAlertLivenessHost;
+}
+
+/**
+ * Single source of truth shared by `ParentEscalationNotifier` and
+ * `resolveParentAlertHandling()` for whether a parent coordinator's native session
+ * is currently deliverable in the session catalog.
+ */
+export function isParentCoordinatorSessionLive(
+  session: Pick<Session, 'archived' | 'visibility'> | undefined,
+): boolean {
+  return Boolean(session && session.archived !== true && session.visibility !== 'hidden');
+}
+
+function logParentAlertLivenessFailure(
+  host: ParentAlertLivenessHost | undefined,
+  fields: Record<string, unknown>,
+  error: unknown,
+): void {
+  const code = error instanceof PierError ? error.code : 'catalog_failed';
+  if (typeof host?.log === 'function') {
+    host.log('warn', 'pier.matters.parent_alert_liveness_lookup_failed', { ...fields, code });
+  } else {
+    console.warn(
+      '[matters] parent alert liveness lookup failed:',
+      code,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/**
+ * Create a lazy, per-call memoized session liveness checker backed by `host.listSessions()`.
+ * Fetches the catalog at most once and only when actually queried. Lookup failures fail
+ * closed (`false`) so upstream orchestrators never suppress unverified parent alerts.
+ */
+export function createParentCoordinatorLivenessChecker(
+  host?: ParentAlertLivenessHost,
+): ((sessionId: string) => Promise<boolean>) | undefined {
+  const listSessions = host?.listSessions;
+  if (typeof listSessions !== 'function') return undefined;
+  let sessionsByIdPromise: Promise<ReadonlyMap<string, Session> | undefined> | undefined;
+  return async (sessionId: string): Promise<boolean> => {
+    if (!sessionsByIdPromise) {
+      sessionsByIdPromise = Promise.resolve()
+        .then(() => listSessions.call(host))
+        .then((listed) => new Map(listed.sessions.map((s) => [s.id, s])))
+        .catch((error: unknown) => {
+          logParentAlertLivenessFailure(host, { sessionId }, error);
+          return undefined;
+        });
+    }
+    const sessionsById = await sessionsByIdPromise;
+    if (!sessionsById) return false;
+    return isParentCoordinatorSessionLive(sessionsById.get(sessionId));
+  };
+}
+
 /**
  * Resolve the single-hop active parent coordinator for a system/agent-escalated `needs-human`
  * delegation. Strictly enforces:
@@ -76,7 +154,7 @@ export type ParentAlertHandlingFact =
  * Never walks past 1 hop (never bubbles to grandparent).
  */
 export async function resolveSingleHopParentTarget(
-  store: MattersStoreLike,
+  store: ParentTargetStoreLike,
   delegation: MatterDelegation,
   options?: ResolveSingleHopParentTargetOptions,
 ): Promise<VerifiedParentAlert | undefined> {
@@ -119,16 +197,38 @@ export async function resolveSingleHopParentTarget(
 
 /**
  * Authoritative single-hop parent escalation handling fact derived strictly from
- * `resolveSingleHopParentTarget()`. Exposed on `plugin.matters.delegation.escalated`
- * events and `/api/attention` item metadata so upstream orchestrators never suppress
- * escalations that Matters cannot single-hop route to a direct active parent coordinator.
+ * `resolveSingleHopParentTarget()` AND native session catalog liveness (when available).
+ * Exposed on `plugin.matters.delegation.escalated` events and `/api/attention` item
+ * metadata so upstream orchestrators never suppress escalations that Matters cannot
+ * single-hop deliver to a live direct active parent coordinator.
  */
 export async function resolveParentAlertHandling(
-  store: MattersStoreLike,
+  store: ParentTargetStoreLike,
   delegation: MatterDelegation,
+  options?: ResolveParentAlertHandlingOptions,
 ): Promise<ParentAlertHandlingFact> {
   const target = await resolveSingleHopParentTarget(store, delegation, { includeAlerted: true });
   if (!target) return { parentAlertHandled: false };
+  const isSessionLive =
+    options?.isSessionLive ?? createParentCoordinatorLivenessChecker(options?.host);
+  if (isSessionLive) {
+    let live = false;
+    try {
+      live = await isSessionLive(target.parentCoordinatorSessionId);
+    } catch (error) {
+      logParentAlertLivenessFailure(
+        options?.host,
+        {
+          delegationId: delegation.id,
+          parentMatterId: target.parentMatter.id,
+          parentCoordinatorSessionId: target.parentCoordinatorSessionId,
+        },
+        error,
+      );
+      return { parentAlertHandled: false };
+    }
+    if (!live) return { parentAlertHandled: false };
+  }
   return {
     parentAlertHandled: true,
     parentAlertMatterId: target.parentMatter.id,

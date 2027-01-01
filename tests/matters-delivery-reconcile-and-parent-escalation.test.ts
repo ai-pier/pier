@@ -50,6 +50,11 @@ import {
   formatMatterCallbackEnvelope,
   parseMatterCallbackEnvelope,
 } from '../plugins/matters/src/model.ts';
+import {
+  MAX_DEFERRED_ENTRIES,
+  MAX_PENDING_ENTRIES,
+  ParentEscalationNotifier,
+} from '../plugins/matters/src/parent-escalation-notifier.ts';
 import { PostgresMattersStore } from '../plugins/matters/src/store-postgres.ts';
 import { MattersStore } from '../plugins/matters/src/store.ts';
 import type { MattersStoreLike } from '../plugins/matters/src/store-types.ts';
@@ -2407,3 +2412,456 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     );
   });
 }
+
+// ============================================================================
+// P1-01 [SQLite + PGlite]: When parent matter B still has a persisted active
+//       coordinator binding, but B's native session is missing from catalog or
+//       archived, BOTH live `delegation.escalated` and `/api/attention` MUST
+//       report `parentAlertHandled: false` (100% parity with notifier delivery).
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`P1-01 [${backend}]: vanished or archived parent coordinator native session returns parentAlertHandled=false on live delegation.escalated and /api/attention`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-p1-01');
+    const store = await openStore();
+    t.after(() => store.close());
+
+    const leadB = `codex.local.lead-b-vanished-${backend}`;
+    const supC = `codex.local.sup-c-p101-${backend}`;
+    const workerMissing = `codex.local.worker-missing-${backend}`;
+    const workerArchived = `codex.local.worker-archived-${backend}`;
+    const workerLive = `codex.local.worker-live-${backend}`;
+
+    // Initially `leadB` is MISSING from the native session catalog even though B's persisted binding is active.
+    const h = createMockHost([
+      makeSession(supC),
+      makeSession(workerMissing),
+      makeSession(workerArchived),
+      makeSession(workerLive),
+    ]);
+    const engine = new RecursiveDelegationEngine(store, h.host, {
+      coalesceMs: 10,
+      parentEscalationDebounceMs: 15,
+    });
+    t.after(() => engine.close());
+
+    const matterB = await store.createMatter({ title: 'Parent B', ownerId: 'owner-p101' });
+    const matterC = await store.createMatter({
+      title: 'Child C',
+      parentId: matterB.id,
+      ownerId: 'owner-p101',
+    });
+    await store.assignSession(matterB.id, {
+      sessionId: leadB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(matterC.id, {
+      sessionId: supC,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const attentionProvider = createMatterAttentionProvider(
+      {
+        async authorizeResource() {
+          return true;
+        },
+        listSessions: () => h.host.listSessions(),
+        log: (level, msg, fields) => h.host.log(level, msg, fields),
+      },
+      store,
+    );
+
+    // 1. Native session `leadB` missing from catalog -> both live event and /api/attention MUST report false.
+    const delMissing = await store.createDelegation({
+      matterId: matterC.id,
+      supervisorSessionId: supC,
+      childSessionId: workerMissing,
+      goal: 'Escalate while parent coordinator native session vanished',
+    });
+    await engine.escalate(delMissing.id, {
+      reason: 'Parent native session vanished from catalog',
+      raisedBy: 'agent',
+      toHuman: true,
+    });
+
+    const evMissing = h.emittedEventRecords.find(
+      (e) => e.type === 'delegation.escalated' && e.resourceId === delMissing.id,
+    );
+    assert.ok(evMissing);
+    assert.equal(evMissing.payload?.parentAlertHandled, false);
+    assert.equal(evMissing.payload?.parentAlertMatterId, undefined);
+    assert.equal(evMissing.payload?.parentAlertSessionId, undefined);
+
+    const attMissing = (await attentionProvider({})).find(
+      (item) => item.resourceId === delMissing.id,
+    );
+    assert.ok(attMissing);
+    assert.equal(attMissing.metadata?.parentAlertHandled, false);
+    assert.equal(attMissing.metadata?.parentAlertMatterId, undefined);
+    assert.equal(attMissing.metadata?.parentAlertSessionId, undefined);
+
+    // 2. Native session `leadB` present but `archived: true` -> also MUST report false.
+    h.setSessions([
+      makeSession(leadB, { archived: true }),
+      makeSession(supC),
+      makeSession(workerMissing),
+      makeSession(workerArchived),
+      makeSession(workerLive),
+    ]);
+    const delArchived = await store.createDelegation({
+      matterId: matterC.id,
+      supervisorSessionId: supC,
+      childSessionId: workerArchived,
+      goal: 'Escalate while parent coordinator native session is archived',
+    });
+    await engine.escalate(delArchived.id, {
+      reason: 'Parent native session archived',
+      raisedBy: 'system',
+      toHuman: true,
+    });
+
+    const evArchived = h.emittedEventRecords.find(
+      (e) => e.type === 'delegation.escalated' && e.resourceId === delArchived.id,
+    );
+    assert.ok(evArchived);
+    assert.equal(evArchived.payload?.parentAlertHandled, false);
+    const attArchived = (await attentionProvider({})).find(
+      (item) => item.resourceId === delArchived.id,
+    );
+    assert.ok(attArchived);
+    assert.equal(attArchived.metadata?.parentAlertHandled, false);
+
+    // Wait past debounce and confirm notifier sent 0 messages to vanished/archived `leadB`.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(h.sent.filter((m) => m.sessionId === leadB).length, 0);
+
+    // 3. Control check: once `leadB` is live and non-archived in catalog, BOTH flip to true.
+    h.setSessions([
+      makeSession(leadB),
+      makeSession(supC),
+      makeSession(workerMissing),
+      makeSession(workerArchived),
+      makeSession(workerLive),
+    ]);
+    const delLive = await store.createDelegation({
+      matterId: matterC.id,
+      supervisorSessionId: supC,
+      childSessionId: workerLive,
+      goal: 'Escalate once parent coordinator native session is live',
+    });
+    await engine.escalate(delLive.id, {
+      reason: 'Parent native session live',
+      raisedBy: 'system',
+      toHuman: true,
+    });
+    const evLive = h.emittedEventRecords.find(
+      (e) => e.type === 'delegation.escalated' && e.resourceId === delLive.id,
+    );
+    assert.equal(evLive?.payload?.parentAlertHandled, true);
+    assert.equal(evLive?.payload?.parentAlertMatterId, matterB.id);
+    assert.equal(evLive?.payload?.parentAlertSessionId, leadB);
+
+    const attLive = (await attentionProvider({})).find((item) => item.resourceId === delLive.id);
+    assert.equal(attLive?.metadata?.parentAlertHandled, true);
+    assert.equal(attLive?.metadata?.parentAlertMatterId, matterB.id);
+    assert.equal(attLive?.metadata?.parentAlertSessionId, leadB);
+  });
+}
+
+// ============================================================================
+// P1-02 (Part 1): 513-record startup recovery exceeds MAX_PENDING_ENTRIES (512)
+//       without evicting any unconsumed record; bounded maps stay <= 512 / 256
+//       throughout and all 513 records are delivered in <= 16 batches (0 lost,
+//       0 duplicated).
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`P1-02 [${backend}]: 513-record recoverPending stays bounded at <=512 and drains all 513 records in <=16-item batches with 0 lost and 0 duplicated`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-p1-02-513');
+    const store1 = await openStore();
+
+    const parentCount = 33;
+    const totalRecords = 513;
+    const parentSessions: Session[] = [];
+    const childMatters: Array<{ matterId: string; supId: string }> = [];
+
+    for (let p = 0; p < parentCount; p++) {
+      const parentCoordId = `codex.local.p102-parent-${backend}-${p}`;
+      const childSupId = `codex.local.p102-sup-${backend}-${p}`;
+      parentSessions.push(makeSession(parentCoordId), makeSession(childSupId));
+      const parentMatter = await store1.createMatter({ title: `Parent ${p}` });
+      const childMatter = await store1.createMatter({
+        title: `Child ${p}`,
+        parentId: parentMatter.id,
+      });
+      await store1.assignSession(parentMatter.id, {
+        sessionId: parentCoordId,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+      await store1.assignSession(childMatter.id, {
+        sessionId: childSupId,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+      childMatters.push({ matterId: childMatter.id, supId: childSupId });
+    }
+
+    const expectedIds = new Set<string>();
+    const raisedAt = new Date().toISOString();
+    for (let i = 0; i < totalRecords; i++) {
+      const slot = childMatters[i % parentCount]!;
+      const del = await store1.createDelegation({
+        matterId: slot.matterId,
+        supervisorSessionId: slot.supId,
+        childSessionId: `worker-513-${i}`,
+        goal: `Pending startup alert #${i}`,
+      });
+      await store1.transitionDelegation(del.id, {
+        status: 'needs-human',
+        escalation: {
+          reason: `Persisted system escalation #${i}`,
+          raisedBy: 'system',
+          raisedAt,
+        },
+        bumpEscalationRevision: true,
+      });
+      expectedIds.add(del.id);
+    }
+    await store1.close();
+
+    // Start a brand-new store & notifier instance to run cold startup recovery.
+    const store2 = await openStore();
+    const h = createMockHost(parentSessions);
+    let maxPending = 0;
+    let maxQueued = 0;
+    let maxDeferred = 0;
+    const deliveredIds: string[] = [];
+
+    const notifier = new ParentEscalationNotifier(store2, h.host, {
+      debounceMs: 5,
+      getActivity: () => undefined,
+      stopped: () => false,
+    });
+    t.after(async () => {
+      notifier.close();
+      await store2.close();
+    });
+
+    const recordWatermarks = () => {
+      maxPending = Math.max(maxPending, notifier.pendingCount());
+      maxQueued = Math.max(maxQueued, notifier.queuedCount());
+      maxDeferred = Math.max(maxDeferred, notifier.deferredCount());
+    };
+
+    h.setSendHandler(async (sessionId, text) => {
+      recordWatermarks();
+      const matches = [...text.matchAll(/^- delegationId=([^\s|]+)/gm)];
+      assert.ok(
+        matches.length >= 1 && matches.length <= 16,
+        `[${backend}] every alert batch must contain 1..16 items, got ${matches.length}`,
+      );
+      for (const m of matches) deliveredIds.push(m[1]!);
+      return { nativeId: sessionId, sessionId, turnId: `turn-513-${deliveredIds.length}` };
+    });
+
+    await notifier.recoverPending();
+    recordWatermarks();
+    assert.equal(
+      notifier.pendingCount(),
+      MAX_PENDING_ENTRIES,
+      `[${backend}] initial pending map must cap at exactly ${MAX_PENDING_ENTRIES}`,
+    );
+    assert.equal(
+      notifier.hasRecoveryBacklog(),
+      true,
+      `[${backend}] overflow record #513 must set persistent backlog watermark`,
+    );
+
+    await waitFor(
+      () => deliveredIds.length === totalRecords && !notifier.hasRecoveryBacklog(),
+      15_000,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.ok(
+      maxPending <= MAX_PENDING_ENTRIES,
+      `[${backend}] pending map exceeded cap: ${maxPending} > ${MAX_PENDING_ENTRIES}`,
+    );
+    assert.ok(
+      maxQueued <= MAX_PENDING_ENTRIES,
+      `[${backend}] queued map exceeded cap: ${maxQueued} > ${MAX_PENDING_ENTRIES}`,
+    );
+    assert.ok(
+      maxDeferred <= MAX_DEFERRED_ENTRIES,
+      `[${backend}] deferred map exceeded cap: ${maxDeferred} > ${MAX_DEFERRED_ENTRIES}`,
+    );
+    assert.equal(deliveredIds.length, totalRecords, `[${backend}] expected 0 duplicates`);
+    assert.equal(new Set(deliveredIds).size, totalRecords, `[${backend}] expected 0 lost`);
+    for (const id of expectedIds) {
+      assert.equal(
+        delegationEscalationAlertState(await store2.requireDelegation(id)),
+        'delivered',
+        `[${backend}] delegation ${id} must be settled as delivered`,
+      );
+    }
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.deferredCount(), 0);
+    assert.equal(notifier.hasRecoveryBacklog(), false);
+    assert.equal(notifier.hasPendingTimers(), false);
+
+    // Cold restart after full drain must send 0 duplicates.
+    const sentBeforeRestart = h.sent.length;
+    notifier.close();
+    const notifier2 = new ParentEscalationNotifier(store2, h.host, {
+      debounceMs: 5,
+      getActivity: () => undefined,
+      stopped: () => false,
+    });
+    t.after(() => notifier2.close());
+    await notifier2.recoverPending();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(h.sent.length, sentBeforeRestart, `[${backend}] restart must send 0 duplicates`);
+  });
+}
+
+// ============================================================================
+// P1-02 (Part 2): >256 busy deferred recovery — surge 260 escalations while
+//       parent coordinator is `running` (exceeding MAX_DEFERRED_ENTRIES = 256),
+//       then transition parent coordinator back to `idle` and verify all 260
+//       records are delivered completely (0 silently evicted, 0 duplicated).
+// ============================================================================
+test('P1-02: 260 busy deferred escalations (>256) retain persistent backlog without eviction and deliver all 260 once parent returns to idle', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-p1-02-260-deferred-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const store = new MattersStore(dir);
+  const parentCoord = 'codex.local.p102-busy-parent';
+  const childSup = 'codex.local.p102-busy-child-sup';
+  const totalRecords = 260;
+
+  let parentActivity: Activity = { state: 'running' };
+  const h = createMockHost([
+    makeSession(parentCoord, { activity: parentActivity }),
+    makeSession(childSup),
+  ]);
+
+  const parentMatter = store.createMatter({ title: 'Busy Parent 260' });
+  const childMatter = store.createMatter({ title: 'Busy Child 260', parentId: parentMatter.id });
+  store.assignSession(parentMatter.id, {
+    sessionId: parentCoord,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  store.assignSession(childMatter.id, {
+    sessionId: childSup,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+
+  const notifier = new ParentEscalationNotifier(store, h.host, {
+    debounceMs: 5,
+    getActivity: (id) => (id === parentCoord ? parentActivity : { state: 'idle' }),
+    stopped: () => false,
+  });
+  t.after(() => {
+    notifier.close();
+    store.close();
+  });
+
+  let maxDeferred = 0;
+  let maxPending = 0;
+  const deliveredIds: string[] = [];
+  const recordWatermarks = () => {
+    maxDeferred = Math.max(maxDeferred, notifier.deferredCount());
+    maxPending = Math.max(maxPending, notifier.pendingCount());
+  };
+
+  const expectedIds = new Set<string>();
+  const raisedAt = new Date().toISOString();
+  for (let i = 0; i < totalRecords; i++) {
+    const del = store.createDelegation({
+      matterId: childMatter.id,
+      supervisorSessionId: childSup,
+      childSessionId: `worker-260-${i}`,
+      goal: `Busy surge alert #${i}`,
+    });
+    const escalated = store.transitionDelegation(del.id, {
+      status: 'needs-human',
+      escalation: {
+        reason: `Surge escalation #${i}`,
+        raisedBy: 'system',
+        raisedAt,
+      },
+      bumpEscalationRevision: true,
+    })!;
+    expectedIds.add(del.id);
+    notifier.observe(escalated);
+    recordWatermarks();
+  }
+
+  // Wait until debounce flushes all 260 entries against the running parent into bounded `deferred` (256) + backlog.
+  await waitFor(
+    () =>
+      notifier.pendingCount() === 0 &&
+      notifier.queuedCount() === 0 &&
+      notifier.deferredCount() === MAX_DEFERRED_ENTRIES &&
+      notifier.hasRecoveryBacklog(),
+  );
+  recordWatermarks();
+  assert.equal(h.sent.length, 0, 'running parent coordinator must never be interrupted');
+  assert.equal(notifier.deferredCount(), MAX_DEFERRED_ENTRIES);
+  assert.equal(notifier.hasRecoveryBacklog(), true);
+
+  h.setSendHandler(async (sessionId, text) => {
+    recordWatermarks();
+    const matches = [...text.matchAll(/^- delegationId=([^\s|]+)/gm)];
+    assert.ok(
+      matches.length >= 1 && matches.length <= 16,
+      `each delivered batch must contain 1..16 items, got ${matches.length}`,
+    );
+    for (const m of matches) deliveredIds.push(m[1]!);
+    return { nativeId: sessionId, sessionId, turnId: `turn-260-${h.sent.length}` };
+  });
+
+  // Transition parent coordinator back to `idle` and simulate sequential idle turns until drained.
+  parentActivity = { state: 'idle' };
+  h.setSessions([makeSession(parentCoord, { activity: parentActivity }), makeSession(childSup)]);
+
+  let idleTurns = 0;
+  while (
+    (notifier.deferredCount() > 0 ||
+      notifier.hasRecoveryBacklog() ||
+      notifier.pendingCount() > 0) &&
+    idleTurns < 40
+  ) {
+    idleTurns += 1;
+    await notifier.onSupervisorIdle(parentCoord);
+    recordWatermarks();
+  }
+  await waitFor(() => deliveredIds.length === totalRecords);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  assert.equal(
+    h.sent.length,
+    Math.ceil(totalRecords / 16),
+    '260 items must be delivered in exactly 17 batches (16x16 + 4)',
+  );
+  assert.ok(
+    maxDeferred <= MAX_DEFERRED_ENTRIES,
+    `deferred map exceeded cap: ${maxDeferred} > ${MAX_DEFERRED_ENTRIES}`,
+  );
+  assert.ok(
+    maxPending <= MAX_PENDING_ENTRIES,
+    `pending map exceeded cap: ${maxPending} > ${MAX_PENDING_ENTRIES}`,
+  );
+  assert.equal(deliveredIds.length, totalRecords, 'expected 0 duplicate deliveries');
+  assert.equal(new Set(deliveredIds).size, totalRecords, 'expected 0 evicted or lost deliveries');
+  for (const id of expectedIds) {
+    assert.equal(delegationEscalationAlertState(store.requireDelegation(id)), 'delivered');
+  }
+  assert.equal(notifier.deferredCount(), 0);
+  assert.equal(notifier.hasRecoveryBacklog(), false);
+  notifier.close();
+  assert.equal(notifier.hasPendingTimers(), false);
+});

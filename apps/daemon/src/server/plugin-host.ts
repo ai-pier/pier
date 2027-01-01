@@ -245,13 +245,14 @@ export function createPluginHost(context: RoutingContext) {
     },
     async readOperation(requestId) {
       try {
-        const { sessionId, state, receipt, error } = await readRecordedOperation(requestId);
+        const op = await readRecordedOperation(requestId);
         return {
           requestId,
-          sessionId,
-          state,
-          ...(receipt && { receipt }),
-          ...(error && { error }),
+          sessionId: op.sessionId,
+          ...(op.kind ? { kind: op.kind } : {}),
+          state: op.state,
+          ...(op.receipt && { receipt: op.receipt }),
+          ...(op.error && { error: op.error }),
         };
       } catch (error) {
         if (error instanceof PierError && error.code === 'operation_not_found') return undefined;
