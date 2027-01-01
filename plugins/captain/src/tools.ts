@@ -4,6 +4,8 @@ import { resolveTrustedMcpCaptain } from './identity.ts';
 import { captainCandidatesInputSchema, captainRouteInputSchema } from './schemas.ts';
 import type { CaptainService } from './service.ts';
 import { createCaptainInboxTools } from './tools-inbox.ts';
+import { createCaptainOpsTools } from './tools-ops.ts';
+import { createCaptainOverviewTools } from './tools-overview.ts';
 
 export function createCaptainTools(service: CaptainService): PluginAgentToolDefinition[] {
   const candidatesTool: PluginAgentToolDefinition = {
@@ -107,5 +109,11 @@ export function createCaptainTools(service: CaptainService): PluginAgentToolDefi
     },
   };
 
-  return [candidatesTool, routeTool, ...createCaptainInboxTools(service)];
+  return [
+    candidatesTool,
+    routeTool,
+    ...createCaptainInboxTools(service),
+    ...createCaptainOverviewTools(service),
+    ...createCaptainOpsTools(service),
+  ];
 }

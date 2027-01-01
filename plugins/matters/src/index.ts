@@ -530,6 +530,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
             { method: 'POST', path: '/matters/bootstrap' },
             { method: 'POST', path: '/matters/dispatch' },
             { method: 'POST', path: '/matters/delegations/:delegationId/resolve' },
+            { method: 'POST', path: '/matters/:matterId/handover' },
           ],
           async authenticateRequest(rawReq) {
             if (!rawReq || typeof rawReq !== 'object') return false;

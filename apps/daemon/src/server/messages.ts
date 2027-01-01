@@ -95,7 +95,7 @@ export function registerMessageRoutes(
       const internal = isInternalAgentToolRequest(req.headers);
       const isAutomation = isInternalAutomationRequest(req.headers);
       const internalSender = internalSenderMeta(req.headers);
-      if (req.body.actor === 'agent' || (peer && !internal)) requireAdmin(req);
+      if (req.body.actor === 'agent' || (peer && !internal && !isAutomation)) requireAdmin(req);
       if (replyMode === 'send-back' && (!fromSessionId || fromSessionId === req.params.id))
         throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
       if (delivery?.mode === 'steer' && !delivery.turnId?.trim())

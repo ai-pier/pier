@@ -37,7 +37,6 @@ import {
   type CaptainStore,
 } from '../src/index.ts';
 import { registerCaptainRoutes } from '../src/routes/index.ts';
-import { registerCaptainOverviewRoutes } from '../src/routes/overview.ts';
 import type {
   CaptainMattersOverviewResponse,
   CaptainRoutesOverviewResponse,
@@ -45,7 +44,6 @@ import type {
 } from '../src/schemas-overview.ts';
 import { CaptainService } from '../src/service.ts';
 import { createCaptainTools } from '../src/tools.ts';
-import { createCaptainOverviewTools } from '../src/tools-overview.ts';
 import {
   TriageTestAdapter,
   V2_TEST_SOURCE,
@@ -150,14 +148,12 @@ function createOverviewMountedCaptainPlugin(): PierPlugin {
       const unregisterProtection = host.registerSessionProtectionProvider?.((sessionId) =>
         service.readSessionProtection(sessionId),
       );
-      for (const tool of [...createCaptainTools(service), ...createCaptainOverviewTools(service)]) {
+      for (const tool of createCaptainTools(service)) {
         host.registerAgentTool(tool);
       }
       host.registerRoutes(
         (rawApi) => {
-          const api = rawApi as FastifyInstance;
-          registerCaptainRoutes(api, service);
-          registerCaptainOverviewRoutes(api, service);
+          registerCaptainRoutes(rawApi as FastifyInstance, service);
         },
         { allowUserPrincipals: true },
       );

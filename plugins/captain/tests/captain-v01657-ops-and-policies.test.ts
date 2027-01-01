@@ -17,8 +17,6 @@ import {
   pluginProtocolVersion,
   type PierPlugin,
   type PierPluginCliContext,
-  type PierPluginServerHost,
-  type PluginRouteOptions,
 } from '../../../packages/core/src/plugin.ts';
 import { PierService } from '../../../packages/core/src/service.ts';
 import type { HubAuthPolicy } from '../../../apps/daemon/src/hub-policy.ts';
@@ -37,10 +35,8 @@ import {
   type CaptainStore,
 } from '../src/index.ts';
 import { registerCaptainRoutes } from '../src/routes/index.ts';
-import { registerCaptainOpsRoutes } from '../src/routes/ops.ts';
 import { registerCaptainSuccessionAdapter } from '../src/succession-adapter.ts';
 import { createCaptainTools } from '../src/tools.ts';
-import { createCaptainOpsTools } from '../src/tools-ops.ts';
 import { TriageTestAdapter, V2_TEST_SOURCE, waitForCondition } from './helpers.ts';
 
 interface ExtendedFakeMessage {
@@ -94,37 +90,6 @@ class OpsTestAdapter extends TriageTestAdapter {
   }
 }
 
-/**
- * Test-only Matters plugin wrapper that adds `POST /matters/:matterId/handover`
- * to `allowRequestAs` so dual-DB tests exercise the real Matters handover route
- * without modifying files outside this slice's whitelist.
- */
-function createMattersPluginWithHandoverRequestAs(): PierPlugin {
-  const base = createMattersPlugin();
-  return {
-    ...base,
-    async server(host: PierPluginServerHost) {
-      const wrappedHost = Object.create(host, {
-        registerRoutes: {
-          value(register: (api: unknown) => void, options?: PluginRouteOptions) {
-            const nextAllow = [
-              ...(options?.allowRequestAs ?? []),
-              { method: 'POST' as const, path: '/matters/:matterId/handover' },
-            ];
-            return host.registerRoutes(register, { ...options, allowRequestAs: nextAllow });
-          },
-        },
-      }) as PierPluginServerHost;
-      return base.server?.(wrappedHost);
-    },
-  };
-}
-
-/**
- * Test-only Captain plugin wrapper that wires `createCaptainOpsTools` and
- * `registerCaptainOpsRoutes` onto the real `CaptainService` without touching
- * `tools.ts` or `routes/index.ts`.
- */
 function createCaptainPluginWithOps(): { plugin: PierPlugin; getService: () => CaptainService } {
   let serviceRef: CaptainService | undefined;
   const plugin: PierPlugin = {
@@ -147,15 +112,13 @@ function createCaptainPluginWithOps(): { plugin: PierPlugin; getService: () => C
       const unregisterProtection = host.registerSessionProtectionProvider?.((sessionId) =>
         service.readSessionProtection(sessionId),
       );
-      for (const tool of [...createCaptainTools(service), ...createCaptainOpsTools(service)]) {
+      for (const tool of createCaptainTools(service)) {
         host.registerAgentTool(tool);
       }
       registerCaptainSuccessionAdapter(host, store);
       host.registerRoutes(
         (rawApi) => {
-          const api = rawApi as FastifyInstance;
-          registerCaptainRoutes(api, service);
-          registerCaptainOpsRoutes(api, service);
+          registerCaptainRoutes(rawApi as FastifyInstance, service);
         },
         { allowUserPrincipals: true },
       );
@@ -199,7 +162,7 @@ async function startOpsTestHub(opts: {
     events,
     ...(storage && { storage }),
     ...(opts.policy && { policy: opts.policy }),
-    plugins: [createMattersPluginWithHandoverRequestAs(), captainBundle.plugin],
+    plugins: [createMattersPlugin(), captainBundle.plugin],
     onEvent(ev) {
       emittedEvents.push(ev);
     },

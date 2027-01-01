@@ -3,6 +3,9 @@ import type { Agent } from '@ai-pier/core';
 import type { PierPluginCliContext } from '@ai-pier/core/plugin';
 import type { PierClient } from '@ai-pier/sdk';
 import { CaptainClient } from './client.ts';
+import { attachInboxGovernanceCommands } from './cli-inbox-governance.ts';
+import { registerCaptainOpsCli } from './cli-ops.ts';
+import { registerCaptainOverviewCli } from './cli-overview.ts';
 import type { CaptainInboxItem, CaptainInboxState } from './model.ts';
 
 function getSdkClient(ctx: PierPluginCliContext): Pick<PierClient, 'requestJson'> {
@@ -320,7 +323,10 @@ export function registerCaptainCli(ctx: PierPluginCliContext): void {
     });
 
   attachInboxActionCommands(inboxCmd, ctx);
+  attachInboxGovernanceCommands(inboxCmd, ctx);
   attachInboxActionCommands(cmd, ctx);
+  registerCaptainOverviewCli(cmd, ctx);
+  registerCaptainOpsCli(cmd, ctx);
 
   cmd
     .command('reply <itemId> <text>')
