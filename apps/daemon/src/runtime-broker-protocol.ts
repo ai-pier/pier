@@ -7,7 +7,6 @@ import {
   type BrokerBlockingRuntime,
   type BrokerBlockingSession,
   type LocalQuotaScope,
-  PierError,
   type Adapter,
   type NativeChange,
   type NativeStreamUpdate,
@@ -15,12 +14,22 @@ import {
   type ProviderProfile,
   type ProviderWireApi,
   type SessionMcpScope,
-  type SourceIssueSeverity,
   type StdioMcpServer,
 } from '@ai-pier/core';
 import type { Binding } from '@ai-pier/core/service';
 import type { EventSessionScope } from './storage/event-types.ts';
 import type { OperationOutcome } from './storage/types.ts';
+import type { WireError } from './runtime-broker-errors.ts';
+
+export {
+  BROKER_DETACHED_MESSAGE,
+  BROKER_PRE_DELIVERY_DETACHED_MESSAGE,
+  BrokerDetachedError,
+  BrokerPreDeliveryDetachedError,
+  deserializePierError,
+  serializePierError,
+  type WireError,
+} from './runtime-broker-errors.ts';
 
 export const runtimeBrokerCommand = '__runtime-broker';
 export const runtimeBrokerProtocolVersion = 1;
@@ -37,8 +46,6 @@ export const BROKER_READ_IMAGE_TIMEOUT_MS = 30_000;
  * backlogs never trigger 413 frame-size loops on reconnect.
  */
 export const DEFAULT_BROKER_REPLAY_BATCH_BYTES = 4 * 1024 * 1024;
-const MAX_WIRE_ERROR_MESSAGE_CHARS = 16_384;
-const MAX_WIRE_ERROR_DETAILS_BYTES = 256 * 1024;
 
 /**
  * Version of the daemon package running this code. The detached broker is a
@@ -214,66 +221,6 @@ export interface BrokerDispatchContext {
   onSettled?: (persisted?: boolean) => void;
 }
 export const brokerOperationScope = new AsyncLocalStorage<BrokerDispatchContext>();
-
-const BROKER_DETACHED_TAG = Symbol.for('ai-pier.broker_detached');
-export const BROKER_DETACHED_MESSAGE = '服务正在重启，操作已交由托管运行时继续处理，请查询原回执。';
-
-export class BrokerDetachedError extends PierError {
-  readonly [BROKER_DETACHED_TAG] = true;
-  static override [Symbol.hasInstance](value: unknown) {
-    return (
-      value instanceof PierError &&
-      Boolean((value as { [BROKER_DETACHED_TAG]?: boolean })[BROKER_DETACHED_TAG])
-    );
-  }
-  constructor() {
-    super('delivery_unknown', BROKER_DETACHED_MESSAGE, 502);
-    this.name = 'BrokerDetachedError';
-  }
-}
-
-function boundWireErrorMessage(message: string): string {
-  if (message.length <= MAX_WIRE_ERROR_MESSAGE_CHARS) return message;
-  return message.slice(0, MAX_WIRE_ERROR_MESSAGE_CHARS - 1) + '…';
-}
-
-function sanitizeWireErrorDetails(details: unknown): unknown {
-  if (details === undefined) return undefined;
-  try {
-    const encoded = JSON.stringify(details);
-    if (encoded === undefined) return undefined;
-    if (Buffer.byteLength(encoded, 'utf8') > MAX_WIRE_ERROR_DETAILS_BYTES) return undefined;
-    return details;
-  } catch {
-    return undefined;
-  }
-}
-
-export function serializePierError(error: unknown) {
-  if (!(error instanceof PierError)) {
-    return { code: 'runtime_unavailable', message: '运行时调用失败。', status: 502 };
-  }
-  const safeDetails = sanitizeWireErrorDetails(error.details);
-  return {
-    code: error.code,
-    message: boundWireErrorMessage(error.message),
-    status: error.status,
-    ...(error.severity ? { severity: error.severity } : {}),
-    ...(safeDetails !== undefined ? { details: safeDetails } : {}),
-  };
-}
-export type WireError = {
-  code: string;
-  message: string;
-  status: number;
-  severity?: SourceIssueSeverity;
-  details?: unknown;
-};
-export function deserializePierError(error: WireError) {
-  const severity: SourceIssueSeverity | undefined =
-    error.severity === 'warning' || error.severity === 'error' ? error.severity : undefined;
-  return new PierError(error.code, error.message, error.status, severity, error.details);
-}
 
 export const encodeBrokerImage = (bytes: Uint8Array) => Buffer.from(bytes).toString('base64');
 export const decodeBrokerImage = (encoded: string): Uint8Array => Buffer.from(encoded, 'base64');

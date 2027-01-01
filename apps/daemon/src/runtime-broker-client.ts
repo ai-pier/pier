@@ -12,6 +12,7 @@ import {
   BROKER_CONTROL_TIMEOUT_MS,
   BROKER_READ_IMAGE_TIMEOUT_MS,
   BrokerDetachedError,
+  BrokerPreDeliveryDetachedError,
   BrokerPeer,
   brokerOperationScope,
   DEFAULT_STATUS_PROBE_TIMEOUT_MS,
@@ -165,11 +166,9 @@ export class RuntimeBrokerClient {
       },
       cancelReplacementRetry: () => this.replacement.cancelPendingRetry(),
       requestStatus: () =>
-        this.request<BrokerStatus>(
-          { method: 'broker.status' },
-          true,
-          DEFAULT_STATUS_PROBE_TIMEOUT_MS + 3_000,
-        ),
+        this.request<BrokerStatus>({ method: 'broker.status' }, true, {
+          timeoutMs: DEFAULT_STATUS_PROBE_TIMEOUT_MS + 3_000,
+        }),
       requestStatusRaw: () =>
         this.peer.request<BrokerStatus>(
           { method: 'broker.status' },
@@ -274,15 +273,13 @@ export class RuntimeBrokerClient {
   }
 
   async syncHost() {
-    await this.request(
-      { method: 'broker.syncHost', host: await this.snapshot() },
-      true,
-      BROKER_CONTROL_TIMEOUT_MS,
-    );
+    await this.request({ method: 'broker.syncHost', host: await this.snapshot() }, true, {
+      timeoutMs: BROKER_CONTROL_TIMEOUT_MS,
+    });
   }
 
   private async waitForReady(allowReconnect = true): Promise<void> {
-    if (this.detaching) throw new BrokerDetachedError();
+    if (this.detaching) throw new BrokerPreDeliveryDetachedError();
     if (allowReconnect) {
       if (this.reconnect.isDisconnected) void this.reconnect.ensureConnected();
       else if (
@@ -297,23 +294,17 @@ export class RuntimeBrokerClient {
     }
     await this.handoff.wait(
       () => this.detaching,
-      () => new BrokerDetachedError(),
+      () => new BrokerPreDeliveryDetachedError(),
     );
   }
 
   private async request<T>(
     message: BrokerRequest | BrokerHostRequest,
     allowReconnect = true,
-    timeoutMs?: number,
-    signal?: AbortSignal,
+    options?: { timeoutMs?: number; signal?: AbortSignal; isWrite?: boolean },
   ): Promise<T> {
     await this.waitForReady(allowReconnect);
-    return this.peer.request<T>(
-      message,
-      timeoutMs || signal
-        ? { ...(timeoutMs && { timeoutMs }), ...(signal && { signal }) }
-        : undefined,
-    );
+    return this.peer.request<T>(message, options);
   }
 
   private async releaseTransient(requestId: string, claimToken?: string) {
@@ -507,18 +498,17 @@ export class RuntimeBrokerClient {
   }
 
   private async call(binding: BrokerBinding, method: BrokerMethod, args: unknown[]) {
-    if (this.detaching) throw new BrokerDetachedError();
+    if (this.detaching) throw new BrokerPreDeliveryDetachedError();
     await this.waitForReady(true);
     const { journal, providers, servers } = this.options;
     if (JSON.stringify(await providers.listAsync()) !== this.profiles) {
-      await this.request(
-        { method: 'broker.syncHost', host: await this.snapshot() },
-        true,
-        BROKER_CONTROL_TIMEOUT_MS,
-      );
+      await this.request({ method: 'broker.syncHost', host: await this.snapshot() }, true, {
+        timeoutMs: BROKER_CONTROL_TIMEOUT_MS,
+      });
     }
     if (this.peer.isClosed) await this.waitForReady(true);
-    const context = writeMethods.has(method) ? brokerOperationScope.getStore() : undefined;
+    const isWrite = writeMethods.has(method);
+    const context = isWrite ? brokerOperationScope.getStore() : undefined;
     const { call, operationId, signal, cancelId } = buildBrokerCall({
       binding,
       method,
@@ -547,12 +537,11 @@ export class RuntimeBrokerClient {
           if (!this.peer.isClosed) this.peer.send({ method: 'broker.cancel', cancelId: id });
         },
         sendCall: (nextCall, abortSignal) =>
-          this.request<BrokerCallResult>(
-            { method: 'broker.call', call: nextCall },
-            false,
-            method === 'readImage' ? BROKER_READ_IMAGE_TIMEOUT_MS : undefined,
-            abortSignal,
-          ),
+          this.request<BrokerCallResult>({ method: 'broker.call', call: nextCall }, false, {
+            ...(method === 'readImage' && { timeoutMs: BROKER_READ_IMAGE_TIMEOUT_MS }),
+            ...(abortSignal && { signal: abortSignal }),
+            isWrite,
+          }),
       });
     } finally {
       if (!this.detaching) await this.inbox;
@@ -575,7 +564,7 @@ export class RuntimeBrokerClient {
     this.replacement.dispose();
     this.reconnect.dispose();
     this.peer.send({ method: 'broker.detach' });
-    this.peer.disconnect(new BrokerDetachedError());
+    this.peer.disconnect(new BrokerDetachedError(), new BrokerPreDeliveryDetachedError());
     await this.inbox;
     await this.releaseProviders();
   }

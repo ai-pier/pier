@@ -223,6 +223,16 @@ export function pluginServer(
             onHumanSendLifecycle(listener) {
               return subscriptions.track(host.onHumanSendLifecycle(listener));
             },
+            ...(host.onShutdownBegin && {
+              onShutdownBegin(listener) {
+                return subscriptions.track(host.onShutdownBegin!(listener));
+              },
+            }),
+            ...(host.onOperationReconciled && {
+              onOperationReconciled(listener) {
+                return subscriptions.track(host.onOperationReconciled!(listener));
+              },
+            }),
             registerSessionCreationHook(hook) {
               bindings.registerSessionCreationHook(id, hook);
             },

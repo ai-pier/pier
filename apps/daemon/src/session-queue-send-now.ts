@@ -44,6 +44,8 @@ const PRE_DELIVERY_STEER_ERROR_CODES = new Set([
   'send_in_progress',
   'session_in_use',
   'device_offline',
+  'broker_detached',
+  'server_shutting_down',
   'turn_not_active',
   'turn_completed',
   'turn_not_found',

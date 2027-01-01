@@ -27,6 +27,7 @@ export const KNOWN_DIAGNOSTIC_ERROR_NAMES: ReadonlySet<string> = new Set([
   'ValidationError',
   'ZodError',
   'BrokerDetachedError',
+  'BrokerPreDeliveryDetachedError',
   'UnknownError',
 ]);
 

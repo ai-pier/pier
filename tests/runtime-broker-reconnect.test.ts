@@ -16,6 +16,7 @@ import { isProcessAlive, readLiveDaemonPid } from '../apps/daemon/src/daemon-con
 import {
   BrokerDetachedError,
   BrokerPeer,
+  BrokerPreDeliveryDetachedError,
   brokerOperationScope,
   type BrokerAttachment,
   type BrokerBinding,
@@ -486,7 +487,13 @@ test('detachForShutdown cancels reconnect, releases blocked callers, and destroy
   const waitingCall = client.bindings[0]!.adapter.list();
   await client.detachForShutdown();
 
-  await assert.rejects(waitingCall, (error: unknown) => error instanceof BrokerDetachedError);
+  await assert.rejects(
+    waitingCall,
+    (error: unknown) =>
+      error instanceof BrokerPreDeliveryDetachedError &&
+      error.code === 'broker_detached' &&
+      error.status === 503,
+  );
 
   let lateDestroyed = false;
   resolveLateSocket?.({
@@ -550,10 +557,11 @@ test('transient relaunch failures back off without crashing or looping and recov
   assert.equal(await client.attach(), true);
   for (const sock of oldBroker.sockets) sock.destroy();
 
-  // First caller joins the failing attempt and gets a clean error without spinning.
+  // First caller joins the failing attempt and gets a clean pre-delivery error without spinning.
   await assert.rejects(client.bindings[0]!.adapter.list(), (error: unknown) => {
     assert.ok(error instanceof PierError);
-    assert.equal(error.code, 'delivery_unknown');
+    assert.equal(error.code, 'broker_detached');
+    assert.equal(error.status, 503);
     return true;
   });
 

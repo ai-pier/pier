@@ -56,6 +56,8 @@ export const TRANSIENT_PRE_DELIVERY_JOURNAL_CODES: ReadonlySet<string> = new Set
   'send_in_progress',
   'session_in_use',
   'device_offline',
+  'broker_detached',
+  'server_shutting_down',
 ]);
 
 export function isTransientPreDeliveryJournalError(error: unknown): boolean {

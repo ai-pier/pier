@@ -8,6 +8,7 @@ import {
 import type { ServerContext } from '../server.ts';
 
 const MAINTENANCE_SSE_FLUSH_TIMEOUT_MS = 500;
+const BROKER_DRAIN_PRE_DETACH_MS = 1_000;
 
 /**
  * Bind daemon shutdown cleanup onto the three-phase `ShutdownPhases` lifecycle:
@@ -68,6 +69,55 @@ export function registerServerShutdown(context: ServerContext): void {
   } = context;
 
   let drainReport: DrainReport | undefined;
+  let brokerDetached = false;
+
+  const detachBrokerOnce = async (): Promise<void> => {
+    if (brokerDetached) return;
+    brokerDetached = true;
+    await onPreClose?.();
+  };
+
+  const drainActiveLeases = async (): Promise<DrainReport> => {
+    if (drainReport) return drainReport;
+    const fullTimeoutMs = shutdownPhases.barrier.getDrainTimeoutMs();
+    if (
+      onPreClose &&
+      hasHeldShutdownResource(shutdownPhases.barrier, RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES)
+    ) {
+      const startedAt = Date.now();
+      const preDetachBudgetMs = Math.min(BROKER_DRAIN_PRE_DETACH_MS, fullTimeoutMs);
+      const drainedBeforeDetach = await shutdownPhases.barrier.waitForIdle(preDetachBudgetMs);
+      if (
+        !drainedBeforeDetach &&
+        hasHeldShutdownResource(shutdownPhases.barrier, RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES)
+      ) {
+        app.log.warn(
+          {
+            remaining: shutdownPhases.barrier.activeCount(),
+            elapsedMs: Math.max(0, Date.now() - startedAt),
+            pending: shutdownPhases.barrier.snapshotPending(),
+          },
+          'pier.shutdown.broker_detach_drain_fallback',
+        );
+        await detachBrokerOnce();
+      }
+      const remainingTimeoutMs = Math.max(0, fullTimeoutMs - (Date.now() - startedAt));
+      drainReport = await shutdownPhases.barrier.drain({ timeoutMs: remainingTimeoutMs });
+    } else {
+      drainReport = await shutdownPhases.barrier.drain();
+    }
+    if (drainReport.timedOut) {
+      app.log.warn(
+        {
+          remaining: drainReport.remaining,
+          elapsedMs: drainReport.elapsedMs,
+          pending: drainReport.pending,
+        },
+        'pier.shutdown.drain_timeout',
+      );
+    }
+    return drainReport;
+  };
 
   const shouldSkipDisposeForHeldResources = (
     resourceLabel: string,
@@ -179,19 +229,7 @@ export function registerServerShutdown(context: ServerContext): void {
     'afterTransport',
     'drain-active-leases',
     async () => {
-      if (!drainReport) {
-        drainReport = await shutdownPhases.barrier.drain();
-        if (drainReport.timedOut) {
-          app.log.warn(
-            {
-              remaining: drainReport.remaining,
-              elapsedMs: drainReport.elapsedMs,
-              pending: drainReport.pending,
-            },
-            'pier.shutdown.drain_timeout',
-          );
-        }
-      }
+      await drainActiveLeases();
     },
     5,
   );
@@ -273,7 +311,7 @@ export function registerServerShutdown(context: ServerContext): void {
       if (shouldSkipDisposeForHeldResources('broker', RUNTIME_DEPENDENT_SHUTDOWN_RESOURCES)) {
         return;
       }
-      await onPreClose?.();
+      await detachBrokerOnce();
     },
     35,
   );
@@ -439,17 +477,7 @@ export function registerServerShutdown(context: ServerContext): void {
     if (!closePromise) {
       closePromise = (async () => {
         await shutdownPhases.runBeforeTransport();
-        drainReport = await shutdownPhases.barrier.drain();
-        if (drainReport.timedOut) {
-          app.log.warn(
-            {
-              remaining: drainReport.remaining,
-              elapsedMs: drainReport.elapsedMs,
-              pending: drainReport.pending,
-            },
-            'pier.shutdown.drain_timeout',
-          );
-        }
+        await drainActiveLeases();
         await rawClose(...args);
       })();
     }

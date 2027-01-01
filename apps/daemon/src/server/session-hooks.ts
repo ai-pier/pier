@@ -10,6 +10,7 @@ import type {
   DefaultPermissionModeResolver,
   HumanSendLifecycleEvent,
   PeerMessageContributor,
+  PluginOperationRecord,
   PluginQuotaOverviewProvider,
   PluginRoutingScopeAuthorizer,
   SessionCreationHook,
@@ -28,6 +29,35 @@ export function createSessionHooks({
 }: StreamContext) {
   const humanSendListeners = new Set<(sessionId: string) => void>();
   const humanSendLifecycleListeners = new Set<(event: HumanSendLifecycleEvent) => void>();
+  const operationReconciledListeners = new Set<(record: PluginOperationRecord) => void>();
+  function emitOperationReconciledRecord(event: ReconciledOperationEvent) {
+    if (!operationReconciledListeners.size) return;
+    const record: PluginOperationRecord = {
+      requestId: event.requestId,
+      sessionId: event.sessionId,
+      kind: event.kind,
+      state: event.outcome.state,
+      ...(event.outcome.state === 'completed'
+        ? { receipt: event.outcome.receipt }
+        : { error: event.outcome.error }),
+    };
+    for (const listener of [...operationReconciledListeners]) {
+      try {
+        listener(structuredClone(record));
+      } catch (err) {
+        app.log.warn(
+          {
+            requestId: event.requestId,
+            sessionId: event.sessionId,
+            kind: event.kind,
+            state: event.outcome.state,
+            code: err instanceof PierError ? err.code : 'plugin_operation_reconciled_failed',
+          },
+          'pier.plugin.operation_reconciled_failed',
+        );
+      }
+    }
+  }
   function emitHumanSend(event: HumanSendLifecycleEvent) {
     for (const listener of [...humanSendLifecycleListeners]) {
       try {
@@ -267,12 +297,13 @@ export function createSessionHooks({
   );
   const pendingReconciledOps: ReconciledOperationEvent[] = [];
   const emitReconciledOperation = (event: ReconciledOperationEvent) => {
-    if (event.kind !== 'message' || !event.humanSend) return;
     if (!pluginsReady) {
       pendingReconciledOps.push(event);
       return;
     }
     if (shutdown.signal.aborted) return;
+    emitOperationReconciledRecord(event);
+    if (event.kind !== 'message' || !event.humanSend) return;
     const identityFields = {
       ...(event.humanSend.submissionId && { submissionId: event.humanSend.submissionId }),
       ...(event.humanSend.principalId && { principalId: event.humanSend.principalId }),
@@ -303,6 +334,7 @@ export function createSessionHooks({
   return {
     humanSendListeners,
     humanSendLifecycleListeners,
+    operationReconciledListeners,
     emitHumanSend,
     sessionCreatedListeners,
     creationHooks,
@@ -325,6 +357,8 @@ export function createSessionHooks({
     closeSessionHooks() {
       unsubscribePendingCreated?.();
       unsubscribeReconciledOp?.();
+      pendingReconciledOps.length = 0;
+      operationReconciledListeners.clear();
     },
   };
 }

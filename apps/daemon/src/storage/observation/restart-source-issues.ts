@@ -27,6 +27,7 @@ const DAEMON_RESTART_ISSUE_CODES = new Set([
   'daemon_restarting_for_update',
   'service_restarting',
   'server_shutting_down',
+  'broker_detached',
 ]);
 
 /**

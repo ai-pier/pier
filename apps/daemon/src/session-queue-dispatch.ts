@@ -149,7 +149,9 @@ export function isTransientDrainError(error: unknown): boolean {
   return (
     error.code === 'send_in_progress' ||
     error.code === 'session_in_use' ||
-    error.code === 'device_offline'
+    error.code === 'device_offline' ||
+    error.code === 'broker_detached' ||
+    error.code === 'server_shutting_down'
   );
 }
 

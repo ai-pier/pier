@@ -757,12 +757,19 @@ export class SendJournal extends SqliteJournalAccess {
     return released;
   }
 
+  private notifyReconciled(events: readonly ReconciledOperationEvent[]) {
+    for (const event of events) {
+      for (const listener of [...this.operationReconciledListeners]) listener(event);
+    }
+  }
+
   /** A released session lock does not end operations still owned by the broker. */
-  private settleUnowned(session: string) {
+  private settleUnowned(session: string): ReconciledOperationEvent[] {
     const rows = this.db
-      .prepare("SELECT id FROM sends WHERE session=? AND state='submitted'")
-      .all(session) as { id: string }[];
-    for (const { id } of rows) {
+      .prepare("SELECT id, kind FROM sends WHERE session=? AND state='submitted'")
+      .all(session) as { id: string; kind: string }[];
+    const settled: ReconciledOperationEvent[] = [];
+    for (const { id, kind } of rows) {
       if (this.isActive?.(id)) continue;
       const update = this.db
         .prepare("UPDATE sends SET state='unknown',result=? WHERE id=? AND state='submitted'")
@@ -774,19 +781,28 @@ export class SendJournal extends SqliteJournalAccess {
         state: 'unknown',
         reason: 'released_without_receipt',
       });
+      settled.push({
+        requestId: id,
+        sessionId: session,
+        kind: (kind as Operation['kind']) ?? 'message',
+        outcome: { state: 'unknown', error: UNCONFIRMED_DELIVERY_ERROR },
+      });
     }
+    return settled;
   }
 
   private observed(id: string, row: JournalSendEntry): JournalSendEntry | undefined {
     if (row.state !== 'submitted') return row;
+    let settled: ReconciledOperationEvent[] = [];
     const lock = this.trySessionLock(row.session);
     if (lock) {
       try {
-        this.settleUnowned(row.session);
+        settled = this.settleUnowned(row.session);
       } finally {
         lock.close();
       }
     }
+    if (settled.length) this.notifyReconciled(settled);
     return this.find(id);
   }
 
@@ -855,7 +871,8 @@ export class SendJournal extends SqliteJournalAccess {
     }
     let inFlightSnapshot: ActiveSendSnapshot | undefined;
     try {
-      this.settleUnowned(session);
+      const settled = this.settleUnowned(session);
+      if (settled.length) this.notifyReconciled(settled);
       const activeOther = querySqliteVerifiedActiveSend(this.db, session, this.isActive, id);
       if (activeOther) throw buildSendInProgressError(activeOther, caller);
       let claimToken = this.claimSend(id, session, digest, scope);
@@ -885,9 +902,11 @@ export class SendJournal extends SqliteJournalAccess {
   hasActiveSend(session: string): boolean {
     const lock = this.trySessionLock(session);
     if (!lock) return true;
+    let settled: ReconciledOperationEvent[] = [];
+    let active = false;
     try {
-      this.settleUnowned(session);
-      return Boolean(
+      settled = this.settleUnowned(session);
+      active = Boolean(
         this.db
           .prepare("SELECT 1 FROM sends WHERE session=? AND state='submitted' LIMIT 1")
           .get(session),
@@ -895,6 +914,8 @@ export class SendJournal extends SqliteJournalAccess {
     } finally {
       lock.close();
     }
+    if (settled.length) this.notifyReconciled(settled);
+    return active;
   }
 
   hasOperation(requestId: string) {

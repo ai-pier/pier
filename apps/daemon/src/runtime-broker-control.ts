@@ -8,6 +8,7 @@ import {
 } from '@ai-pier/core';
 import {
   BrokerDetachedError,
+  BrokerPreDeliveryDetachedError,
   GRACEFUL_SHUTDOWN_PROBE_TIMEOUT_MS,
   type BrokerStatus,
 } from './runtime-broker-protocol.ts';
@@ -135,7 +136,7 @@ export function normalizeBrokerStatusSummary(
 export async function inspectBrokerControlStatus(
   host: BrokerControlHost,
 ): Promise<RuntimeBrokerStatusSummary> {
-  if (host.isDetaching()) throw new BrokerDetachedError();
+  if (host.isDetaching()) throw new BrokerPreDeliveryDetachedError();
   try {
     const raw = await host.requestStatus();
     return normalizeBrokerStatusSummary(raw, {
@@ -144,7 +145,7 @@ export async function inspectBrokerControlStatus(
       clientActiveOperations: host.activeOperationCount(),
     });
   } catch (error) {
-    if (error instanceof BrokerDetachedError) throw error;
+    if (host.isDetaching() || error instanceof BrokerDetachedError) throw error;
     if (host.isPeerClosed()) {
       return emptyBrokerStatusSummary(true, host.hostVersion, host.agents());
     }
@@ -158,7 +159,7 @@ async function relaunchWithBriefRetry(
 ): Promise<Socket> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= RELAUNCH_RETRY_DELAYS_MS.length; attempt += 1) {
-    if (isDetaching()) throw new BrokerDetachedError();
+    if (isDetaching()) throw new BrokerPreDeliveryDetachedError();
     try {
       return await relaunch();
     } catch (error) {
@@ -207,11 +208,11 @@ export async function executeBrokerReload(
   host: BrokerControlHost,
   options: { force?: boolean } = {},
 ): Promise<RuntimeBrokerReloadResult> {
-  if (host.isDetaching()) throw new BrokerDetachedError();
+  if (host.isDetaching()) throw new BrokerPreDeliveryDetachedError();
   const force = options.force === true;
   host.cancelReplacementRetry();
   await host.waitForHandoff();
-  if (host.isDetaching()) throw new BrokerDetachedError();
+  if (host.isDetaching()) throw new BrokerPreDeliveryDetachedError();
 
   // Claim manual reload ownership and acquire handoff BEFORE preflight status RPC
   // so BrokerReplacement's retry timer cannot race with preflight or shutdown.
@@ -250,8 +251,14 @@ export async function executeBrokerReload(
           if (typeof stopped?.pid === 'number') previousPid = stopped.pid;
         } catch (error) {
           // Broker may close the UDS right after shutting down or be hung; ensure it is stopped before relaunch.
+          if (host.isDetaching()) throw new BrokerPreDeliveryDetachedError();
           if (error instanceof BrokerDetachedError) throw error;
-          if (!(error instanceof PierError && error.code === 'delivery_unknown')) {
+          if (
+            !(
+              error instanceof PierError &&
+              (error.code === 'delivery_unknown' || error.code === 'broker_detached')
+            )
+          ) {
             await stopRuntimeBroker(host.stateDir, { force: true }).catch(() => undefined);
           }
         }
@@ -277,7 +284,7 @@ export async function executeBrokerReload(
     );
     if (host.isDetaching()) {
       nextSocket.destroy();
-      throw new BrokerDetachedError();
+      throw new BrokerPreDeliveryDetachedError();
     }
     await host.adoptSocket(nextSocket);
     host.markConnected();

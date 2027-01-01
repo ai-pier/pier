@@ -12,6 +12,7 @@ import { FederatedService } from '../federated-service.ts';
 import type { RoutingContext } from '../server.ts';
 import { createPluginRequests } from './plugin-requests.ts';
 import { createPluginSubscriptions } from './plugin-subscriptions.ts';
+import { buildSystemSendShuttingDownError } from './system-callback-send.ts';
 import {
   annotateRedirectReceipt,
   createSessionSuccessionRegistry,
@@ -44,10 +45,13 @@ export function createPluginHost(context: RoutingContext) {
     sendSystemCallbackMessage,
     humanSendListeners,
     humanSendLifecycleListeners,
+    operationReconciledListeners,
     sessionCreatedListeners,
     createPromptContributors,
     sendPromptContributors,
     peerMessageContributors,
+    isDraining,
+    shutdownPhases,
   } = context;
   const requests = createPluginRequests(context);
   const subscriptions = createPluginSubscriptions(context);
@@ -77,6 +81,30 @@ export function createPluginHost(context: RoutingContext) {
     log: scopedShareLog,
   });
   const pluginEventListeners = new Set<(event: PierEvent, meta: { cwd: string }) => void>();
+  const shutdownBeginListeners = new Set<() => void>();
+  let shutdownBeginDispatched = false;
+  const invokeShutdownBeginListener = (listener: () => void) => {
+    try {
+      listener();
+    } catch (err) {
+      app.log.warn(
+        { code: err instanceof PierError ? err.code : 'plugin_shutdown_begin_failed' },
+        'pier.plugin.shutdown_begin_failed',
+      );
+    }
+  };
+  const unregisterShutdownBeginHook = shutdownPhases.register(
+    'begin',
+    'notify-plugins-shutdown-begin',
+    () => {
+      if (shutdownBeginDispatched) return;
+      shutdownBeginDispatched = true;
+      for (const listener of [...shutdownBeginListeners]) {
+        invokeShutdownBeginListener(listener);
+      }
+    },
+    10,
+  );
   const needsArchivedEnrichment = (row: { event: PierEvent }): boolean => {
     if (row.event.type !== 'session.updated' || !row.event.sessionId) return false;
     const payload = row.event.payload as { archived?: unknown } | undefined;
@@ -196,6 +224,25 @@ export function createPluginHost(context: RoutingContext) {
       humanSendLifecycleListeners.add(listener);
       return () => humanSendLifecycleListeners.delete(listener);
     },
+    isShuttingDown() {
+      return isDraining();
+    },
+    onShutdownBegin(listener) {
+      if (shutdownBeginDispatched || isDraining()) {
+        invokeShutdownBeginListener(listener);
+        return () => {};
+      }
+      shutdownBeginListeners.add(listener);
+      return () => {
+        shutdownBeginListeners.delete(listener);
+      };
+    },
+    onOperationReconciled(listener) {
+      operationReconciledListeners.add(listener);
+      return () => {
+        operationReconciledListeners.delete(listener);
+      };
+    },
     async readOperation(requestId) {
       try {
         const { sessionId, state, receipt, error } = await readRecordedOperation(requestId);
@@ -289,6 +336,10 @@ export function createPluginHost(context: RoutingContext) {
       return service.permissionModes(agent);
     },
     async sendSystemMessage(sessionId, text, requestId, options) {
+      const barrier = shutdownPhases.barrier;
+      if (isDraining() || !barrier.isAdmitting()) {
+        throw buildSystemSendShuttingDownError(barrier.getRetryAfterSeconds());
+      }
       const redirected = options?.skipTargetRedirect
         ? undefined
         : await successionRegistry.resolveSessionTarget(sessionId);
@@ -331,6 +382,8 @@ export function createPluginHost(context: RoutingContext) {
     syncWorkspaceInfo: subscriptions.syncWorkspaceInfo,
     publishWorkspaceInfo: subscriptions.publishWorkspaceInfo,
     closePluginSubscriptions: () => {
+      unregisterShutdownBeginHook();
+      shutdownBeginListeners.clear();
       unsubscribeHostEvents();
       eventDispatcher.close();
       pluginEventListeners.clear();
