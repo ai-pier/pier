@@ -4,6 +4,7 @@ import { filterAuthorizedInboxItems, loadRequestAclContext } from '../acl-filter
 import { resolveOwnerId } from '../identity.ts';
 import type { CaptainInboxState } from '../model.ts';
 import {
+  captainInboxStateSchema,
   decideInboxBodySchema,
   dismissInboxBodySchema,
   learnProgressBodySchema,
@@ -27,7 +28,14 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
       const limit = req.query.limit
         ? Math.max(1, Math.min(200, Number(req.query.limit) || 100))
         : 100;
-      const state = req.query.state as CaptainInboxState | undefined;
+      let state: CaptainInboxState | undefined;
+      if (req.query.state !== undefined) {
+        const parsedState = captainInboxStateSchema.safeParse(req.query.state);
+        if (!parsedState.success) {
+          throw new PierError('invalid_request', '收件箱状态过滤参数无效。', 400);
+        }
+        state = parsedState.data;
+      }
       if (!state || state === 'open') {
         await service.reconciler.ensureRecentlyReconciled().catch((error) => {
           console.warn(
@@ -109,7 +117,12 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
       if (!parsed.success) {
         throw new PierError('invalid_request', '忽略参数无效。', 400);
       }
-      const item = await service.inbox.dismissItem(req, req.params.id, parsed.data.expectedVersion);
+      const item = await service.inbox.dismissItem(
+        req,
+        req.params.id,
+        parsed.data.expectedVersion,
+        parsed.data.reason,
+      );
       return { item };
     },
   );

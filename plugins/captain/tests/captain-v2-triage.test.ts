@@ -434,6 +434,7 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     assert.equal(adapter.sentFor(lead2.id).length, lead2Before + 1);
     assert.ok(adapter.sentFor(lead2.id).at(-1)!.includes('先用预发环境'));
 
+    const lead2BeforeDelegate = adapter.sentFor(lead2.id).length;
     const decideDelegateRes = await hub.app.inject({
       method: 'POST',
       url: `/api/plugins/captain/inbox/${failedCard.id}/decide`,
@@ -441,13 +442,31 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
       payload: { delegateToCaptain: true, replyText: '优先排查连接池配置' },
     });
     assert.equal(decideDelegateRes.statusCode, 200, decideDelegateRes.body);
-    assert.equal(decideDelegateRes.json<{ ok: boolean }>().ok, true);
+    const decideDelegateBody = decideDelegateRes.json<{
+      ok: boolean;
+      receiptNote: string;
+      item: { state: string };
+    }>();
+    assert.equal(decideDelegateBody.ok, true);
+    assert.equal(
+      decideDelegateBody.item.state,
+      'delegated',
+      'delegateToCaptain must transition item to delegated (not replied)',
+    );
     assert.equal(
       adapter.sentFor(capNativeId).length,
       capBefore + 1,
       'delegateToCaptain notifies Captain',
     );
-    assert.ok(adapter.sentFor(capNativeId).at(-1)!.includes('优先排查连接池配置'));
+    assert.equal(
+      adapter.sentFor(lead2.id).length,
+      lead2BeforeDelegate,
+      'delegateToCaptain must NOT send any message to origin Matter lead',
+    );
+    const delegatePrompt = adapter.sentFor(capNativeId).at(-1)!;
+    assert.ok(delegatePrompt.includes('优先排查连接池配置'));
+    assert.ok(delegatePrompt.includes(failedCard.id));
+    assert.equal(delegatePrompt.includes('向原主控回复最终决定'), false);
 
     // Dismiss the escalation card via decide
     const decideEscRes = await hub.app.inject({

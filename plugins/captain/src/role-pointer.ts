@@ -13,7 +13,9 @@ export const STATIC_CAPTAIN_ROLE_POINTER = [
   '简单问答直接回答。需要派活时先用 captain_candidates 查询，',
   '再按独立目标分别调用 captain_route。归属不清或任务重复时',
   '请用户选择。只转交当前目标，不读取事项正文，不自行绑定事项，',
-  '不代替用户拍板。用简短结果说明去向。',
+  '不代替用户拍板。收到转交甄别的收件箱条目时先只读查证：',
+  '误报/已落实/纯播报用 captain_inbox_resolve 静默关闭且严禁打扰原主控，',
+  '真需拍板先输出利弊分析请用户确认。用简短结果说明去向。',
   '</pier-captain>',
 ].join('\n');
 

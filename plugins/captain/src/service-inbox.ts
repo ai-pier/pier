@@ -1,10 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { PierError, type Receipt } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
 import { isInboxItemAuthorized, loadRequestAclContext } from './acl-filter.ts';
+import {
+  buildArchiveDigestEntryInput,
+  buildArchivePolicyInput,
+  buildDelegateToCaptainPrompt,
+  formatDecisionOptionReply,
+} from './delegate-prompt.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
-import { inferTurnCategory, stripPoliteClosingQuestions } from './inbox-rules.ts';
 import type { CaptainInboxItem, CaptainInstance, CaptainTriagePolicy } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 import { evaluateCaptainScope } from './scope.ts';
@@ -25,6 +30,38 @@ export interface LearnProgressInput {
   expectedVersion?: number;
 }
 
+export interface DeliverSubjectInboxMessageInput {
+  subject: PluginSubject;
+  ownerId: string;
+  captain: CaptainInstance;
+  item: CaptainInboxItem;
+  expectedVersion: number;
+  requestId: string;
+  targetSessionId: string;
+  origin: 'human' | 'automation';
+  targetState?: 'replied' | 'delegated';
+  text: string | ((claimed: CaptainInboxItem) => string);
+  closeReason?: string;
+  eventExtra?: Record<string, unknown>;
+}
+
+export interface ArchiveInboxDigestInput {
+  ownerId: string;
+  item: CaptainInboxItem;
+  expectedVersion: number;
+  learnScope: 'none' | 'matter' | 'category';
+  closeReason?: string;
+  note?: string;
+  extraEvent?: Record<string, unknown>;
+}
+
+const PRE_REGISTRATION_ERRORS = new Set([
+  'invalid_request',
+  'forbidden',
+  'session_access_denied',
+  'share_scope_denied',
+]);
+
 export class CaptainInboxService {
   private readonly host: PierPluginServerHost;
   private readonly store: CaptainStore;
@@ -40,32 +77,103 @@ export class CaptainInboxService {
     this.events = deps.events;
   }
 
-  private async verifyLeadDeliveryAcl(params: {
-    req: unknown;
-    captain: CaptainInstance;
-    item: CaptainInboxItem;
-  }): Promise<void> {
-    const { req, captain, item } = params;
+  private async loadItemContext(
+    req: unknown,
+    itemId: string,
+    checkAcl: boolean,
+  ): Promise<{ ownerId: string; captain: CaptainInstance; existing: CaptainInboxItem }> {
+    const ownerId = resolveOwnerId(this.host, req);
+    const existing = await this.store.getInboxItem(itemId);
+    if (!existing || existing.ownerId !== ownerId) {
+      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
+    }
+    const captain = await this.store.getCaptain(
+      this.host.workspace().id,
+      ownerId,
+      existing.captainId,
+    );
+    if (checkAcl) {
+      const acl = await loadRequestAclContext(this.host, req);
+      const ok = await isInboxItemAuthorized({
+        acl,
+        captain,
+        item: existing,
+        checkMutedForOpen: false,
+      });
+      if (!ok || !captain) {
+        throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
+      }
+      return { ownerId, captain, existing };
+    }
+    if (!captain) {
+      throw new PierError('forbidden', '无权操作该待拍板条目。', 403);
+    }
+    return { ownerId, captain, existing };
+  }
+
+  async emitInboxUpdated(
+    ownerId: string,
+    item: CaptainInboxItem,
+    options?: { sessionId?: string; extra?: Record<string, unknown> },
+  ): Promise<void> {
+    await this.events.emit({
+      type: 'inbox.updated',
+      ownerId,
+      resourceId: item.id,
+      ...(options?.sessionId && { sessionId: options.sessionId }),
+      payload: {
+        captainId: item.captainId,
+        itemId: item.id,
+        matterId: item.matterId,
+        state: item.state,
+        ...options?.extra,
+      },
+    });
+  }
+
+  private async verifyDeliveryAcl(
+    req: unknown,
+    captain: CaptainInstance,
+    item: CaptainInboxItem,
+    mode: 'lead' | 'delegate',
+  ): Promise<string> {
     const acl = await loadRequestAclContext(this.host, req);
     const ancestors = acl.ancestorIdsByMatter.get(item.matterId) ?? [];
-    const scopeDecision = evaluateCaptainScope(
+    const scope = evaluateCaptainScope(
       captain.scope,
       item.matterId,
       ancestors,
       captain.scopeCorrupted,
     );
-    if (scopeDecision.isolated || captain.scopeCorrupted) {
-      throw new PierError('matter_isolated', '该事项已被完全隔离，禁止原地回复。', 403);
+    if (scope.isolated || captain.scopeCorrupted) {
+      throw new PierError(
+        'matter_isolated',
+        mode === 'delegate'
+          ? '该事项已被完全隔离，禁止交由船长核查。'
+          : '该事项已被完全隔离，禁止原地回复。',
+        403,
+      );
     }
-
     if (acl.topologyAvailable && !acl.authorizedMatterIds.has(item.matterId)) {
       throw new PierError('forbidden', '无权访问该原事项。', 403);
     }
 
+    if (mode === 'delegate') {
+      if (!(await this.host.authorizeSession(req, 'read', item.sessionId))) {
+        throw new PierError('session_access_denied', '无权访问该事项原会话。', 403);
+      }
+      if (!captain.sessionId) {
+        throw new PierError('captain_not_started', '船长会话尚未启动，无法交给船长甄别。', 409);
+      }
+      if (!(await this.host.authorizeSession(req, 'reply', captain.sessionId))) {
+        throw new PierError('session_access_denied', '无权向船长会话发送甄别委托。', 403);
+      }
+      return captain.sessionId;
+    }
+
     if (typeof this.host.readSessionTopology === 'function') {
-      const topology = await this.host.readSessionTopology({ request: req });
-      const currentTopo = topology.get(item.sessionId);
-      if (!currentTopo || currentTopo.groupId !== item.matterId || currentTopo.role !== 'lead') {
+      const topo = (await this.host.readSessionTopology({ request: req })).get(item.sessionId);
+      if (!topo || topo.groupId !== item.matterId || topo.role !== 'lead') {
         throw new PierError(
           'lead_session_changed',
           '原事项主控已变更或失效，请前往事项确认后再回复。',
@@ -73,17 +181,16 @@ export class CaptainInboxService {
         );
       }
     }
-
-    const allowed = await this.host.authorizeSession(req, 'reply', item.sessionId);
-    if (!allowed) {
+    if (!(await this.host.authorizeSession(req, 'reply', item.sessionId))) {
       throw new PierError('session_access_denied', '无权向该事项主控发送回复。', 403);
     }
+    return item.sessionId;
   }
 
   private async inspectDeliveryOperation(
     requestId: string,
   ): Promise<
-    | { kind: 'completed'; receipt?: Receipt }
+    | { kind: 'completed'; receipt?: Receipt; sessionId?: string }
     | { kind: 'failed' }
     | { kind: 'missing' }
     | { kind: 'uncertain' }
@@ -92,7 +199,9 @@ export class CaptainInboxService {
       const op = await this.host.readOperation(requestId);
       if (!op) return { kind: 'missing' };
       if (op.state === 'failed') return { kind: 'failed' };
-      if (op.state === 'completed') return { kind: 'completed', receipt: op.receipt };
+      if (op.state === 'completed') {
+        return { kind: 'completed', receipt: op.receipt, sessionId: op.sessionId };
+      }
       return { kind: 'uncertain' };
     } catch (error) {
       console.warn(
@@ -103,150 +212,159 @@ export class CaptainInboxService {
     }
   }
 
-  private async finalizeRepliedItem(params: {
-    ownerId: string;
-    captain: CaptainInstance;
-    item: CaptainInboxItem;
-    requestId: string;
-    targetSessionId: string;
-    eventExtra?: Record<string, unknown>;
-  }): Promise<CaptainInboxItem> {
-    const { ownerId, captain, item, requestId, targetSessionId, eventExtra } = params;
-    const replied = await this.store.updateInboxState(item.id, captain.id, item.version, {
-      state: 'replied',
-      replyRequestId: requestId,
-    });
-    if (!replied) {
-      // A competing reader may have reconciled this exact receipt first.
-      const latest = await this.store.getInboxItem(item.id);
-      if (latest?.state === 'replied' && latest.replyRequestId === requestId) return latest;
-      throw new PierError('version_conflict', '回复已投递，待拍板条目状态已变更。', 409);
+  private releaseClaim(captainId: string, target: CaptainInboxItem, requestId: string) {
+    if (target.state === 'open') {
+      return this.store.releaseInboxReplyClaim(target.id, captainId, target.version, requestId);
     }
-
-    await this.events.emit({
-      type: 'inbox.updated',
-      ownerId,
-      resourceId: replied.id,
-      sessionId: targetSessionId,
-      payload: {
-        captainId: captain.id,
-        itemId: replied.id,
-        matterId: replied.matterId,
-        state: replied.state,
-        ...eventExtra,
-      },
+    return this.store.updateInboxState(target.id, captainId, target.version, {
+      state: target.state,
+      replyRequestId: null,
     });
-    return replied;
   }
 
-  private async deliverClaimedInboxReply(params: {
-    req: unknown;
-    ownerId: string;
-    captain: CaptainInstance;
-    item: CaptainInboxItem;
-    expectedVersion: number;
-    requestId: string;
-    targetSessionId: string;
-    text: string;
-    eventExtra?: Record<string, unknown>;
-  }): Promise<{ item: CaptainInboxItem; receipt: Receipt }> {
-    const { req, ownerId, captain, requestId, targetSessionId, text, eventExtra } = params;
+  private async finalizeDeliveredItem(
+    ownerId: string,
+    captain: CaptainInstance,
+    item: CaptainInboxItem,
+    requestId: string,
+    targetSessionId: string,
+    targetState: 'replied' | 'delegated',
+    closeReason?: string,
+    eventExtra?: Record<string, unknown>,
+  ): Promise<CaptainInboxItem> {
+    const updated = await this.store.updateInboxState(item.id, captain.id, item.version, {
+      state: targetState,
+      replyRequestId: targetState === 'delegated' ? null : requestId,
+      ...(closeReason !== undefined && { closeReason }),
+    });
+    if (!updated) {
+      const latest = await this.store.getInboxItem(item.id);
+      if (
+        (targetState === 'replied' &&
+          latest?.state === 'replied' &&
+          latest.replyRequestId === requestId) ||
+        (targetState === 'delegated' && latest?.state === 'delegated' && !latest.replyRequestId)
+      ) {
+        return latest;
+      }
+      throw new PierError('version_conflict', '指令已投递，待拍板条目状态已变更。', 409);
+    }
+    await this.emitInboxUpdated(ownerId, updated, {
+      sessionId: targetSessionId,
+      extra: eventExtra,
+    });
+    return updated;
+  }
+
+  /**
+   * Single durable claim-before-send + operation-reconciliation delivery path shared
+   * by human inline replies, delegate-to-captain triage handoffs, and authorized MCP replies.
+   */
+  async deliverSubjectInboxMessage(
+    params: DeliverSubjectInboxMessageInput,
+  ): Promise<{ item: CaptainInboxItem; receipt: Receipt }> {
+    const {
+      subject,
+      ownerId,
+      captain,
+      requestId,
+      targetSessionId,
+      origin,
+      targetState = 'replied',
+      text,
+      closeReason,
+      eventExtra,
+    } = params;
     let current = params.item;
     let expectedVersion = params.expectedVersion;
 
-    // A claim is durable before requestAs registers its operation. Only an
-    // explicit terminal result lets another request reconcile or release it.
-    if (current.state === 'open' && current.replyRequestId) {
+    // A claim is durable before requestAs registers its operation. Only an explicit
+    // terminal result lets another request reconcile or release it.
+    if (
+      (current.state === 'open' || current.state === 'delegated' || current.state === 'snoozed') &&
+      current.replyRequestId
+    ) {
       const prior = await this.inspectDeliveryOperation(current.replyRequestId);
       if (prior.kind === 'completed') {
-        const reconciled = await this.finalizeRepliedItem({
+        const wasDelegation = Boolean(
+          captain.sessionId &&
+          prior.sessionId === captain.sessionId &&
+          captain.sessionId !== current.sessionId,
+        );
+        const reconciled = await this.finalizeDeliveredItem(
           ownerId,
           captain,
-          item: current,
-          requestId: current.replyRequestId,
-          targetSessionId,
-          eventExtra,
-        });
+          current,
+          current.replyRequestId,
+          wasDelegation && captain.sessionId ? captain.sessionId : current.sessionId,
+          wasDelegation ? 'delegated' : 'replied',
+          closeReason,
+          wasDelegation ? { delegated: true } : eventExtra,
+        );
         if (current.replyRequestId === requestId) {
           return {
             item: reconciled,
             receipt: prior.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId },
           };
         }
-        throw new PierError('version_conflict', '该待拍板条目已完成回复。', 409);
+        throw new PierError('version_conflict', '该待拍板条目已完成处理。', 409);
       }
       if (prior.kind !== 'failed' || expectedVersion !== current.version) {
         throw new PierError('version_conflict', '该待拍板条目正在处理或版本已变更。', 409);
       }
-      const released = await this.store.releaseInboxReplyClaim(
-        current.id,
-        captain.id,
-        current.version,
-        current.replyRequestId,
-      );
-      if (!released) {
-        throw new PierError('version_conflict', '该待拍板条目的回复状态已变更。', 409);
-      }
+      const released = await this.releaseClaim(captain.id, current, current.replyRequestId);
+      if (!released) throw new PierError('version_conflict', '该待拍板条目的回复状态已变更。', 409);
       current = released;
       expectedVersion = released.version;
     }
 
-    const subject = captureRecoverableSubject(this.host, req);
-    const claimed = await this.store.claimInboxReply(
-      current.id,
-      captain.id,
-      expectedVersion,
-      requestId,
-    );
-    if (!claimed) {
-      throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
-    }
+    const claimed =
+      current.state === 'open'
+        ? await this.store.claimInboxReply(current.id, captain.id, expectedVersion, requestId)
+        : current.state === 'delegated' || current.state === 'snoozed'
+          ? await this.store.updateInboxState(current.id, captain.id, expectedVersion, {
+              state: current.state,
+              replyRequestId: requestId,
+            })
+          : undefined;
+    if (!claimed) throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
 
+    const outboundText = typeof text === 'function' ? text(claimed) : text;
     let receipt: Receipt;
     try {
       receipt = await this.host.requestAs<Receipt>(subject, {
-        origin: 'human',
+        origin,
         method: 'POST',
         url: `/api/sessions/${encodeURIComponent(targetSessionId)}/messages`,
-        payload: {
-          text,
-          requestId,
-        },
+        payload: { text: outboundText, requestId },
       });
     } catch (error) {
       const outcome = await this.inspectDeliveryOperation(requestId);
       if (outcome.kind === 'completed') {
         receipt = outcome.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId };
       } else {
-        // Only the caller whose own synchronous internal request was rejected
-        // before registration can release a missing operation. Timeouts stay held.
-        const rejectedBeforeRegistration =
+        const rejectedEarly =
           outcome.kind === 'missing' &&
           error instanceof PierError &&
-          ['invalid_request', 'forbidden', 'session_access_denied', 'share_scope_denied'].includes(
-            error.code,
-          );
-        if (outcome.kind === 'failed' || rejectedBeforeRegistration) {
-          await this.store.releaseInboxReplyClaim(
-            claimed.id,
-            captain.id,
-            claimed.version,
-            requestId,
-          );
+          PRE_REGISTRATION_ERRORS.has(error.code);
+        if (outcome.kind === 'failed' || rejectedEarly) {
+          await this.releaseClaim(captain.id, claimed, requestId);
         }
         throw error;
       }
     }
 
-    const replied = await this.finalizeRepliedItem({
+    const settled = await this.finalizeDeliveredItem(
       ownerId,
       captain,
-      item: claimed,
+      claimed,
       requestId,
       targetSessionId,
+      targetState,
+      closeReason,
       eventExtra,
-    });
-    return { item: replied, receipt };
+    );
+    return { item: settled, receipt };
   }
 
   /**
@@ -258,53 +376,32 @@ export class CaptainInboxService {
     itemId: string,
     input: { text: string; expectedVersion: number; requestId?: string },
   ): Promise<{ item: CaptainInboxItem; receipt: Receipt }> {
-    const workspaceId = this.host.workspace().id;
-    const ownerId = resolveOwnerId(this.host, req);
-    const existing = await this.store.getInboxItem(itemId);
-    if (!existing || existing.ownerId !== ownerId) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
-    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
-    if (!captain) {
-      throw new PierError('forbidden', '无权操作该待拍板条目。', 403);
-    }
-
-    await this.verifyLeadDeliveryAcl({ req, captain, item: existing });
-
-    return this.deliverClaimedInboxReply({
-      req,
+    const { ownerId, captain, existing } = await this.loadItemContext(req, itemId, false);
+    await this.verifyDeliveryAcl(req, captain, existing, 'lead');
+    return this.deliverSubjectInboxMessage({
+      subject: captureRecoverableSubject(this.host, req),
       ownerId,
       captain,
       item: existing,
       expectedVersion: input.expectedVersion,
       requestId: input.requestId ?? randomUUID(),
       targetSessionId: existing.sessionId,
+      origin: 'human',
+      targetState: 'replied',
       text: input.text,
     });
   }
 
   /**
-   * Unified decision handler: recommended option, custom text, or delegate-to-captain.
-   * Strictly re-verifies Owner ACL on both the original matter and lead session before delivery.
+   * Unified decision handler: recommended option, custom text, or delegate-to-captain triage.
+   * Strictly re-verifies Owner ACL on both the original matter and target session before delivery.
    */
   async decideItem(
     req: unknown,
     itemId: string,
     input: DecideInboxInput,
   ): Promise<{ ok: true; receiptNote: string; item: CaptainInboxItem; receipt: Receipt }> {
-    const workspaceId = this.host.workspace().id;
-    const ownerId = resolveOwnerId(this.host, req);
-    const existing = await this.store.getInboxItem(itemId);
-    if (!existing || existing.ownerId !== ownerId) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
-    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
-    if (!captain) {
-      throw new PierError('forbidden', '无权操作该待拍板条目。', 403);
-    }
-
-    await this.verifyLeadDeliveryAcl({ req, captain, item: existing });
-
+    const { ownerId, captain, existing } = await this.loadItemContext(req, itemId, false);
     const card = inboxItemToDecisionCard(existing);
     const selectedOption = input.optionId
       ? card.options.find((opt) => opt.id === input.optionId)
@@ -314,161 +411,112 @@ export class CaptainInboxService {
       throw new PierError('invalid_option', '未找到对应的推荐决策选项。', 400);
     }
 
-    let targetSessionId = existing.sessionId;
-    let outboundText = '';
-    let receiptNote = '';
-
     if (input.delegateToCaptain) {
-      if (!captain.sessionId) {
-        throw new PierError('captain_not_started', '船长会话尚未启动，无法委托船长代定。', 409);
-      }
-      const canReplyCaptain = await this.host.authorizeSession(req, 'reply', captain.sessionId);
-      if (!canReplyCaptain) {
-        throw new PierError('session_access_denied', '无权向船长会话发送委托指令。', 403);
-      }
-      targetSessionId = captain.sessionId;
-      const extraHint = input.replyText?.trim() ? `\n补充要求：${input.replyText.trim()}` : '';
-      outboundText = [
-        `请代表我处理事项「${existing.matterTitle}」的待拍板问题并向原主控回复最终决定。`,
-        `核心问题：${card.question}`,
-        `事项 ID：${existing.matterId}`,
-        ...(extraHint ? [extraHint.trim()] : []),
-      ].join('\n');
-      receiptNote = `已委托船长代为拍板「${existing.matterTitle}」`;
-    } else {
-      const custom = input.replyText?.trim() ?? '';
-      if (selectedOption && custom) {
-        outboundText = `${selectedOption.label}\n\n${custom}`;
-        receiptNote = `已选择「${selectedOption.label}」并附言回复「${existing.matterTitle}」`;
-      } else if (selectedOption) {
-        outboundText = selectedOption.effect
-          ? `${selectedOption.label}（${selectedOption.effect}）`
-          : selectedOption.label;
-        receiptNote = `已选择「${selectedOption.label}」并回复「${existing.matterTitle}」`;
-      } else {
-        outboundText = custom;
-        receiptNote = `已直接回复「${existing.matterTitle}」`;
-      }
+      const captainSessionId = await this.verifyDeliveryAcl(req, captain, existing, 'delegate');
+      const { item: delegated, receipt } = await this.deliverSubjectInboxMessage({
+        subject: captureRecoverableSubject(this.host, req),
+        ownerId,
+        captain,
+        item: existing,
+        expectedVersion: input.expectedVersion ?? existing.version,
+        requestId: input.requestId ?? randomUUID(),
+        targetSessionId: captainSessionId,
+        origin: 'human',
+        targetState: 'delegated',
+        text: (claimed) =>
+          buildDelegateToCaptainPrompt({
+            item: existing,
+            card,
+            delegatedVersion: claimed.version + 1,
+            userNote: input.replyText,
+          }),
+        eventExtra: { delegated: true },
+      });
+      return {
+        ok: true,
+        receiptNote: `已交给船长甄别「${existing.matterTitle}」`,
+        item: delegated,
+        receipt,
+      };
     }
 
-    const { item: replied, receipt } = await this.deliverClaimedInboxReply({
-      req,
+    await this.verifyDeliveryAcl(req, captain, existing, 'lead');
+    const { outboundText, receiptNote } = formatDecisionOptionReply({
+      matterTitle: existing.matterTitle,
+      selectedOption,
+      customReply: input.replyText?.trim() ?? '',
+    });
+
+    const { item: replied, receipt } = await this.deliverSubjectInboxMessage({
+      subject: captureRecoverableSubject(this.host, req),
       ownerId,
       captain,
       item: existing,
       expectedVersion: input.expectedVersion ?? existing.version,
       requestId: input.requestId ?? randomUUID(),
-      targetSessionId,
+      targetSessionId: existing.sessionId,
+      origin: 'human',
+      targetState: 'replied',
       text: outboundText,
-      eventExtra: {
-        delegated: Boolean(input.delegateToCaptain),
-        ...(selectedOption && { optionId: selectedOption.id }),
-      },
+      eventExtra: { delegated: false, ...(selectedOption && { optionId: selectedOption.id }) },
     });
-
     return { ok: true, receiptNote, item: replied, receipt };
   }
 
   /**
-   * Teaches Captain that similar updates should silently archive into `digest_archive`
-   * without interrupting the user, persists a `captain_triage_policies` rule, moves the
-   * item out of `open` into `digest_archive`, and emits `captain.inbox.updated`.
+   * Archives an inbox item into `digest_archive` and optionally persists a `captain_triage_policies`
+   * rule, with ZERO outbound messages to the originating Matter lead.
    */
+  async archiveItemToDigest(
+    input: ArchiveInboxDigestInput,
+  ): Promise<{ item: CaptainInboxItem; policy?: CaptainTriagePolicy }> {
+    const { ownerId, item, expectedVersion, learnScope, closeReason, extraEvent } = input;
+    let policy: CaptainTriagePolicy | undefined;
+    if (learnScope === 'matter' || learnScope === 'category') {
+      const created = await this.store.createTriagePolicy(
+        buildArchivePolicyInput({ ownerId, item, learnScope, note: input.note }),
+      );
+      policy = created.policy;
+    }
+
+    const archived = await this.store.updateInboxState(item.id, item.captainId, expectedVersion, {
+      state: 'archived',
+      replyRequestId: null,
+      ...(closeReason !== undefined && { closeReason }),
+    });
+    if (!archived) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
+
+    await this.store.createDigestEntry(
+      buildArchiveDigestEntryInput({ ownerId, item, filtered: Boolean(policy) }),
+    );
+    await this.emitInboxUpdated(ownerId, archived, {
+      sessionId: item.sessionId,
+      extra: { ...extraEvent, ...(policy && { policyId: policy.id }) },
+    });
+    return { item: archived, ...(policy && { policy }) };
+  }
+
   async learnProgressFromItem(
     req: unknown,
     itemId: string,
     input: LearnProgressInput,
   ): Promise<{ ok: true; policy: CaptainTriagePolicy }> {
-    const workspaceId = this.host.workspace().id;
-    const ownerId = resolveOwnerId(this.host, req);
-    const existing = await this.store.getInboxItem(itemId);
-    if (!existing || existing.ownerId !== ownerId) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
-    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
-    const acl = await loadRequestAclContext(this.host, req);
-    if (
-      !(await isInboxItemAuthorized({ acl, captain, item: existing, checkMutedForOpen: false }))
-    ) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
-
-    const scope = input.scope ?? 'matter';
-    const category = inferTurnCategory(existing.question ?? existing.summary);
-    const patternKind = scope === 'global' ? 'category' : 'matter';
-    const patternValue = scope === 'global' ? category : existing.matterId;
-    const note =
-      input.note?.trim() ||
-      (scope === 'global'
-        ? `全局归档同类（${category}）汇报至今日航志`
-        : `将「${existing.matterTitle}」同类常规汇报归入今日航志`);
-
-    const { policy } = await this.store.createTriagePolicy({
-      id: randomUUID(),
-      ownerSubject: ownerId,
-      captainId: existing.captainId,
-      ...(scope === 'matter' && { matterId: existing.matterId }),
-      patternKind,
-      patternValue,
-      action: 'digest',
-      note,
-    });
-
-    const expectedVersion = input.expectedVersion ?? existing.version;
-    const archived = await this.store.updateInboxState(
-      existing.id,
-      existing.captainId,
-      expectedVersion,
-      { state: 'archived' },
-    );
-    if (!archived) {
-      throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
-    }
-
-    const digestSummary = sanitizeProjectionText(
-      stripPoliteClosingQuestions(existing.question ?? existing.summary),
-      280,
-      `${existing.matterTitle} 已归入今日航志。`,
-    );
-    await this.store.createDigestEntry({
-      id: randomUUID(),
-      captainId: existing.captainId,
+    const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
+    const { policy } = await this.archiveItemToDigest({
       ownerId,
-      matterId: existing.matterId,
-      matterTitle: existing.matterTitle,
-      sessionId: existing.sessionId,
-      sourceTurnId: existing.sourceTurnId,
-      title: sanitizeProjectionText(existing.matterTitle, 80, '事项进展'),
-      summary: digestSummary,
-      kind: 'filtered',
-      needsLook: false,
+      item: existing,
+      expectedVersion: input.expectedVersion ?? existing.version,
+      learnScope: input.scope === 'global' ? 'category' : 'matter',
+      note: input.note,
     });
-
-    await this.events.emit({
-      type: 'inbox.updated',
-      ownerId,
-      resourceId: archived.id,
-      sessionId: existing.sessionId,
-      payload: {
-        captainId: archived.captainId,
-        itemId: archived.id,
-        matterId: archived.matterId,
-        state: archived.state,
-        policyId: policy.id,
-      },
-    });
-
-    return { ok: true, policy };
+    return { ok: true, policy: policy! };
   }
 
   async listTriagePolicies(req: unknown, captainId?: string): Promise<CaptainTriagePolicy[]> {
-    const workspaceId = this.host.workspace().id;
     const ownerId = resolveOwnerId(this.host, req);
     if (captainId) {
-      const captain = await this.store.getCaptain(workspaceId, ownerId, captainId);
-      if (!captain) {
-        throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);
-      }
+      const captain = await this.store.getCaptain(this.host.workspace().id, ownerId, captainId);
+      if (!captain) throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);
     }
     return this.store.listTriagePolicies({
       ownerSubject: ownerId,
@@ -483,8 +531,7 @@ export class CaptainInboxService {
     if (!existing || existing.ownerSubject !== ownerId) {
       throw new PierError('policy_not_found', '未找到指定的分诊策略。', 404);
     }
-    const deleted = await this.store.deleteTriagePolicy(ownerId, policyId);
-    if (!deleted) {
+    if (!(await this.store.deleteTriagePolicy(ownerId, policyId))) {
       throw new PierError('policy_not_found', '未找到指定的分诊策略。', 404);
     }
     return true;
@@ -495,44 +542,17 @@ export class CaptainInboxService {
     itemId: string,
     input: { until?: string; durationMinutes?: number; expectedVersion: number },
   ): Promise<CaptainInboxItem> {
-    const workspaceId = this.host.workspace().id;
-    const ownerId = resolveOwnerId(this.host, req);
-    const existing = await this.store.getInboxItem(itemId);
-    if (!existing || existing.ownerId !== ownerId) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
-    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
-    const acl = await loadRequestAclContext(this.host, req);
-    if (
-      !(await isInboxItemAuthorized({ acl, captain, item: existing, checkMutedForOpen: false }))
-    ) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
+    const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
     const snoozeUntil =
       input.until ?? new Date(Date.now() + (input.durationMinutes ?? 60) * 60_000).toISOString();
     const updated = await this.store.updateInboxState(
       existing.id,
       existing.captainId,
       input.expectedVersion,
-      {
-        state: 'snoozed',
-        snoozeUntil,
-      },
+      { state: 'snoozed', snoozeUntil },
     );
-    if (!updated) {
-      throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
-    }
-    await this.events.emit({
-      type: 'inbox.updated',
-      ownerId,
-      resourceId: updated.id,
-      payload: {
-        captainId: updated.captainId,
-        itemId: updated.id,
-        matterId: updated.matterId,
-        state: updated.state,
-      },
-    });
+    if (!updated) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
+    await this.emitInboxUpdated(ownerId, updated);
     return updated;
   }
 
@@ -540,42 +560,20 @@ export class CaptainInboxService {
     req: unknown,
     itemId: string,
     expectedVersion: number,
+    reason?: string,
   ): Promise<CaptainInboxItem> {
-    const workspaceId = this.host.workspace().id;
-    const ownerId = resolveOwnerId(this.host, req);
-    const existing = await this.store.getInboxItem(itemId);
-    if (!existing || existing.ownerId !== ownerId) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
-    const captain = await this.store.getCaptain(workspaceId, ownerId, existing.captainId);
-    const acl = await loadRequestAclContext(this.host, req);
-    if (
-      !(await isInboxItemAuthorized({ acl, captain, item: existing, checkMutedForOpen: false }))
-    ) {
-      throw new PierError('inbox_item_not_found', '未找到待拍板条目。', 404);
-    }
+    const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
+    const cleanReason = reason?.trim()
+      ? `user_dismiss:${sanitizeProjectionText(reason, 200, 'dismissed')}`
+      : undefined;
     const updated = await this.store.updateInboxState(
       existing.id,
       existing.captainId,
       expectedVersion,
-      {
-        state: 'dismissed',
-      },
+      { state: 'dismissed', ...(cleanReason && { closeReason: cleanReason }) },
     );
-    if (!updated) {
-      throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
-    }
-    await this.events.emit({
-      type: 'inbox.updated',
-      ownerId,
-      resourceId: updated.id,
-      payload: {
-        captainId: updated.captainId,
-        itemId: updated.id,
-        matterId: updated.matterId,
-        state: updated.state,
-      },
-    });
+    if (!updated) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
+    await this.emitInboxUpdated(ownerId, updated);
     return updated;
   }
 }

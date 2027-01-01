@@ -48,9 +48,14 @@ async function assertDecisionCardGeometry(
         return {
           id,
           present: Boolean(node),
+          text: node?.textContent?.trim() ?? '',
           top: rect?.top ?? -1,
           bottom: rect?.bottom ?? -1,
           height: rect?.height ?? 0,
+          clientWidth: node?.clientWidth ?? 0,
+          scrollWidth: node?.scrollWidth ?? 0,
+          clientHeight: node?.clientHeight ?? 0,
+          scrollHeight: node?.scrollHeight ?? 0,
         };
       });
 
@@ -108,6 +113,17 @@ async function assertDecisionCardGeometry(
         btn.bottom <= viewportHeight + 1,
         `[${label}/${stage}] button ${btn.id} extends past viewport (${btn.bottom} > ${viewportHeight})`,
       );
+      assert.ok(
+        btn.scrollWidth <= btn.clientWidth + 2 && btn.scrollHeight <= btn.clientHeight + 2,
+        `[${label}/${stage}] button ${btn.id} text clipped: ${btn.scrollWidth}x${btn.scrollHeight} vs ${btn.clientWidth}x${btn.clientHeight}`,
+      );
+      if (btn.id === 'captain-delegate-btn') {
+        assert.equal(
+          btn.text,
+          '交给船长甄别',
+          `[${label}/${stage}] delegate button copy must be updated to 交给船长甄别, got "${btn.text}"`,
+        );
+      }
     }
     assert.ok(
       !metrics.questionText.includes('**') &&

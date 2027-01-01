@@ -40,8 +40,60 @@ export const captainRouteInputSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
+export const captainInboxStateSchema = z.enum([
+  'open',
+  'delegated',
+  'replied',
+  'snoozed',
+  'dismissed',
+  'archived',
+  'resolved_externally',
+  'superseded',
+]);
+
+export const captainInboxListInputSchema = z.strictObject({
+  itemId: z.string().min(1).max(128).optional(),
+  state: captainInboxStateSchema.optional(),
+  states: z.array(captainInboxStateSchema).min(1).max(8).optional(),
+  limit: z.number().int().min(1).max(50).optional(),
+});
+
+export const captainInboxResolveInputSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('dismiss'),
+    itemId: z.string().min(1).max(128),
+    expectedVersion: z.number().int().min(1).optional(),
+    reason: z.string().trim().min(1).max(500).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('archive_progress'),
+    itemId: z.string().min(1).max(128),
+    expectedVersion: z.number().int().min(1).optional(),
+    reason: z.string().trim().min(1).max(500).optional(),
+    learnScope: z.enum(['none', 'matter', 'category']).default('none'),
+    note: z.string().trim().min(1).max(500).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('reply'),
+    itemId: z.string().min(1).max(128),
+    expectedVersion: z.number().int().min(1).optional(),
+    replyText: z.string().trim().min(1).max(16_000),
+    authorizationBasis: z.string().trim().min(1).max(500),
+    requestId: z.string().uuid().optional(),
+  }),
+  z.strictObject({
+    action: z.literal('reopen'),
+    itemId: z.string().min(1).max(128),
+    expectedVersion: z.number().int().min(1).optional(),
+    note: z.string().trim().min(1).max(500).optional(),
+    question: z.string().trim().min(1).max(400).optional(),
+  }),
+]);
+
 export type CaptainCandidatesInput = z.infer<typeof captainCandidatesInputSchema>;
 export type CaptainRouteInput = z.infer<typeof captainRouteInputSchema>;
+export type CaptainInboxListInput = z.infer<typeof captainInboxListInputSchema>;
+export type CaptainInboxResolveInput = z.infer<typeof captainInboxResolveInputSchema>;
 
 export const captainIdPattern = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
@@ -107,6 +159,7 @@ export const snoozeInboxBodySchema = z.strictObject({
 
 export const dismissInboxBodySchema = z.strictObject({
   expectedVersion: z.number().int().min(1),
+  reason: z.string().trim().min(1).max(500).optional(),
 });
 
 export const decideInboxBodySchema = z
