@@ -108,6 +108,19 @@ export function NotifySettingsPanel({ host, isEn }: { host: PierWebPluginHost; i
             ? 'While any Pier window is visible and focused, outbound notifications are silenced automatically and never back-pushed after you leave.'
             : '只要任意 Pier 页面处于前台聚焦状态，外发通知都会自动静默（不影响待介入列表），离开后也不会事后补推。'}
         </p>
+        {status.silentGapWarning && (
+          <div
+            className="notify-silent-gap-warning"
+            data-testid="notify-silent-gap-warning"
+            role="status"
+          >
+            {isEn
+              ? status.silentGapWarning.affectedCategories.includes('escalation')
+                ? 'Escalation alerts are enabled, but no active outbound channel is configured — alerts cannot reach you while offline.'
+                : 'Blocking alerts are enabled, but no active outbound channel is configured — alerts cannot reach you while offline.'
+              : status.silentGapWarning.message}
+          </div>
+        )}
       </section>
 
       <section className="notify-card">

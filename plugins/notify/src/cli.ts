@@ -214,6 +214,11 @@ export function registerCli(ctx: PierPluginCliContext) {
         workspaceRole: prefRes.status.workspaceRole,
         activeOnThisHost: prefRes.status.activeOnThisHost,
         preferences: prefRes.preferences,
+        activeChannelCount: prefRes.status.activeChannelCount,
+        activeChannels: prefRes.status.activeChannels,
+        ...(prefRes.status.silentGapWarning && {
+          silentGapWarning: prefRes.status.silentGapWarning,
+        }),
         webPush: {
           ...prefRes.status.webPush,
           subscriptions: subRes.subscriptions,

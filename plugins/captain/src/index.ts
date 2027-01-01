@@ -122,8 +122,14 @@ export * from './redaction.ts';
 export * from './markdown-text.ts';
 export * from './inbox-rules.ts';
 export * from './inbox-reconciliation.ts';
+export * from './escalation-card.ts';
 export * from './triage-pipeline.ts';
 export * from './client.ts';
+export {
+  CaptainUpstreamCollector,
+  type AttentionEscalationReconcileSummary,
+  type CollectorRetryPolicy,
+} from './collector.ts';
 export { CaptainService } from './service.ts';
 export { SqliteCaptainStore } from './store/sqlite.ts';
 export { PostgresCaptainStore } from './store/postgres.ts';

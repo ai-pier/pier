@@ -1,172 +1,66 @@
 import { randomUUID } from 'node:crypto';
-import { PierError, type Detail, type PierEvent } from '@ai-pier/core';
-import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
+import type { PierEvent } from '@ai-pier/core';
+import type { PierPluginServerHost, PluginEventBatch } from '@ai-pier/core/plugin';
 import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
+import {
+  CollectorEscalationHandler,
+  type AttentionEscalationReconcileSummary,
+} from './collector-escalation.ts';
+import {
+  CollectorHostReader,
+  WATCHED_EVENT_TYPES,
+  delegationTerminalStatus,
+  extractAssistantTextForTurn,
+  isOriginProgressSignalEvent,
+  isRelevantCollectorEvent,
+  isTurnOutcomeEvent,
+  resolveNonEscalationSourceTurnId,
+  resolveTargetSessionId,
+} from './collector-host-reads.ts';
+import { isTransientCollectorError } from './escalation-card.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import type { CaptainInboxReconciler } from './inbox-reconciliation.ts';
-import type { MattersRoutingEvidenceResponse } from './matters-client.ts';
-import { CAPTAIN_DEFAULT_OWNER_ID, type CaptainInstance } from './model.ts';
 import { selectCaptainForUpstream } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { isEscalationEventType, runCaptainTriagePipeline } from './triage-pipeline.ts';
 
+export type { AttentionEscalationReconcileSummary } from './collector-escalation.ts';
+
 const COLLECTOR_CONSUMER_ID = 'upstream-collector';
 
-const WATCHED_EVENT_TYPES: readonly string[] = [
-  'turn.started',
-  'turn.completed',
-  'turn.failed',
-  'session.failed',
-  'approval.requested',
-  'approval.resolved',
-  'message.added',
-  'transcript.changed',
-  'session.updated',
-  'session.activity',
-  'session.discovered',
-  'plugin.matters.delegation.escalated',
-  'plugin.matters.delegation.completed',
-  'plugin.matters.delegation.cancelled',
-  'plugin.matters.matter.escalated',
-  'matter.escalated',
-  'delegation.completed',
-  'delegation.cancelled',
-];
+const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_INITIAL_DELAY_MS = 100;
+const DEFAULT_MAX_DELAY_MS = 4_000;
+const DEFAULT_MAX_RESUBSCRIBE_CYCLES = 3;
+const DEFAULT_RESUBSCRIBE_BASE_DELAY_MS = 2_000;
+const DEFAULT_BOOT_READY_DELAY_MS = 0;
 
-function delegationTerminalStatus(eventType: string): 'completed' | 'cancelled' | undefined {
-  if (eventType === 'plugin.matters.delegation.completed' || eventType === 'delegation.completed') {
-    return 'completed';
-  }
-  if (eventType === 'plugin.matters.delegation.cancelled' || eventType === 'delegation.cancelled') {
-    return 'cancelled';
-  }
-  return undefined;
+export interface CollectorRetryPolicy {
+  maxRetries?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  maxResubscribeCycles?: number;
+  resubscribeBaseDelayMs?: number;
+  bootReadyDelayMs?: number;
 }
 
-function isOriginProgressSignalEvent(event: PierEvent): boolean {
-  if (event.type.startsWith('plugin.captain.')) return false;
-  if (
-    event.type === 'turn.started' ||
-    event.type === 'approval.resolved' ||
-    event.type === 'message.added' ||
-    event.type === 'transcript.changed' ||
-    event.type === 'session.updated'
-  ) {
-    return true;
-  }
-  if (event.type === 'session.activity') {
-    const state = event.activity?.state;
-    return state !== 'waiting-approval' && state !== 'waiting-input';
-  }
-  return false;
-}
-
-function isTurnOutcomeEvent(event: PierEvent): boolean {
-  return (
-    event.type === 'turn.completed' ||
-    event.type === 'turn.failed' ||
-    event.type === 'session.failed'
-  );
-}
-
-function extractAssistantTextForTurn(
-  messages: readonly { role: string; text?: string; turnId?: string }[],
-  turnId?: string,
-): string {
-  if (turnId) {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i];
-      if (
-        msg &&
-        msg.role === 'assistant' &&
-        msg.turnId === turnId &&
-        typeof msg.text === 'string' &&
-        msg.text.trim()
-      ) {
-        return msg.text.trim();
-      }
-    }
-  }
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg && msg.role === 'assistant' && typeof msg.text === 'string' && msg.text.trim()) {
-      return msg.text.trim();
-    }
-  }
-  return '';
-}
-
-function isAccessDeniedError(error: unknown): boolean {
-  return (
-    error instanceof PierError &&
-    (error.status === 401 || error.status === 403 || error.status === 404)
-  );
-}
-
-function isRelevantCollectorEvent(event: PierEvent): boolean {
-  if (event.type.startsWith('plugin.captain.')) return false;
-  if (isEscalationEventType(event.type)) return true;
-  if (event.source === 'plugin') return false;
-  if (
-    event.type === 'turn.completed' ||
-    event.type === 'turn.failed' ||
-    event.type === 'session.failed' ||
-    event.type === 'approval.requested'
-  ) {
-    return true;
-  }
-  if (event.type === 'session.activity' || event.type === 'session.discovered') {
-    const state = event.activity?.state;
-    return state === 'waiting-approval' || state === 'waiting-input';
-  }
-  return false;
-}
-
-function resolveTargetSessionId(event: PierEvent): string | undefined {
-  if (isEscalationEventType(event.type)) {
-    const supervisorId =
-      event.payload && typeof event.payload.supervisorSessionId === 'string'
-        ? event.payload.supervisorSessionId.trim()
-        : '';
-    if (supervisorId) return supervisorId;
-  }
-  return event.sessionId?.trim() || undefined;
-}
-
-function resolveSourceTurnId(event: PierEvent, detail: Detail): string {
-  const payloadTurnId =
-    event.payload && typeof event.payload.turnId === 'string' ? event.payload.turnId : undefined;
-  const baseTurnId = event.turnId || payloadTurnId || detail.turns?.at(-1)?.id;
-
-  if (isEscalationEventType(event.type)) {
-    const delegationId =
-      event.payload && typeof event.payload.delegationId === 'string'
-        ? event.payload.delegationId
-        : event.resourceId || 'matter';
-    const escRev =
-      event.payload &&
-      (typeof event.payload.escalationRevision === 'number' ||
-        typeof event.payload.escalationRevision === 'string')
-        ? String(event.payload.escalationRevision)
-        : String(event.cursor);
-    return `escalation:${delegationId}:${escRev}`;
-  }
-
-  const activityState = event.activity?.state ?? detail.session?.activity?.state;
-  if (event.type === 'approval.requested' || activityState === 'waiting-approval') {
-    const approvalKey =
-      detail.approvals?.find((a) => !a.outcome)?.key ?? detail.approvals?.[0]?.key;
-    return `approval:${approvalKey || baseTurnId || event.cursor}`;
-  }
-  if (
-    activityState === 'waiting-input' ||
-    (detail.pendingQuestions && detail.pendingQuestions.length > 0)
-  ) {
-    const questionKey = detail.pendingQuestions?.[0]?.key;
-    return `input:${questionKey || baseTurnId || event.cursor}`;
-  }
-
-  return baseTurnId || `cursor:${event.cursor}`;
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      },
+      Math.max(0, ms),
+    );
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class CaptainUpstreamCollector {
@@ -175,7 +69,17 @@ export class CaptainUpstreamCollector {
   private readonly exclusions: CaptainCaptureExclusions;
   private readonly events: CaptainEventPublisher;
   private readonly reconciler?: CaptainInboxReconciler;
+  private readonly reader: CollectorHostReader;
+  private readonly escalations: CollectorEscalationHandler;
+  private readonly retry: Required<CollectorRetryPolicy>;
   private stopWatch?: () => void;
+  private bootReadyTimer?: ReturnType<typeof setTimeout>;
+  private bootReadyPromise?: Promise<void>;
+  private resubscribeTimer?: ReturnType<typeof setTimeout>;
+  private resubscribeAttempts = 0;
+  private watchGeneration = 0;
+  private closed = false;
+  private abortController = new AbortController();
 
   constructor(deps: {
     host: PierPluginServerHost;
@@ -183,96 +87,231 @@ export class CaptainUpstreamCollector {
     exclusions: CaptainCaptureExclusions;
     events: CaptainEventPublisher;
     reconciler?: CaptainInboxReconciler;
+    retryPolicy?: CollectorRetryPolicy;
   }) {
     this.host = deps.host;
     this.store = deps.store;
     this.exclusions = deps.exclusions;
     this.events = deps.events;
     this.reconciler = deps.reconciler;
+    this.reader = new CollectorHostReader(deps.host, deps.store);
+    this.escalations = new CollectorEscalationHandler({
+      host: deps.host,
+      store: deps.store,
+      exclusions: deps.exclusions,
+      events: deps.events,
+      reader: this.reader,
+      isClosed: () => this.closed,
+    });
+    this.retry = {
+      maxRetries: Math.max(0, deps.retryPolicy?.maxRetries ?? DEFAULT_MAX_RETRIES),
+      initialDelayMs: Math.max(1, deps.retryPolicy?.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS),
+      maxDelayMs: Math.max(1, deps.retryPolicy?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS),
+      maxResubscribeCycles: Math.max(
+        0,
+        deps.retryPolicy?.maxResubscribeCycles ?? DEFAULT_MAX_RESUBSCRIBE_CYCLES,
+      ),
+      resubscribeBaseDelayMs: Math.max(
+        1,
+        deps.retryPolicy?.resubscribeBaseDelayMs ?? DEFAULT_RESUBSCRIBE_BASE_DELAY_MS,
+      ),
+      bootReadyDelayMs: Math.max(
+        0,
+        deps.retryPolicy?.bootReadyDelayMs ?? DEFAULT_BOOT_READY_DELAY_MS,
+      ),
+    };
   }
 
   async start(): Promise<void> {
     if (typeof this.host.watchEvents !== 'function') return;
+    this.closed = false;
+    this.abortController = new AbortController();
+    this.resubscribeAttempts = 0;
+    this.armBootReadyGate();
+    await this.attachWatch();
+  }
+
+  close(): void {
+    this.closed = true;
+    this.watchGeneration += 1;
+    if (this.bootReadyTimer !== undefined) {
+      clearTimeout(this.bootReadyTimer);
+      this.bootReadyTimer = undefined;
+    }
+    this.clearResubscribeTimer();
+    this.abortController.abort();
+    this.stopWatch?.();
+    this.stopWatch = undefined;
+  }
+
+  private armBootReadyGate(): void {
+    if (this.bootReadyTimer !== undefined) {
+      clearTimeout(this.bootReadyTimer);
+      this.bootReadyTimer = undefined;
+    }
+    const signal = this.abortController.signal;
+    this.bootReadyPromise = new Promise<void>((resolve) => {
+      if (signal.aborted) {
+        resolve();
+        return;
+      }
+      const finish = () => {
+        this.bootReadyTimer = undefined;
+        signal.removeEventListener('abort', finish);
+        resolve();
+      };
+      this.bootReadyTimer = setTimeout(finish, this.retry.bootReadyDelayMs);
+      this.bootReadyTimer.unref?.();
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  }
+
+  private clearResubscribeTimer(): void {
+    if (this.resubscribeTimer !== undefined) {
+      clearTimeout(this.resubscribeTimer);
+      this.resubscribeTimer = undefined;
+    }
+  }
+
+  private async attachWatch(): Promise<void> {
+    if (this.closed || typeof this.host.watchEvents !== 'function') return;
+    const generation = ++this.watchGeneration;
+    this.stopWatch?.();
+    this.stopWatch = undefined;
+
     const workspaceId = this.host.workspace().id;
     const persisted = await this.store.getCursor(workspaceId, COLLECTOR_CONSUMER_ID);
+    if (this.closed || generation !== this.watchGeneration) return;
+
     this.stopWatch = this.host.watchEvents(
       {
         types: WATCHED_EVENT_TYPES,
         ...(persisted && { after: { epoch: persisted.epoch, cursor: persisted.cursor } }),
       },
-      async (batch) => {
-        for (const event of batch.events) {
-          await this.handleEvent(event);
-        }
-        await this.store.saveCursor(workspaceId, COLLECTOR_CONSUMER_ID, batch.epoch, batch.cursor);
-      },
+      async (batch) => this.consumeBatch(workspaceId, batch, generation),
     );
   }
 
-  close(): void {
-    this.stopWatch?.();
-    this.stopWatch = undefined;
-  }
-
-  private async resolveOwnerSubject(
-    ownerId: string,
-    preferredCaptain: CaptainInstance | undefined,
-    ownerCaptains: readonly CaptainInstance[],
-  ): Promise<PluginSubject> {
-    if (preferredCaptain) {
-      const persisted = await this.store.getSubject(preferredCaptain.id);
-      if (persisted?.subject) return persisted.subject;
-    }
-    for (const c of ownerCaptains) {
-      if (preferredCaptain && c.id === preferredCaptain.id) continue;
-      const persisted = await this.store.getSubject(c.id);
-      if (persisted?.subject) return persisted.subject;
-    }
-    return {
-      id: ownerId,
-      role: ownerId === CAPTAIN_DEFAULT_OWNER_ID ? 'admin' : 'user',
-    };
-  }
-
-  private async canSubjectReadMatter(subject: PluginSubject, matterId: string): Promise<boolean> {
-    if (this.host.workspace().sessionGroupingPluginId !== 'matters') return true;
-    try {
-      const evidence = await this.host.requestAs<MattersRoutingEvidenceResponse>(subject, {
-        origin: 'automation',
-        method: 'GET',
-        url: `/api/matters/routing-evidence?matterIds=${encodeURIComponent(matterId)}&limit=1`,
-      });
-      return evidence.candidates.some((c) => c.matterId === matterId);
-    } catch (error) {
-      if (!isAccessDeniedError(error)) {
+  private scheduleWatchResubscribe(): void {
+    if (this.closed || this.resubscribeTimer !== undefined) return;
+    if (this.resubscribeAttempts >= this.retry.maxResubscribeCycles) return;
+    this.resubscribeAttempts += 1;
+    const delay = Math.min(
+      this.retry.resubscribeBaseDelayMs * 2 ** (this.resubscribeAttempts - 1),
+      this.retry.maxDelayMs * 4,
+    );
+    const timer = setTimeout(() => {
+      if (this.resubscribeTimer === timer) {
+        this.resubscribeTimer = undefined;
+      }
+      if (this.closed) return;
+      void this.attachWatch().catch((error) => {
         console.warn(
-          '[pier.captain] Collector matter ACL check failed; failing closed:',
+          '[pier.captain] Collector watch resubscribe failed:',
           error instanceof Error ? error.message : String(error),
         );
+      });
+    }, delay);
+    timer.unref?.();
+    this.resubscribeTimer = timer;
+  }
+
+  private async runWithBoundedRetry<T>(
+    label: string,
+    operation: () => Promise<T>,
+  ): Promise<{ aborted: true } | { aborted: false; value: T }> {
+    for (let attempt = 0; ; attempt += 1) {
+      if (this.closed || this.abortController.signal.aborted) {
+        return { aborted: true };
       }
-      return false;
+      try {
+        const value = await operation();
+        return { aborted: false, value };
+      } catch (error) {
+        if (this.closed || this.abortController.signal.aborted) {
+          return { aborted: true };
+        }
+        if (!isTransientCollectorError(error) || attempt >= this.retry.maxRetries) {
+          throw error;
+        }
+        const delay = Math.min(this.retry.initialDelayMs * 2 ** attempt, this.retry.maxDelayMs);
+        console.warn(
+          `[pier.captain] Collector transient error (${label}); retrying in ${delay}ms (${attempt + 1}/${this.retry.maxRetries}):`,
+          error instanceof Error ? error.message : String(error),
+        );
+        const continued = await sleepWithAbort(delay, this.abortController.signal);
+        if (!continued || this.closed) {
+          return { aborted: true };
+        }
+      }
     }
   }
 
-  private async readAuthorizedSessionDetail(
-    subject: PluginSubject,
-    sessionId: string,
-  ): Promise<Detail | undefined> {
-    try {
-      return await this.host.requestAs<Detail>(subject, {
-        origin: 'automation',
-        method: 'GET',
-        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=2`,
-      });
-    } catch (error) {
-      if (!isAccessDeniedError(error)) {
-        console.warn(
-          '[pier.captain] Collector session read failed; failing closed:',
-          error instanceof Error ? error.message : String(error),
-        );
-      }
-      return undefined;
+  private async consumeBatch(
+    workspaceId: string,
+    batch: PluginEventBatch,
+    generation: number,
+  ): Promise<void> {
+    if (this.bootReadyPromise) {
+      await this.bootReadyPromise;
     }
+    if (this.closed || generation !== this.watchGeneration) return;
+
+    if (batch.reset) {
+      const outcome = await this.runWithBoundedRetry('attention_reconcile_on_reset', () =>
+        this.escalations.reconcileFromAttentionOnce(),
+      );
+      if (outcome.aborted || this.closed || generation !== this.watchGeneration) return;
+      await this.store.saveCursor(workspaceId, COLLECTOR_CONSUMER_ID, batch.epoch, batch.cursor);
+      this.resubscribeAttempts = 0;
+      this.clearResubscribeTimer();
+      return;
+    }
+
+    let lastCommittedCursor: number | undefined;
+    for (const event of batch.events) {
+      if (this.closed || generation !== this.watchGeneration) return;
+      try {
+        const outcome = await this.runWithBoundedRetry(`event:${event.type}:${event.cursor}`, () =>
+          this.handleEvent(event),
+        );
+        if (outcome.aborted || this.closed || generation !== this.watchGeneration) return;
+      } catch (error) {
+        if (lastCommittedCursor !== undefined) {
+          await this.store.saveCursor(
+            workspaceId,
+            COLLECTOR_CONSUMER_ID,
+            batch.epoch,
+            lastCommittedCursor,
+          );
+        }
+        if (isTransientCollectorError(error)) {
+          this.scheduleWatchResubscribe();
+        }
+        throw error;
+      }
+      lastCommittedCursor = event.cursor;
+    }
+
+    if (this.closed || generation !== this.watchGeneration) return;
+    await this.store.saveCursor(workspaceId, COLLECTOR_CONSUMER_ID, batch.epoch, batch.cursor);
+    this.resubscribeAttempts = 0;
+    this.clearResubscribeTimer();
+  }
+
+  /**
+   * Startup & journal-reset read-only `/api/attention` catch-up:
+   * idempotently backfills L0 decision cards for live `needs-human` escalations
+   * keyed by `escalation:<delegationId>:<rev>` so repeated restarts never duplicate cards.
+   */
+  async reconcilePendingEscalationsFromAttention(): Promise<AttentionEscalationReconcileSummary> {
+    const outcome = await this.runWithBoundedRetry('startup_attention_reconcile', () =>
+      this.escalations.reconcileFromAttentionOnce(),
+    );
+    if (outcome.aborted) {
+      return { checked: 0, created: 0, skipped: 0 };
+    }
+    return outcome.value;
   }
 
   async handleEvent(event: PierEvent): Promise<void> {
@@ -300,35 +339,64 @@ export class CaptainUpstreamCollector {
     const sessionId = resolveTargetSessionId(event);
     if (!sessionId) return;
 
-    // 1. Exclude Captain sessions, host-protected sessions, and Briefing targets.
     const exclusion = await this.exclusions.isExcludedFromUpstreamCapture(sessionId);
     if (exclusion.excluded) return;
 
-    // 2. Fail closed if topology capability is unavailable.
     if (typeof this.host.readSessionTopology !== 'function') return;
 
-    // 3. Evaluate each owner independently under their persisted principal ACL.
     const workspaceId = this.host.workspace().id;
-    const captains = await this.store.listCaptains({ workspaceId });
-    if (!captains.length) return;
+    const byOwner = await this.reader.listCaptainsByOwner();
+    if (!byOwner.size) return;
 
-    const byOwner = new Map<string, CaptainInstance[]>();
-    for (const c of captains) {
-      const list = byOwner.get(c.ownerId) ?? [];
-      list.push(c);
-      byOwner.set(c.ownerId, list);
-    }
+    const isEscalation = isEscalationEventType(event.type);
+    const eventDelegationId =
+      (event.payload && typeof event.payload.delegationId === 'string'
+        ? event.payload.delegationId.trim()
+        : undefined) || event.resourceId?.trim();
+    const payloadMatterId =
+      event.payload && typeof event.payload.matterId === 'string'
+        ? event.payload.matterId.trim()
+        : undefined;
+    const payloadMatterTitle =
+      event.payload && typeof event.payload.matterTitle === 'string'
+        ? event.payload.matterTitle.trim()
+        : undefined;
+    const eventTurnId =
+      event.turnId ||
+      (event.payload && typeof event.payload.turnId === 'string'
+        ? event.payload.turnId
+        : undefined);
 
     for (const [ownerId, ownerCaptains] of byOwner) {
       const pref = await this.store.getPreference(workspaceId, ownerId);
+
+      if (isEscalation) {
+        await this.escalations.handleEventForOwner({
+          event,
+          sessionId,
+          ownerId,
+          ownerCaptains,
+          defaultCaptainId: pref?.defaultCaptainId,
+          eventDelegationId,
+          payloadMatterId,
+          payloadMatterTitle,
+          eventTurnId,
+        });
+        continue;
+      }
+
       const defaultCaptain = pref?.defaultCaptainId
         ? ownerCaptains.find((c) => c.id === pref.defaultCaptainId)
         : undefined;
-      const baseSubject = await this.resolveOwnerSubject(ownerId, defaultCaptain, ownerCaptains);
+      const baseSubject = await this.reader.resolveOwnerSubject(
+        ownerId,
+        defaultCaptain,
+        ownerCaptains,
+      );
 
-      const ownerTopology = await this.host.readSessionTopology({
-        principal: { id: baseSubject.id, role: baseSubject.role },
-      });
+      const ownerTopology = await this.reader.readOwnerTopology(baseSubject);
+      if (!ownerTopology) continue;
+
       const topo = ownerTopology.get(sessionId);
       if (!topo || topo.role !== 'lead' || topo.isManagedChild || !topo.groupId) continue;
 
@@ -340,18 +408,15 @@ export class CaptainUpstreamCollector {
       );
       if (!winner) continue;
 
-      const winnerSubject = await this.resolveOwnerSubject(ownerId, winner, ownerCaptains);
+      const winnerSubject = await this.reader.resolveOwnerSubject(ownerId, winner, ownerCaptains);
+      if (!(await this.reader.canSubjectReadMatter(winnerSubject, topo.groupId))) continue;
 
-      // Re-verify full policy-backed Matter ACL and Session ACL before reading transcript or persisting.
-      if (!(await this.canSubjectReadMatter(winnerSubject, topo.groupId))) continue;
-      const detail = await this.readAuthorizedSessionDetail(winnerSubject, sessionId);
-      if (!detail) continue;
+      const detailRes = await this.reader.readAuthorizedSessionDetail(winnerSubject, sessionId, {
+        allowUnavailable: false,
+      });
+      if (detailRes.status !== 'ok') continue;
+      const detail = detailRes.detail;
 
-      const eventTurnId =
-        event.turnId ||
-        (event.payload && typeof event.payload.turnId === 'string'
-          ? event.payload.turnId
-          : undefined);
       const assistantText = extractAssistantTextForTurn(detail.messages, eventTurnId);
       const policies = await this.store.listTriagePolicies({
         ownerSubject: ownerId,
@@ -374,7 +439,7 @@ export class CaptainUpstreamCollector {
         policies,
       });
 
-      const sourceTurnId = resolveSourceTurnId(event, detail);
+      const sourceTurnId = resolveNonEscalationSourceTurnId(event, detail);
       const isTurnEvent = isTurnOutcomeEvent(event);
 
       if (outcome.verdict === 'decision') {
@@ -431,8 +496,6 @@ export class CaptainUpstreamCollector {
         continue;
       }
 
-      // A newer routine progress/completion turn on the same origin session supersedes
-      // older open turn-based decision cards from that session.
       if (isTurnEvent) {
         await this.reconciler?.supersedeOlderForSession({
           captainId: winner.id,
@@ -441,7 +504,6 @@ export class CaptainUpstreamCollector {
         });
       }
 
-      // Non-decision progress/completion/policy-filtered updates archive silently into digest_archive.
       if (!assistantText.trim() && outcome.verdict === 'ignore' && !outcome.matchedPolicyId) {
         continue;
       }

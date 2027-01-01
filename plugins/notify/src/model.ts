@@ -214,10 +214,21 @@ export interface TestNotificationInput {
   sessionId?: string;
 }
 
+export type NotifyOutboundChannelId = 'web-push' | 'feishu';
+
+export interface NotifySilentGapWarning {
+  code: 'no_active_outbound_channels';
+  message: string;
+  affectedCategories: Array<'approval' | 'question' | 'escalation'>;
+}
+
 export interface NotifyStatusSnapshot {
   workspaceRole: 'hub' | 'node';
   activeOnThisHost: boolean;
   preferences: NotifyPreferences;
+  activeChannelCount: number;
+  activeChannels: NotifyOutboundChannelId[];
+  silentGapWarning?: NotifySilentGapWarning;
   webPush: {
     vapidReady: boolean;
     activeSubscriptions: number;

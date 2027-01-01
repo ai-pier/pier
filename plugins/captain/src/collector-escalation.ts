@@ -1,0 +1,312 @@
+import { randomUUID } from 'node:crypto';
+import type { AttentionItem, Detail, PierEvent } from '@ai-pier/core';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
+import { extractAssistantTextForTurn, type CollectorHostReader } from './collector-host-reads.ts';
+import {
+  buildEscalationDecisionOutcome,
+  buildEscalationSourceTurnId,
+  extractAttentionDelegationId,
+  extractEscalationContextFromAttentionItem,
+  extractEscalationContextFromEvent,
+  isMattersEscalationAttentionItem,
+  type EscalationContext,
+} from './escalation-card.ts';
+import type { CaptainEventPublisher } from './events.ts';
+import type { CaptainInstance } from './model.ts';
+import { selectCaptainForUpstream } from './scope.ts';
+import type { CaptainStore } from './store/contract.ts';
+
+export interface AttentionEscalationReconcileSummary {
+  checked: number;
+  created: number;
+  skipped: number;
+}
+
+/**
+ * Handles escalation capture from live `delegation.escalated` / `matter.escalated`
+ * events and from startup/reset `/api/attention` read-only catch-up.
+ *
+ * Uses one shared idempotency key (`escalation:<delegationId>:<rev>`) and never
+ * requires supervisor session history to be readable when constructing the L0 card.
+ */
+export class CollectorEscalationHandler {
+  private readonly host: PierPluginServerHost;
+  private readonly store: CaptainStore;
+  private readonly exclusions: CaptainCaptureExclusions;
+  private readonly events: CaptainEventPublisher;
+  private readonly reader: CollectorHostReader;
+  private readonly isClosed: () => boolean;
+
+  constructor(deps: {
+    host: PierPluginServerHost;
+    store: CaptainStore;
+    exclusions: CaptainCaptureExclusions;
+    events: CaptainEventPublisher;
+    reader: CollectorHostReader;
+    isClosed: () => boolean;
+  }) {
+    this.host = deps.host;
+    this.store = deps.store;
+    this.exclusions = deps.exclusions;
+    this.events = deps.events;
+    this.reader = deps.reader;
+    this.isClosed = deps.isClosed;
+  }
+
+  private async persistDecision(params: {
+    ownerId: string;
+    winner: CaptainInstance;
+    sessionId: string;
+    ctx: EscalationContext;
+    detail?: Detail;
+    eventTurnId?: string;
+    eventCursor?: number;
+  }): Promise<boolean> {
+    const { ownerId, winner, sessionId, ctx, detail, eventTurnId, eventCursor } = params;
+    const assistantText = detail ? extractAssistantTextForTurn(detail.messages, eventTurnId) : '';
+    const outcome = buildEscalationDecisionOutcome(ctx, assistantText);
+    const sourceTurnId = buildEscalationSourceTurnId(ctx.delegationId, ctx.escalationRevision);
+    const sessionTitle = detail?.session?.title || undefined;
+
+    const { item, created } = await this.store.createInboxItem({
+      id: randomUUID(),
+      captainId: winner.id,
+      ownerId,
+      matterId: ctx.matterId,
+      matterTitle: ctx.matterTitle,
+      sessionId,
+      ...(sessionTitle && { sessionTitle }),
+      sourceTurnId,
+      ...(eventCursor !== undefined && { eventCursor }),
+      bucket: outcome.bucket,
+      priority: outcome.priority,
+      severity: outcome.severity,
+      sourceKind: outcome.sourceKind,
+      question: outcome.question,
+      whyNeedsUser: outcome.whyNeedsUser,
+      evidence: outcome.evidence,
+      options: outcome.options,
+      triageReason: outcome.triageReason,
+      verdict: 'decision',
+      summary: outcome.summary,
+    });
+
+    if (created) {
+      await this.events.emit({
+        type: 'inbox.updated',
+        ownerId,
+        resourceId: item.id,
+        sessionId,
+        payload: {
+          captainId: winner.id,
+          itemId: item.id,
+          matterId: item.matterId,
+          state: item.state,
+          bucket: item.bucket,
+          priority: item.priority,
+          severity: outcome.severity,
+          sourceKind: outcome.sourceKind,
+        },
+      });
+    }
+    return created;
+  }
+
+  async handleEventForOwner(params: {
+    event: PierEvent;
+    sessionId: string;
+    ownerId: string;
+    ownerCaptains: readonly CaptainInstance[];
+    defaultCaptainId?: string;
+    eventDelegationId?: string;
+    payloadMatterId?: string;
+    payloadMatterTitle?: string;
+    eventTurnId?: string;
+  }): Promise<void> {
+    const {
+      event,
+      sessionId,
+      ownerId,
+      ownerCaptains,
+      defaultCaptainId,
+      eventDelegationId,
+      payloadMatterId,
+      payloadMatterTitle,
+      eventTurnId,
+    } = params;
+    const defaultCaptain = defaultCaptainId
+      ? ownerCaptains.find((c) => c.id === defaultCaptainId)
+      : undefined;
+    const baseSubject = await this.reader.resolveOwnerSubject(
+      ownerId,
+      defaultCaptain,
+      ownerCaptains,
+    );
+
+    const ownerTopology = await this.reader.readOwnerTopology(baseSubject);
+    if (!ownerTopology) return;
+
+    const routing = this.reader.resolveEscalationRouting({
+      ownerTopology,
+      targetSessionId: sessionId,
+      fallbackMatterId: payloadMatterId,
+      fallbackMatterTitle: payloadMatterTitle,
+      fromAttention: false,
+    });
+    if (!routing) return;
+
+    const winner = selectCaptainForUpstream(
+      ownerCaptains,
+      defaultCaptainId,
+      routing.matterId,
+      routing.ancestorGroupIds,
+    );
+    if (!winner) return;
+
+    const winnerSubject = await this.reader.resolveOwnerSubject(ownerId, winner, ownerCaptains);
+    if (!(await this.reader.canSubjectReadMatter(winnerSubject, routing.matterId))) return;
+
+    const attentionRes = await this.reader.fetchAttention(winnerSubject);
+    if (attentionRes.status === 'denied') return;
+    const matchedAttention: AttentionItem | undefined = eventDelegationId
+      ? (attentionRes.snapshot.items ?? []).find(
+          (item) =>
+            isMattersEscalationAttentionItem(item) &&
+            extractAttentionDelegationId(item) === eventDelegationId,
+        )
+      : undefined;
+
+    const detailRes = await this.reader.readAuthorizedSessionDetail(winnerSubject, sessionId, {
+      allowUnavailable: true,
+    });
+    if (detailRes.status === 'denied') return;
+
+    const ctx = extractEscalationContextFromEvent({
+      event,
+      attentionItem: matchedAttention,
+      fallbackMatterId: routing.matterId,
+      fallbackMatterTitle: routing.matterTitle,
+      fallbackSupervisorSessionId: sessionId,
+    });
+
+    await this.persistDecision({
+      ownerId,
+      winner,
+      sessionId,
+      ctx,
+      detail: detailRes.status === 'ok' ? detailRes.detail : undefined,
+      eventTurnId,
+      eventCursor: event.cursor,
+    });
+  }
+
+  async reconcileFromAttentionOnce(): Promise<AttentionEscalationReconcileSummary> {
+    const summary: AttentionEscalationReconcileSummary = { checked: 0, created: 0, skipped: 0 };
+    if (typeof this.host.readSessionTopology !== 'function') return summary;
+
+    const workspaceId = this.host.workspace().id;
+    const byOwner = await this.reader.listCaptainsByOwner();
+    if (!byOwner.size) return summary;
+
+    for (const [ownerId, ownerCaptains] of byOwner) {
+      if (this.isClosed()) break;
+      const pref = await this.store.getPreference(workspaceId, ownerId);
+      const defaultCaptain = pref?.defaultCaptainId
+        ? ownerCaptains.find((c) => c.id === pref.defaultCaptainId)
+        : undefined;
+      const baseSubject = await this.reader.resolveOwnerSubject(
+        ownerId,
+        defaultCaptain,
+        ownerCaptains,
+      );
+
+      const attentionRes = await this.reader.fetchAttention(baseSubject);
+      if (attentionRes.status === 'denied') continue;
+      const escalations = (attentionRes.snapshot.items ?? []).filter(
+        isMattersEscalationAttentionItem,
+      );
+      if (!escalations.length) continue;
+
+      const ownerTopology = await this.reader.readOwnerTopology(baseSubject);
+      if (!ownerTopology) continue;
+
+      for (const item of escalations) {
+        if (this.isClosed()) break;
+        const ctx = extractEscalationContextFromAttentionItem(item);
+        if (!ctx) continue;
+        const targetSessionId =
+          ctx.supervisorSessionId || ctx.childSessionId || item.sessionId?.trim();
+        if (!targetSessionId) continue;
+
+        summary.checked += 1;
+        const exclusion = await this.exclusions.isExcludedFromUpstreamCapture(targetSessionId);
+        if (exclusion.excluded) {
+          summary.skipped += 1;
+          continue;
+        }
+
+        const routing = this.reader.resolveEscalationRouting({
+          ownerTopology,
+          targetSessionId,
+          fallbackMatterId: ctx.matterId,
+          fallbackMatterTitle: ctx.matterTitle,
+          fromAttention: true,
+        });
+        if (!routing) {
+          summary.skipped += 1;
+          continue;
+        }
+
+        const winner = selectCaptainForUpstream(
+          ownerCaptains,
+          pref?.defaultCaptainId,
+          routing.matterId,
+          routing.ancestorGroupIds,
+        );
+        if (!winner) {
+          summary.skipped += 1;
+          continue;
+        }
+
+        const winnerSubject = await this.reader.resolveOwnerSubject(ownerId, winner, ownerCaptains);
+        if (!(await this.reader.canSubjectReadMatter(winnerSubject, routing.matterId))) {
+          summary.skipped += 1;
+          continue;
+        }
+
+        const detailRes = await this.reader.readAuthorizedSessionDetail(
+          winnerSubject,
+          targetSessionId,
+          { allowUnavailable: true },
+        );
+        if (detailRes.status === 'denied') {
+          summary.skipped += 1;
+          continue;
+        }
+
+        const created = await this.persistDecision({
+          ownerId,
+          winner,
+          sessionId: targetSessionId,
+          ctx: {
+            ...ctx,
+            matterId: routing.matterId,
+            matterTitle: ctx.matterTitle || routing.matterTitle,
+          },
+          detail: detailRes.status === 'ok' ? detailRes.detail : undefined,
+        });
+        if (created) summary.created += 1;
+        else summary.skipped += 1;
+      }
+    }
+
+    if (summary.created > 0) {
+      console.info(
+        '[pier.captain] Backfilled live needs-human escalations from /api/attention:',
+        JSON.stringify(summary),
+      );
+    }
+    return summary;
+  }
+}

@@ -16,6 +16,8 @@ import {
   testNotificationInputSchema,
   webPushSubscriptionInputSchema,
   type FeishuDomain,
+  type NotifyOutboundChannelId,
+  type NotifySilentGapWarning,
   type NotifyStatusSnapshot,
 } from './model.ts';
 import { PresenceTracker } from './presence.ts';
@@ -91,12 +93,38 @@ export async function registerNotifyServer(
   }
 
   function buildStatusSnapshot(ownerKey: string): NotifyStatusSnapshot {
+    const preferences = store.getPreferences(ownerKey);
     const subCounts = store.countWebPushSubscriptions(ownerKey);
     const feishuApp = feishu.getAppConfigPublic();
+    const feishuBinding = feishu.getBindingPublic(ownerKey);
+    const activeChannels: NotifyOutboundChannelId[] = [];
+    if (preferences.channels.webPush && webPush.isConfiguredFor(ownerKey)) {
+      activeChannels.push('web-push');
+    }
+    if (preferences.channels.feishu && feishu.isConfiguredFor(ownerKey)) {
+      activeChannels.push('feishu');
+    }
+    const activeChannelCount = activeChannels.length;
+    const affectedCategories = (['approval', 'question', 'escalation'] as const).filter(
+      (cat) => preferences.categories[cat],
+    );
+    const silentGapWarning: NotifySilentGapWarning | undefined =
+      preferences.enabled && activeChannelCount === 0 && affectedCategories.length > 0
+        ? {
+            code: 'no_active_outbound_channels',
+            message: preferences.categories.escalation
+              ? '已开启待拍板告警，但当前无活跃外推通道，离线期间无法触达'
+              : '已开启阻塞告警，但当前无活跃外推通道，离线期间无法触达',
+            affectedCategories,
+          }
+        : undefined;
     return {
       workspaceRole: router.getWorkspaceRole(),
       activeOnThisHost: router.isHubActive(),
-      preferences: store.getPreferences(ownerKey),
+      preferences,
+      activeChannelCount,
+      activeChannels,
+      ...(silentGapWarning && { silentGapWarning }),
       webPush: {
         vapidReady: Boolean(webPush.getPublicKey()),
         activeSubscriptions: subCounts.active,
@@ -104,7 +132,7 @@ export async function registerNotifyServer(
       },
       feishu: {
         ...feishuApp,
-        binding: feishu.getBindingPublic(ownerKey),
+        binding: feishuBinding,
       },
       recentDeliveries: store.deliveryStats(ownerKey),
     };

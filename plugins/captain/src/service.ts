@@ -30,6 +30,7 @@ export class CaptainService {
   readonly routing: CaptainRoutingService;
   readonly inbox: CaptainInboxService;
   private startupReconcileTimer?: ReturnType<typeof setTimeout>;
+  private closed = false;
 
   constructor(host: PierPluginServerHost, store: CaptainStore) {
     this.host = host;
@@ -64,24 +65,38 @@ export class CaptainService {
   }
 
   async start(): Promise<void> {
+    this.closed = false;
     await this.store.backfillLegacyUntriagedInbox();
     await this.routing.reconcileInflightRoutes();
     await this.collector.start();
-    // Defer origin-session HTTP reconciliation past Fastify plugin registration so
-    // `host.requestAs` (`app.inject`) never runs before route registration finishes.
+    // Defer origin-session & /api/attention HTTP reconciliation past Fastify plugin
+    // registration so `host.requestAs` (`app.inject`) never races route registration.
     this.startupReconcileTimer = setTimeout(() => {
       this.startupReconcileTimer = undefined;
-      void this.reconciler.ensureRecentlyReconciled(0).catch((error) => {
-        console.warn(
-          '[pier.captain] Startup open-inbox reconciliation degraded:',
-          error instanceof Error ? error.message : String(error),
-        );
-      });
+      void this.runStartupReconciliation();
     }, 50);
     this.startupReconcileTimer.unref?.();
   }
 
+  private async runStartupReconciliation(): Promise<void> {
+    if (this.closed) return;
+    await this.reconciler.ensureRecentlyReconciled(0).catch((error) => {
+      console.warn(
+        '[pier.captain] Startup open-inbox reconciliation degraded:',
+        error instanceof Error ? error.message : String(error),
+      );
+    });
+    if (this.closed) return;
+    await this.collector.reconcilePendingEscalationsFromAttention().catch((error) => {
+      console.warn(
+        '[pier.captain] Startup /api/attention escalation catch-up degraded:',
+        error instanceof Error ? error.message : String(error),
+      );
+    });
+  }
+
   close(): void {
+    this.closed = true;
     if (this.startupReconcileTimer !== undefined) {
       clearTimeout(this.startupReconcileTimer);
       this.startupReconcileTimer = undefined;

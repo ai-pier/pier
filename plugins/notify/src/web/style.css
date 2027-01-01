@@ -304,3 +304,20 @@
   background: var(--tone-danger-bg, #fef2f2);
   color: var(--tone-danger, #dc2626);
 }
+
+.notify-silent-gap-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm, 7px);
+  border: 1px solid var(--tone-attention-border, rgba(217, 119, 6, 0.25));
+  background: var(--tone-attention-bg, #fffbeb);
+  color: var(--tone-attention, #b45309);
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
