@@ -1,9 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { callback } from './callback-state.ts';
 import type { MatterDelegation } from './model.ts';
 import { mapDelegation, mapMatter } from './store-logic.ts';
 import { manualOverrideSQL } from './store-intake.ts';
+import {
+  recordPendingSessionGroupSyncInPgTx,
+  type MatterSessionGroupPendingSync,
+} from './store-session-group-sync.ts';
 import type { BindingRow, DelegationRow, MatterRow } from './store-types.ts';
 import type {
   StoreHandoverCoordinatorInput,
@@ -389,6 +394,19 @@ export async function handoverCoordinatorPostgres(
     );
     await tx.query(`UPDATE ${tables.matters} SET updated_at = $1 WHERE id = $2`, [now, matterId]);
 
+    let pendingSessionGroupSync: MatterSessionGroupPendingSync | undefined;
+    const syncDemotedIds = demotedCoordinatorIds.filter((id) => id !== toSessionId);
+    if (!input.skipSessionGroupSync && syncDemotedIds.length > 0) {
+      pendingSessionGroupSync = await recordPendingSessionGroupSyncInPgTx(tx, db.schema, {
+        operationId: input.requestId?.trim() || randomUUID(),
+        matterId,
+        matterTitle: matter.title,
+        demotedSessionIds: syncDemotedIds,
+        toSessionId,
+        reason: input.sessionGroupSyncReason?.trim() || 'matter_handover',
+      });
+    }
+
     return {
       matterId,
       toSessionId,
@@ -397,6 +415,7 @@ export async function handoverCoordinatorPostgres(
       reboundDirectoryIds,
       alreadySoleCoordinator: false,
       releasedSupervisors: [...releasedSet],
+      ...(pendingSessionGroupSync && { pendingSessionGroupSync }),
     };
   });
 }

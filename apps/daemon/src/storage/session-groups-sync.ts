@@ -3,12 +3,17 @@ import type { SessionGroup } from '@ai-pier/core';
 import type { PostgresMigration, PostgresTableNames } from './postgres-schema.ts';
 import type { NormalizedCreateOrJoin } from './session-groups-logic.ts';
 import type {
+  SessionGroupAuthorizedScopesByPlugin,
   SessionGroupBeforeCommitContext,
   SessionGroupSyncIntent,
   SessionGroupSyncIntentKind,
 } from './session-groups-types.ts';
 
 export const SESSION_GROUP_MAX_COMPLETED_SYNC_INTENTS = 200;
+
+export function syncTransitionKey(fromSessionId: string, toSessionId: string): string {
+  return `${fromSessionId}=>${toSessionId}`;
+}
 
 export interface StoredSyncIntentRow {
   operation_id: string;
@@ -24,6 +29,9 @@ export interface StoredSyncIntentRow {
   next_group_json: string | null;
   reason: string | null;
   request_id: string | null;
+  authorized_scopes_json: string | null;
+  expected_plugins_json: string | null;
+  completed_plugins_json: string | null;
   sync_status: string;
   created_at: string;
   updated_at: string;
@@ -44,6 +52,9 @@ export const SQLITE_SESSION_GROUP_SYNC_INTENTS_SCHEMA = `
     next_group_json TEXT,
     reason TEXT,
     request_id TEXT,
+    authorized_scopes_json TEXT,
+    expected_plugins_json TEXT,
+    completed_plugins_json TEXT,
     sync_status TEXT NOT NULL DEFAULT 'pending' CHECK (sync_status IN ('pending', 'completed')),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -86,6 +97,24 @@ export function buildSessionGroupSyncIntentsMigration(
   };
 }
 
+export function buildSessionGroupSyncIntentsV27Migration(
+  resolveTables: (rawSchema: string) => Pick<PostgresTableNames, 'sessionGroupSyncIntents'>,
+): PostgresMigration {
+  return {
+    version: 27,
+    name: '027_session_group_sync_intents_scopes_and_plugins',
+    statements(rawSchema: string): readonly string[] {
+      const t = resolveTables(rawSchema);
+      return [
+        `ALTER TABLE ${t.sessionGroupSyncIntents} ADD COLUMN IF NOT EXISTS authorized_scopes_json TEXT`,
+        `ALTER TABLE ${t.sessionGroupSyncIntents} ADD COLUMN IF NOT EXISTS expected_plugins_json TEXT`,
+        `ALTER TABLE ${t.sessionGroupSyncIntents} ADD COLUMN IF NOT EXISTS completed_plugins_json TEXT`,
+        `ALTER TABLE ${t.sessionGroupSyncIntents} ADD COLUMN IF NOT EXISTS seq BIGSERIAL`,
+      ];
+    },
+  };
+}
+
 function parseJsonSafe<T>(raw: string | null): T | undefined {
   if (!raw) return undefined;
   return JSON.parse(raw) as T;
@@ -97,6 +126,11 @@ export function hydrateSyncIntentRow(row: StoredSyncIntentRow): SessionGroupSync
   const memberSessionIds = parseJsonSafe<string[]>(row.member_session_ids_json) ?? [];
   const previousGroup = parseJsonSafe<SessionGroup>(row.previous_group_json);
   const nextGroup = parseJsonSafe<SessionGroup>(row.next_group_json);
+  const authorizedScopesByPlugin = parseJsonSafe<SessionGroupAuthorizedScopesByPlugin>(
+    row.authorized_scopes_json,
+  );
+  const expectedPluginIds = parseJsonSafe<string[]>(row.expected_plugins_json);
+  const completedPluginIds = parseJsonSafe<string[]>(row.completed_plugins_json);
   return {
     operationId: row.operation_id,
     eventKind,
@@ -113,6 +147,9 @@ export function hydrateSyncIntentRow(row: StoredSyncIntentRow): SessionGroupSync
     ...(nextGroup ? { nextGroup } : {}),
     ...(row.reason ? { reason: row.reason } : {}),
     ...(row.request_id ? { requestId: row.request_id } : {}),
+    ...(authorizedScopesByPlugin ? { authorizedScopesByPlugin } : {}),
+    ...(expectedPluginIds !== undefined ? { expectedPluginIds } : {}),
+    ...(completedPluginIds !== undefined ? { completedPluginIds } : {}),
     createdAt: row.created_at,
   };
 }
@@ -131,7 +168,21 @@ export interface SyncIntentInsertRecord {
   readonly nextGroupJson: string | null;
   readonly reason: string | null;
   readonly requestId: string | null;
+  readonly authorizedScopesJson: string | null;
+  readonly expectedPluginsJson: string | null;
+  readonly completedPluginsJson: string | null;
   readonly createdAt: string;
+}
+
+function serializeAuthorizedScopes(scopes?: SessionGroupAuthorizedScopesByPlugin): string | null {
+  if (!scopes || Object.keys(scopes).length === 0) return null;
+  return JSON.stringify(scopes);
+}
+
+function serializePluginList(pluginIds?: readonly string[]): string | null {
+  if (pluginIds === undefined) return null;
+  const deduped = [...new Set(pluginIds.map((id) => id.trim()).filter(Boolean))];
+  return JSON.stringify(deduped);
 }
 
 export function makeSwitchedIntentRecord(input: {
@@ -144,6 +195,8 @@ export function makeSwitchedIntentRecord(input: {
   nextGroup: SessionGroup;
   reason?: string;
   requestId?: string;
+  authorizedScopesByPlugin?: SessionGroupAuthorizedScopesByPlugin;
+  expectedPluginIds?: readonly string[];
   createdAt: string;
 }): SyncIntentInsertRecord {
   return {
@@ -160,6 +213,9 @@ export function makeSwitchedIntentRecord(input: {
     nextGroupJson: JSON.stringify(input.nextGroup),
     reason: input.reason ?? null,
     requestId: input.requestId ?? null,
+    authorizedScopesJson: serializeAuthorizedScopes(input.authorizedScopesByPlugin),
+    expectedPluginsJson: serializePluginList(input.expectedPluginIds),
+    completedPluginsJson: '[]',
     createdAt: input.createdAt,
   };
 }
@@ -172,6 +228,7 @@ export function makeDissolvedIntentRecord(input: {
   previousGroup: SessionGroup;
   reason?: string;
   requestId?: string;
+  expectedPluginIds?: readonly string[];
   createdAt: string;
 }): SyncIntentInsertRecord {
   return {
@@ -188,6 +245,9 @@ export function makeDissolvedIntentRecord(input: {
     nextGroupJson: null,
     reason: input.reason ?? null,
     requestId: input.requestId ?? null,
+    authorizedScopesJson: null,
+    expectedPluginsJson: serializePluginList(input.expectedPluginIds),
+    completedPluginsJson: '[]',
     createdAt: input.createdAt,
   };
 }
@@ -282,10 +342,13 @@ export function buildJoinSyncIntents(input: {
   primaryHandoffId?: string;
   reason?: string;
   requestId?: string;
+  authorizedScopesByTransition?: ReadonlyMap<string, SessionGroupAuthorizedScopesByPlugin>;
+  expectedPluginIds?: readonly string[];
   createdAt: string;
 }): SyncIntentInsertRecord[] {
   const records: SyncIntentInsertRecord[] = [];
   if (input.nextActive !== input.previousGroup.activeSessionId) {
+    const key = syncTransitionKey(input.previousGroup.activeSessionId, input.nextActive);
     records.push(
       makeSwitchedIntentRecord({
         operationId: input.requestId ?? input.primaryHandoffId,
@@ -297,12 +360,15 @@ export function buildJoinSyncIntents(input: {
         nextGroup: input.nextGroup,
         reason: input.reason ?? 'member_joined_active',
         requestId: input.requestId,
+        authorizedScopesByPlugin: input.authorizedScopesByTransition?.get(key),
+        expectedPluginIds: input.expectedPluginIds,
         createdAt: input.createdAt,
       }),
     );
   }
   for (const sid of input.newlyAddedMembers) {
     if (sid === input.nextActive) continue;
+    const key = syncTransitionKey(sid, input.nextActive);
     records.push(
       makeSwitchedIntentRecord({
         operationId: input.requestId ? `${input.requestId}:join:${sid}` : randomUUID(),
@@ -314,6 +380,8 @@ export function buildJoinSyncIntents(input: {
         nextGroup: input.nextGroup,
         reason: input.reason ?? 'member_joined_inactive',
         requestId: input.requestId,
+        authorizedScopesByPlugin: input.authorizedScopesByTransition?.get(key),
+        expectedPluginIds: input.expectedPluginIds,
         createdAt: input.createdAt,
       }),
     );
@@ -329,10 +397,13 @@ export function buildCreateSyncIntents(input: {
   createdGroup: SessionGroup;
   primaryHandoffId?: string;
   requestId?: string;
+  authorizedScopesByTransition?: ReadonlyMap<string, SessionGroupAuthorizedScopesByPlugin>;
+  expectedPluginIds?: readonly string[];
   createdAt: string;
 }): SyncIntentInsertRecord[] {
   const records: SyncIntentInsertRecord[] = [];
   if (input.effectiveActiveId !== input.norm.initialActiveId) {
+    const key = syncTransitionKey(input.norm.initialActiveId, input.effectiveActiveId);
     records.push(
       makeSwitchedIntentRecord({
         operationId: input.requestId ?? input.primaryHandoffId,
@@ -344,12 +415,15 @@ export function buildCreateSyncIntents(input: {
         nextGroup: input.createdGroup,
         reason: input.norm.reason ?? 'group_created_active',
         requestId: input.requestId,
+        authorizedScopesByPlugin: input.authorizedScopesByTransition?.get(key),
+        expectedPluginIds: input.expectedPluginIds,
         createdAt: input.createdAt,
       }),
     );
   }
   for (const sid of input.norm.orderedMemberIds) {
     if (sid === input.effectiveActiveId || sid === input.norm.initialActiveId) continue;
+    const key = syncTransitionKey(sid, input.effectiveActiveId);
     records.push(
       makeSwitchedIntentRecord({
         operationId: input.requestId ? `${input.requestId}:init:${sid}` : randomUUID(),
@@ -361,6 +435,8 @@ export function buildCreateSyncIntents(input: {
         nextGroup: input.createdGroup,
         reason: input.norm.reason ?? 'group_created_inactive',
         requestId: input.requestId,
+        authorizedScopesByPlugin: input.authorizedScopesByTransition?.get(key),
+        expectedPluginIds: input.expectedPluginIds,
         createdAt: input.createdAt,
       }),
     );
@@ -377,6 +453,9 @@ export function buildDissolveSyncIntents(input: {
   remainingMemberIds: readonly string[];
   reason: string;
   requestId?: string;
+  authorizedScopesByPlugin?: SessionGroupAuthorizedScopesByPlugin;
+  expectedSwitchedPluginIds?: readonly string[];
+  expectedDissolvedPluginIds?: readonly string[];
   createdAt: string;
 }): SyncIntentInsertRecord[] {
   const records: SyncIntentInsertRecord[] = [];
@@ -402,6 +481,8 @@ export function buildDissolveSyncIntents(input: {
         },
         reason: input.reason,
         requestId: input.requestId,
+        authorizedScopesByPlugin: input.authorizedScopesByPlugin,
+        expectedPluginIds: input.expectedSwitchedPluginIds,
         createdAt: input.createdAt,
       }),
     );
@@ -415,6 +496,7 @@ export function buildDissolveSyncIntents(input: {
       previousGroup: input.previousGroup,
       reason: input.reason,
       requestId: input.requestId,
+      expectedPluginIds: input.expectedDissolvedPluginIds,
       createdAt: input.createdAt,
     }),
   );

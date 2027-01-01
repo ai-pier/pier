@@ -21,6 +21,18 @@ export interface SessionGroupBeforeCommitContext {
   readonly toSessionId: string;
 }
 
+export type SessionGroupAuthorizedScopesByPlugin = Readonly<
+  Record<string, Readonly<Record<string, unknown>>>
+>;
+
+export interface SessionGroupBeforeCommitResult {
+  readonly authorizedScopesByPlugin?: SessionGroupAuthorizedScopesByPlugin;
+}
+
+export type SessionGroupBeforeCommitFn = (
+  ctx: SessionGroupBeforeCommitContext,
+) => void | SessionGroupBeforeCommitResult | Promise<void | SessionGroupBeforeCommitResult>;
+
 export type SessionGroupSyncIntentKind = 'switched' | 'dissolved';
 
 export interface SessionGroupSyncIntent {
@@ -37,11 +49,15 @@ export interface SessionGroupSyncIntent {
   readonly nextGroup?: SessionGroup;
   readonly reason?: string;
   readonly requestId?: string;
+  readonly authorizedScopesByPlugin?: SessionGroupAuthorizedScopesByPlugin;
+  readonly expectedPluginIds?: readonly string[];
+  readonly completedPluginIds?: readonly string[];
   readonly createdAt: string;
 }
 
 export interface SessionGroupSwitchStorageOptions extends SessionGroupSwitchInput {
-  readonly beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
+  readonly beforeCommit?: SessionGroupBeforeCommitFn;
+  readonly expectedSwitchedPluginIds?: readonly string[];
 }
 
 export interface SessionGroupSwitchStorageResult {
@@ -51,7 +67,9 @@ export interface SessionGroupSwitchStorageResult {
 }
 
 export interface SessionGroupDetachStorageOptions extends SessionGroupDetachInput {
-  readonly beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
+  readonly beforeCommit?: SessionGroupBeforeCommitFn;
+  readonly expectedSwitchedPluginIds?: readonly string[];
+  readonly expectedDissolvedPluginIds?: readonly string[];
 }
 
 export interface SessionGroupDetachStorageResult extends SessionGroupDetachResult {
@@ -65,7 +83,8 @@ export interface SessionGroupStorage {
   list(): Promise<SessionGroup[]>;
   createOrJoin(
     input: SessionGroupCreateOrJoinInput & {
-      beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
+      beforeCommit?: SessionGroupBeforeCommitFn;
+      expectedSwitchedPluginIds?: readonly string[];
     },
   ): Promise<SessionGroup>;
   switchActive(
@@ -80,6 +99,10 @@ export interface SessionGroupStorage {
   ): Promise<SessionGroupDetachStorageResult>;
   updateTitle(groupId: string, title: string | null): Promise<SessionGroup | undefined>;
   listPendingSyncIntents(groupId?: string): Promise<SessionGroupSyncIntent[]>;
+  updateSyncIntentCompletedPlugins(
+    operationId: string,
+    completedPluginIds: readonly string[],
+  ): Promise<void>;
   markSyncIntentCompleted(operationId: string): Promise<void>;
   ping(): Promise<boolean>;
   close(): Promise<void>;

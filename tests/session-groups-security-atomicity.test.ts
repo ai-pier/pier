@@ -22,7 +22,11 @@ import type { HubAuthPolicy } from '../apps/daemon/src/hub-policy.ts';
 import { createPostgresHubStorage } from '../apps/daemon/src/storage/postgres.ts';
 import { createSqliteHubStorage } from '../apps/daemon/src/storage/sqlite.ts';
 import type { PierHubStorage, SqlExecutor } from '../apps/daemon/src/storage/types.ts';
+import { SessionGroupService } from '../apps/daemon/src/session-groups/logical-target.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
+import { MattersStore } from '../plugins/matters/src/store.ts';
+import { PostgresMattersStore } from '../plugins/matters/src/store-postgres.ts';
+import { executeCoordinatorHandover } from '../plugins/matters/src/handover.ts';
 
 interface HarnessRuntime {
   sessions: Map<string, NativeSession>;
@@ -1002,10 +1006,15 @@ test('P1-7: PostgreSQL SessionGroup storage strictly locks session_groups before
     h.adminClient.detachSessionGroupMember(groupId, A),
   ]);
   // All settled cleanly with zero deadlocks; every failure if any must be a clean 409 conflict
+  // (or 404 session_group_not_found if concurrent detachMember dissolved the 2-member group first).
   for (const r of results) {
     if (r.status === 'rejected') {
       assert.ok(r.reason instanceof PierClientError, String(r.reason));
-      assert.equal(r.reason.status, 409);
+      assert.ok(
+        r.reason.status === 409 ||
+          (r.reason.status === 404 && r.reason.code === 'session_group_not_found'),
+        `Unexpected concurrent failure: ${r.reason.status} ${r.reason.code}`,
+      );
     }
   }
   assert.deepEqual(
@@ -1091,3 +1100,701 @@ test('Track F2 prerequisite: Matters dispatch forwards active recipeId to Dispat
   assert.equal(capturedContexts[0]!.matterId, matter.id);
   assert.equal(capturedContexts[0]!.recipeId, saved.id);
 });
+
+// ============================================================================
+// Track F3 Final 8 Closers Regression Tests (SQLite + PGlite)
+// ============================================================================
+
+for (const driver of ['sqlite', 'postgres'] as const) {
+  test(`[${driver}] F3 P0-1: authorizedScope binds prechecked matters across replay + createOrJoin enforces precheck revision in tx`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-f3-p0-1-${driver}-`));
+    const pglite = driver === 'postgres' ? new PGlite() : undefined;
+    if (pglite) await pglite.waitReady;
+    t.after(async () => {
+      await pglite?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const aliceToken = 'tok-f3-alice';
+    let matterM1Id = '';
+    let failOnSwitchedOnce = false;
+
+    const policy: HubAuthPolicy = {
+      resolvePrincipal(req) {
+        if (req.headers.authorization === `Bearer ${aliceToken}`) {
+          return { id: 'alice', role: 'user' };
+        }
+        return undefined;
+      },
+      authorizeSession(principal) {
+        return principal.id === 'alice';
+      },
+      authorizeResource(principal, action, ctx) {
+        if (ctx.resourceType !== 'matter') return false;
+        // Alice can ONLY write M1, NEVER M2!
+        return principal.id === 'alice' && action === 'write' && ctx.resourceId === matterM1Id;
+      },
+    };
+
+    const makeFailOncePlugin = (): PierPlugin => ({
+      protocolVersion: 1,
+      id: 'test-f3-p01-fail-once',
+      name: 'Test F3 P0-1 Fail Once',
+      server(host) {
+        host.registerSessionGroupSwitchHook?.({
+          onSwitched() {
+            if (failOnSwitchedOnce) {
+              failOnSwitchedOnce = false;
+              throw new Error('Injected transient failure before replay');
+            }
+          },
+        });
+      },
+    });
+
+    const runtime = createRuntime(dir, ['sess-a', 'sess-b', 'sess-c']);
+    let h = await bootTestServer({
+      driver,
+      stateDir: dir,
+      pglite,
+      runtime,
+      policy,
+      plugins: [makeFailOncePlugin(), createMattersPlugin()],
+    });
+
+    try {
+      const A = h.idByNative.get('sess-a')!;
+      const B = h.idByNative.get('sess-b')!;
+      const C = h.idByNative.get('sess-c')!;
+      const aliceClient = new PierClient({ baseUrl: h.baseUrl, token: aliceToken });
+
+      const m1 = await h.adminMatters.createMatter({ title: 'F3 Authorized M1', ownerId: 'alice' });
+      const m2 = await h.adminMatters.createMatter({
+        title: 'F3 Unauthorized M2',
+        ownerId: 'charlie',
+      });
+      matterM1Id = m1.id;
+
+      // At precheck time, A is ONLY coordinator of M1.
+      await h.adminMatters.assignSessionMatter(m1.id, {
+        sessionId: A,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+      const created = await h.adminClient.createSessionGroup({
+        mode: 'link',
+        sourceSessionId: A,
+        targetSessionId: B,
+      });
+      const groupId = created.group.groupId;
+
+      // Trigger switch A -> B as Alice, but fail the first plugin hook so the intent stays pending
+      // AND simulate matters hook not running yet by running a fresh replay after M2 is bound to A.
+      // First verify what persisted in authorizedScopesByPlugin right after switch:
+      failOnSwitchedOnce = true;
+      await aliceClient.switchSessionGroup(groupId, {
+        toSessionId: B,
+        requestId: 'req-f3-p01-scope',
+      });
+      const pending = await h.storage.sessionGroups!.listPendingSyncIntents(groupId);
+      assert.equal(pending.length, 1);
+      assert.deepEqual(pending[0]!.authorizedScopesByPlugin?.['matters'], {
+        restrictedToMatterIds: [m1.id],
+      });
+
+      // Now AFTER group commit and BEFORE replay, reset M1 back to A AND bind A as a second
+      // active coordinator on M2 (which Alice CANNOT write), then clear completedPluginIds to
+      // simulate a crash right after SessionGroup commit before Matters onSwitched ran.
+      await h.adminMatters.unassignSessionMatter(B);
+      await h.adminMatters.assignSessionMatter(m1.id, {
+        sessionId: A,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+      const nowIso = new Date().toISOString();
+      if (driver === 'sqlite') {
+        const { DatabaseSync } = await import('node:sqlite');
+        const mattersDb = new DatabaseSync(join(dir, 'matters.sqlite'));
+        try {
+          mattersDb
+            .prepare(
+              `INSERT INTO matter_sessions(session_id, matter_id, role, context_mode, work_state, focused, joined_at, updated_at)
+               VALUES(?, ?, 'coordinator', 'collaborate', 'active', 0, ?, ?)`,
+            )
+            .run(A, m2.id, nowIso, nowIso);
+        } finally {
+          mattersDb.close();
+        }
+      } else {
+        await pglite!.query(
+          `INSERT INTO "pier_sg_f1"."pier_matters_sessions"(session_id, matter_id, role, context_mode, work_state, focused, joined_at, updated_at)
+           VALUES($1, $2, 'coordinator', 'collaborate', 'active', FALSE, $3, $4)`,
+          [A, m2.id, nowIso, nowIso],
+        );
+      }
+      await h.storage.sessionGroups!.updateSyncIntentCompletedPlugins('req-f3-p01-scope', []);
+
+      const coordinatorsOf = async (matterId: string) =>
+        (await h.adminMatters.getMatter(matterId)).members
+          .filter((m) => m.role === 'coordinator')
+          .map((m) => m.sessionId);
+
+      // Confirm A is simultaneously active coordinator of BOTH M1 and M2 right before replay!
+      assert.deepEqual(await coordinatorsOf(m1.id), [A]);
+      assert.deepEqual(await coordinatorsOf(m2.id), [A]);
+
+      // Reboot fresh daemon -> onSwitched replays with persisted authorizedScope { restrictedToMatterIds: [m1.id] }!
+      await h.close();
+      h = await bootTestServer({
+        driver,
+        stateDir: dir,
+        pglite,
+        runtime,
+        policy,
+        plugins: [makeFailOncePlugin(), createMattersPlugin()],
+      });
+
+      assert.equal((await h.storage.sessionGroups!.listPendingSyncIntents(groupId)).length, 0);
+      assert.deepEqual(await coordinatorsOf(m1.id), [B], 'Authorized M1 MUST hand over to B');
+      assert.deepEqual(
+        await coordinatorsOf(m2.id),
+        [A],
+        'P0-1: Unauthorized M2 added after precheck MUST NOT be handed over during replay!',
+      );
+
+      // Part 2: createOrJoin MUST reject with 409 session_group_conflict if revision changes between precheck and locked tx!
+      const sgStorage = h.storage.sessionGroups!;
+      await assert.rejects(
+        () =>
+          sgStorage.createOrJoin({
+            groupId,
+            activeSessionId: B,
+            memberSessionIds: [B, C],
+            activateSessionId: C,
+            beforeCommit: async () => {
+              // Mutate group revision out-of-band during precheck (simulating concurrent write across connections)
+              if (driver === 'sqlite') {
+                const { DatabaseSync } = await import('node:sqlite');
+                const rawDb = new DatabaseSync(join(dir, 'session-groups.sqlite'));
+                try {
+                  rawDb
+                    .prepare('UPDATE session_groups SET revision = revision + 1 WHERE group_id = ?')
+                    .run(groupId);
+                } finally {
+                  rawDb.close();
+                }
+              } else {
+                await pglite!.query(
+                  `UPDATE "pier_sg_f1"."pier_session_groups" SET revision = revision + 1 WHERE group_id = $1`,
+                  [groupId],
+                );
+              }
+            },
+          }),
+        (err: unknown) =>
+          err instanceof PierError && err.status === 409 && err.code === 'session_group_conflict',
+      );
+      const afterConflict = await sgStorage.getByGroupId(groupId);
+      assert.equal(afterConflict?.activeSessionId, B);
+      assert.ok(!afterConflict?.memberSessionIds.includes(C));
+    } finally {
+      await h.close();
+    }
+  });
+
+  test(`[${driver}] F3 P0-2: REST createOrJoin authorizes existing group activeSessionId and write endpoints never fall back to raw group`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-f3-p0-2-${driver}-`));
+    const pglite = driver === 'postgres' ? new PGlite() : undefined;
+    if (pglite) await pglite.waitReady;
+    t.after(async () => {
+      await pglite?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const bobToken = 'tok-f3-bob-p02';
+    let sessionA = '';
+    let allowBobReadA = false;
+    let allowBobReplyA = false;
+
+    const policy: HubAuthPolicy = {
+      resolvePrincipal(req) {
+        if (req.headers.authorization === `Bearer ${bobToken}`) {
+          return { id: 'bob', role: 'user' };
+        }
+        return undefined;
+      },
+      authorizeSession(principal, action, ctx) {
+        if (principal.id !== 'bob') return false;
+        if (ctx.sessionId === sessionA) {
+          return action === 'read' ? allowBobReadA : allowBobReplyA;
+        }
+        // Bob can read/reply B and C
+        return true;
+      },
+    };
+
+    const runtime = createRuntime(dir, ['sess-a', 'sess-b', 'sess-c']);
+    const h = await bootTestServer({
+      driver,
+      stateDir: dir,
+      pglite,
+      runtime,
+      policy,
+    });
+    t.after(() => h.close());
+
+    const A = h.idByNative.get('sess-a')!;
+    const B = h.idByNative.get('sess-b')!;
+    const C = h.idByNative.get('sess-c')!;
+    sessionA = A;
+
+    const bobClient = new PierClient({ baseUrl: h.baseUrl, token: bobToken });
+
+    // Admin creates group [A, B] with activeSessionId = A
+    const { group } = await h.adminClient.createSessionGroup({
+      mode: 'link',
+      sourceSessionId: A,
+      targetSessionId: B,
+    });
+    const groupId = group.groupId;
+
+    // 1. Bob has reply permission on B and C, NOT on A -> POST /session-groups with B+C MUST be rejected with 403!
+    await assert.rejects(
+      () =>
+        bobClient.createSessionGroup({
+          mode: 'link',
+          sourceSessionId: B,
+          targetSessionId: C,
+        }),
+      (err: unknown) => err instanceof PierClientError && err.status === 403,
+    );
+    await assert.rejects(
+      () =>
+        bobClient.createSessionGroup({
+          mode: 'link',
+          sourceSessionId: C,
+          targetSessionId: B,
+        }),
+      (err: unknown) => err instanceof PierClientError && err.status === 403,
+    );
+    const unchanged = await h.adminClient.getSessionGroup(groupId);
+    assert.deepEqual([...unchanged.memberSessionIds].sort(), [A, B].sort());
+    assert.equal(unchanged.activeSessionId, A);
+
+    // 2. Write routes MUST NEVER fall back to returning unfiltered raw group when projection returns undefined!
+    // Grant Bob reply on A (so pre-check passes) while denying read on A (so projectGroupForRequest returns undefined):
+    allowBobReplyA = true;
+    allowBobReadA = false;
+    const addRes = await fetch(`${h.baseUrl}/api/session-groups/${groupId}/members`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${bobToken}`,
+      },
+      body: JSON.stringify({ mode: 'link', sessionId: C }),
+    });
+    assert.equal(
+      addRes.status,
+      403,
+      'POST /members must return 403 when projection is undefined, never raw group',
+    );
+    const addBody = await addRes.text();
+    assert.ok(!addBody.includes(A), '403 body must not leak unauthorized active session ID A');
+
+    // Switch back to A -> projection for active=A is undefined -> POST /switch MUST return 403, never raw group!
+    await h.adminClient.switchSessionGroup(groupId, { toSessionId: B });
+    const switchRes = await fetch(`${h.baseUrl}/api/session-groups/${groupId}/switch`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${bobToken}`,
+      },
+      body: JSON.stringify({ toSessionId: A }),
+    });
+    assert.equal(
+      switchRes.status,
+      403,
+      'POST /switch must return 403 when projection is undefined, never raw group',
+    );
+    const switchBody = await switchRes.text();
+    assert.ok(!switchBody.includes('"handoffHistory"'), '403 body must not leak raw group object');
+  });
+
+  test(`[${driver}] F3 P1-1a: handoverCoordinator persists reverse sync intent atomically inside tx & alreadySoleCoordinator retry drains it`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-f3-p1-1a-${driver}-`));
+    const pglite = driver === 'postgres' ? new PGlite() : undefined;
+    if (pglite) await pglite.waitReady;
+    t.after(async () => {
+      await pglite?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    let store: MattersStore | PostgresMattersStore;
+    if (driver === 'sqlite') {
+      store = new MattersStore(dir);
+    } else {
+      const pgStore = new PostgresMattersStore({
+        driver: 'postgres',
+        schema: 'public',
+        async ping() {
+          return true;
+        },
+        async query<TRow extends Record<string, unknown>>(
+          sql: string,
+          params?: readonly unknown[],
+        ) {
+          const res = await pglite!.query<TRow>(sql, params ? [...params] : undefined);
+          return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+        },
+        async transaction<T>(
+          fn: (tx: {
+            query<R extends Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[],
+            ): Promise<{ rows: R[]; rowCount: number }>;
+          }) => Promise<T>,
+        ): Promise<T> {
+          return pglite!.transaction(async (tx) =>
+            fn({
+              async query<R extends Record<string, unknown>>(
+                sql: string,
+                params?: readonly unknown[],
+              ) {
+                const res = await tx.query<R>(sql, params ? [...params] : undefined);
+                return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+              },
+            }),
+          );
+        },
+      });
+      await pgStore.init();
+      store = pgStore;
+    }
+    t.after(() => store.close());
+
+    const matter = await store.createMatter({ title: 'Atomic Reverse Sync Matter' });
+    await store.assignSession(matter.id, {
+      sessionId: 'sess-a',
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    // 1. Directly invoke store.handoverCoordinator (simulating crash immediately after DB commit, BEFORE any post-commit sync runs!)
+    const opId = randomUUID();
+    const storeRes = await store.handoverCoordinator(matter.id, {
+      fromSessionId: 'sess-a',
+      toSessionId: 'sess-b',
+      requestId: opId,
+    });
+    assert.equal(storeRes.alreadySoleCoordinator, false);
+    assert.ok(storeRes.pendingSessionGroupSync, 'must return persisted pendingSessionGroupSync');
+    assert.equal(storeRes.pendingSessionGroupSync!.operationId, opId);
+
+    const pendingInDb = await store.listPendingSessionGroupSyncs();
+    assert.equal(
+      pendingInDb.length,
+      1,
+      'pending reverse sync row MUST already exist in DB right after handoverCoordinator tx commits',
+    );
+    assert.equal(pendingInDb[0]!.operationId, opId);
+    assert.deepEqual(pendingInDb[0]!.demotedSessionIds, ['sess-a']);
+    assert.equal(pendingInDb[0]!.toSessionId, 'sess-b');
+
+    // 2. Retry executeCoordinatorHandover -> hits alreadySoleCoordinator === true, MUST drain the pending sync into SessionGroup!
+    const createdOrJoined: Array<{ activeSessionId: string; activateSessionId?: string }> = [];
+    const mockHost = {
+      log: () => undefined,
+      emitPluginEvent: () => undefined,
+      notifyWorkspaceChange: () => undefined,
+      readSession: async () => undefined,
+      sessionGroups: {
+        getByGroupId: async () => undefined,
+        getBySessionId: async () => undefined,
+        list: async () => [],
+        createOrJoin: async (input: {
+          activeSessionId: string;
+          activateSessionId?: string;
+          memberSessionIds: readonly string[];
+        }) => {
+          createdOrJoined.push({
+            activeSessionId: input.activeSessionId,
+            activateSessionId: input.activateSessionId,
+          });
+          const now = new Date().toISOString();
+          return {
+            groupId: 'grp-synced',
+            activeSessionId: input.activateSessionId ?? input.activeSessionId,
+            memberSessionIds: [...input.memberSessionIds],
+            members: input.memberSessionIds.map((sid, idx) => ({
+              sessionId: sid,
+              joinedAt: now,
+              orderIndex: idx,
+            })),
+            handoffHistory: [],
+            revision: 1,
+            createdAt: now,
+            updatedAt: now,
+          };
+        },
+        switchActive: async () => {
+          throw new Error('unused');
+        },
+        detachMember: async () => {
+          throw new Error('unused');
+        },
+      },
+    } as unknown as PierPluginServerHost;
+
+    const retryRes = await executeCoordinatorHandover({ store, host: mockHost }, matter.id, {
+      fromSessionId: 'sess-a',
+      toSessionId: 'sess-b',
+      notify: false,
+      requestId: opId,
+    });
+    assert.equal(retryRes.alreadySoleCoordinator, true);
+    assert.equal(
+      createdOrJoined.length,
+      1,
+      'alreadySoleCoordinator retry MUST drain persisted reverse sync intent',
+    );
+    assert.equal(createdOrJoined[0]!.activateSessionId, 'sess-b');
+    assert.equal((await store.listPendingSessionGroupSyncs()).length, 0);
+  });
+
+  test(`[${driver}] F3 P1-1b: same-group failed intent blocks subsequent switch FIFO & absent expected plugin never marks intent completed`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-f3-p1-1b-${driver}-`));
+    const pglite = driver === 'postgres' ? new PGlite() : undefined;
+    if (pglite) await pglite.waitReady;
+    t.after(async () => {
+      await pglite?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const runtime = createRuntime(dir, ['sess-a', 'sess-b', 'sess-c']);
+    let failPair: string | undefined;
+    const executedTransitions: string[] = [];
+
+    const makeOrderedPlugin = (id = 'test-f3-ordered-plugin'): PierPlugin => ({
+      protocolVersion: 1,
+      id,
+      name: `Plugin ${id}`,
+      server(host) {
+        host.registerSessionGroupSwitchHook?.({
+          onSwitched(ctx) {
+            const pair = `${ctx.fromSessionId}->${ctx.toSessionId}`;
+            if (failPair === pair) {
+              throw new Error(`Injected failure for ${pair}`);
+            }
+            executedTransitions.push(`${id}:${pair}`);
+          },
+        });
+      },
+    });
+
+    let h = await bootTestServer({
+      driver,
+      stateDir: dir,
+      pglite,
+      runtime,
+      plugins: [makeOrderedPlugin(), createMattersPlugin()],
+    });
+
+    try {
+      const A = h.idByNative.get('sess-a')!;
+      const B = h.idByNative.get('sess-b')!;
+      const C = h.idByNative.get('sess-c')!;
+
+      const matter = await h.adminMatters.createMatter({ title: 'F3 FIFO Order Matter' });
+      await h.adminMatters.assignSessionMatter(matter.id, {
+        sessionId: A,
+        role: 'coordinator',
+        contextMode: 'collaborate',
+      });
+
+      const created = await h.adminClient.createSessionGroup({
+        mode: 'link',
+        sourceSessionId: A,
+        targetSessionId: B,
+      });
+      const groupId = created.group.groupId;
+      await h.adminClient.addSessionGroupMember(groupId, { mode: 'link', sessionId: C });
+      executedTransitions.length = 0;
+
+      // 1. Fail A -> B on first attempt, then immediately switch B -> C!
+      failPair = `${A}->${B}`;
+      await h.adminClient.switchSessionGroup(groupId, {
+        toSessionId: B,
+        requestId: 'req-fifo-ab',
+      });
+      await h.adminClient.switchSessionGroup(groupId, {
+        toSessionId: C,
+        requestId: 'req-fifo-bc',
+      });
+
+      // B -> C MUST have been blocked by failing A -> B (neither executed nor prematurely marked completed)!
+      const pendingWhileBlocked = await h.storage.sessionGroups!.listPendingSyncIntents(groupId);
+      assert.deepEqual(
+        pendingWhileBlocked.map((i) => i.operationId),
+        ['req-fifo-ab', 'req-fifo-bc'],
+        'P1-1b: B->C must stay pending behind failed A->B in strict per-group FIFO order',
+      );
+      assert.ok(
+        !executedTransitions.some((e) => e.endsWith(`${B}->${C}`)),
+        'P1-1b: B->C hook must NOT run while A->B is still failing',
+      );
+
+      // 2. Reboot WITHOUT test-f3-ordered-plugin -> expected plugin is absent, so intents MUST remain pending!
+      failPair = undefined;
+      await h.close();
+      h = await bootTestServer({
+        driver,
+        stateDir: dir,
+        pglite,
+        runtime,
+        plugins: [createMattersPlugin()],
+      });
+      const pendingWhileAbsent = await h.storage.sessionGroups!.listPendingSyncIntents(groupId);
+      assert.deepEqual(
+        pendingWhileAbsent.map((i) => i.operationId),
+        ['req-fifo-ab', 'req-fifo-bc'],
+        'P1-1b: absent expected plugin MUST keep intents pending instead of marking completed',
+      );
+
+      // 3. Reboot WITH test-f3-ordered-plugin restored -> replays A->B then B->C in exact FIFO order and converges M1 to C!
+      executedTransitions.length = 0;
+      await h.close();
+      h = await bootTestServer({
+        driver,
+        stateDir: dir,
+        pglite,
+        runtime,
+        plugins: [makeOrderedPlugin(), createMattersPlugin()],
+      });
+      assert.deepEqual(await h.storage.sessionGroups!.listPendingSyncIntents(groupId), []);
+      assert.deepEqual(executedTransitions, [
+        `test-f3-ordered-plugin:${A}->${B}`,
+        `test-f3-ordered-plugin:${B}->${C}`,
+      ]);
+      const finalCoords = (await h.adminMatters.getMatter(matter.id)).members
+        .filter((m) => m.role === 'coordinator')
+        .map((m) => m.sessionId);
+      assert.deepEqual(finalCoords, [C], 'Final Matters coordinator MUST converge to C');
+    } finally {
+      await h.close();
+    }
+  });
+
+  test(`[${driver}] F3 P1-6: standalone session delivery admission and first-time createOrJoin serialize on session:<id> gate`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-f3-p1-6-${driver}-`));
+    const pglite = driver === 'postgres' ? new PGlite() : undefined;
+    if (pglite) await pglite.waitReady;
+    t.after(async () => {
+      await pglite?.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const storage =
+      driver === 'sqlite'
+        ? createSqliteHubStorage({ stateDir: dir })
+        : createPostgresHubStorage({
+            stateDir: dir,
+            schema: 'pier_f3_p16',
+            executor: makePgliteExecutor(pglite!),
+          });
+    await storage.init();
+    t.after(() => storage.close());
+
+    const svc = new SessionGroupService({ storage: storage.sessionGroups! });
+
+    // Case 1: Standalone A acquires delivery admission FIRST -> concurrent first-time createOrJoin([A, B], activate: B) MUST wait until admission releases!
+    const eventsOrder: string[] = [];
+    const admission = await svc.acquireDeliveryAdmission({
+      rawTarget: 'standalone-a',
+      candidateSessionId: 'standalone-a',
+      isLogicalTarget: false,
+    });
+    assert.equal(admission.status, 'admitted');
+    eventsOrder.push('delivery_admitted');
+
+    let createFinished = false;
+    const createPromise = svc
+      .createOrJoin({
+        activeSessionId: 'standalone-a',
+        memberSessionIds: ['standalone-a', 'standalone-b'],
+        activateSessionId: 'standalone-b',
+      })
+      .then((grp) => {
+        createFinished = true;
+        eventsOrder.push('group_created');
+        return grp;
+      });
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      createFinished,
+      false,
+      'P1-6: first-time createOrJoin MUST block on session:standalone-a while delivery admission is held',
+    );
+    assert.equal(await svc.getBySessionId('standalone-a'), undefined);
+
+    eventsOrder.push('delivery_released');
+    admission.release();
+    const createdGroup = await createPromise;
+    assert.equal(createdGroup.activeSessionId, 'standalone-b');
+    assert.deepEqual(eventsOrder, ['delivery_admitted', 'delivery_released', 'group_created']);
+
+    // Case 2: First-time createOrJoin([standalone-c, standalone-d], activate: d) holds session:c while inside beforeSwitch ->
+    // concurrent delivery admission for standalone-c MUST block until createOrJoin commits and then reject with 409!
+    let enteredBeforeSwitch!: () => void;
+    const beforeSwitchReached = new Promise<void>((r) => {
+      enteredBeforeSwitch = r;
+    });
+    let releaseBeforeSwitch!: () => void;
+    const holdBeforeSwitch = new Promise<void>((r) => {
+      releaseBeforeSwitch = r;
+    });
+    svc.registerSwitchHook('test-p1-6-hold', {
+      async beforeSwitch(ctx) {
+        if (ctx.fromSessionId === 'standalone-c') {
+          enteredBeforeSwitch();
+          await holdBeforeSwitch;
+        }
+      },
+    });
+
+    const createCD = svc.createOrJoin({
+      activeSessionId: 'standalone-c',
+      memberSessionIds: ['standalone-c', 'standalone-d'],
+      activateSessionId: 'standalone-d',
+    });
+    await beforeSwitchReached;
+
+    let admissionSettled = false;
+    const admissionC = svc
+      .acquireDeliveryAdmission({
+        rawTarget: 'standalone-c',
+        candidateSessionId: 'standalone-c',
+        isLogicalTarget: false,
+      })
+      .finally(() => {
+        admissionSettled = true;
+      });
+
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      admissionSettled,
+      false,
+      'P1-6: standalone delivery admission MUST wait for in-flight first-time createOrJoin',
+    );
+
+    releaseBeforeSwitch();
+    await createCD;
+    await assert.rejects(
+      () => admissionC,
+      (err: unknown) =>
+        err instanceof PierError &&
+        err.status === 409 &&
+        err.code === 'session_group_inactive_member',
+    );
+  });
+}

@@ -52,6 +52,13 @@ export async function shouldRollbackFailedSwitch(
         return false;
       }
     } catch (err) {
+      if (
+        err instanceof PierError &&
+        (err.code === 'succession_adapter_unavailable' ||
+          err.code === 'succession_candidate_not_found')
+      ) {
+        return true;
+      }
       ctx.host.log('warn', 'pier.standby.rollback_inspect_failed', {
         dutyId: duty.id,
         requestId,
@@ -164,8 +171,10 @@ export async function commitDurableReturn(
   },
 ): Promise<StandbyDuty> {
   const commitIso = ctx.nowIso();
+  const returnedToOriginSession =
+    params.duty.targetKind === 'session' && params.toSessionId === params.duty.originSessionId;
   const redirect: StandaloneRedirectWrite | undefined =
-    params.duty.targetKind === 'session'
+    params.duty.targetKind === 'session' && !returnedToOriginSession
       ? {
           fromSessionId: params.fromSessionId,
           toSessionId: params.toSessionId,
@@ -173,6 +182,9 @@ export async function commitDurableReturn(
           updatedAt: commitIso,
         }
       : undefined;
+  const deleteRedirectSessionIds = returnedToOriginSession
+    ? [params.duty.originSessionId, params.fromSessionId, params.duty.standbySessionId]
+    : undefined;
 
   const updated = (await ctx.store.completeDutySwitch(
     params.duty.id,
@@ -184,6 +196,7 @@ export async function commitDurableReturn(
       updatedAt: commitIso,
     },
     redirect,
+    deleteRedirectSessionIds ? { deleteRedirectSessionIds } : undefined,
   )) ?? {
     ...params.duty,
     status: 'returned' as const,

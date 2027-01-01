@@ -12,7 +12,10 @@ import {
   type StoredSyncIntentRow,
   type SyncIntentInsertRecord,
 } from './session-groups-sync.ts';
-import type { SessionGroupSyncIntent } from './session-groups-types.ts';
+import type {
+  SessionGroupAuthorizedScopesByPlugin,
+  SessionGroupSyncIntent,
+} from './session-groups-types.ts';
 
 export const SQLITE_SESSION_GROUPS_SCHEMA = `
   CREATE TABLE IF NOT EXISTS session_groups (
@@ -45,6 +48,26 @@ export const SQLITE_SESSION_GROUPS_SCHEMA = `
   ${SQLITE_SESSION_GROUP_SYNC_INTENTS_SCHEMA}
 `;
 
+export function ensureSqliteSyncIntentsColumns(db: DatabaseSync): void {
+  const existing = new Set(
+    (
+      db.prepare('PRAGMA table_info(session_group_sync_intents)').all() as unknown as Array<{
+        name: string;
+      }>
+    ).map((row) => row.name),
+  );
+  const requiredColumns: ReadonlyArray<readonly [string, string]> = [
+    ['authorized_scopes_json', 'TEXT'],
+    ['expected_plugins_json', 'TEXT'],
+    ['completed_plugins_json', 'TEXT'],
+  ];
+  for (const [col, def] of requiredColumns) {
+    if (!existing.has(col)) {
+      db.exec(`ALTER TABLE session_group_sync_intents ADD COLUMN ${col} ${def}`);
+    }
+  }
+}
+
 export function insertSqliteSyncIntents(
   db: DatabaseSync,
   records: readonly SyncIntentInsertRecord[],
@@ -55,8 +78,9 @@ export function insertSqliteSyncIntents(
        operation_id, event_kind, group_id, from_session_id, to_session_id,
        removed_session_id, promoted_session_id, previous_active_session_id,
        member_session_ids_json, previous_group_json, next_group_json,
-       reason, request_id, sync_status, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+       reason, request_id, authorized_scopes_json, expected_plugins_json, completed_plugins_json,
+       sync_status, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
   );
   for (const record of records) {
     stmt.run(
@@ -73,6 +97,9 @@ export function insertSqliteSyncIntents(
       record.nextGroupJson,
       record.reason,
       record.requestId,
+      record.authorizedScopesJson,
+      record.expectedPluginsJson,
+      record.completedPluginsJson,
       record.createdAt,
       record.createdAt,
     );
@@ -86,7 +113,8 @@ export function listSqlitePendingSyncIntents(
   const baseSelect = `SELECT operation_id, event_kind, group_id, from_session_id, to_session_id,
             removed_session_id, promoted_session_id, previous_active_session_id,
             member_session_ids_json, previous_group_json, next_group_json,
-            reason, request_id, sync_status, created_at, updated_at
+            reason, request_id, authorized_scopes_json, expected_plugins_json, completed_plugins_json,
+            sync_status, created_at, updated_at
      FROM session_group_sync_intents`;
   const rows = groupId
     ? (db
@@ -104,6 +132,20 @@ export function listSqlitePendingSyncIntents(
         )
         .all() as unknown as StoredSyncIntentRow[]);
   return rows.map(hydrateSyncIntentRow);
+}
+
+export function updateSqliteSyncIntentCompletedPlugins(
+  db: DatabaseSync,
+  operationId: string,
+  completedPluginIds: readonly string[],
+): void {
+  const now = new Date().toISOString();
+  const deduped = [...new Set(completedPluginIds.map((id) => id.trim()).filter(Boolean))];
+  db.prepare(
+    `UPDATE session_group_sync_intents
+     SET completed_plugins_json = ?, updated_at = ?
+     WHERE operation_id = ?`,
+  ).run(JSON.stringify(deduped), now, operationId);
 }
 
 export function markSqliteSyncIntentCompleted(db: DatabaseSync, operationId: string): void {
@@ -137,13 +179,41 @@ export function executeSqliteCreateOrJoinTx(
     prospectiveGroupId: string;
     norm: NormalizedCreateOrJoin;
     requestId?: string;
+    authorizedScopesByTransition?: ReadonlyMap<string, SessionGroupAuthorizedScopesByPlugin>;
+    expectedSwitchedPluginIds?: readonly string[];
   },
 ): SessionGroup {
-  const { existingGroup, targetGroupId, prospectiveGroupId, norm, requestId } = params;
+  const {
+    existingGroup,
+    targetGroupId,
+    prospectiveGroupId,
+    norm,
+    requestId,
+    authorizedScopesByTransition,
+    expectedSwitchedPluginIds,
+  } = params;
   const now = new Date().toISOString();
   if (existingGroup && targetGroupId) {
     const current = deps.readGroupSync(tx, targetGroupId);
-    if (!current) throw new PierError('session_group_not_found', '逻辑会话组不存在。', 404);
+    if (
+      !current ||
+      current.groupId !== existingGroup.groupId ||
+      current.revision !== existingGroup.revision
+    ) {
+      throw new PierError(
+        'session_group_conflict',
+        '逻辑会话组在预检后已被并发修改，请刷新后重试。',
+        409,
+        undefined,
+        current
+          ? {
+              groupId: current.groupId,
+              activeSessionId: current.activeSessionId,
+              revision: current.revision,
+            }
+          : { groupId: existingGroup.groupId },
+      );
+    }
     const existingMembers = new Set(current.memberSessionIds);
     let nextOrder = current.members.reduce((max, m) => Math.max(max, m.orderIndex), -1) + 1;
     let mutated = false;
@@ -206,10 +276,51 @@ export function executeSqliteCreateOrJoinTx(
         primaryHandoffId,
         reason: norm.reason,
         requestId,
+        authorizedScopesByTransition,
+        expectedPluginIds: expectedSwitchedPluginIds,
         createdAt: now,
       }),
     );
     return updated;
+  }
+
+  // Precheck observed no existing group: verify inside tx that neither requested group nor any member joined a group since precheck.
+  if (norm.requestedGroupId) {
+    const concurrentGroup = deps.readGroupSync(tx, norm.requestedGroupId);
+    if (concurrentGroup) {
+      throw new PierError(
+        'session_group_conflict',
+        '逻辑会话组在预检后已被并发创建，请刷新后重试。',
+        409,
+        undefined,
+        {
+          groupId: concurrentGroup.groupId,
+          activeSessionId: concurrentGroup.activeSessionId,
+          revision: concurrentGroup.revision,
+        },
+      );
+    }
+  }
+  for (const sid of norm.orderedMemberIds) {
+    const conflict = tx
+      .prepare('SELECT group_id FROM session_group_members WHERE session_id = ?')
+      .get(sid) as { group_id: string } | undefined;
+    if (conflict) {
+      const concurrentGroup = deps.readGroupSync(tx, conflict.group_id);
+      throw new PierError(
+        'session_group_conflict',
+        '逻辑会话组在预检后已被并发创建，请刷新后重试。',
+        409,
+        undefined,
+        concurrentGroup
+          ? {
+              groupId: concurrentGroup.groupId,
+              activeSessionId: concurrentGroup.activeSessionId,
+              revision: concurrentGroup.revision,
+            }
+          : { groupId: conflict.group_id },
+      );
+    }
   }
 
   if (norm.orderedMemberIds.length < 2) {
@@ -255,6 +366,8 @@ export function executeSqliteCreateOrJoinTx(
       createdGroup: created,
       primaryHandoffId,
       requestId,
+      authorizedScopesByTransition,
+      expectedPluginIds: expectedSwitchedPluginIds,
       createdAt: now,
     }),
   );

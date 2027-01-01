@@ -109,10 +109,17 @@ export interface SessionGroupSwitchContext {
   readonly internalSystem?: boolean;
 }
 
+export interface SessionGroupBeforeSwitchResult {
+  /** Optional plugin-owned read-only authorization snapshot persisted with the durable sync intent. */
+  readonly authorizedScope?: Readonly<Record<string, unknown>>;
+}
+
 export interface SessionGroupSwitchedContext extends SessionGroupSwitchContext {
   readonly nextGroup: SessionGroup;
   /** Durable idempotency key for post-commit synchronization and restart replay. */
   readonly operationId: string;
+  /** Optional plugin-owned authorization snapshot captured during `beforeSwitch` and persisted atomically. */
+  readonly authorizedScope?: Readonly<Record<string, unknown>>;
 }
 
 export interface SessionGroupDissolvedContext {
@@ -128,7 +135,9 @@ export interface SessionGroupDissolvedContext {
 
 export interface SessionGroupSwitchHook {
   /** Strictly read-only pre-commit guard (authorization and invariant checks). Must not mutate external state. */
-  beforeSwitch?(ctx: SessionGroupSwitchContext): void | Promise<void>;
+  beforeSwitch?(
+    ctx: SessionGroupSwitchContext,
+  ): void | SessionGroupBeforeSwitchResult | Promise<void | SessionGroupBeforeSwitchResult>;
   /** Post-commit notification invoked after durable commit and replayed on restart until completed. */
   onSwitched?(ctx: SessionGroupSwitchedContext): void | Promise<void>;
   /** Post-commit notification invoked when a group dissolves (<= 1 member remaining) and replayed until completed. */

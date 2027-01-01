@@ -195,12 +195,24 @@ async function applyPendingMatterSessionGroupSync(
   }
 }
 
+export async function consumePendingMatterSessionGroupSync(
+  host: PierPluginServerHost,
+  store: MattersStoreLike,
+  record: MatterSessionGroupPendingSync,
+): Promise<boolean> {
+  return applyPendingMatterSessionGroupSync(host, store, record);
+}
+
 export async function reconcilePendingMatterSessionGroupSyncs(
   host: PierPluginServerHost,
   store: MattersStoreLike,
+  filterMatterId?: string,
 ): Promise<number> {
   if (!host.sessionGroups || !store.listPendingSessionGroupSyncs) return 0;
-  const pending = await store.listPendingSessionGroupSyncs();
+  const allPending = await store.listPendingSessionGroupSyncs();
+  const pending = filterMatterId
+    ? allPending.filter((record) => record.matterId === filterMatterId)
+    : allPending;
   let completed = 0;
   for (const record of pending) {
     const matter = await store.getMatter(record.matterId);
@@ -309,10 +321,14 @@ export function registerMatterSessionGroupBridge(
       async beforeSwitch(ctx) {
         const inFlight = getInFlightSessionGroupSync(host);
         const key = sessionGroupSyncKey(ctx.fromSessionId, ctx.toSessionId);
-        if (inFlight.has(key)) return;
+        if (inFlight.has(key)) {
+          return { authorizedScope: { restrictedToMatterIds: [] } };
+        }
 
         const affectedMatters = await listActiveCoordinatorMatters(store, ctx.fromSessionId);
-        if (affectedMatters.length === 0) return;
+        if (affectedMatters.length === 0) {
+          return { authorizedScope: { restrictedToMatterIds: [] } };
+        }
 
         await assertSessionGroupable(host, ctx.toSessionId);
 
@@ -354,15 +370,33 @@ export function registerMatterSessionGroupBridge(
           );
           assertNoHandoverCycles(ctx.toSessionId, transferRows, openInSubtree);
         }
+
+        // Bind post-commit handover strictly to the exact matters checked & authorized at precheck (P0-1).
+        return {
+          authorizedScope: {
+            restrictedToMatterIds: affectedMatters.map((m) => m.id),
+          },
+        };
       },
 
-      /** Post-commit idempotent handover synchronized via durable operationId. */
+      /** Post-commit idempotent handover synchronized via durable operationId & authorizedScope. */
       async onSwitched(ctx) {
         const inFlight = getInFlightSessionGroupSync(host);
         const key = sessionGroupSyncKey(ctx.fromSessionId, ctx.toSessionId);
         if (inFlight.has(key)) return;
 
-        const affectedMatters = await listActiveCoordinatorMatters(store, ctx.fromSessionId);
+        const rawWhitelist = ctx.authorizedScope?.restrictedToMatterIds;
+        const restrictedIds = Array.isArray(rawWhitelist)
+          ? new Set(
+              rawWhitelist.filter((id): id is string => typeof id === 'string' && id.length > 0),
+            )
+          : undefined;
+        if (restrictedIds && restrictedIds.size === 0) return;
+
+        const currentMatters = await listActiveCoordinatorMatters(store, ctx.fromSessionId);
+        const affectedMatters = restrictedIds
+          ? currentMatters.filter((m) => restrictedIds.has(m.id))
+          : currentMatters;
         if (affectedMatters.length === 0) return;
 
         await assertSessionGroupable(host, ctx.toSessionId);
@@ -376,6 +410,7 @@ export function registerMatterSessionGroupBridge(
               notify: false,
               ...(ctx.reason ? { note: `session_group_switch:${ctx.reason}` } : {}),
               requestId: ctx.operationId,
+              skipSessionGroupSync: true,
             });
           }
         } finally {

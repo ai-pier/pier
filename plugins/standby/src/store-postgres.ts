@@ -35,6 +35,7 @@ import type {
   StandaloneRedirectWrite,
   StandbyStoreLike,
   UpdateDutyExpected,
+  UpdateDutyOptions,
   UpdateDutyPatch,
   WorkerStandbyExpected,
 } from './store-types.ts';
@@ -229,10 +230,13 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     await this.db.transaction((tx) => this.writeStandaloneRedirectInTx(tx, input));
   }
 
-  async deleteRedirectsForSessions(sessionIds: readonly string[]): Promise<number> {
+  private async deleteRedirectsForSessionsInTx(
+    tx: PluginSqlExecutor,
+    sessionIds: readonly string[],
+  ): Promise<number> {
     const ids = normalizeRedirectSessionIds(sessionIds);
     if (ids.length === 0) return 0;
-    const res = await this.db.query(
+    const res = await tx.query(
       `DELETE FROM ${this.redirectsTable}
        WHERE from_session_id = ANY($1::text[])
           OR to_session_id = ANY($1::text[])
@@ -240,6 +244,12 @@ export class PostgresStandbyStore implements StandbyStoreLike {
       [ids],
     );
     return res.rowCount ?? 0;
+  }
+
+  async deleteRedirectsForSessions(sessionIds: readonly string[]): Promise<number> {
+    const ids = normalizeRedirectSessionIds(sessionIds);
+    if (ids.length === 0) return 0;
+    return this.db.transaction((tx) => this.deleteRedirectsForSessionsInTx(tx, ids));
   }
 
   async listDuties(filter: ListDutiesFilter = {}): Promise<StandbyDuty[]> {
@@ -333,8 +343,10 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     id: string,
     patch: UpdateDutyPatch,
     redirect?: StandaloneRedirectWrite,
+    options?: UpdateDutyOptions,
   ): Promise<StandbyDuty | undefined> {
     const entries = collectDutyPatchColumns(patch);
+    const deleteIds = options?.deleteRedirectSessionIds ?? [];
     try {
       return await this.db.transaction(async (tx) => {
         let updated: StandbyDuty | undefined;
@@ -355,6 +367,9 @@ export class PostgresStandbyStore implements StandbyStoreLike {
           );
           updated = res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
         }
+        if (updated && deleteIds.length > 0) {
+          await this.deleteRedirectsForSessionsInTx(tx, deleteIds);
+        }
         if (updated && redirect) {
           await this.writeStandaloneRedirectInTx(tx, redirect);
         }
@@ -369,34 +384,52 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     id: string,
     patch: UpdateDutyPatch,
     expected?: UpdateDutyExpected,
+    options?: UpdateDutyOptions,
   ): Promise<StandbyDuty | undefined> {
     const entries = collectDutyPatchColumns(patch);
-    if (entries.length === 0) return this.getDuty(id);
-    const sets = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
-    const params: unknown[] = entries.map(([, val]) => val);
-    const pushWhere = (col: string, val: string): string => {
-      params.push(val);
-      return `${col} = $${params.length}`;
-    };
-    const where: string[] = [pushWhere('id', id)];
-    if (expected?.status !== undefined) {
-      where.push(pushWhere('status', expected.status));
-    }
-    if (expected?.standbySessionId !== undefined) {
-      where.push(pushWhere('standby_session_id', expected.standbySessionId));
-    }
-    if (expected?.updatedAt !== undefined) {
-      where.push(pushWhere('updated_at', expected.updatedAt));
-    }
+    const deleteIds = options?.deleteRedirectSessionIds ?? [];
+    if (entries.length === 0 && deleteIds.length === 0) return this.getDuty(id);
     try {
-      const res = await this.db.query<DutyRow & Record<string, unknown>>(
-        `UPDATE ${this.dutiesTable}
-         SET ${sets}
-         WHERE ${where.join(' AND ')}
-         RETURNING *`,
-        params,
-      );
-      return res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
+      return await this.db.transaction(async (tx) => {
+        let updated: StandbyDuty | undefined;
+        if (entries.length > 0) {
+          const sets = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
+          const params: unknown[] = entries.map(([, val]) => val);
+          const pushWhere = (col: string, val: string): string => {
+            params.push(val);
+            return `${col} = $${params.length}`;
+          };
+          const where: string[] = [pushWhere('id', id)];
+          if (expected?.status !== undefined) {
+            where.push(pushWhere('status', expected.status));
+          }
+          if (expected?.standbySessionId !== undefined) {
+            where.push(pushWhere('standby_session_id', expected.standbySessionId));
+          }
+          if (expected?.updatedAt !== undefined) {
+            where.push(pushWhere('updated_at', expected.updatedAt));
+          }
+          const res = await tx.query<DutyRow & Record<string, unknown>>(
+            `UPDATE ${this.dutiesTable}
+             SET ${sets}
+             WHERE ${where.join(' AND ')}
+             RETURNING *`,
+            params,
+          );
+          if (!res.rows[0]) return undefined;
+          updated = mapDutyRow(res.rows[0]);
+        } else {
+          const res = await tx.query<DutyRow & Record<string, unknown>>(
+            `SELECT * FROM ${this.dutiesTable} WHERE id = $1`,
+            [id],
+          );
+          updated = res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
+        }
+        if (updated && deleteIds.length > 0) {
+          await this.deleteRedirectsForSessionsInTx(tx, deleteIds);
+        }
+        return updated;
+      });
     } catch (err) {
       mapUniqueConstraintError(err);
     }

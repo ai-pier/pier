@@ -85,6 +85,8 @@ export type HandoverCoordinatorInput = {
   notifyIncoming?: boolean;
   askBrief?: boolean;
   requestId?: string;
+  /** Internal flag: skip persisting a reverse SessionGroup sync intent (used when handover was initiated by SessionGroup onSwitched). */
+  skipSessionGroupSync?: boolean;
 };
 
 export interface StoreHandoverCoordinatorInput {
@@ -95,6 +97,12 @@ export interface StoreHandoverCoordinatorInput {
   toSessionId: string;
   fromSessionId?: string;
   contextMode?: MatterContextMode;
+  /** Deterministic operation ID for the atomic SessionGroup reverse-sync intent. */
+  requestId?: string;
+  /** Reason stored on the atomic SessionGroup reverse-sync intent. */
+  sessionGroupSyncReason?: string;
+  /** Skip recording a reverse SessionGroup sync intent inside the handover transaction. */
+  skipSessionGroupSync?: boolean;
 }
 
 export interface StoreHandoverCoordinatorResult {
@@ -105,6 +113,8 @@ export interface StoreHandoverCoordinatorResult {
   reboundDirectoryIds: string[];
   alreadySoleCoordinator: boolean;
   releasedSupervisors: string[];
+  /** Atomically persisted reverse SessionGroup sync intent created inside the handover transaction. */
+  pendingSessionGroupSync?: import('./store-session-group-sync.ts').MatterSessionGroupPendingSync;
 }
 
 export interface HandoverNotificationStatus {

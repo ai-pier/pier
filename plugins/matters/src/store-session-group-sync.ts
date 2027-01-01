@@ -164,8 +164,9 @@ export async function migrateSessionGroupSyncPostgresV36(
   );
 }
 
-export async function recordPendingSessionGroupSyncPostgres(
-  db: PluginPostgresDatabaseContext,
+export async function recordPendingSessionGroupSyncInPgTx(
+  exec: PluginSqlExecutor,
+  schema: string,
   input: {
     operationId: string;
     matterId: string;
@@ -175,9 +176,9 @@ export async function recordPendingSessionGroupSyncPostgres(
     reason: string;
   },
 ): Promise<MatterSessionGroupPendingSync> {
-  const table = pgSessionGroupSyncTable(db.schema);
+  const table = pgSessionGroupSyncTable(schema);
   const now = new Date().toISOString();
-  await db.query(
+  await exec.query(
     `INSERT INTO ${table} (
        operation_id, matter_id, matter_title, demoted_session_ids_json,
        to_session_id, reason, status, created_at, updated_at
@@ -194,7 +195,7 @@ export async function recordPendingSessionGroupSyncPostgres(
       now,
     ],
   );
-  const res = await db.query<RawPendingSyncRow>(
+  const res = await exec.query<RawPendingSyncRow>(
     `SELECT operation_id, matter_id, matter_title, demoted_session_ids_json,
             to_session_id, reason, status, created_at, updated_at
      FROM ${table}
@@ -202,6 +203,20 @@ export async function recordPendingSessionGroupSyncPostgres(
     [input.operationId],
   );
   return parsePendingSyncRow(res.rows[0]!);
+}
+
+export async function recordPendingSessionGroupSyncPostgres(
+  db: PluginPostgresDatabaseContext,
+  input: {
+    operationId: string;
+    matterId: string;
+    matterTitle: string;
+    demotedSessionIds: readonly string[];
+    toSessionId: string;
+    reason: string;
+  },
+): Promise<MatterSessionGroupPendingSync> {
+  return recordPendingSessionGroupSyncInPgTx(db, db.schema, input);
 }
 
 export async function listPendingSessionGroupSyncsPostgres(

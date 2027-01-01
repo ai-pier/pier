@@ -337,44 +337,46 @@ export async function executeStandbyHandover(
     }
   }
 
-  if (
-    classification.targetKind !== 'session' &&
-    classification.successionCandidate &&
-    classification.successionCandidate.sessionId === input.fromSessionId &&
-    host.executeSessionSuccession
-  ) {
-    try {
-      const result = await host.executeSessionSuccession({
-        fromSessionId: input.fromSessionId,
-        groupId: classification.successionCandidate.groupId,
-        reason: 'escape',
-        requestId,
-        distillBeforeCutover: false,
-        note: input.note,
-        targetOverride: buildTargetOverride(input.target),
-        ...(input.request !== undefined && { request: input.request }),
-      });
-      const groupId = await ensureSessionsInSameGroup(
-        host,
-        input.fromSessionId,
-        result.toSessionId,
-        groupReason,
+  if (classification.targetKind !== 'session') {
+    if (!host.executeSessionSuccession) {
+      throw new PierError(
+        'succession_adapter_unavailable',
+        `目标会话属于 ${classification.targetKind}，但接班适配器不可用，已拒绝降级创建普通会话。`,
+        503,
       );
-      return {
-        toSessionId: result.toSessionId,
-        targetKind: classification.targetKind,
-        matterId: result.groupId || classification.matterId,
-        ...(groupId && { groupId }),
-      };
-    } catch (error) {
-      if (
-        !(error instanceof PierError) ||
-        (error.code !== 'succession_candidate_not_found' &&
-          error.code !== 'succession_adapter_unavailable')
-      ) {
-        throw error;
-      }
     }
+    if (
+      !classification.successionCandidate ||
+      classification.successionCandidate.sessionId !== input.fromSessionId
+    ) {
+      throw new PierError(
+        'succession_candidate_not_found',
+        `未找到会话 ${input.fromSessionId} 对应的权威接班候选人，已拒绝降级创建普通会话。`,
+        409,
+      );
+    }
+    const result = await host.executeSessionSuccession({
+      fromSessionId: input.fromSessionId,
+      groupId: classification.successionCandidate.groupId,
+      reason: 'escape',
+      requestId,
+      distillBeforeCutover: false,
+      note: input.note,
+      targetOverride: buildTargetOverride(input.target),
+      ...(input.request !== undefined && { request: input.request }),
+    });
+    const groupId = await ensureSessionsInSameGroup(
+      host,
+      input.fromSessionId,
+      result.toSessionId,
+      groupReason,
+    );
+    return {
+      toSessionId: result.toSessionId,
+      targetKind: classification.targetKind,
+      matterId: result.groupId || classification.matterId,
+      ...(groupId && { groupId }),
+    };
   }
 
   const [config, detail] = await Promise.all([

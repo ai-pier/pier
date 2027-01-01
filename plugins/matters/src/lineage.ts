@@ -91,6 +91,7 @@ export async function inheritSessionLineage(
         toSessionId: newSessionId,
         contextMode: link.contextMode,
         preserveFocus: true,
+        skipSessionGroupSync: true,
       });
       supervisorDelegations += moved.transferredDelegations.length;
     }
@@ -141,6 +142,7 @@ export async function inheritSessionLineage(
       toSessionId: newSessionId,
       fromSessionId: sourceSessionId,
       contextMode,
+      skipSessionGroupSync: true,
     });
     handoverSupervisorDelegations = handover.transferredDelegations.length;
     await inheritPilot();

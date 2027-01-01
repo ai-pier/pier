@@ -3,7 +3,10 @@ import type { SqlExecutor } from './types.ts';
 import { buildInputBindingsMigration } from './input-binding/postgres-migration.ts';
 import { buildWebSessionsMigration } from './postgres-web-sessions.ts';
 import { buildSessionGroupsMigration } from './postgres-session-groups.ts';
-import { buildSessionGroupSyncIntentsMigration } from './session-groups-sync.ts';
+import {
+  buildSessionGroupSyncIntentsMigration,
+  buildSessionGroupSyncIntentsV27Migration,
+} from './session-groups-sync.ts';
 
 export const VALID_POSTGRES_SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
 
@@ -541,6 +544,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
   buildInputBindingsMigration(),
   buildSessionGroupsMigration((rawSchema) => postgresTables(rawSchema)),
   buildSessionGroupSyncIntentsMigration((rawSchema) => postgresTables(rawSchema)),
+  buildSessionGroupSyncIntentsV27Migration((rawSchema) => postgresTables(rawSchema)),
 ];
 
 /**

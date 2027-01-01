@@ -1,9 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { PierError } from '@ai-pier/core';
 import { callback } from './callback-state.ts';
 import type { MatterDelegation } from './model.ts';
 import { mapDelegation, mapMatter } from './store-logic.ts';
 import { manualOverrideSQL, sqliteTables } from './store-intake.ts';
+import {
+  recordPendingSessionGroupSyncSqlite,
+  type MatterSessionGroupPendingSync,
+} from './store-session-group-sync.ts';
 import type { BindingRow, DelegationRow, MatterRow } from './store-types.ts';
 import type {
   StoreHandoverCoordinatorInput,
@@ -403,6 +408,20 @@ export function handoverCoordinatorSqlite(
     for (const id of [toSessionId, ...demotedCoordinatorIds])
       override.run({ $1: id, $2: matterId });
     db.prepare('UPDATE matters SET updated_at = ? WHERE id = ?').run(now, matterId);
+
+    let pendingSessionGroupSync: MatterSessionGroupPendingSync | undefined;
+    const syncDemotedIds = demotedCoordinatorIds.filter((id) => id !== toSessionId);
+    if (!input.skipSessionGroupSync && syncDemotedIds.length > 0) {
+      pendingSessionGroupSync = recordPendingSessionGroupSyncSqlite(db, {
+        operationId: input.requestId?.trim() || randomUUID(),
+        matterId,
+        matterTitle: matter.title,
+        demotedSessionIds: syncDemotedIds,
+        toSessionId,
+        reason: input.sessionGroupSyncReason?.trim() || 'matter_handover',
+      });
+    }
+
     db.exec('COMMIT');
 
     return {
@@ -413,6 +432,7 @@ export function handoverCoordinatorSqlite(
       reboundDirectoryIds,
       alreadySoleCoordinator: false,
       releasedSupervisors: [...releasedSet],
+      ...(pendingSessionGroupSync && { pendingSessionGroupSync }),
     };
   } catch (error) {
     db.exec('ROLLBACK');

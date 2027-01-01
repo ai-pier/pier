@@ -183,6 +183,13 @@ export async function executeReturnLocked(
         duty.targetKind === 'session'
           ? { targetKind: 'session' }
           : await classifyTarget(ctx.host, duty.standbySessionId, duty.matterId);
+      if (duty.targetKind !== 'session' && classification.targetKind === 'session') {
+        throw new PierError(
+          'succession_candidate_not_found',
+          `顶班目标 ${duty.standbySessionId} 属于 ${duty.targetKind}，当前无法确认其权威接班状态，已拒绝降级创建普通会话。`,
+          409,
+        );
+      }
       const handover = await executeStandbyHandover(ctx.host, {
         fromSessionId: duty.standbySessionId,
         matterId: duty.matterId,

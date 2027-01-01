@@ -15,7 +15,10 @@ import {
   type StoredSyncIntentRow,
   type SyncIntentInsertRecord,
 } from './session-groups-sync.ts';
-import type { SessionGroupSyncIntent } from './session-groups-types.ts';
+import type {
+  SessionGroupAuthorizedScopesByPlugin,
+  SessionGroupSyncIntent,
+} from './session-groups-types.ts';
 
 type PgSyncIntentRow = StoredSyncIntentRow & Record<string, unknown>;
 
@@ -80,8 +83,9 @@ export async function insertPostgresSyncIntents(
          operation_id, event_kind, group_id, from_session_id, to_session_id,
          removed_session_id, promoted_session_id, previous_active_session_id,
          member_session_ids_json, previous_group_json, next_group_json,
-         reason, request_id, sync_status, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'pending', $14, $15)
+         reason, request_id, authorized_scopes_json, expected_plugins_json, completed_plugins_json,
+         sync_status, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, 'pending', $17, $18)
        ON CONFLICT (operation_id) DO NOTHING`,
       [
         record.operationId,
@@ -97,6 +101,9 @@ export async function insertPostgresSyncIntents(
         record.nextGroupJson,
         record.reason,
         record.requestId,
+        record.authorizedScopesJson,
+        record.expectedPluginsJson,
+        record.completedPluginsJson,
         record.createdAt,
         record.createdAt,
       ],
@@ -112,21 +119,38 @@ export async function listPostgresPendingSyncIntents(
   const baseSelect = `SELECT operation_id, event_kind, group_id, from_session_id, to_session_id,
             removed_session_id, promoted_session_id, previous_active_session_id,
             member_session_ids_json, previous_group_json, next_group_json,
-            reason, request_id, sync_status, created_at, updated_at
+            reason, request_id, authorized_scopes_json, expected_plugins_json, completed_plugins_json,
+            sync_status, created_at, updated_at
      FROM ${table}`;
   const res = groupId
     ? await exec.query<PgSyncIntentRow>(
         `${baseSelect}
          WHERE sync_status = 'pending' AND group_id = $1
-         ORDER BY created_at ASC, operation_id ASC`,
+         ORDER BY created_at ASC, seq ASC, operation_id ASC`,
         [groupId.trim()],
       )
     : await exec.query<PgSyncIntentRow>(
         `${baseSelect}
          WHERE sync_status = 'pending'
-         ORDER BY created_at ASC, operation_id ASC`,
+         ORDER BY created_at ASC, seq ASC, operation_id ASC`,
       );
   return res.rows.map(hydrateSyncIntentRow);
+}
+
+export async function updatePostgresSyncIntentCompletedPlugins(
+  exec: SqlExecutor,
+  table: string,
+  operationId: string,
+  completedPluginIds: readonly string[],
+): Promise<void> {
+  const now = new Date().toISOString();
+  const deduped = [...new Set(completedPluginIds.map((id) => id.trim()).filter(Boolean))];
+  await exec.query(
+    `UPDATE ${table}
+     SET completed_plugins_json = $1, updated_at = $2
+     WHERE operation_id = $3`,
+    [JSON.stringify(deduped), now, operationId],
+  );
 }
 
 export async function markPostgresSyncIntentCompleted(
@@ -172,13 +196,24 @@ export async function executePostgresCreateOrJoinTx(
     pruneHandoffs(exec: SqlExecutor, groupId: string): Promise<void>;
   },
   params: {
+    preExistingGroup: SessionGroup | undefined;
     norm: NormalizedCreateOrJoin;
     sortedMemberIds: readonly string[];
     prospectiveGroupId: string;
     requestId?: string;
+    authorizedScopesByTransition?: ReadonlyMap<string, SessionGroupAuthorizedScopesByPlugin>;
+    expectedSwitchedPluginIds?: readonly string[];
   },
 ): Promise<SessionGroup> {
-  const { norm, sortedMemberIds, prospectiveGroupId, requestId } = params;
+  const {
+    preExistingGroup,
+    norm,
+    sortedMemberIds,
+    prospectiveGroupId,
+    requestId,
+    authorizedScopesByTransition,
+    expectedSwitchedPluginIds,
+  } = params;
   const candidateRes = await tx.query<{ session_id: string; group_id: string }>(
     `SELECT session_id, group_id
      FROM ${tables.sessionGroupMembers}
@@ -188,6 +223,7 @@ export async function executePostgresCreateOrJoinTx(
   const candidateGroupSet = new Set<string>();
   for (const row of candidateRes.rows) candidateGroupSet.add(row.group_id);
   if (norm.requestedGroupId) candidateGroupSet.add(norm.requestedGroupId);
+  if (preExistingGroup) candidateGroupSet.add(preExistingGroup.groupId);
   const orderedGroupIds = [...candidateGroupSet].sort();
 
   if (orderedGroupIds.length > 0) {
@@ -219,6 +255,45 @@ export async function executePostgresCreateOrJoinTx(
 
   const targetGroupId = resolveCreateOrJoinTargetGroup(existingGroupIds, norm.requestedGroupId);
   const existingGroup = targetGroupId ? await deps.readGroup(tx, targetGroupId, false) : undefined;
+
+  // Enforce strict precheck-to-commit consistency (P0-1): never bypass precheck authorization
+  // if group existence or revision diverged between precheck and locked write transaction.
+  if (preExistingGroup !== undefined) {
+    if (
+      !existingGroup ||
+      existingGroup.groupId !== preExistingGroup.groupId ||
+      existingGroup.revision !== preExistingGroup.revision
+    ) {
+      throw new PierError(
+        'session_group_conflict',
+        '逻辑会话组在预检后已被并发修改，请刷新后重试。',
+        409,
+        undefined,
+        existingGroup
+          ? {
+              groupId: existingGroup.groupId,
+              activeSessionId: existingGroup.activeSessionId,
+              revision: existingGroup.revision,
+            }
+          : { groupId: preExistingGroup.groupId },
+      );
+    }
+  } else if (existingGroup !== undefined || existingGroupIds.size > 0) {
+    throw new PierError(
+      'session_group_conflict',
+      '逻辑会话组在预检后已被并发创建，请刷新后重试。',
+      409,
+      undefined,
+      existingGroup
+        ? {
+            groupId: existingGroup.groupId,
+            activeSessionId: existingGroup.activeSessionId,
+            revision: existingGroup.revision,
+          }
+        : undefined,
+    );
+  }
+
   const now = new Date().toISOString();
 
   if (existingGroup && targetGroupId) {
@@ -278,6 +353,8 @@ export async function executePostgresCreateOrJoinTx(
         primaryHandoffId,
         reason: norm.reason,
         requestId,
+        authorizedScopesByTransition,
+        expectedPluginIds: expectedSwitchedPluginIds,
         createdAt: now,
       }),
     );
@@ -332,6 +409,8 @@ export async function executePostgresCreateOrJoinTx(
       createdGroup: created,
       primaryHandoffId,
       requestId,
+      authorizedScopesByTransition,
+      expectedPluginIds: expectedSwitchedPluginIds,
       createdAt: now,
     }),
   );

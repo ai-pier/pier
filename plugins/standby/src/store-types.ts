@@ -85,6 +85,10 @@ export interface UpdateDutyExpected {
   updatedAt?: string;
 }
 
+export interface UpdateDutyOptions {
+  readonly deleteRedirectSessionIds?: readonly string[];
+}
+
 export interface StandaloneRedirectWrite {
   fromSessionId: string;
   toSessionId: string;
@@ -126,11 +130,13 @@ export interface StandbyStoreLike {
     id: string,
     patch: UpdateDutyPatch,
     redirect?: StandaloneRedirectWrite,
+    options?: UpdateDutyOptions,
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
   updateDuty(
     id: string,
     patch: UpdateDutyPatch,
     expected?: UpdateDutyExpected,
+    options?: UpdateDutyOptions,
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
   deleteDuty(id: string): boolean | Promise<boolean>;
   appendEvent(

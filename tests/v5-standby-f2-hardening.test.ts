@@ -33,7 +33,10 @@ import {
   PostgresStandbyStore,
   SqliteStandbyStore,
   StandbyClient,
+  StandbyEngine,
+  type StandbyStoreLike,
 } from '../plugins/standby/src/index.ts';
+import type { PierPluginServerHost } from '../packages/core/src/plugin.ts';
 
 interface CreatedCall {
   agent: string;
@@ -790,5 +793,502 @@ for (const driver of ['sqlite', 'postgres'] as const) {
       randomUUID(),
     );
     assert.equal(sendAfterReinstall.nativeId, 'solo-a');
+  });
+
+  test(`[${driver}] F3 P0-3 + P1-2 + P1-5: standby slot trust isolation, no createSession fallback for captain/matter, and atomic duty+redirect tx`, async (t) => {
+    const stateDir = await mkdtemp(join(tmpdir(), `pier-f3-standby-${driver}-`));
+    const schema = `pier_f3_sb_${driver}`;
+    const backend = await openBackend(driver, stateDir, schema);
+
+    const makePgDbCtx = () => {
+      const pglite = backend.pglite!;
+      return {
+        driver: 'postgres' as const,
+        schema,
+        async ping() {
+          return true;
+        },
+        async query<T extends Record<string, unknown>>(sql: string, params?: readonly unknown[]) {
+          const res = await pglite.query<T>(sql, params ? [...params] : undefined);
+          return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+        },
+        async transaction<T>(
+          fn: (tx: {
+            query<R extends Record<string, unknown>>(
+              sql: string,
+              params?: readonly unknown[],
+            ): Promise<{ rows: R[]; rowCount: number }>;
+          }) => Promise<T>,
+        ): Promise<T> {
+          return pglite.transaction(async (tx) =>
+            fn({
+              async query<R extends Record<string, unknown>>(
+                sql: string,
+                params?: readonly unknown[],
+              ) {
+                const res = await tx.query<R>(sql, params ? [...params] : undefined);
+                return { rows: res.rows, rowCount: res.affectedRows ?? res.rows.length };
+              },
+            }),
+          );
+        },
+      };
+    };
+
+    let store: StandbyStoreLike;
+    if (driver === 'sqlite') {
+      store = new SqliteStandbyStore(stateDir);
+    } else {
+      await backend.pglite!.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
+      const pgStore = new PostgresStandbyStore(makePgDbCtx());
+      await pgStore.init();
+      store = pgStore;
+    }
+
+    t.after(async () => {
+      await store.close();
+      await backend.closeAll();
+      await rm(stateDir, { recursive: true, force: true });
+    });
+
+    const nowMs = Date.parse('2027-01-02T07:00:00.000Z');
+    const nowIso = new Date(nowMs).toISOString();
+
+    // =========================================================================
+    // 1. P0-3: Old worker duty MUST NOT borrow new standbyWorker slot's trustDomain
+    // =========================================================================
+    let liveProviders: Array<{
+      id: string;
+      label: string;
+      mode: 'proxy';
+      wireApi: 'openai-responses';
+      baseUrl: string;
+      trustDomain?: 'internal' | 'external';
+      models: string[];
+    }> = [
+      {
+        id: 'prov-origin-ext',
+        label: 'Origin Ext',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://example.invalid/v1',
+        trustDomain: 'external',
+        models: ['m-origin'],
+      },
+      {
+        id: 'prov-old-standby',
+        label: 'Old Standby',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        baseUrl: 'https://example.invalid/v1',
+        trustDomain: 'external',
+        models: ['m-old-standby'],
+      },
+    ];
+
+    let createSessionCalls = 0;
+    let successionErrorToThrow: PierError | undefined;
+    let hasExecuteSuccession = true;
+
+    const mockHost = {
+      stateDir,
+      options: Object.freeze({}),
+      listProviders: () => liveProviders,
+      listRuntimeSources: () => [],
+      listQuotaExhaustions: () => [],
+      emitPluginEvent: () => undefined,
+      notifyWorkspaceChange: () => undefined,
+      log: () => undefined,
+      readSessionTopologyOverview: async () => ({
+        hasProvider: true,
+        available: true,
+        providerCount: 1,
+        items: new Map([
+          [
+            'matter-lead-s1',
+            {
+              sessionId: 'matter-lead-s1',
+              groupId: 'matter-1',
+              role: 'lead',
+              isManagedChild: false,
+            },
+          ],
+        ]),
+      }),
+      listSuccessionCandidates: async () => [
+        {
+          sessionId: 'cap-s1',
+          groupId: 'cap-1',
+          groupTitle: 'Captain 1',
+          isCutoverBlocked: false,
+        },
+        {
+          sessionId: 'matter-lead-s1',
+          groupId: 'matter-1',
+          groupTitle: 'Matter 1',
+          isCutoverBlocked: false,
+        },
+      ],
+      get executeSessionSuccession() {
+        if (!hasExecuteSuccession) return undefined;
+        return async () => {
+          if (successionErrorToThrow) throw successionErrorToThrow;
+          throw new PierError('succession_adapter_unavailable', 'no adapter', 501);
+        };
+      },
+      inspectSessionSuccession: async () => ({ status: 'not_found' as const }),
+      readSessionConfiguration: async (sessionId: string) => ({
+        session: {
+          id: sessionId,
+          agent: 'codex',
+          nativeId: sessionId,
+          title: sessionId,
+          cwd: stateDir,
+          provider: 'prov-origin-ext',
+          updatedAt: nowIso,
+          activity: { state: 'idle' as const },
+        },
+        provider: 'prov-origin-ext',
+        replySelection: { provider: 'prov-origin-ext', model: 'm-origin' },
+      }),
+      readSession: async (sessionId: string) => ({
+        session: {
+          id: sessionId,
+          agent: 'codex',
+          nativeId: sessionId,
+          title: sessionId,
+          cwd: stateDir,
+          updatedAt: nowIso,
+          activity: { state: 'idle' as const },
+        },
+        access: { mode: 'reply' as const },
+        acceptsImages: false,
+        messages: [],
+        turns: [],
+        approvals: [],
+        pendingQuestions: [],
+      }),
+      creationCapabilities: async () => ({ pierMcp: true }),
+      createSession: async () => {
+        createSessionCalls += 1;
+        return { nativeId: 'should-never-happen', sessionId: 'should-never-happen', turnId: 't0' };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const engine = new StandbyEngine(store, mockHost, { clock: () => nowMs });
+    t.after(() => engine.close());
+
+    await store.updatePolicy(
+      {
+        enabled: true,
+        strictTrustDomain: true,
+        linkedRecipe: {
+          primaryRecipeId: 'plan-a',
+          standbyRecipeId: 'plan-b',
+          primaryWorker: {
+            agent: 'codex',
+            provider: 'prov-origin-ext',
+            model: 'm-origin',
+            trustDomain: 'external',
+          },
+          standbyWorker: {
+            agent: 'codex',
+            provider: 'prov-old-standby',
+            model: 'm-old-standby',
+            trustDomain: 'external',
+          },
+        },
+      },
+      nowIso,
+    );
+
+    // Activate worker duty bound to plan-a -> plan-b (prov-old-standby, standbyTrustDomain: 'external').
+    await store.setWorkerStandby(
+      {
+        id: 'wd-p03',
+        revision: 1,
+        status: 'on_duty',
+        primaryRecipeId: 'plan-a',
+        standbyRecipeId: 'plan-b',
+        originChannelKey: 'codex:prov-origin-ext',
+        originAgent: 'codex',
+        originProvider: 'prov-origin-ext',
+        originModel: 'm-origin',
+        standbyChannelKey: 'codex:prov-old-standby',
+        standbyAgent: 'codex',
+        standbyProvider: 'prov-old-standby',
+        standbyModel: 'm-old-standby',
+        trustDomain: 'external',
+        standbyTrustDomain: 'external',
+        switchedAt: nowIso,
+        updatedAt: nowIso,
+      },
+      nowIso,
+    );
+
+    // Case 1a: Keep standbyRecipeId === 'plan-b' unchanged, but edit linked.standbyWorker to a NEW internal slot!
+    // Old worker duty MUST stop overriding immediately (return undefined), NEVER borrowing the new slot's 'internal'!
+    const polA = await store.getPolicy();
+    await store.updatePolicy(
+      {
+        expectedRevision: polA.revision,
+        linkedRecipe: {
+          primaryRecipeId: 'plan-a',
+          standbyRecipeId: 'plan-b',
+          primaryWorker: {
+            agent: 'codex',
+            provider: 'prov-origin-ext',
+            model: 'm-origin',
+            trustDomain: 'internal',
+          },
+          standbyWorker: {
+            agent: 'codex',
+            provider: 'prov-new-internal',
+            model: 'm-new-internal',
+            trustDomain: 'internal',
+          },
+        },
+      },
+      nowIso,
+    );
+    const overriddenChangedSlot = await engine.resolveDispatchProfileOverride({
+      role: 'work',
+      recipeId: 'plan-a',
+      currentProfile: { agent: 'codex', provider: 'prov-origin-ext', model: 'm-origin' },
+    });
+    assert.equal(
+      overriddenChangedSlot,
+      undefined,
+      'P0-3: resolveWorkerDispatchOverride must return undefined when linked.standbyWorker channel changes',
+    );
+
+    // Case 1b: Keep the exact same standbyWorker slot (prov-old-standby) and remove it from liveProviders so fallback is used,
+    // while flipping linked.standbyWorker.trustDomain to 'internal' and matter to 'internal' ->
+    // persisted standbyTrustDomain='external' MUST block with 403!
+    liveProviders = liveProviders.filter((p) => p.id !== 'prov-old-standby');
+    const polB = await store.getPolicy();
+    await store.updatePolicy(
+      {
+        expectedRevision: polB.revision,
+        matterOverrides: { 'matter-int': { trustDomain: 'internal' } },
+        linkedRecipe: {
+          primaryRecipeId: 'plan-a',
+          standbyRecipeId: 'plan-b',
+          primaryWorker: {
+            agent: 'codex',
+            provider: 'prov-origin-ext',
+            model: 'm-origin',
+            trustDomain: 'external',
+          },
+          standbyWorker: {
+            agent: 'codex',
+            provider: 'prov-old-standby',
+            model: 'm-old-standby',
+            trustDomain: 'internal',
+          },
+        },
+      },
+      nowIso,
+    );
+    await assert.rejects(
+      () =>
+        engine.resolveDispatchProfileOverride({
+          role: 'work',
+          matterId: 'matter-int',
+          recipeId: 'plan-a',
+          currentProfile: { agent: 'codex', provider: 'prov-origin-ext', model: 'm-origin' },
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.status === 403 && err.code === 'trust_domain_blocked',
+    );
+
+    // =========================================================================
+    // 2. P1-2: Captain & Matter targets MUST NEVER fall back to plain createSession
+    // =========================================================================
+    // 2a. Captain target when executeSessionSuccession throws succession_adapter_unavailable
+    successionErrorToThrow = new PierError(
+      'succession_adapter_unavailable',
+      'Adapter temporarily unloaded',
+      501,
+    );
+    createSessionCalls = 0;
+    await assert.rejects(
+      () =>
+        engine.manualSwitch({
+          sessionId: 'cap-s1',
+          agent: 'codex',
+          provider: 'prov-old-standby',
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'succession_adapter_unavailable',
+    );
+    assert.equal(
+      createSessionCalls,
+      0,
+      'P1-2: Captain switch MUST NEVER fall back to createSession',
+    );
+    assert.deepEqual(
+      await store.listSwitchingDuties(),
+      [],
+      'P1-2: failed Captain switching duty MUST be cleanly rolled back',
+    );
+
+    // 2b. Matter-lead target when executeSessionSuccession throws succession_candidate_not_found
+    successionErrorToThrow = new PierError(
+      'succession_candidate_not_found',
+      'Candidate vanished',
+      404,
+    );
+    await assert.rejects(
+      () =>
+        engine.manualSwitch({
+          sessionId: 'matter-lead-s1',
+          agent: 'codex',
+          provider: 'prov-old-standby',
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'succession_candidate_not_found',
+    );
+    assert.equal(
+      createSessionCalls,
+      0,
+      'P1-2: Matter-lead switch MUST NEVER fall back to createSession',
+    );
+    assert.deepEqual(await store.listSwitchingDuties(), []);
+
+    // 2c. Captain target when host.executeSessionSuccession is not injected at all
+    hasExecuteSuccession = false;
+    await assert.rejects(
+      () =>
+        engine.manualSwitch({
+          sessionId: 'cap-s1',
+          agent: 'codex',
+          provider: 'prov-old-standby',
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'succession_adapter_unavailable',
+    );
+    assert.equal(createSessionCalls, 0);
+    assert.deepEqual(await store.listSwitchingDuties(), []);
+    hasExecuteSuccession = true;
+
+    // =========================================================================
+    // 3. P1-5: Standby updateDuty + deleteRedirectSessionIds MUST be a single atomic transaction
+    // =========================================================================
+    const dutyId = 'duty-p1-5-atomic';
+    await store.createDuty({
+      id: dutyId,
+      targetKind: 'session',
+      originSessionId: 'solo-p15-a',
+      standbySessionId: 'solo-p15-b',
+      originChannelKey: 'codex:prov-a',
+      originLabel: 'Prov A',
+      standbyChannelKey: 'codex:prov-b',
+      standbyLabel: 'Prov B',
+      originAgent: 'codex',
+      originProvider: 'prov-a',
+      standbyAgent: 'codex',
+      standbyProvider: 'prov-b',
+      status: 'on_duty',
+      switchedAt: nowIso,
+      updatedAt: nowIso,
+    });
+    await store.upsertStandaloneRedirect({
+      fromSessionId: 'solo-p15-a',
+      toSessionId: 'solo-p15-b',
+      rootSessionId: 'solo-p15-a',
+      updatedAt: nowIso,
+    });
+    assert.equal(
+      (await store.getLatestStandaloneRedirect('solo-p15-a'))?.targetSessionId,
+      'solo-p15-b',
+    );
+
+    // Inject a DB-level failure on DELETE FROM standby_redirects to prove single-transaction rollback!
+    if (driver === 'sqlite') {
+      const { DatabaseSync } = await import('node:sqlite');
+      const rawDb = new DatabaseSync(join(stateDir, 'standby', 'standby.sqlite'));
+      try {
+        rawDb.exec(`
+          CREATE TRIGGER fail_standby_redirect_delete
+          BEFORE DELETE ON standby_redirects
+          BEGIN
+            SELECT RAISE(ABORT, 'injected_redirect_delete_failure');
+          END;
+        `);
+      } finally {
+        rawDb.close();
+      }
+    } else {
+      const pglite = backend.pglite!;
+      await pglite.query(`
+        CREATE OR REPLACE FUNCTION "${schema}".fail_standby_redirect_delete()
+        RETURNS trigger AS $$
+        BEGIN
+          RAISE EXCEPTION 'injected_redirect_delete_failure';
+        END;
+        $$ LANGUAGE plpgsql;
+      `);
+      await pglite.query(`
+        CREATE TRIGGER trg_fail_standby_redirect_delete
+        BEFORE DELETE ON "${schema}"."standby_redirects"
+        FOR EACH ROW EXECUTE FUNCTION "${schema}".fail_standby_redirect_delete();
+      `);
+    }
+
+    const nextIso = new Date(nowMs + 1000).toISOString();
+    await assert.rejects(
+      async () => {
+        await store.updateDuty(
+          dutyId,
+          {
+            status: 'returned',
+            returnedAt: nextIso,
+            updatedAt: nextIso,
+          },
+          { status: 'on_duty', standbySessionId: 'solo-p15-b', updatedAt: nowIso },
+          { deleteRedirectSessionIds: ['solo-p15-a', 'solo-p15-b'] },
+        );
+      },
+      (err: unknown) => String(err).includes('injected_redirect_delete_failure'),
+    );
+
+    // Duty MUST have rolled back to 'on_duty' (NO split state where Duty is 'returned' while redirect survives!)
+    const dutyAfterFault = await store.getDuty(dutyId);
+    assert.equal(
+      dutyAfterFault?.status,
+      'on_duty',
+      'P1-5: Duty status update MUST roll back atomically when redirect deletion fails',
+    );
+    assert.equal(
+      (await store.getLatestStandaloneRedirect('solo-p15-a'))?.targetSessionId,
+      'solo-p15-b',
+    );
+
+    // Remove injected trigger and verify atomic updateDuty + redirect cleanup succeeds in one transaction!
+    if (driver === 'sqlite') {
+      const { DatabaseSync } = await import('node:sqlite');
+      const rawDb = new DatabaseSync(join(stateDir, 'standby', 'standby.sqlite'));
+      try {
+        rawDb.exec('DROP TRIGGER fail_standby_redirect_delete;');
+      } finally {
+        rawDb.close();
+      }
+    } else {
+      const pglite = backend.pglite!;
+      await pglite.query(
+        `DROP TRIGGER trg_fail_standby_redirect_delete ON "${schema}"."standby_redirects";`,
+      );
+    }
+
+    const committed = await store.updateDuty(
+      dutyId,
+      {
+        status: 'returned',
+        returnedAt: nextIso,
+        updatedAt: nextIso,
+      },
+      { status: 'on_duty', standbySessionId: 'solo-p15-b', updatedAt: nowIso },
+      { deleteRedirectSessionIds: ['solo-p15-a', 'solo-p15-b'] },
+    );
+    assert.equal(committed?.status, 'returned');
+    assert.equal(await store.getLatestStandaloneRedirect('solo-p15-a'), undefined);
   });
 }

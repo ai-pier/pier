@@ -14,13 +14,20 @@ import {
   type SessionGroupSwitchInput,
 } from '@ai-pier/core';
 import { annotateRedirectReceipt } from '../session-target-redirect.ts';
-import { AsyncMutex, type SessionGroupStorage } from '../storage/session-groups-types.ts';
+import {
+  AsyncMutex,
+  type SessionGroupBeforeCommitResult,
+  type SessionGroupStorage,
+} from '../storage/session-groups-types.ts';
 import {
   SessionGroupDeliveryBarrier,
+  groupGateKey,
+  sessionGateKey,
   type DeliveryAdmissionHandle,
   type DeliveryAdmissionInput,
 } from './delivery-barrier.ts';
 import {
+  collectExpectedSyncPluginIds,
   dispatchSessionGroupSyncIntent,
   runSessionGroupBeforeSwitchHooks,
   type RegisteredSwitchHook,
@@ -381,23 +388,41 @@ export class SessionGroupService implements SessionGroupHostService {
     requestId?: string;
     authRequest?: unknown;
     internalSystem?: boolean;
-  }): Promise<void> {
+  }): Promise<SessionGroupBeforeCommitResult> {
     return runSessionGroupBeforeSwitchHooks(this.switchHooks, ctx, this.logWarn);
   }
 
   /**
-   * Replay all durable pending cross-module sync intents in FIFO order.
-   * Marks an intent completed only after every registered hook succeeds cleanly.
+   * Replay all durable pending cross-module sync intents in strict per-group FIFO order.
+   * Marks an intent completed only after every expected and registered consumer succeeds.
+   * If an intent fails or an expected plugin is absent, all subsequent intents for the same
+   * group are strictly blocked so later transitions can never overtake earlier unfinished ones.
    */
   async reconcilePendingSyncIntents(groupId?: string): Promise<number> {
     return this.reconcileMutex.run(async () => {
       const pending = await this.storage.listPendingSyncIntents(groupId);
+      const blockedGroupIds = new Set<string>();
       let completedCount = 0;
       for (const intent of pending) {
-        const ok = await dispatchSessionGroupSyncIntent(this.switchHooks, intent, this.logWarn);
-        if (ok) {
+        if (blockedGroupIds.has(intent.groupId)) {
+          continue;
+        }
+        const outcome = await dispatchSessionGroupSyncIntent(
+          this.switchHooks,
+          intent,
+          this.logWarn,
+        );
+        if (outcome.allCompleted) {
           await this.storage.markSyncIntentCompleted(intent.operationId);
           completedCount += 1;
+        } else {
+          if (outcome.newlyCompleted) {
+            await this.storage.updateSyncIntentCompletedPlugins(
+              intent.operationId,
+              outcome.completedPluginIds,
+            );
+          }
+          blockedGroupIds.add(intent.groupId);
         }
       }
       return completedCount;
@@ -417,14 +442,46 @@ export class SessionGroupService implements SessionGroupHostService {
   }
 
   async createOrJoin(input: SessionGroupCreateOrJoinInput): Promise<SessionGroup> {
-    const existingGroup =
-      (input.groupId ? await this.storage.getByGroupId(input.groupId) : undefined) ??
-      (await this.storage.getBySessionId(input.activeSessionId));
-    const runCommit = () =>
+    const candidateSessionIds = new Set<string>();
+    const addCandidateSession = (raw?: string) => {
+      const trimmed = raw?.trim();
+      if (trimmed) candidateSessionIds.add(trimmed);
+    };
+    addCandidateSession(input.activeSessionId);
+    addCandidateSession(input.activateSessionId);
+    for (const sid of input.memberSessionIds) addCandidateSession(sid);
+
+    const gateKeys = new Set<string>();
+    for (const sid of candidateSessionIds) gateKeys.add(sessionGateKey(sid));
+    if (input.groupId?.trim()) gateKeys.add(groupGateKey(input.groupId));
+
+    const discoveredGroups: SessionGroup[] = [];
+    const byId = input.groupId?.trim() ? await this.storage.getByGroupId(input.groupId) : undefined;
+    if (byId) discoveredGroups.push(byId);
+    const knownMembers = new Set(byId?.memberSessionIds ?? []);
+    const remainingToLookup = [...candidateSessionIds].filter((sid) => !knownMembers.has(sid));
+    if (remainingToLookup.length > 0) {
+      const found = await Promise.all(
+        remainingToLookup.map((sid) => this.storage.getBySessionId(sid)),
+      );
+      for (const grp of found) {
+        if (grp) discoveredGroups.push(grp);
+      }
+    }
+    for (const grp of discoveredGroups) {
+      gateKeys.add(groupGateKey(grp.groupId));
+      for (const memberSid of grp.memberSessionIds) {
+        gateKeys.add(sessionGateKey(memberSid));
+      }
+    }
+
+    const expectedSwitchedPluginIds = collectExpectedSyncPluginIds(this.switchHooks, 'switched');
+    const group = await this.barrier.withSortedGates([...gateKeys], () =>
       this.storage.createOrJoin({
         ...input,
-        beforeCommit: async (ctx) => {
-          await this.runBeforeSwitchHooks({
+        expectedSwitchedPluginIds,
+        beforeCommit: (ctx) =>
+          this.runBeforeSwitchHooks({
             group: ctx.group,
             fromSessionId: ctx.fromSessionId,
             toSessionId: ctx.toSessionId,
@@ -432,12 +489,9 @@ export class SessionGroupService implements SessionGroupHostService {
             requestId: input.requestId,
             authRequest: input.authRequest,
             internalSystem: input.internalSystem,
-          });
-        },
-      });
-    const group = existingGroup
-      ? await this.barrier.withGroupGate(existingGroup.groupId, runCommit)
-      : await runCommit();
+          }),
+      }),
+    );
     await this.reconcilePendingSyncIntents(group.groupId);
     this.onGroupUpdated?.(group);
     return group;
@@ -448,11 +502,20 @@ export class SessionGroupService implements SessionGroupHostService {
     toSessionId: string,
     options?: SessionGroupSwitchInput,
   ): Promise<SessionGroup> {
-    const result = await this.barrier.withGroupGate(groupId.trim(), () =>
+    const cleanGroupId = groupId.trim();
+    const existing = await this.storage.getByGroupId(cleanGroupId);
+    const gateKeys = [
+      groupGateKey(cleanGroupId),
+      ...(toSessionId.trim() ? [sessionGateKey(toSessionId)] : []),
+      ...(existing ? existing.memberSessionIds.map(sessionGateKey) : []),
+    ];
+    const expectedSwitchedPluginIds = collectExpectedSyncPluginIds(this.switchHooks, 'switched');
+    const result = await this.barrier.withSortedGates(gateKeys, () =>
       this.storage.switchActive(groupId, toSessionId, {
         ...options,
-        beforeCommit: async (ctx) => {
-          await this.runBeforeSwitchHooks({
+        expectedSwitchedPluginIds,
+        beforeCommit: (ctx) =>
+          this.runBeforeSwitchHooks({
             group: ctx.group,
             fromSessionId: ctx.fromSessionId,
             toSessionId: ctx.toSessionId,
@@ -460,8 +523,7 @@ export class SessionGroupService implements SessionGroupHostService {
             requestId: options?.requestId,
             authRequest: options?.authRequest,
             internalSystem: options?.internalSystem,
-          });
-        },
+          }),
       }),
     );
     await this.reconcilePendingSyncIntents(result.group.groupId);
@@ -476,11 +538,23 @@ export class SessionGroupService implements SessionGroupHostService {
     sessionId: string,
     options?: SessionGroupDetachInput,
   ): Promise<SessionGroupDetachResult> {
-    const result = await this.barrier.withGroupGate(groupId.trim(), () =>
+    const cleanGroupId = groupId.trim();
+    const existing = await this.storage.getByGroupId(cleanGroupId);
+    const gateKeys = [
+      groupGateKey(cleanGroupId),
+      ...(sessionId.trim() ? [sessionGateKey(sessionId)] : []),
+      ...(options?.promoteSessionId?.trim() ? [sessionGateKey(options.promoteSessionId)] : []),
+      ...(existing ? existing.memberSessionIds.map(sessionGateKey) : []),
+    ];
+    const expectedSwitchedPluginIds = collectExpectedSyncPluginIds(this.switchHooks, 'switched');
+    const expectedDissolvedPluginIds = collectExpectedSyncPluginIds(this.switchHooks, 'dissolved');
+    const result = await this.barrier.withSortedGates(gateKeys, () =>
       this.storage.detachMember(groupId, sessionId, {
         ...options,
-        beforeCommit: async (ctx) => {
-          await this.runBeforeSwitchHooks({
+        expectedSwitchedPluginIds,
+        expectedDissolvedPluginIds,
+        beforeCommit: (ctx) =>
+          this.runBeforeSwitchHooks({
             group: ctx.group,
             fromSessionId: ctx.fromSessionId,
             toSessionId: ctx.toSessionId,
@@ -488,11 +562,10 @@ export class SessionGroupService implements SessionGroupHostService {
             requestId: options?.requestId,
             authRequest: options?.authRequest,
             internalSystem: options?.internalSystem,
-          });
-        },
+          }),
       }),
     );
-    await this.reconcilePendingSyncIntents(groupId.trim());
+    await this.reconcilePendingSyncIntents(cleanGroupId);
     if (result.dissolved) {
       this.onGroupDeleted?.({
         groupId: result.previousGroup.groupId,

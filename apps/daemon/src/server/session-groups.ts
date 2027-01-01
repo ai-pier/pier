@@ -124,6 +124,17 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
     );
   }
 
+  async function requireProjectedGroupForRequest(
+    req: FastifyRequest,
+    group: SessionGroup,
+  ): Promise<SessionGroup> {
+    const projected = await projectGroupForRequest(req, group);
+    if (!projected) {
+      throw new PierError('session_access_denied', '无权访问该逻辑会话组。', 403);
+    }
+    return projected;
+  }
+
   async function authorizeSessionForAction(
     req: FastifyRequest,
     action: 'read' | 'reply' | 'manage',
@@ -295,29 +306,36 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
     async (req) => {
       assertNotShareGrant(req);
       const { mode, sourceSessionId, targetSessionId, title, activate, reason, spawn } = req.body;
-      await authorizeSessionForAction(req, 'reply', sourceSessionId);
+      const sourceId = sourceSessionId.trim();
+      await authorizeSessionForAction(req, 'reply', sourceId);
+      const sourceGroup = await sessionGroups.getBySessionId(sourceId);
+      if (sourceGroup && sourceGroup.activeSessionId !== sourceId) {
+        await authorizeSessionForAction(req, 'reply', sourceGroup.activeSessionId);
+      }
 
       let secondSessionId: string;
+      let targetGroup: SessionGroup | undefined;
       if (mode === 'link') {
         if (!targetSessionId?.trim()) {
           throw new PierError('invalid_request', 'link 模式必须提供 targetSessionId。', 400);
         }
         secondSessionId = targetSessionId.trim();
-        if (secondSessionId === sourceSessionId.trim()) {
+        if (secondSessionId === sourceId) {
           throw new PierError('invalid_request', '不能将同一个会话重复加入逻辑会话组。', 400);
         }
         await authorizeSessionForAction(req, 'reply', secondSessionId);
+        targetGroup = await sessionGroups.getBySessionId(secondSessionId);
+        if (targetGroup && targetGroup.activeSessionId !== secondSessionId) {
+          await authorizeSessionForAction(req, 'reply', targetGroup.activeSessionId);
+        }
       } else {
         if (!spawn) {
           throw new PierError('invalid_request', 'spawn 模式必须提供 spawn 参数。', 400);
         }
-        secondSessionId = await spawnMemberSession(req, sourceSessionId, spawn);
+        secondSessionId = await spawnMemberSession(req, sourceId, spawn);
+        targetGroup = await sessionGroups.getBySessionId(secondSessionId);
       }
 
-      const [sourceGroup, targetGroup] = await Promise.all([
-        sessionGroups.getBySessionId(sourceSessionId),
-        sessionGroups.getBySessionId(secondSessionId),
-      ]);
       if (targetGroup && targetGroup.groupId !== sourceGroup?.groupId) {
         throw new PierError(
           'session_group_member_conflict',
@@ -330,8 +348,8 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
 
       const group = await sessionGroups.createOrJoin({
         ...(sourceGroup ? { groupId: sourceGroup.groupId } : {}),
-        activeSessionId: sourceGroup ? sourceGroup.activeSessionId : sourceSessionId,
-        memberSessionIds: [sourceSessionId, secondSessionId],
+        activeSessionId: sourceGroup ? sourceGroup.activeSessionId : sourceId,
+        memberSessionIds: [sourceId, secondSessionId],
         ...(title !== undefined && { title }),
         ...(activate ? { activateSessionId: secondSessionId } : {}),
         ...(reason ? { reason } : {}),
@@ -339,7 +357,7 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       });
       await events.notifyDirectoryChange();
       return {
-        group: (await projectGroupForRequest(req, group)) ?? group,
+        group: await requireProjectedGroupForRequest(req, group),
         addedSessionId: secondSessionId,
       };
     },
@@ -381,6 +399,12 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
         }
         addedSessionId = sessionId.trim();
         await authorizeSessionForAction(req, 'reply', addedSessionId);
+        if (principals.get(req)?.role === 'user') {
+          const addedGroup = await sessionGroups.getBySessionId(addedSessionId);
+          if (addedGroup && addedGroup.activeSessionId !== addedSessionId) {
+            await authorizeSessionForAction(req, 'reply', addedGroup.activeSessionId);
+          }
+        }
       } else {
         if (!spawn) {
           throw new PierError('invalid_request', 'spawn 模式必须提供 spawn 参数。', 400);
@@ -400,7 +424,7 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       });
       await events.notifyDirectoryChange();
       return {
-        group: (await projectGroupForRequest(req, group)) ?? group,
+        group: await requireProjectedGroupForRequest(req, group),
         addedSessionId,
       };
     },
@@ -480,7 +504,7 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
 
       await events.notifyDirectoryChange();
       return {
-        group: (await projectGroupForRequest(req, group)) ?? group,
+        group: await requireProjectedGroupForRequest(req, group),
         fromSessionId: previousActiveId,
         handoffContextDelivered,
       };
@@ -530,8 +554,8 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       });
       await events.notifyDirectoryChange();
       if (!result.group) return result;
-      const projected = await projectGroupForRequest(req, result.group);
-      return projected ? { ...result, group: projected } : { ...result, group: undefined };
+      const projected = await requireProjectedGroupForRequest(req, result.group);
+      return { ...result, group: projected };
     },
   );
 }

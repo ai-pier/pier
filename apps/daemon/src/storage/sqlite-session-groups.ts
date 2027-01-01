@@ -9,7 +9,8 @@ import {
   assertValidGroupSessionId,
   normalizeGroupTitle,
   normalizeSessionGroupId,
-  type SessionGroupBeforeCommitContext,
+  type SessionGroupAuthorizedScopesByPlugin,
+  type SessionGroupBeforeCommitFn,
   type SessionGroupDetachStorageOptions,
   type SessionGroupDetachStorageResult,
   type SessionGroupStorage,
@@ -33,13 +34,16 @@ import {
   buildDissolveSyncIntents,
   collectCreateOrJoinTransitions,
   makeSwitchedIntentRecord,
+  syncTransitionKey,
 } from './session-groups-sync.ts';
 import {
   SQLITE_SESSION_GROUPS_SCHEMA,
+  ensureSqliteSyncIntentsColumns,
   executeSqliteCreateOrJoinTx,
   insertSqliteSyncIntents,
   listSqlitePendingSyncIntents,
   markSqliteSyncIntentCompleted,
+  updateSqliteSyncIntentCompletedPlugins,
 } from './sqlite-session-groups-intents.ts';
 
 export class SqliteSessionGroupStorage implements SessionGroupStorage {
@@ -67,6 +71,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
     db.exec('PRAGMA foreign_keys = ON;');
     db.exec('PRAGMA busy_timeout = 5000;');
     db.exec(SQLITE_SESSION_GROUPS_SCHEMA);
+    ensureSqliteSyncIntentsColumns(db);
     this.db = db;
     return db;
   }
@@ -169,7 +174,8 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
 
   async createOrJoin(
     input: SessionGroupCreateOrJoinInput & {
-      beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
+      beforeCommit?: SessionGroupBeforeCommitFn;
+      expectedSwitchedPluginIds?: readonly string[];
     },
   ): Promise<SessionGroup> {
     const norm = normalizeCreateOrJoinInput(input);
@@ -192,9 +198,16 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
         prospectiveGroupId,
         new Date().toISOString(),
       );
+      const authorizedScopesByTransition = new Map<string, SessionGroupAuthorizedScopesByPlugin>();
       if (input.beforeCommit) {
         for (const transition of plannedTransitions) {
-          await input.beforeCommit(transition);
+          const result = await input.beforeCommit(transition);
+          if (result?.authorizedScopesByPlugin) {
+            authorizedScopesByTransition.set(
+              syncTransitionKey(transition.fromSessionId, transition.toSessionId),
+              result.authorizedScopesByPlugin,
+            );
+          }
         }
       }
 
@@ -205,7 +218,15 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
             readGroupSync: (dbTx, gid) => this.readGroupSync(dbTx, gid),
             pruneHandoffsSync: (dbTx, gid) => this.pruneHandoffsSync(dbTx, gid),
           },
-          { existingGroup, targetGroupId, prospectiveGroupId, norm, requestId },
+          {
+            existingGroup,
+            targetGroupId,
+            prospectiveGroupId,
+            norm,
+            requestId,
+            authorizedScopesByTransition,
+            expectedSwitchedPluginIds: input.expectedSwitchedPluginIds,
+          },
         ),
       );
     });
@@ -252,9 +273,9 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
       }
 
       const fromSessionId = current.activeSessionId;
-      if (options?.beforeCommit) {
-        await options.beforeCommit({ group: current, fromSessionId, toSessionId });
-      }
+      const beforeResult = options?.beforeCommit
+        ? await options.beforeCommit({ group: current, fromSessionId, toSessionId })
+        : undefined;
 
       const updated = this.runImmediate((tx) => {
         const locked = this.readGroupSync(tx, cleanGroupId);
@@ -303,6 +324,8 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
             nextGroup,
             reason,
             requestId,
+            authorizedScopesByPlugin: beforeResult?.authorizedScopesByPlugin,
+            expectedPluginIds: options?.expectedSwitchedPluginIds,
             createdAt: now,
           }),
         ]);
@@ -330,13 +353,14 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
         sessionId,
         options,
       );
-      if (plan.isDetachingActive && plan.promotedSessionId && options?.beforeCommit) {
-        await options.beforeCommit({
-          group: plan.current,
-          fromSessionId: sessionId,
-          toSessionId: plan.promotedSessionId,
-        });
-      }
+      const beforeResult =
+        plan.isDetachingActive && plan.promotedSessionId && options?.beforeCommit
+          ? await options.beforeCommit({
+              group: plan.current,
+              fromSessionId: sessionId,
+              toSessionId: plan.promotedSessionId,
+            })
+          : undefined;
 
       return this.runImmediate((tx) => {
         const locked = this.readGroupSync(tx, cleanGroupId);
@@ -370,6 +394,9 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
               remainingMemberIds: remainingAfter.map((m) => m.sessionId),
               reason: effectiveReason,
               requestId,
+              authorizedScopesByPlugin: beforeResult?.authorizedScopesByPlugin,
+              expectedSwitchedPluginIds: options?.expectedSwitchedPluginIds,
+              expectedDissolvedPluginIds: options?.expectedDissolvedPluginIds,
               createdAt: now,
             }),
           );
@@ -422,6 +449,8 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
               nextGroup: updated,
               reason: effectiveReason,
               requestId,
+              authorizedScopesByPlugin: beforeResult?.authorizedScopesByPlugin,
+              expectedPluginIds: options?.expectedSwitchedPluginIds,
               createdAt: now,
             }),
           ]);
@@ -454,6 +483,13 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
 
   async listPendingSyncIntents(groupId?: string): Promise<SessionGroupSyncIntent[]> {
     return listSqlitePendingSyncIntents(this.ensureOpen(), groupId);
+  }
+
+  async updateSyncIntentCompletedPlugins(
+    operationId: string,
+    completedPluginIds: readonly string[],
+  ): Promise<void> {
+    updateSqliteSyncIntentCompletedPlugins(this.ensureOpen(), operationId, completedPluginIds);
   }
 
   async markSyncIntentCompleted(operationId: string): Promise<void> {

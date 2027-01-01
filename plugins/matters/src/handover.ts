@@ -10,8 +10,9 @@ import { matchesGlobalMemoryAudience, type GlobalMemoryEntry } from './global-me
 import type { EffectiveMatterMemory, MatterMemoryEntry, MatterSessionBinding } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import {
+  consumePendingMatterSessionGroupSync,
   precheckMatterSessionGroupHandover,
-  syncMatterHandoverToSessionGroup,
+  reconcilePendingMatterSessionGroupSyncs,
 } from './session-groups-bridge.ts';
 import {
   formatHandoverCardWithMeta,
@@ -188,6 +189,9 @@ export async function executeCoordinatorHandover(
     acceptedCallbackRequests: await acceptedCallbacks(deps, matterId, input),
     toSessionId: input.toSessionId,
     ...(input.fromSessionId !== undefined && { fromSessionId: input.fromSessionId }),
+    ...(input.requestId !== undefined && { requestId: input.requestId }),
+    sessionGroupSyncReason: 'matter_handover',
+    ...(input.skipSessionGroupSync && { skipSessionGroupSync: true }),
   });
 
   if (!storeResult.alreadySoleCoordinator) {
@@ -235,14 +239,13 @@ export async function executeCoordinatorHandover(
     }
     host.notifyWorkspaceChange();
 
-    await syncMatterHandoverToSessionGroup(host, store, {
-      matterId,
-      matterTitle: matter.title,
-      demotedSessionIds: storeResult.demotedCoordinatorIds,
-      toSessionId: storeResult.toSessionId,
-      reason: 'matter_handover',
-      ...(input.requestId ? { requestId: input.requestId } : {}),
-    });
+    if (storeResult.pendingSessionGroupSync) {
+      await consumePendingMatterSessionGroupSync(host, store, storeResult.pendingSessionGroupSync);
+    }
+  } else if (!input.skipSessionGroupSync) {
+    // Idempotent retry after a crash/failure between DB commit and SessionGroup sync:
+    // drain any persisted pending reverse-sync intents for this matter instead of skipping.
+    await reconcilePendingMatterSessionGroupSyncs(host, store, matterId);
   }
 
   const notifications: HandoverNotificationStatus[] = [];

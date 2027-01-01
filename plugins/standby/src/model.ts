@@ -80,6 +80,8 @@ export interface StandbyWorkerDuty {
   standbyModel?: string;
   standbyEffort?: string;
   trustDomain?: TrustDomain;
+  /** Target standby slot trust domain recorded at activation time (P0-3). */
+  standbyTrustDomain?: TrustDomain;
   switchedAt: string;
   recoveredAt?: string;
   dismissedReturnAt?: string;

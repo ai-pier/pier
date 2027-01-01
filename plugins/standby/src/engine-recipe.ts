@@ -71,7 +71,9 @@ export async function activateWorkerStandbyIfEligible(
     existing.originChannelKey === originKey &&
     existing.standbyChannelKey === standbyKey &&
     (existing.originModel ?? '') === (linked.primaryWorker.model ?? '') &&
-    (existing.standbyModel ?? '') === (standbyWorker.model ?? '')
+    (existing.originEffort ?? '') === (linked.primaryWorker.effort ?? '') &&
+    (existing.standbyModel ?? '') === (standbyWorker.model ?? '') &&
+    (existing.standbyEffort ?? '') === (standbyWorker.effort ?? '')
   ) {
     return existing;
   }
@@ -106,6 +108,7 @@ export async function activateWorkerStandbyIfEligible(
     return undefined;
   }
 
+  const persistedStandbyTrustDomain = trustCheck.candidateTrustDomain ?? standbyWorker.trustDomain;
   const nowIso = ctx.nowIso();
   const duty: StandbyWorkerDuty = {
     id: randomUUID(),
@@ -126,6 +129,7 @@ export async function activateWorkerStandbyIfEligible(
     ...(standbyWorker.model && { standbyModel: standbyWorker.model }),
     ...(standbyWorker.effort && { standbyEffort: standbyWorker.effort }),
     ...(trustCheck.sourceTrustDomain && { trustDomain: trustCheck.sourceTrustDomain }),
+    ...(persistedStandbyTrustDomain && { standbyTrustDomain: persistedStandbyTrustDomain }),
     switchedAt: nowIso,
     lastReason: reason,
     updatedAt: nowIso,

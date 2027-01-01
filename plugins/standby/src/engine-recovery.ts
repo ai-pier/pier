@@ -239,7 +239,7 @@ export class StandbyRecoveryDriver {
     ) => {
       if (duty.status !== 'on_duty' && duty.status !== 'origin_recovered') return;
       const updatedAt = new Date(now()).toISOString();
-      const updated = await store.updateDuty(
+      await store.updateDuty(
         duty.id,
         {
           updatedAt,
@@ -249,14 +249,10 @@ export class StandbyRecoveryDriver {
           nextRecoveryCheckAt: null,
         },
         { status: duty.status, standbySessionId: duty.standbySessionId, updatedAt: duty.updatedAt },
+        {
+          deleteRedirectSessionIds: [duty.originSessionId, duty.standbySessionId, ...extraSessions],
+        },
       );
-      if (updated) {
-        await store.deleteRedirectsForSessions([
-          duty.originSessionId,
-          duty.standbySessionId,
-          ...extraSessions,
-        ]);
-      }
     };
     const reconcile = async (duty: StandbyDuty) => {
       if (!duty.groupId || (duty.status !== 'on_duty' && duty.status !== 'origin_recovered'))
@@ -300,15 +296,15 @@ export class StandbyRecoveryDriver {
             matched.set(bySession.id, bySession);
           }
         }
-        const redirectTargets = new Set<string>(previousMemberSessionIds);
-        for (const duty of matched.values()) {
-          redirectTargets.add(duty.originSessionId);
-          redirectTargets.add(duty.standbySessionId);
-          await convergeDuty(duty, promotedSessionId === duty.originSessionId, [
-            ...previousMemberSessionIds,
-          ]);
+        if (matched.size > 0) {
+          for (const duty of matched.values()) {
+            await convergeDuty(duty, promotedSessionId === duty.originSessionId, [
+              ...previousMemberSessionIds,
+            ]);
+          }
+        } else if (previousMemberSessionIds.length > 0) {
+          await store.deleteRedirectsForSessions(previousMemberSessionIds);
         }
-        await store.deleteRedirectsForSessions([...redirectTargets]);
         await this.scheduleNext();
       },
     });

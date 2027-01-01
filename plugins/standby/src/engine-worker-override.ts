@@ -46,8 +46,30 @@ export async function resolveWorkerDispatchOverride(
     agent: workerDuty.originAgent,
     provider: workerDuty.originProvider,
     ...(workerDuty.originModel && { model: workerDuty.originModel }),
+    ...(workerDuty.originEffort && { effort: workerDuty.originEffort }),
   };
-  if (linked.primaryWorker && !sameRecipeSlot(linked.primaryWorker, dutyOriginSlot)) {
+  if (
+    linked.primaryWorker &&
+    (!sameRecipeSlot(linked.primaryWorker, dutyOriginSlot) ||
+      (workerDuty.originEffort?.trim() ?? '') !== (linked.primaryWorker.effort?.trim() ?? ''))
+  ) {
+    return undefined;
+  }
+
+  // Strict standby slot identity check (P0-3): if the linked recipe's standbyWorker was removed
+  // or mutated to a different agent/provider/model/effort, stop overriding immediately so the old
+  // worker duty can never borrow the new slot's trustDomain declaration.
+  const dutyStandbySlot: StandbyRecipeSlot = {
+    agent: workerDuty.standbyAgent,
+    provider: workerDuty.standbyProvider,
+    ...(workerDuty.standbyModel && { model: workerDuty.standbyModel }),
+    ...(workerDuty.standbyEffort && { effort: workerDuty.standbyEffort }),
+  };
+  if (
+    !linked.standbyWorker ||
+    !sameRecipeSlot(linked.standbyWorker, dutyStandbySlot) ||
+    (workerDuty.standbyEffort?.trim() ?? '') !== (linked.standbyWorker.effort?.trim() ?? '')
+  ) {
     return undefined;
   }
 
@@ -79,14 +101,24 @@ export async function resolveWorkerDispatchOverride(
     return undefined;
   }
 
+  // Conservative target fallback trust domain (P0-3): for targets, 'external'/undefined is stricter
+  // than 'internal'. Only permit 'internal' fallback when BOTH the activation-persisted value and
+  // the matching current slot agree on 'internal'.
+  const persistedStandbyTrust = workerDuty.standbyTrustDomain;
+  const currentStandbyTrust = linked.standbyWorker.trustDomain;
+  const targetFallbackTrustDomain: TrustDomain | undefined =
+    persistedStandbyTrust === 'external' || currentStandbyTrust === 'external'
+      ? 'external'
+      : persistedStandbyTrust === 'internal' && currentStandbyTrust === 'internal'
+        ? 'internal'
+        : undefined;
+
   const targetSlot: StandbyRecipeSlot = {
     agent: workerDuty.standbyAgent,
     provider: workerDuty.standbyProvider,
     ...(workerDuty.standbyModel && { model: workerDuty.standbyModel }),
     ...(workerDuty.standbyEffort && { effort: workerDuty.standbyEffort }),
-    ...(linked.standbyWorker?.trustDomain && {
-      trustDomain: linked.standbyWorker.trustDomain,
-    }),
+    ...(targetFallbackTrustDomain && { trustDomain: targetFallbackTrustDomain }),
   };
 
   // 3. Fail-closed trust domain intersection across currentProfile, workerDuty origin,

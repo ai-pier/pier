@@ -38,6 +38,7 @@ import type {
   StandaloneRedirectWrite,
   StandbyStoreLike,
   UpdateDutyExpected,
+  UpdateDutyOptions,
   UpdateDutyPatch,
   WorkerStandbyExpected,
 } from './store-types.ts';
@@ -229,7 +230,7 @@ export class SqliteStandbyStore implements StandbyStoreLike {
     }
   }
 
-  deleteRedirectsForSessions(sessionIds: readonly string[]): number {
+  private deleteRedirectsForSessionsInTx(sessionIds: readonly string[]): number {
     const ids = normalizeRedirectSessionIds(sessionIds);
     if (ids.length === 0) return 0;
     const placeholders = ids.map(() => '?').join(', ');
@@ -242,6 +243,20 @@ export class SqliteStandbyStore implements StandbyStoreLike {
       )
       .run(...ids, ...ids, ...ids);
     return Number(res.changes);
+  }
+
+  deleteRedirectsForSessions(sessionIds: readonly string[]): number {
+    const ids = normalizeRedirectSessionIds(sessionIds);
+    if (ids.length === 0) return 0;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const deleted = this.deleteRedirectsForSessionsInTx(ids);
+      this.db.exec('COMMIT');
+      return deleted;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   listDuties(filter: ListDutiesFilter = {}): StandbyDuty[] {
@@ -342,6 +357,7 @@ export class SqliteStandbyStore implements StandbyStoreLike {
     id: string,
     patch: UpdateDutyPatch,
     redirect?: StandaloneRedirectWrite,
+    options?: UpdateDutyOptions,
   ): StandbyDuty | undefined {
     const entries = collectDutyPatchColumns(patch);
     this.db.exec('BEGIN IMMEDIATE');
@@ -358,6 +374,9 @@ export class SqliteStandbyStore implements StandbyStoreLike {
           return undefined;
         }
       }
+      if (options?.deleteRedirectSessionIds?.length) {
+        this.deleteRedirectsForSessionsInTx(options.deleteRedirectSessionIds);
+      }
       if (redirect) {
         this.writeStandaloneRedirectInTx(redirect);
       }
@@ -373,32 +392,45 @@ export class SqliteStandbyStore implements StandbyStoreLike {
     id: string,
     patch: UpdateDutyPatch,
     expected?: UpdateDutyExpected,
+    options?: UpdateDutyOptions,
   ): StandbyDuty | undefined {
     const entries = collectDutyPatchColumns(patch);
-    if (entries.length === 0) return this.getDuty(id);
-    const sets = entries.map(([col]) => `${col} = ?`).join(', ');
-    const params: Array<string | null> = entries.map(([, val]) => val);
-    const where: string[] = ['id = ?'];
-    params.push(id);
-    if (expected?.status !== undefined) {
-      where.push('status = ?');
-      params.push(expected.status);
-    }
-    if (expected?.standbySessionId !== undefined) {
-      where.push('standby_session_id = ?');
-      params.push(expected.standbySessionId);
-    }
-    if (expected?.updatedAt !== undefined) {
-      where.push('updated_at = ?');
-      params.push(expected.updatedAt);
-    }
+    const deleteIds = options?.deleteRedirectSessionIds ?? [];
+    if (entries.length === 0 && deleteIds.length === 0) return this.getDuty(id);
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      const res = this.db
-        .prepare(`UPDATE standby_duties SET ${sets} WHERE ${where.join(' AND ')}`)
-        .run(...params);
-      if (Number(res.changes) === 0) return undefined;
+      if (entries.length > 0) {
+        const sets = entries.map(([col]) => `${col} = ?`).join(', ');
+        const params: Array<string | null> = entries.map(([, val]) => val);
+        const where: string[] = ['id = ?'];
+        params.push(id);
+        if (expected?.status !== undefined) {
+          where.push('status = ?');
+          params.push(expected.status);
+        }
+        if (expected?.standbySessionId !== undefined) {
+          where.push('standby_session_id = ?');
+          params.push(expected.standbySessionId);
+        }
+        if (expected?.updatedAt !== undefined) {
+          where.push('updated_at = ?');
+          params.push(expected.updatedAt);
+        }
+        const res = this.db
+          .prepare(`UPDATE standby_duties SET ${sets} WHERE ${where.join(' AND ')}`)
+          .run(...params);
+        if (Number(res.changes) === 0) {
+          this.db.exec('ROLLBACK');
+          return undefined;
+        }
+      }
+      if (deleteIds.length > 0) {
+        this.deleteRedirectsForSessionsInTx(deleteIds);
+      }
+      this.db.exec('COMMIT');
       return this.getDuty(id);
     } catch (err) {
+      this.db.exec('ROLLBACK');
       mapUniqueConstraintError(err);
     }
   }
