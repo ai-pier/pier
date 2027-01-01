@@ -11,6 +11,7 @@ export * from './issues.ts';
 export * from './runtime-errors.ts';
 export * from './maintenance.ts';
 export * from './peer-message.ts';
+export * from './system-envelope.ts';
 export * from './replies.ts';
 export * from './attachments.ts';
 export * from './tool-policy.ts';

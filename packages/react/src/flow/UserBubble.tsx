@@ -1,4 +1,5 @@
 import { PeerBadge } from './PeerBadge.tsx';
+import { isEnglishUi, SystemEnvelopeList, UserStamp } from './SystemEnvelopeCard.tsx';
 import {
   createContext,
   Fragment,
@@ -12,8 +13,12 @@ import {
 } from 'react';
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { BubblePresentation } from '@ai-pier/core/plugin';
-import { parsePromptEnvelopes, type Message, type ParsedSessionMention } from '@ai-pier/core';
+import {
+  parsePromptEnvelopes,
+  parseSystemEnvelopes,
+  type Message,
+  type ParsedSessionMention,
+} from '@ai-pier/core';
 import { HighlightedCode } from './HighlightedCode.tsx';
 import { markdownTableComponents } from './MarkdownTable.tsx';
 import { BubbleTransformer, UserBubbleMarkdown } from './bubble-context.ts';
@@ -26,39 +31,18 @@ import { parseWorkspaceSessionLink, SessionLinkChip, SessionLinkHandler } from '
 
 export { BubbleTransformer, UserBubbleMarkdown };
 
-const dateTime = new Intl.DateTimeFormat('zh-CN', {
-  year: 'numeric',
-  month: 'short',
-  day: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-const time = new Intl.DateTimeFormat('zh-CN', {
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-});
-
-function Stamp({ at, pinned }: { at: string; pinned: boolean }) {
-  const d = new Date(at);
-  if (!Number.isFinite(d.getTime())) return null;
-  return (
-    <time data-pinned={pinned || undefined} dateTime={at} title={dateTime.format(d)}>
-      {time.format(d)}
-    </time>
-  );
-}
-
 function escapeRegex(value: string) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function mentionTooltip(mention: ParsedSessionMention): string {
-  const parts = [`提及会话：${mention.title}`];
-  if (mention.deviceName) parts.push(`设备：${mention.deviceName}`);
-  if (mention.agent) parts.push(`运行时：${mention.agent}`);
-  return parts.join('\n');
+function mentionTooltip(m: ParsedSessionMention): string {
+  return [
+    `提及会话：${m.title}`,
+    m.deviceName && `设备：${m.deviceName}`,
+    m.agent && `运行时：${m.agent}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 interface MentionMatcher {
@@ -89,32 +73,19 @@ function renderMentionNode(
   key: string | undefined,
   onOpenMention?: (mention: ParsedSessionMention) => void,
 ): ReactNode {
-  const title = mentionTooltip(target);
-  if (onOpenMention) {
-    return (
-      <button
-        key={key}
-        type="button"
-        className="flow-mention-inline is-interactive"
-        data-testid="message-mention"
-        data-session-id={target.sessionId}
-        title={title}
-        onClick={() => onOpenMention(target)}
-      >
-        <span>{token}</span>
-      </button>
-    );
-  }
+  const Tag = onOpenMention ? 'button' : 'span';
   return (
-    <span
+    <Tag
       key={key}
-      className="flow-mention-inline"
+      type={onOpenMention ? 'button' : undefined}
+      className={'flow-mention-inline' + (onOpenMention ? ' is-interactive' : '')}
       data-testid="message-mention"
       data-session-id={target.sessionId}
-      title={title}
+      title={mentionTooltip(target)}
+      onClick={onOpenMention ? () => onOpenMention(target) : undefined}
     >
       <span>{token}</span>
-    </span>
+    </Tag>
   );
 }
 
@@ -268,36 +239,35 @@ function UserCodeBlock({ children }: { children?: ReactNode }) {
 function UserMarkdownLink({ href, children }: { href?: string; children?: ReactNode }) {
   const onPreviewSession = useContext(SessionLinkHandler);
   const sessionId = parseWorkspaceSessionLink(href);
-  if (sessionId && onPreviewSession) {
+  if (sessionId && onPreviewSession)
     return (
       <SessionLinkChip sessionId={sessionId} onPreview={onPreviewSession}>
         {children}
       </SessionLinkChip>
     );
-  }
   const external = webLink(href);
-  if (external) {
-    return (
-      <a href={external} target="_blank" rel="noopener noreferrer">
-        {children}
-      </a>
-    );
-  }
-  return <span>{children}</span>;
+  return external ? (
+    <a href={external} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ) : (
+    <span>{children}</span>
+  );
 }
 
 function UserMarkdownImage({ alt, src }: { alt?: string; src?: string }) {
   const external = webLink(src);
-  if (external) {
-    return (
-      <span className="flow-recorded-image">
+  return (
+    <span className="flow-recorded-image">
+      {external ? (
         <a href={external} target="_blank" rel="noopener noreferrer">
           查看图片{alt ? ' · ' + alt : ''}
         </a>
-      </span>
-    );
-  }
-  return <span className="flow-recorded-image">{'［图片' + (alt ? ' · ' + alt : '') + '］'}</span>;
+      ) : (
+        '［图片' + (alt ? ' · ' + alt : '') + '］'
+      )}
+    </span>
+  );
 }
 
 interface UserMentionContextValue {
@@ -334,21 +304,7 @@ const userMarkdownComponents: UserMarkdownComponents = {
   'pier-mention': UserMarkdownMention,
 };
 
-export function UserBubble({
-  messages,
-  attachments,
-  mentions: explicitMentions,
-  onPreviewSession,
-  onOpenMention,
-  pinnedTime = false,
-  actionSlot,
-  onLongPress,
-  selectableMessage = false,
-  multiSelectActive = false,
-  multiSelected = false,
-  selectControl,
-  onToggleMultiSelect,
-}: {
+interface UserBubbleProps {
   messages: readonly Message[];
   attachments?: ReactNode;
   mentions?: readonly ParsedSessionMention[];
@@ -362,31 +318,56 @@ export function UserBubble({
   multiSelected?: boolean;
   selectControl?: ReactNode;
   onToggleMultiSelect?(): void;
-}) {
+}
+
+export function UserBubble(props: UserBubbleProps) {
+  const {
+    messages,
+    attachments,
+    mentions: explicitMentions,
+    onPreviewSession,
+    onOpenMention,
+    pinnedTime = false,
+    actionSlot,
+    onLongPress,
+    selectableMessage = false,
+    multiSelectActive = false,
+    multiSelected = false,
+    selectControl,
+    onToggleMultiSelect,
+  } = props;
   const markdownEnabled = useContext(UserBubbleMarkdown);
   const text = messages
     .filter((m) => !m.presentation)
     .map((m) => m.text)
     .join('\n');
   const card = cardReply(text);
-  const rawBody = card?.text ?? text;
+  const sysParsed = parseSystemEnvelopes(card?.text ?? text);
   const transform = useContext(BubbleTransformer);
-  const transformed = transform(rawBody);
+  const transformed = transform(sysParsed.humanBody);
   const parsed = parsePromptEnvelopes(transformed.text);
   const inner = parsed.text === transformed.text ? undefined : transform(parsed.text);
   const body = inner?.text ?? parsed.text;
   const pills = [...(transformed.pills ?? []), ...(inner?.pills ?? [])];
+  const isStandaloneSystem =
+    sysParsed.isStandalone &&
+    !parsed.peer &&
+    !body &&
+    !parsed.mentions.length &&
+    !explicitMentions?.length &&
+    !attachments &&
+    !card &&
+    !pills.length;
   const mergedMentions: ParsedSessionMention[] = [];
   const seenIds = new Set<string>();
   for (const item of [...parsed.mentions, ...(explicitMentions ?? [])]) {
-    if (!item.sessionId || seenIds.has(item.sessionId)) continue;
-    seenIds.add(item.sessionId);
-    mergedMentions.push(item);
+    if (item.sessionId && !seenIds.has(item.sessionId)) {
+      seenIds.add(item.sessionId);
+      mergedMentions.push(item);
+    }
   }
-
   const mentionKey = mergedMentions.map((m) => `${m.sessionId}\0${m.title}`).join('\n');
   const matcher = useMemo(() => buildMentionMatcher(mergedMentions), [mentionKey]);
-
   const mentionContext = useMemo(() => ({ matcher, onOpenMention }), [matcher, onOpenMention]);
 
   const markdownResult = useMemo(() => {
@@ -452,12 +433,13 @@ export function UserBubble({
     enabled: Boolean(onLongPress),
     onLongPress: () => onLongPress?.(),
   });
-
   const first = messages[0];
+  const isEn = isEnglishUi();
   return (
     <article
       className={
         'flow-user' +
+        (isStandaloneSystem ? ' is-system-envelope' : '') +
         (multiSelectActive ? ' is-multiselect' : '') +
         (multiSelected ? ' is-selected' : '')
       }
@@ -477,6 +459,13 @@ export function UserBubble({
       {...longPress}
     >
       {selectControl}
+      <SystemEnvelopeList
+        envelopes={sysParsed.envelopes}
+        standalone={isStandaloneSystem}
+        onPreviewSession={effectivePreviewSession}
+        onOpenMention={onOpenMention}
+        timestamp={first.at ? <UserStamp at={first.at} pinned={pinnedTime} /> : undefined}
+      />
       {(parsed.peer || body || trailingMentions.length > 0) && (
         <div className="flow-user-bubble">
           {parsed.peer && (
@@ -499,32 +488,20 @@ export function UserBubble({
           {trailingMentions.length > 0 && (
             <div className="flow-mention-bar" aria-label="提及的会话">
               {trailingMentions.map((m) => {
-                const tooltip = mentionTooltip(m);
-                const label = `@${m.title}`;
-                return onOpenMention ? (
-                  <button
+                const Tag = onOpenMention ? 'button' : 'span';
+                return (
+                  <Tag
                     key={m.sessionId}
-                    type="button"
-                    className="flow-mention-chip is-interactive"
+                    type={onOpenMention ? 'button' : undefined}
+                    className={'flow-mention-chip' + (onOpenMention ? ' is-interactive' : '')}
                     data-testid="message-mention"
                     data-session-id={m.sessionId}
-                    title={tooltip}
-                    onClick={() => onOpenMention(m)}
+                    title={mentionTooltip(m)}
+                    onClick={onOpenMention ? () => onOpenMention(m) : undefined}
                   >
-                    <span className="flow-mention-chip-label">{label}</span>
+                    <span className="flow-mention-chip-label">{`@${m.title}`}</span>
                     {m.deviceName && <small>{m.deviceName}</small>}
-                  </button>
-                ) : (
-                  <span
-                    key={m.sessionId}
-                    className="flow-mention-chip"
-                    data-testid="message-mention"
-                    data-session-id={m.sessionId}
-                    title={tooltip}
-                  >
-                    <span className="flow-mention-chip-label">{label}</span>
-                    {m.deviceName && <small>{m.deviceName}</small>}
-                  </span>
+                  </Tag>
                 );
               })}
             </div>
@@ -544,50 +521,53 @@ export function UserBubble({
           ))}
         </Disclosure>
       )}
-      <div
-        className="flow-user-meta"
-        data-pills-only={
-          pills.length > 0 &&
-          !body &&
-          !parsed.peer &&
-          trailingMentions.length === 0 &&
-          !attachments &&
-          !card
-            ? 'true'
-            : undefined
-        }
-      >
-        {pills.map(({ label, title, tone, sessionId }, index) =>
-          sessionId && onOpenMention ? (
+      {!isStandaloneSystem && (
+        <div
+          className="flow-user-meta"
+          data-has-expand={long ? 'true' : undefined}
+          data-pills-only={
+            pills.length > 0 &&
+            !body &&
+            !parsed.peer &&
+            !trailingMentions.length &&
+            !attachments &&
+            !card &&
+            !sysParsed.hasSystemEnvelope
+              ? 'true'
+              : undefined
+          }
+        >
+          {long && (
             <button
-              key={index}
               type="button"
-              className="flow-mention-chip is-interactive"
-              title={title ? `${title}\n${label}` : label}
-              onClick={() => onOpenMention({ sessionId, title: label })}
+              className="flow-user-expand-toggle"
+              data-testid="user-bubble-expand"
+              aria-expanded={open}
+              onClick={() => setOpen(!open)}
             >
-              <span className="flow-mention-chip-label">{label}</span>
+              {isEn ? (open ? 'Collapse' : 'Expand') : open ? '收起' : '展开'}
             </button>
-          ) : (
-            <span key={index} data-tone={tone} className="flow-plugin-tag" title={title || label}>
-              {label}
-            </span>
-          ),
-        )}
-        {long && (
-          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
-            {typeof document !== 'undefined' &&
-            document.documentElement.lang.toLowerCase().startsWith('en')
-              ? open
-                ? 'Collapse'
-                : 'Expand'
-              : open
-                ? '收起'
-                : '展开'}
-          </button>
-        )}
-        {first.at && <Stamp at={first.at} pinned={pinnedTime} />}
-      </div>
+          )}
+          {pills.map(({ label, title, tone, sessionId }, index) =>
+            sessionId && onOpenMention ? (
+              <button
+                key={index}
+                type="button"
+                className="flow-mention-chip is-interactive"
+                title={title ? `${title}\n${label}` : label}
+                onClick={() => onOpenMention({ sessionId, title: label })}
+              >
+                <span className="flow-mention-chip-label">{label}</span>
+              </button>
+            ) : (
+              <span key={index} data-tone={tone} className="flow-plugin-tag" title={title || label}>
+                {label}
+              </span>
+            ),
+          )}
+          {first.at && <UserStamp at={first.at} pinned={pinnedTime} />}
+        </div>
+      )}
       {actionSlot}
     </article>
   );

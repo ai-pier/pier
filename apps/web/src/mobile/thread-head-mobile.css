@@ -76,6 +76,6 @@
   }
   .transcript-shell:has(.outline-fab) .transcript,
   .transcript-shell:has(.jump-latest) .transcript {
-    padding-bottom: 68px;
+    padding-bottom: 96px;
   }
 }

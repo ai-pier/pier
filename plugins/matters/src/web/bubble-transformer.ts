@@ -3,12 +3,28 @@ import { parseMatterCallbackEnvelope, parseMatterEnvelope } from '../model.ts';
 import { parseGlobalMemoryUpdatesEnvelope } from '../global-memory-model.ts';
 import { parseIntakeEnvelope, parseIntakeWakeupEnvelope } from '../intake.ts';
 
+function normalizeTrailingAttributedTag(text: string, tagName: string): string {
+  const re = new RegExp(
+    `(<${tagName})\\s+[^>\\r\\n]+>(\\r?\\n[\\s\\S]*?\\r?\\n<\\/${tagName}>\\s*)$`,
+  );
+  return text.replace(re, '$1>$2');
+}
+
+function normalizeLeadingEventsTag(text: string): string {
+  return text.replace(/^<pier-matter-events(?:\s+[^>\r\n]+)?>(\r?\n)/, (full, nl: string) => {
+    const reqMatch = /\brequestId="([^"\r\n<>]+)"/.exec(full);
+    return reqMatch
+      ? `<pier-matter-events requestId="${reqMatch[1]}">${nl}`
+      : `<pier-matter-events>${nl}`;
+  });
+}
+
 /**
  * Strips plugin envelopes from rendered user bubbles and turns them into
  * compact structured pills.
  */
 export function transformMatterBubble(text: string): BubblePresentation {
-  const callback = parseMatterCallbackEnvelope(text);
+  const callback = parseMatterCallbackEnvelope(normalizeLeadingEventsTag(text));
   if (callback.isCallback) {
     return {
       text: '',
@@ -37,8 +53,12 @@ export function transformMatterBubble(text: string): BubblePresentation {
     return { text: '', pills: [{ label }] };
   }
   const intakeStripped = parseIntakeEnvelope(wakeup.isWakeup ? wakeup.text : text);
-  const globalStripped = parseGlobalMemoryUpdatesEnvelope(intakeStripped.text);
-  const parsed = parseMatterEnvelope(globalStripped.text);
+  const globalStripped = parseGlobalMemoryUpdatesEnvelope(
+    normalizeTrailingAttributedTag(intakeStripped.text, 'pier-global-memory-updates'),
+  );
+  const parsed = parseMatterEnvelope(
+    normalizeTrailingAttributedTag(globalStripped.text, 'pier-matter'),
+  );
   const m = parsed.matter;
   const pills: BubblePresentation['pills'] = [];
   if (m) {
