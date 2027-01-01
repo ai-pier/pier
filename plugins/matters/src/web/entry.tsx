@@ -13,6 +13,7 @@ import { MattersClient } from '../client.ts';
 import { HomeAttentionSlot, HomeContextPillSlot } from './HomeSlots.tsx';
 import { ComposerIntakeDock } from './ComposerIntakeDock.tsx';
 import { PresetDialog } from './DispatchPresets.tsx';
+import { registerCollaborationRecipesQuickConfig } from './CollaborationRecipesSection.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import {
   getDelegationForBinding,
@@ -471,6 +472,12 @@ export function register(host: PierWebPluginHost) {
     });
   }
 
+  const unregisterQuickConfig = registerCollaborationRecipesQuickConfig(host, {
+    client,
+    cache,
+    refreshWorkspaceNow,
+  });
+
   mount('home.attention', (ctx) => {
     lastSlotIsEn = ctx.isEn;
     return workspace ? <HomeAttentionSlot workspace={workspace} host={host} context={ctx} /> : null;
@@ -740,6 +747,7 @@ export function register(host: PierWebPluginHost) {
 
   return () => {
     disposed = true;
+    unregisterQuickConfig?.();
     unregisterPresets?.();
     saveMemoryCtrl.dispose();
     quickPromoteCtrl.dispose();

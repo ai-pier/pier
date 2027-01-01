@@ -126,7 +126,9 @@ export function registerSettingsRoutes(
     library: PresetLibrary,
     candidate: PresetPreview,
     token: string,
-    id = candidate.source === 'custom' || candidate.source === 'official'
+    id = candidate.source === 'custom' ||
+    candidate.source === 'official' ||
+    candidate.source === 'recommended'
       ? candidate.id
       : undefined,
   ) {

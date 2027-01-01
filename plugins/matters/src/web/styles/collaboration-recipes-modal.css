@@ -1,0 +1,354 @@
+/* ==========================================================================
+   AI Pier V5 — Collaboration Recipes Modals & 10-Role Fine-Tuning Drawer
+   Strictly uses root light/dark design tokens from apps/web/src/design-system.css.
+   ========================================================================== */
+
+.cr-roles-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cr-roles-intro {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.cr-roles-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cr-role-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+}
+
+.cr-role-meta strong {
+  font-size: 12.5px;
+  color: var(--ink-primary);
+}
+
+.cr-role-meta strong span {
+  font-weight: 400;
+  color: var(--ink-muted);
+}
+
+.cr-role-meta small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.cr-role-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cr-picker-host {
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.cr-role-prompt-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cr-role-prompt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.cr-role-prompt-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 12.5px;
+  resize: vertical;
+}
+
+.cr-roles-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cr-saved-note {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tone-running);
+}
+
+/* 2-Tier Recipe Editor Modal (z-index 82: above mobile nav 80, below ExecutionPanel 85) */
+.cr-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 82;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--bg-overlay);
+}
+
+.cr-modal {
+  width: min(620px, 100%);
+  max-height: min(88dvh, 760px);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+
+.cr-modal form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+}
+
+.cr-modal-head,
+.cr-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 16px;
+}
+
+.cr-modal-head {
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.cr-modal-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cr-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.cr-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.cr-field input {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font: inherit;
+  font-size: 13px;
+  min-width: 0;
+}
+
+.cr-editor-tiers {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cr-editor-tier-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+
+.cr-editor-tier-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cr-editor-tier-meta small {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.cr-editor-tier-control {
+  min-width: 0;
+}
+
+.cr-fallback-selects {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+}
+
+.cr-editor-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cr-editor-roles-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.cr-editor-role-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-subtle);
+}
+
+.cr-editor-role-item strong {
+  font-size: 12px;
+}
+
+.cr-modal-foot {
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  flex-wrap: wrap;
+}
+
+.cr-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+
+.cr-modal-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Confirmation Dialog for Linked Backup Protection */
+.cr-confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--bg-overlay);
+}
+
+.cr-confirm-dialog {
+  width: min(440px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: var(--shadow-lg);
+}
+
+.cr-confirm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--tone-attention);
+  font-size: 14.5px;
+}
+
+.cr-confirm-head strong {
+  color: var(--ink-primary);
+}
+
+.cr-confirm-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.cr-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 760px) {
+  .cr-hero-card {
+    padding: 12px 13px;
+  }
+
+  .cr-recipe-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    padding: 11px 12px;
+  }
+
+  .cr-recipe-right {
+    justify-content: space-between;
+  }
+
+  .cr-field-grid,
+  .cr-fallback-selects {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cr-field input {
+    font-size: 16px;
+  }
+}

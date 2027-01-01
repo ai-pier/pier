@@ -36,10 +36,95 @@ const english = {
   single: ['Single runtime', 'Use Codex for every role with task-specific models and effort.'],
 };
 export function presetName(p: PresetPreview, isEn: boolean) {
+  if (isEn && p.nameEn) return p.nameEn;
   return isEn && p.tier ? english[p.tier][0] : p.name;
 }
 export function presetDescription(p: PresetPreview, isEn: boolean) {
+  if (isEn && p.descriptionEn) return p.descriptionEn;
   return isEn && p.tier ? english[p.tier][1] : p.description;
+}
+
+export function localizedText(
+  value: string | { readonly zh: string; readonly en: string },
+  isEn: boolean,
+): string {
+  return typeof value === 'string' ? value : isEn ? value.en : value.zh;
+}
+
+export interface TierDisplayParts {
+  runtimeLabel: string;
+  providerLabel?: string;
+  isNative: boolean;
+  modelLabel: string;
+  effortLabel?: string;
+  isEmpty: boolean;
+}
+
+export function describeTierSlot(
+  slot: Profile | undefined,
+  channels: readonly Channel[],
+  isEn: boolean,
+): TierDisplayParts {
+  const hasAny = Boolean(slot?.agent || slot?.provider || slot?.model || slot?.effort);
+  if (!hasAny) {
+    return {
+      runtimeLabel: isEn ? 'Automatic' : '自动路由',
+      isNative: false,
+      modelLabel: isEn ? 'Default model' : '默认模型',
+      isEmpty: true,
+    };
+  }
+  const ch = channels.find(
+    (c) =>
+      c.agent === slot?.agent &&
+      (slot?.provider ? c.providerId === slot.provider : c.isDefaultGateway),
+  );
+  const runtimeLabel = ch?.agentLabel ?? slot?.agent ?? (isEn ? 'Auto runtime' : '自动运行时');
+  const isNative = ch ? ch.mode === 'native' : slot?.provider === 'native';
+  const providerLabel = ch
+    ? ch.mode === 'native'
+      ? isEn
+        ? 'Native'
+        : '原生'
+      : providerName(ch, isEn)
+    : slot?.provider
+      ? slot.provider === 'native'
+        ? isEn
+          ? 'Native'
+          : '原生'
+        : slot.provider
+      : undefined;
+  const modelLabel = slot?.model
+    ? shortModel(slot.model)
+    : ch?.defaultModel
+      ? shortModel(ch.defaultModel)
+      : isEn
+        ? 'Auto model'
+        : '自动模型';
+  const effortLabel = slot?.effort ? effortName(slot.effort, isEn) : undefined;
+  return {
+    runtimeLabel,
+    providerLabel,
+    isNative,
+    modelLabel,
+    effortLabel,
+    isEmpty: false,
+  };
+}
+
+export function formatTierInline(
+  slot: Profile | undefined,
+  channels: readonly Channel[],
+  isEn: boolean,
+): string {
+  const parts = describeTierSlot(slot, channels, isEn);
+  if (parts.isEmpty) return isEn ? 'Auto' : '自动';
+  const detail = parts.isNative
+    ? `${parts.providerLabel} ${parts.modelLabel}`
+    : parts.providerLabel
+      ? `${parts.modelLabel}`
+      : parts.modelLabel;
+  return `${parts.runtimeLabel} (${detail.trim()})`;
 }
 
 export function shortModel(id: string) {

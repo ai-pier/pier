@@ -7,16 +7,34 @@ import {
   type CreateCatalogChannel,
   PierError,
   type CreateCatalogSnapshot,
+  type ProviderQuotaSummary,
   type ReplyModels,
+  type TrustDomain,
 } from '@ai-pier/core';
-import {
-  resolveQuotaViewForChannel,
-  isQuotaWindowExhausted,
-  quotaWindowMatchesModel,
-} from '@ai-pier/core/routing';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { CollaborationRecipeSlotSummary, PierPluginServerHost } from '@ai-pier/core/plugin';
+import { isQuotaWindowExhausted, quotaWindowMatchesModel } from '@ai-pier/core/routing';
 import { profileRoles, type MatterSettings, type ProfileRole } from './model.ts';
 import { activeVersion, fingerprint, type PresetLibrary, type Profiles } from './preset-store.ts';
+import {
+  baseDefinitions,
+  buildExtensionRecipeDefinitions,
+  computeChannelHealthState,
+  detectLocalNativeLead,
+  groupRecommendedPresets,
+  resolveRecipeTrustDomain,
+  summarizeTwoTierProfiles,
+  type LocalNativeLeadResolution,
+  type PresetDefinition,
+  type TwoTierSummary,
+} from './preset-recipes.ts';
+
+export {
+  LEAD_ROLES,
+  WORKER_ROLES,
+  expandTwoTierProfiles,
+  summarizeTwoTierProfiles,
+  type TwoTierSummary,
+} from './preset-recipes.ts';
 
 const modelId = z.string().trim().min(1).max(128);
 const profile = z.strictObject({
@@ -26,17 +44,6 @@ const profile = z.strictObject({
   effort: z.string().trim().min(1).max(32).optional(),
 });
 const role = z.enum(profileRoles);
-type Strategy = { agent: string; modelTier: 'flagship' | 'balanced' | 'fast'; effort: string };
-type Definition = {
-  id: string;
-  name: string;
-  description?: string;
-  tier?: 'flagship' | 'balanced' | 'value' | 'single';
-  source: 'official' | 'custom' | 'preview' | 'undo';
-  profiles: Partial<
-    Record<ProfileRole, NonNullable<Profiles['work']> & { modelTier?: Strategy['modelTier'] }>
-  >;
-};
 export const providerChoices = z.record(
   z.string().regex(agentIdPattern),
   z.string().regex(providerIdPattern),
@@ -83,22 +90,36 @@ export const customInput = customEdit
   });
 export type CustomInput = z.infer<typeof customInput>;
 type Issue = { role: ProfileRole; message: string; messageEn: string; blocking: boolean };
-export interface PresetPreview extends Omit<Definition, 'profiles'> {
+export interface PresetPreview extends Omit<PresetDefinition, 'profiles'> {
   deviceId: string;
   token: string;
   providers?: Record<string, string>;
   profiles: Profiles;
+  lead?: CollaborationRecipeSlotSummary;
+  worker?: CollaborationRecipeSlotSummary;
+  hasRoleOverrides?: boolean;
+  trustDomain?: TrustDomain;
   changes: ProfileRole[];
   skippedRoles: ProfileRole[];
   status: 'ready' | 'partial' | 'unavailable';
   issues: Issue[];
   references: { url: string; date?: string }[];
 }
+export interface RecommendedPresetGroup {
+  extensionId: string;
+  label: string | { readonly zh: string; readonly en: string };
+  providerIds: readonly string[];
+  quotaSummary?: ProviderQuotaSummary;
+  settingsPluginId?: string;
+  settingsViewId?: string;
+  presets: PresetPreview[];
+}
 export interface PresetList {
   deviceId: string;
   version: string;
   activeId?: string;
   current: Profiles;
+  currentSummary?: TwoTierSummary;
   channels: (Pick<
     CreateCatalogChannel,
     | 'agent'
@@ -108,79 +129,11 @@ export interface PresetList {
     | 'mode'
     | 'isDefaultGateway'
     | 'defaultModel'
+    | 'trustDomain'
   > & { hasModelTiers: boolean })[];
   presets: PresetPreview[];
+  recommendedGroups?: RecommendedPresetGroup[];
   undo?: PresetPreview;
-}
-function strategy(agent: string, modelTier: Strategy['modelTier'], effort: string): Strategy {
-  return { agent, modelTier, effort };
-}
-function official(
-  tier: NonNullable<Definition['tier']>,
-  name: string,
-  description: string,
-  decision: Strategy,
-  work: Strategy,
-  light: Strategy,
-): Definition {
-  return {
-    id: 'official:' + tier,
-    source: 'official',
-    tier,
-    name,
-    description,
-    profiles: {
-      coordinator: decision,
-      plan: decision,
-      architecture: decision,
-      review: decision,
-      debug: work,
-      work,
-      general: work,
-      fast: light,
-      triage: light,
-      visual: decision,
-    },
-  };
-}
-function definitions(library: PresetLibrary): Definition[] {
-  const fast = strategy('claude', 'fast', 'low');
-  const balanced = strategy('claude', 'balanced', 'medium');
-  return [
-    official(
-      'flagship',
-      '强推理旗舰',
-      '适合复杂架构和高风险改动，核心岗位优先使用旗舰模型。',
-      strategy('codex', 'flagship', 'xhigh'),
-      strategy('claude', 'flagship', 'high'),
-      balanced,
-    ),
-    official(
-      'balanced',
-      '均衡主力',
-      '日常开发用主力模型，关键决策和审查加深推理，分诊用快速档。',
-      strategy('codex', 'balanced', 'high'),
-      balanced,
-      fast,
-    ),
-    official(
-      'value',
-      '性价比优先',
-      '用均衡档把关规划与审查，快速档处理高频任务。',
-      balanced,
-      fast,
-      fast,
-    ),
-    official(
-      'single',
-      '单运行时极简',
-      '只需一套 Codex 工具，按岗位调整模型和思考强度。',
-      strategy('codex', 'flagship', 'high'),
-      strategy('codex', 'balanced', 'medium'),
-      strategy('codex', 'fast', 'low'),
-    ),
-    ...library.custom.map((d) => ({ ...d, source: 'custom' as const })),
-  ];
 }
 
 function checkCatalog(host: PierPluginServerHost, request: unknown, device?: string) {
@@ -227,9 +180,12 @@ export async function previewPresets(
   )
     throw new PierError('invalid_request', '请提供一个搭配 ID 或一组角色配置。', 400);
   const version = fingerprint(settings, library);
-  let defs: Definition[] = input.profiles
+  const reader = checkCatalog(host, request, input.deviceId);
+  const catalog = await reader.catalog;
+  const extensionDefs = buildExtensionRecipeDefinitions(catalog.providerExtensions);
+  let defs: PresetDefinition[] = input.profiles
     ? [{ source: 'preview', id: 'preview', name: '预览', profiles: input.profiles }]
-    : definitions(library);
+    : [...baseDefinitions(library), ...extensionDefs];
   if (library.undo?.after === activeVersion(settings))
     defs.push({
       id: 'undo',
@@ -249,8 +205,6 @@ export async function previewPresets(
     (!officialDefs.length || Object.keys(input.providers).some((agent) => !agents.has(agent)))
   )
     throw new PierError('invalid_request', '仅可指定官方搭配所用运行时的通道。', 400);
-  const reader = checkCatalog(host, request, input.deviceId);
-  const catalog = await reader.catalog;
   const remote =
     !!input.deviceId &&
     !(await host.listDevices()).some((d) => d.id === catalog.deviceId && d.local);
@@ -261,36 +215,20 @@ export async function previewPresets(
   const current = settings.dispatchProfiles;
   const channels = catalog.channels.filter((c) => c.canCreate);
   const providers = new Map(catalog.providers.map((p) => [p.id, p]));
-  function channelState(c: CreateCatalogChannel) {
-    const runtime = catalog.runtimes.find((r) => r.id === c.agent && r.canCreate);
-    const provider = providers.get(c.providerId);
-    const missingAuth =
-      c.mode === 'proxy' &&
-      (!provider ||
-        (!provider.hasCredentials && Boolean(provider.requiresCredentials || provider.apiKeyEnv)));
-    const quota =
-      runtime &&
-      resolveQuotaViewForChannel(overview?.views ?? [], {
-        deviceId: catalog.deviceId,
-        sourceBindingId: runtime.sourceBindingId,
-        agent: c.agent,
-        provider: c.providerId,
-      });
-    const view = quota?.kind === 'matched' ? quota.view : undefined;
-    const login = view?.current.kind === 'unavailable' && view.current.reason === 'auth-required';
-    const verified =
-      view?.connectivity === 'online' &&
-      view.freshness === 'fresh' &&
-      view.current.kind === 'available' &&
-      view.target.accountGeneration.trim()
-        ? view.current.snapshot
-        : undefined;
-    const exhausted =
-      c.exhaustion ||
-      verified?.windows.some((w) => w.modelMatch.kind === 'all' && isQuotaWindowExhausted(w, now));
-    return { missingAuth, login, verified, exhausted };
-  }
-  const states = new Map(channels.map((c) => [c, channelState(c)]));
+  const states = new Map(
+    channels.map((c) => [c, computeChannelHealthState(c, catalog, providers, overview, now)]),
+  );
+  let nativeLeadPromise: Promise<LocalNativeLeadResolution | undefined> | undefined;
+  const resolveLocalNativeLead = () => {
+    nativeLeadPromise ??= detectLocalNativeLead({
+      catalog,
+      channels,
+      states,
+      current,
+      readModels: (a, p) => reader.models(a, p),
+    });
+    return nativeLeadPromise;
+  };
   async function automatic(agent: string) {
     const existing = new Set(
       Object.values(current)
@@ -308,11 +246,8 @@ export async function previewPresets(
     if (!preferred) return;
     if ((await reader.models(agent, preferred.providerId))?.models.length)
       return preferred.providerId;
-    // Only consider an unambiguous alternative. Never probe the entire provider list.
     if (available.length === 2) return available.find((c) => c !== preferred)!.providerId;
   }
-  // Keep the applied identity independent of the channels being previewed.
-  // Both projections share one catalog, quota snapshot and per-channel model cache.
   const requested = defs.map((def) => ({ def, choices: listing ? undefined : input.providers }));
   if (listing && input.providers) {
     for (const def of officialDefs) {
@@ -338,7 +273,7 @@ export async function previewPresets(
           skippedRoles.push(role);
           continue;
         }
-        const { modelTier, ...p } = spec;
+        const { modelTier, useLocalNativeLead, ...p } = spec;
         profiles[role] = p;
         if (!Object.keys(spec).length) continue;
         function issue(message: string, messageEn: string, blocking = true) {
@@ -348,6 +283,19 @@ export async function previewPresets(
             warnings.add(key);
           }
           issues.push({ role, message, messageEn, blocking });
+        }
+        if (useLocalNativeLead) {
+          const nativeLead = await resolveLocalNativeLead();
+          if (!nativeLead) {
+            issue(
+              '当前设备未检测到可用的本机原生主力运行时，请检查登录或额度。',
+              'No healthy local native lead runtime was detected on this device.',
+            );
+            continue;
+          }
+          p.agent = nativeLead.agent;
+          p.provider = nativeLead.provider;
+          if (!p.model && !modelTier && nativeLead.model) p.model = nativeLead.model;
         }
         let agent = p.agent;
         if (!agent) {
@@ -377,7 +325,7 @@ export async function previewPresets(
         }
         const override = choices?.[agent];
         if (modelTier) {
-          p.provider = override ?? (await automatic(agent));
+          p.provider = override ?? p.provider ?? (await automatic(agent));
           if (!p.provider) {
             issue(
               '请为 ' + agent + ' 明确选择可用通道。',
@@ -423,6 +371,7 @@ export async function previewPresets(
         if (
           modelTier &&
           !override &&
+          def.source === 'official' &&
           !channel.isDefaultGateway &&
           !Object.values(current).some((v) => v.agent === agent && v.provider === providerId)
         )
@@ -525,7 +474,7 @@ export async function previewPresets(
           try {
             assertEffortAllowedInCatalog(catalogModels, p, defaultId);
           } catch {
-            if (!modelTier) {
+            if (!modelTier && !useLocalNativeLead) {
               issue(
                 '当前模型不支持思考强度 ' + p.effort + '。',
                 'This model does not support effort level ' + p.effort + '.',
@@ -579,12 +528,16 @@ export async function previewPresets(
         issues,
         skippedRoles,
       );
+      const summary = summarizeTwoTierProfiles(profiles);
+      const trustDomain = resolveRecipeTrustDomain(summary, channels);
       return {
         ...def,
         providers: choices,
         references: Array.from(references, ([url, date]) => ({ url, date })),
         deviceId: catalog.deviceId,
         profiles,
+        ...summary,
+        ...(trustDomain ? { trustDomain } : {}),
         changes,
         skippedRoles,
         status,
@@ -595,17 +548,19 @@ export async function previewPresets(
   );
   const projected = results.slice(defs.length);
   const presets = results.slice(0, defs.length).filter((x) => x.source !== 'undo');
-  // Saving a snapshot of manual or automatic routing must not activate it.
+  const finalPresets = presets.map((p) => projected.find((x) => x.id === p.id) ?? p);
   const active = listing
     ? presets.find((p) => p.id === library.lastAppliedId && !p.changes.length)
     : undefined;
+  const recommendedGroups = groupRecommendedPresets(catalog.providerExtensions, finalPresets);
   return {
     deviceId: catalog.deviceId,
     activeId: active?.id,
     version,
     current,
+    currentSummary: summarizeTwoTierProfiles(current),
     channels: channels.map(
-      ({ agent, agentLabel, providerId, providerLabel, mode, isDefaultGateway, defaultModel }) => ({
+      ({
         agent,
         agentLabel,
         providerId,
@@ -613,10 +568,21 @@ export async function previewPresets(
         mode,
         isDefaultGateway,
         defaultModel,
+        trustDomain,
+      }) => ({
+        agent,
+        agentLabel,
+        providerId,
+        providerLabel,
+        mode,
+        isDefaultGateway,
+        defaultModel,
+        ...(trustDomain ? { trustDomain } : {}),
         hasModelTiers: !!providers.get(providerId)?.modelTiers?.[agent],
       }),
     ),
-    presets: presets.map((p) => projected.find((x) => x.id === p.id) ?? p),
+    presets: finalPresets,
+    recommendedGroups,
     undo: results.find((x) => x.source === 'undo'),
   };
 }
