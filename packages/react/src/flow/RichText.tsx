@@ -21,11 +21,14 @@ import {
   type IncrementalChunkState,
 } from './rich-content/chunks.ts';
 import { repairStreamingMarkdown } from './rich-content/repair.ts';
+import { remarkGithubAlerts } from './rich-content/github-alerts.ts';
 import { remarkSafeHtml } from './rich-content/safe-html.ts';
 import { useThrottledText } from './rich-content/throttle.ts';
 import { HtmlPreview } from './HtmlPreview.tsx';
 import { CompatibleCard } from './Cards.tsx';
 import { Diagram } from './Diagram.tsx';
+import { MarkdownBlockquote } from './MarkdownAlert.tsx';
+import { MarkdownCarousel } from './MarkdownCarousel.tsx';
 import { markdownTableComponents } from './MarkdownTable.tsx';
 import { webLink } from './view-data.ts';
 import { parseWorkspaceSessionLink, SessionLinkChip, SessionLinkHandler } from './SessionLink.tsx';
@@ -103,9 +106,46 @@ function remarkBareFileLinks() {
   };
 }
 
-const extraRemarkPlugins = [remarkSafeHtml, remarkBareFileLinks];
-const remarkPlugins = [remarkGfm, remarkSafeHtml, remarkBareFileLinks];
+const extraRemarkPlugins = [remarkSafeHtml, remarkGithubAlerts, remarkBareFileLinks];
+const remarkPlugins = [remarkGfm, remarkSafeHtml, remarkGithubAlerts, remarkBareFileLinks];
 const MathMarkdown = lazy(() => import('./MathMarkdown.tsx'));
+
+const RELATIVE_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+function resolveMarkdownFileRef(
+  rawHref: string | undefined,
+  baseDir: string | undefined,
+): FileLinkRef | undefined {
+  if (!rawHref) return undefined;
+  const direct = parseFileLink(rawHref);
+  if (direct) return direct;
+  if (!baseDir) return undefined;
+  const trimmed = rawHref.trim();
+  if (
+    !trimmed ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('\\') ||
+    trimmed.startsWith('#') ||
+    RELATIVE_SCHEME_RE.test(trimmed)
+  ) {
+    return undefined;
+  }
+  const withoutHash = trimmed.split(/[?#]/, 1)[0] ?? '';
+  let decoded = withoutHash;
+  try {
+    decoded = decodeURIComponent(withoutHash);
+  } catch {
+    decoded = withoutHash;
+  }
+  const segments = decoded
+    .replace(/\\/g, '/')
+    .split('/')
+    .filter((seg) => seg.length > 0 && seg !== '.');
+  if (segments.length === 0 || segments.some((seg) => seg === '..')) return undefined;
+  const sep = baseDir.includes('\\') && !baseDir.includes('/') ? '\\' : '/';
+  const joined = `${baseDir.replace(/[\\/]+$/, '')}${sep}${segments.join(sep)}`;
+  return parseFileLink(joined);
+}
 
 function richTextUrlTransform(value: string): string {
   if (parseWorkspaceSessionLink(value) || parseFileLink(value)) return value;
@@ -255,7 +295,7 @@ function MarkdownLink({ href, children }: { href?: string; children?: ReactNode 
       </a>
     );
   }
-  const fileRef = parseFileLink(href);
+  const fileRef = resolveMarkdownFileRef(href, artifactPreview?.baseDir);
   if (fileRef && onOpenFile) {
     const rawWithoutAnchor = fileRef.rawHref.split(/[?#]/, 1)[0];
     const kind = classifyFileLinkIcon(
@@ -299,7 +339,7 @@ function MarkdownImage({ alt, src }: { alt?: string; src?: string }) {
       </span>
     );
   }
-  const fileRef = parseFileLink(src);
+  const fileRef = resolveMarkdownFileRef(src, artifactPreview?.baseDir);
   if (fileRef && onOpenFile) {
     const kind = classifyFileLinkIcon(fileRef.name);
     const showInlineImage =
@@ -381,6 +421,22 @@ function Fence({
       </>
     );
   if (language === 'mermaid' && !growing) return <Diagram code={code} />;
+  if (language === 'carousel' && !growing) {
+    return (
+      <MarkdownCarousel
+        source={code}
+        renderSlide={(slideMd) => (
+          <Markdown
+            components={components}
+            remarkPlugins={remarkPlugins}
+            urlTransform={richTextUrlTransform}
+          >
+            {slideMd}
+          </Markdown>
+        )}
+      />
+    );
+  }
   if (language === 'persona-view' || language === 'persona-card')
     return (
       <CompatibleCard
@@ -396,6 +452,7 @@ const components: Components = {
   pre: Fence,
   img: MarkdownImage,
   a: MarkdownLink,
+  blockquote: MarkdownBlockquote,
   ...markdownTableComponents,
   input: ({ checked }) => <input type="checkbox" checked={!!checked} disabled />,
 };

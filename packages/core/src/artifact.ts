@@ -11,6 +11,7 @@ import {
   readDirectoryArtifact,
   resolveBroadDirectorySet,
 } from './artifact-directory.ts';
+import { isAuthorizedMarkdownEmbeddedImage } from './artifact-markdown-images.ts';
 import {
   artifactLimits,
   classifyArtifactMetadata,
@@ -269,6 +270,7 @@ export async function readSessionArtifactFile(
   const rawRefSet = new Set(referencedPaths);
   const allowedRealPaths = new Set<string>();
   const allowedDirRealPaths = new Set<string>();
+  const allowedMarkdownRealPaths = new Set<string>();
   for (const ref of referencedPaths) {
     if (isSensitiveArtifactPath(ref)) continue;
     try {
@@ -288,6 +290,9 @@ export async function readSessionArtifactFile(
         allowedDirRealPaths.add(resolved);
       } else {
         allowedRealPaths.add(resolved);
+        if (refInfo.isFile() && classifyArtifactMetadata(resolved).kind === 'markdown') {
+          allowedMarkdownRealPaths.add(resolved);
+        }
       }
     } catch {
       /* Ignore missing or dangling references from older transcript turns. */
@@ -340,7 +345,19 @@ export async function readSessionArtifactFile(
   const exactAllowed = allowedRealPaths.has(targetRealPath);
   const containingDirs = findContainingAllowedDirs(targetRealPath, allowedDirRealPaths);
   if (!exactAllowed && containingDirs.length === 0) {
-    throw new PierError('artifact_not_referenced', '仅允许预览该会话消息中真实引用过的文件。', 403);
+    const allowedViaMarkdown = await isAuthorizedMarkdownEmbeddedImage({
+      targetRealPath,
+      allowedMarkdownRealPaths,
+      broadDirs,
+      isSensitive: isSensitiveArtifactPath,
+    });
+    if (!allowedViaMarkdown) {
+      throw new PierError(
+        'artifact_not_referenced',
+        '仅允许预览该会话消息中真实引用过的文件。',
+        403,
+      );
+    }
   }
   if (containingDirs.length > 0) {
     const safeUnderAtLeastOneDir = containingDirs.some(

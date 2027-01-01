@@ -48,6 +48,7 @@ import {
   agentName,
   applyActivityTransientNotice,
   attachScopedDetailFailure,
+  classifyArtifactMetadata,
   PierError,
   historyLimits,
   nativeIdPattern,
@@ -999,9 +1000,20 @@ export class PierService {
     const messages = [...detail.messages];
     const headRefs = extractSessionArtifactReferences(messages);
     // Fast-path: when the requested artifact is already directly referenced in the
-    // recent head window, avoid scanning up to 25 historical transcript pages.
+    // recent head window (or is a raster image embedded in a head-referenced Markdown doc),
+    // avoid scanning up to 25 historical transcript pages.
     if (headRefs.includes(normalizedRequested)) {
       return readSessionArtifactFile(filePath, headRefs);
+    }
+    if (
+      classifyArtifactMetadata(normalizedRequested).kind === 'image' &&
+      headRefs.some((ref) => classifyArtifactMetadata(ref).kind === 'markdown')
+    ) {
+      try {
+        return await readSessionArtifactFile(filePath, headRefs);
+      } catch (err) {
+        if (!(err instanceof PierError && err.code === 'artifact_not_referenced')) throw err;
+      }
     }
     let before = detail.history?.before;
     const maxPages = 25;

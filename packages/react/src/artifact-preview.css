@@ -125,6 +125,11 @@
   font-size: 14px;
   line-height: 1.65;
 }
+@media (max-width: 639px) {
+  :where([data-pier-ui]) .pier-artifact-md-stage {
+    padding: 14px 14px 24px;
+  }
+}
 
 /* Image Preview Stage (reuses ImageViewport) */
 :where([data-pier-ui]) .pier-artifact-image-stage {

@@ -22,6 +22,8 @@ export interface ArtifactImagePreviewScope {
   client: PierArtifactImageLoader;
   sessionId: string;
   locale: PierLocale;
+  /** Canonical parent directory of the currently previewed Markdown document, enabling relative image paths. */
+  baseDir?: string;
   /** Optional per-image load deadline override in ms (primarily for tests). */
   loadTimeoutMs?: number;
 }

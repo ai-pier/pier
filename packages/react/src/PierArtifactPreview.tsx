@@ -290,9 +290,18 @@ export function PierArtifactPreview({
     return () => controller.abort();
   }, [client, sessionId, activePath, refreshKey, localRefresh]);
 
+  const artifact = state.status === 'ready' ? state.artifact : undefined;
+  const artifactBaseDir = useMemo(() => {
+    if (artifact?.kind !== 'markdown' || !artifact.path) return undefined;
+    const slash = Math.max(artifact.path.lastIndexOf('/'), artifact.path.lastIndexOf('\\'));
+    return slash > 0 ? artifact.path.slice(0, slash) : undefined;
+  }, [artifact?.kind, artifact?.path]);
   const markdownImagePreviewScope = useMemo<ArtifactImagePreviewScope | undefined>(
-    () => (onOpenFile ? { client, sessionId, locale } : undefined),
-    [client, sessionId, locale, onOpenFile],
+    () =>
+      onOpenFile
+        ? { client, sessionId, locale, ...(artifactBaseDir && { baseDir: artifactBaseDir }) }
+        : undefined,
+    [client, sessionId, locale, onOpenFile, artifactBaseDir],
   );
 
   const mergedRoots = useMemo(() => {
@@ -303,7 +312,6 @@ export function PierArtifactPreview({
     return [...set];
   }, [persistedRoots, internalRoots]);
 
-  const artifact = state.status === 'ready' ? state.artifact : undefined;
   const supportsModeToggle = artifact?.kind === 'html' || artifact?.kind === 'markdown';
   const displayPath = (artifact?.path ?? activePath) + formatLineSuffix(startLine, endLine);
   const displayName =
