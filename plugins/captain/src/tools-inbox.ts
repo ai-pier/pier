@@ -163,12 +163,16 @@ async function createSubjectInboxAcl(params: {
       const candidate = await loadMatterCandidate(item.matterId);
       if (
         !candidate ||
-        (candidate.activeCoordinatorSessionId &&
-          candidate.activeCoordinatorSessionId !== item.sessionId)
+        candidate.status === 'unavailable' ||
+        candidate.status === 'ambiguous' ||
+        !candidate.activeCoordinatorSessionId ||
+        candidate.activeCoordinatorSessionId !== item.sessionId
       ) {
         throw new PierError(
           'lead_session_changed',
-          '原事项主控已变更或失效，请重新确认后再回复。',
+          candidate?.status === 'ambiguous'
+            ? '原事项当前存在多个活跃主控，无法唯一确定回复目标，请先人工确认后再回复。'
+            : '原事项主控已变更或当前不可用，请重新确认后再回复。',
           409,
         );
       }

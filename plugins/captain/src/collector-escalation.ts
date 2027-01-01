@@ -59,6 +59,115 @@ export class CollectorEscalationHandler {
     this.isClosed = deps.isClosed;
   }
 
+  private async resolveEscalationParentDeferral(params: {
+    winner: CaptainInstance;
+    winnerSubject: PluginSubject;
+    sessionId: string;
+    ancestorGroupIds: readonly string[];
+    ownerTopology: ReadonlyMap<string, SessionTopologyInfo>;
+    ownerCaptains: readonly CaptainInstance[];
+    defaultCaptainId?: string;
+    ctx: EscalationContext;
+  }): Promise<
+    | {
+        deferred: true;
+        parentMatterId: string;
+        parentMatterTitle: string;
+        parentLeadSessionId?: string;
+      }
+    | { deferred: false }
+  > {
+    // 1. Authoritative negative fact from Matters: never suppress into a silent black hole,
+    //    even if a grandparent matter has an active coordinator.
+    if (params.ctx.parentAlertHandled === false) {
+      return { deferred: false };
+    }
+
+    // 2. Authoritative positive fact from Matters: suppress only after verifying the claimed
+    //    parentAlertMatterId is within this Captain's scope and readable by winnerSubject.
+    if (params.ctx.parentAlertHandled === true) {
+      const parentMatterId = params.ctx.parentAlertMatterId?.trim();
+      if (!parentMatterId || parentMatterId === params.ctx.matterId) {
+        return { deferred: false };
+      }
+      let topoTitle: string | undefined;
+      let topoLeadSessionId: string | undefined;
+      let topoAncestors: readonly string[] | undefined;
+      let topoSeen = false;
+      for (const [candidateSessionId, info] of params.ownerTopology) {
+        if (info.groupId !== parentMatterId) continue;
+        topoSeen = true;
+        topoTitle ??= info.groupTitle;
+        topoAncestors ??= info.ancestorGroupIds;
+        if (info.role === 'lead' && !info.isManagedChild && !topoLeadSessionId) {
+          topoLeadSessionId = candidateSessionId;
+          topoTitle = info.groupTitle || topoTitle;
+          topoAncestors = info.ancestorGroupIds ?? topoAncestors;
+        }
+      }
+      const idxInAncestors = params.ancestorGroupIds.indexOf(parentMatterId);
+      const parentAncestors =
+        topoAncestors ??
+        (idxInAncestors >= 0 ? params.ancestorGroupIds.slice(idxInAncestors + 1) : []);
+
+      const parentWinner = selectCaptainForUpstream(
+        params.ownerCaptains,
+        params.defaultCaptainId,
+        parentMatterId,
+        parentAncestors,
+      );
+      if (parentWinner?.id !== params.winner.id) {
+        return { deferred: false };
+      }
+
+      const verified = await this.reader.readActiveManagedMatters(params.winnerSubject, [
+        parentMatterId,
+      ]);
+      if (verified !== undefined) {
+        const evidence = verified.get(parentMatterId);
+        if (!evidence) {
+          return { deferred: false };
+        }
+        const parentLeadSessionId =
+          params.ctx.parentAlertSessionId ??
+          evidence.activeCoordinatorSessionId ??
+          topoLeadSessionId;
+        return {
+          deferred: true,
+          parentMatterId,
+          parentMatterTitle: evidence.title || topoTitle || parentMatterId,
+          ...(parentLeadSessionId && { parentLeadSessionId }),
+        };
+      }
+
+      if (!topoSeen) {
+        return { deferred: false };
+      }
+      const parentLeadSessionId = params.ctx.parentAlertSessionId ?? topoLeadSessionId;
+      return {
+        deferred: true,
+        parentMatterId,
+        parentMatterTitle: topoTitle || parentMatterId,
+        ...(parentLeadSessionId && { parentLeadSessionId }),
+      };
+    }
+
+    // 3. Legacy payload/attention without authoritative parentAlertHandled: strictly enforce
+    //    single-hop direct parent check (`ancestorGroupIds[0]`) to match Matters' contract
+    //    and never skip a lead-less direct parent to match a grandparent.
+    const activeParent = await resolveActiveManagedParentLead({
+      sessionId: params.sessionId,
+      ancestorGroupIds: params.ancestorGroupIds,
+      ownerTopology: params.ownerTopology,
+      ownerCaptains: params.ownerCaptains,
+      defaultCaptainId: params.defaultCaptainId,
+      winnerCaptainId: params.winner.id,
+      verifyActiveMatters: (ids) => this.reader.readActiveManagedMatters(params.winnerSubject, ids),
+      singleHopOnly: true,
+    });
+    return activeParent.deferred ? activeParent : { deferred: false };
+  }
+
   private async deferIfManagedParentActive(params: {
     ownerId: string;
     winner: CaptainInstance;
@@ -71,15 +180,7 @@ export class CollectorEscalationHandler {
     ctx: EscalationContext;
     assistantText?: string;
   }): Promise<boolean> {
-    const activeParent = await resolveActiveManagedParentLead({
-      sessionId: params.sessionId,
-      ancestorGroupIds: params.ancestorGroupIds,
-      ownerTopology: params.ownerTopology,
-      ownerCaptains: params.ownerCaptains,
-      defaultCaptainId: params.defaultCaptainId,
-      winnerCaptainId: params.winner.id,
-      verifyActiveMatters: (ids) => this.reader.readActiveManagedMatters(params.winnerSubject, ids),
-    });
+    const activeParent = await this.resolveEscalationParentDeferral(params);
     if (!activeParent.deferred) return false;
 
     const sourceTurnId = buildEscalationSourceTurnId(

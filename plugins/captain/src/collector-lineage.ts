@@ -182,10 +182,12 @@ export function extractDescendantPeerSources(params: {
 }
 
 /**
- * Single authoritative entry-layer topology resolver for parent-child hierarchy gating:
- * walks `ancestorGroupIds` nearest-first and returns `deferred: true` iff an active,
- * readable, co-managed ancestor matter currently has a live non-handed-over lead session.
- * Otherwise explicitly degrades (`deferred: false`) with a concrete fallback reason.
+ * Entry-layer topology resolver for parent-child hierarchy gating:
+ * - Ordinary L1 turns (`singleHopOnly` false/omitted): walks `ancestorGroupIds` nearest-first
+ *   to find an active, readable, co-managed ancestor lead.
+ * - Escalation fallback (`singleHopOnly: true`): strictly checks ONLY the direct parent
+ *   `ancestorGroupIds[0]` (never skips a lead-less direct parent to match a grandparent),
+ *   aligning with Matters' single-hop parent escalation contract.
  */
 export async function resolveActiveManagedParentLead(params: {
   sessionId: string;
@@ -195,6 +197,7 @@ export async function resolveActiveManagedParentLead(params: {
   defaultCaptainId?: string;
   winnerCaptainId: string;
   verifyActiveMatters?: VerifyActiveMattersFn;
+  singleHopOnly?: boolean;
 }): Promise<ActiveParentLeadResolution> {
   const {
     sessionId,
@@ -204,10 +207,12 @@ export async function resolveActiveManagedParentLead(params: {
     defaultCaptainId,
     winnerCaptainId,
     verifyActiveMatters,
+    singleHopOnly = false,
   } = params;
   if (!ancestorGroupIds.length) {
     return { deferred: false, fallbackReason: 'top_level_matter' };
   }
+  const candidateAncestors = singleHopOnly ? ancestorGroupIds.slice(0, 1) : ancestorGroupIds;
 
   const leadByGroup = new Map<
     string,
@@ -225,7 +230,7 @@ export async function resolveActiveManagedParentLead(params: {
     }
   }
 
-  const orderedWithLead = ancestorGroupIds
+  const orderedWithLead = candidateAncestors
     .map((matterId) => {
       const found = leadByGroup.get(matterId);
       return found ? { matterId, ...found } : undefined;
@@ -398,7 +403,7 @@ export async function archiveDeferredChildDigest(
     summaryText: string;
     parentMatterId: string;
     parentMatterTitle: string;
-    parentLeadSessionId: string;
+    parentLeadSessionId?: string;
     onBeforeArchive?: () => Promise<void>;
   },
 ): Promise<boolean> {
@@ -408,7 +413,9 @@ export async function archiveDeferredChildDigest(
     triageReason: CHILD_DEFERRED_TO_ACTIVE_PARENT_REASON,
     eventExtra: {
       deferredToParentMatterId: params.parentMatterId,
-      deferredToParentSessionId: params.parentLeadSessionId,
+      ...(params.parentLeadSessionId && {
+        deferredToParentSessionId: params.parentLeadSessionId,
+      }),
     },
   });
 }

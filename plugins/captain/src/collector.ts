@@ -455,9 +455,11 @@ export class CaptainUpstreamCollector {
       const sourceTurnId = resolveNonEscalationSourceTurnId(event, detail);
       const isTurnEvent = isTurnOutcomeEvent(event);
 
-      // Entry-layer hierarchy gate: child matters under an active co-managed parent/ancestor
-      // lead never bypass the parent into Captain open inbox for L1 turns. L0 native physical
-      // gates (approval / input / fatal turn failure) remain explicitly exempt to avoid deadlock.
+      // Entry-layer hierarchy gate for ordinary L1 turns: child matters may defer multi-hop along
+      // `ancestorGroupIds` to the nearest active co-managed ancestor lead (distinct from L0
+      // `delegation.escalated` in `collector-escalation.ts`, which strictly honors Matters'
+      // authoritative single-hop `parentAlertHandled` fact and never skips a lead-less direct parent).
+      // L0 native physical gates (approval / input / fatal turn failure) remain explicitly exempt.
       if (lineage.activeParent.deferred && !evaluateL0HardGate(event, detail)) {
         if (assistantText.trim()) {
           await archiveDeferredChildDigest({
