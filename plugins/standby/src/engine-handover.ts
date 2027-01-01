@@ -26,9 +26,20 @@ export interface StandbyHandoverTarget {
   effort?: string;
 }
 
+export interface ClassifiedStandbyTarget {
+  targetKind: StandbyTargetKind;
+  /** Authoritative matter/group ID owned by this session as lead/captain (undefined for standalone or ordinary member). */
+  matterId?: string;
+  /** Authoritative group/matter affiliation from topology or succession candidate (includes non-lead members for trustDomain & consistency checks). */
+  groupId?: string;
+  /** Exact succession candidate matching `c.sessionId === sessionId`. */
+  successionCandidate?: SessionSuccessionCandidate;
+}
+
 export interface StandbyHandoverInput {
   fromSessionId: string;
   matterId?: string;
+  classification?: ClassifiedStandbyTarget;
   target: StandbyHandoverTarget;
   note: string;
   requestId?: string;
@@ -86,37 +97,58 @@ export async function classifyTarget(
   host: PierPluginServerHost,
   sessionId: string,
   explicitMatterId?: string,
-): Promise<{
-  targetKind: StandbyTargetKind;
-  matterId?: string;
-  successionCandidate?: SessionSuccessionCandidate;
-}> {
+): Promise<ClassifiedStandbyTarget> {
   const [candidates, topology] = await Promise.all([
     host.listSuccessionCandidates?.().catch(() => [] as readonly SessionSuccessionCandidate[]) ??
       Promise.resolve([] as readonly SessionSuccessionCandidate[]),
     host.readSessionTopology?.().catch(() => undefined) ?? Promise.resolve(undefined),
   ]);
-  const matchedCandidate = candidates.find(
-    (c) => c.sessionId === sessionId || (explicitMatterId && c.groupId === explicitMatterId),
-  );
+
+  // Exact match by sessionId ONLY — never fall back to another session via explicitMatterId.
+  const matchedCandidate = candidates.find((c) => c.sessionId === sessionId);
   const topo = topology?.get(sessionId);
-  if (topo?.groupId) {
+  const isMatterLead = Boolean(topo?.groupId && topo.role === 'lead' && !topo.isManagedChild);
+  const authoritativeGroupId = topo?.groupId ?? matchedCandidate?.groupId;
+
+  if (explicitMatterId && authoritativeGroupId !== explicitMatterId) {
+    throw new PierError(
+      'standby_target_mismatch',
+      `指定的会话 ${sessionId} 与事项 ${explicitMatterId} 的权威所属不一致。`,
+      409,
+    );
+  }
+
+  if (isMatterLead && topo?.groupId) {
+    const exactMatterCandidate =
+      matchedCandidate && matchedCandidate.groupId === topo.groupId ? matchedCandidate : undefined;
     return {
       targetKind: 'matter_lead',
       matterId: topo.groupId,
-      ...(matchedCandidate && { successionCandidate: matchedCandidate }),
+      groupId: topo.groupId,
+      ...(exactMatterCandidate && { successionCandidate: exactMatterCandidate }),
     };
   }
+
+  // Ordinary members and managed children belong to a group for trustDomain checks
+  // but must NEVER be classified as matter_lead or hijack lead succession.
+  if (topo?.groupId) {
+    return {
+      targetKind: 'session',
+      groupId: topo.groupId,
+    };
+  }
+
   if (matchedCandidate) {
     return {
-      targetKind: explicitMatterId ? 'matter_lead' : 'captain',
+      targetKind: 'captain',
       matterId: matchedCandidate.groupId,
+      groupId: matchedCandidate.groupId,
       successionCandidate: matchedCandidate,
     };
   }
+
   return {
     targetKind: 'session',
-    ...(explicitMatterId && { matterId: explicitMatterId }),
   };
 }
 
@@ -149,12 +181,18 @@ export async function executeStandbyHandover(
   input: StandbyHandoverInput,
 ): Promise<StandbyHandoverResult> {
   const requestId = input.requestId ?? randomUUID();
-  const classification = await classifyTarget(host, input.fromSessionId, input.matterId);
+  const classification =
+    input.classification ?? (await classifyTarget(host, input.fromSessionId, input.matterId));
 
-  if (classification.successionCandidate && host.executeSessionSuccession) {
+  if (
+    classification.targetKind !== 'session' &&
+    classification.successionCandidate &&
+    classification.successionCandidate.sessionId === input.fromSessionId &&
+    host.executeSessionSuccession
+  ) {
     try {
       const result = await host.executeSessionSuccession({
-        fromSessionId: classification.successionCandidate.sessionId,
+        fromSessionId: input.fromSessionId,
         groupId: classification.successionCandidate.groupId,
         reason: 'escape',
         requestId,

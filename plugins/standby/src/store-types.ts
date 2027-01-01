@@ -2,6 +2,7 @@ import type {
   StandbyDuty,
   StandbyDutyStatus,
   StandbyEventRecord,
+  StandbyPendingAction,
   StandbyPolicy,
   StandbyPolicyPutInput,
 } from './model.ts';
@@ -27,6 +28,39 @@ export interface UpdateDutyPatch {
   returnedAt?: string | null;
   lastReason?: string | null;
   dismissedReturnAt?: string | null;
+  pendingRequestId?: string | null;
+  pendingAction?: StandbyPendingAction | null;
+  pendingFromSessionId?: string | null;
+  pendingTargetChannelKey?: string | null;
+  pendingTargetLabel?: string | null;
+  pendingTargetAgent?: string | null;
+  pendingTargetProvider?: string | null;
+  pendingTargetModel?: string | null;
+  pendingTargetEffort?: string | null;
+  pendingReason?: string | null;
+  pendingPreviousStatus?: 'on_duty' | 'origin_recovered' | null;
+  nextRecoveryCheckAt?: string | null;
+  updatedAt: string;
+}
+
+export interface ClaimDutySwitchPatch {
+  pendingRequestId: string;
+  pendingAction: StandbyPendingAction;
+  pendingFromSessionId: string;
+  pendingTargetChannelKey: string;
+  pendingTargetLabel: string;
+  pendingTargetAgent: string;
+  pendingTargetProvider: string;
+  pendingTargetModel?: string | null;
+  pendingTargetEffort?: string | null;
+  pendingReason?: string | null;
+  updatedAt: string;
+}
+
+export interface StandaloneRedirectWrite {
+  fromSessionId: string;
+  toSessionId: string;
+  rootSessionId: string;
   updatedAt: string;
 }
 
@@ -43,18 +77,30 @@ export interface StandbyStoreLike {
   getActiveDutyByMatter(
     matterId: string,
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
+  listPendingRecoveryDuties(): StandbyDuty[] | Promise<StandbyDuty[]>;
   getLatestStandaloneRedirect(
     fromSessionId: string,
   ):
     | { targetSessionId: string; reason: string }
     | undefined
     | Promise<{ targetSessionId: string; reason: string } | undefined>;
+  upsertStandaloneRedirect(input: StandaloneRedirectWrite): void | Promise<void>;
   listDuties(filter?: ListDutiesFilter): StandbyDuty[] | Promise<StandbyDuty[]>;
   createDuty(duty: StandbyDuty): StandbyDuty | Promise<StandbyDuty>;
+  claimDutyForSwitch(
+    id: string,
+    patch: ClaimDutySwitchPatch,
+  ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
+  completeDutySwitch(
+    id: string,
+    patch: UpdateDutyPatch,
+    redirect?: StandaloneRedirectWrite,
+  ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
   updateDuty(
     id: string,
     patch: UpdateDutyPatch,
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
+  deleteDuty(id: string): boolean | Promise<boolean>;
   appendEvent(
     event: StandbyEventRecord,
     maxEvents?: number,

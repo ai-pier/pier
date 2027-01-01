@@ -14,9 +14,26 @@ export * from './candidates.ts';
 export * from './client.ts';
 export { SqliteStandbyStore, resolveStandbyDataDir, standbyDatabaseFile } from './store-sqlite.ts';
 export { PostgresStandbyStore } from './store-postgres.ts';
-export type { StandbyStoreLike, ListDutiesFilter, UpdateDutyPatch } from './store-types.ts';
+export type {
+  StandbyStoreLike,
+  ListDutiesFilter,
+  UpdateDutyPatch,
+  ClaimDutySwitchPatch,
+  StandaloneRedirectWrite,
+} from './store-types.ts';
 export { StandbyEngine } from './engine.ts';
-export { executeStandbyHandover, classifyTarget } from './engine-handover.ts';
+export {
+  executeStandbyHandover,
+  classifyTarget,
+  type ClassifiedStandbyTarget,
+} from './engine-handover.ts';
+export {
+  assertStandbyTrustDomain,
+  evaluateStandbyTrustDomain,
+  type StandbyTrustCheckInput,
+  type StandbyTrustCheckResult,
+} from './engine-context.ts';
+export { recoverPendingSwitches, type RecoverPendingSwitchesResult } from './engine-recovery.ts';
 export { registerStandbyServer } from './server.ts';
 export { standbyTools } from './tools.ts';
 export { registerCli } from './cli.ts';

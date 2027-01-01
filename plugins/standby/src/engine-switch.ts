@@ -1,18 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
+import { discoverStandbyCandidates, resolveChannelLabel } from './candidates.ts';
 import {
-  discoverStandbyCandidates,
-  isTrustDomainCompliant,
-  resolveChannelLabel,
-  resolveChannelTrustDomain,
-} from './candidates.ts';
-import {
+  assertStandbyTrustDomain,
   effectivePoolForMatter,
   pickNextCandidate,
-  resolveSourceTrustDomain,
   type StandbyEngineContext,
 } from './engine-context.ts';
-import { executeStandbyHandover } from './engine-handover.ts';
+import {
+  commitDurableReturn,
+  executeDurableSwitch,
+  rollbackPendingSwitch,
+} from './engine-durability.ts';
+import {
+  classifyTarget,
+  executeStandbyHandover,
+  type ClassifiedStandbyTarget,
+} from './engine-handover.ts';
 import {
   buildChannelKey,
   normalizeProviderId,
@@ -24,52 +28,106 @@ import {
   type StandbySwitchResponse,
 } from './model.ts';
 
-interface ResolvedTargetSession {
+export interface FrozenSwitchTarget {
   sessionId: string;
-  matterId?: string;
+  classification: ClassifiedStandbyTarget;
   activeDuty?: StandbyDuty;
 }
 
-async function resolveTargetSessionForSwitch(
+async function resolveFrozenTargetForSwitch(
   ctx: StandbyEngineContext,
   input: StandbySwitchInput,
-): Promise<ResolvedTargetSession> {
+): Promise<FrozenSwitchTarget> {
   if (input.sessionId) {
     const duty = await ctx.store.getActiveDutyBySession(input.sessionId);
     if (duty) {
+      if (duty.status === 'switching') {
+        throw new PierError('standby_switch_in_progress', '该会话正在切换通道，请稍后再试。', 409);
+      }
+      const classification = await classifyTarget(ctx.host, duty.standbySessionId);
+      const authGroupId = duty.matterId ?? classification.groupId;
+      if (input.matterId && authGroupId !== input.matterId) {
+        throw new PierError(
+          'standby_target_mismatch',
+          `指定的会话 ${input.sessionId} 与事项 ${input.matterId} 的权威所属不一致。`,
+          409,
+        );
+      }
       return {
         sessionId: duty.standbySessionId,
-        matterId: duty.matterId ?? input.matterId,
+        classification: {
+          targetKind: duty.targetKind,
+          ...(duty.matterId && { matterId: duty.matterId }),
+          ...(authGroupId && { groupId: authGroupId }),
+          ...(duty.targetKind !== 'session' &&
+            classification.successionCandidate && {
+              successionCandidate: classification.successionCandidate,
+            }),
+        },
         activeDuty: duty,
       };
     }
+
     const redirected = await ctx.host.resolveSessionTarget?.(input.sessionId);
     const effectiveSessionId = redirected?.targetSessionId ?? input.sessionId;
     const redirectedDuty =
       effectiveSessionId !== input.sessionId
         ? await ctx.store.getActiveDutyBySession(effectiveSessionId)
         : undefined;
+    if (redirectedDuty?.status === 'switching') {
+      throw new PierError('standby_switch_in_progress', '该会话正在切换通道，请稍后再试。', 409);
+    }
+
+    const classification = await classifyTarget(ctx.host, effectiveSessionId, input.matterId);
     return {
       sessionId: effectiveSessionId,
-      matterId: redirectedDuty?.matterId ?? input.matterId,
-      activeDuty: redirectedDuty,
+      classification: redirectedDuty
+        ? {
+            targetKind: redirectedDuty.targetKind,
+            ...(redirectedDuty.matterId && { matterId: redirectedDuty.matterId }),
+            ...(classification.groupId || redirectedDuty.matterId
+              ? { groupId: redirectedDuty.matterId ?? classification.groupId }
+              : {}),
+            ...(redirectedDuty.targetKind !== 'session' &&
+              classification.successionCandidate && {
+                successionCandidate: classification.successionCandidate,
+              }),
+          }
+        : classification,
+      ...(redirectedDuty && { activeDuty: redirectedDuty }),
     };
   }
 
   const activeByMatter = await ctx.store.getActiveDutyByMatter(input.matterId!);
   if (activeByMatter) {
+    if (activeByMatter.status === 'switching') {
+      throw new PierError('standby_switch_in_progress', '该事项正在切换通道，请稍后再试。', 409);
+    }
+    const classification = await classifyTarget(ctx.host, activeByMatter.standbySessionId);
     return {
       sessionId: activeByMatter.standbySessionId,
-      matterId: input.matterId,
+      classification: {
+        targetKind: activeByMatter.targetKind,
+        matterId: input.matterId!,
+        groupId: input.matterId!,
+        ...(classification.successionCandidate && {
+          successionCandidate: classification.successionCandidate,
+        }),
+      },
       activeDuty: activeByMatter,
     };
   }
+
   const candidates = (await ctx.host.listSuccessionCandidates?.()) ?? [];
   const matched = candidates.find((c) => c.groupId === input.matterId);
   if (!matched) {
     throw new PierError('standby_target_not_found', '未找到可切换的目标会话或事项主控。', 404);
   }
-  return { sessionId: matched.sessionId, matterId: matched.groupId };
+  const classification = await classifyTarget(ctx.host, matched.sessionId, input.matterId);
+  return {
+    sessionId: matched.sessionId,
+    classification,
+  };
 }
 
 export async function executeReturnLocked(
@@ -77,49 +135,74 @@ export async function executeReturnLocked(
   duty: StandbyDuty,
   request?: unknown,
 ): Promise<StandbyReturnResponse> {
-  const handover = await executeStandbyHandover(ctx.host, {
-    fromSessionId: duty.standbySessionId,
+  const policy = await ctx.store.getPolicy();
+  await assertStandbyTrustDomain(ctx, {
+    policy,
+    action: 'return_to_origin',
+    sessionId: duty.standbySessionId,
+    originSessionId: duty.originSessionId,
+    dutyId: duty.id,
     matterId: duty.matterId,
-    target: {
-      agent: duty.originAgent,
-      provider: duty.originProvider,
-      ...(duty.originModel && { model: duty.originModel }),
-      ...(duty.originEffort && { effort: duty.originEffort }),
-    },
-    note: `原通道 ${duty.originLabel} 已恢复，正在将最新进展交接切回原号。`,
-    request,
+    persistedTrustDomain: duty.trustDomain,
+    sourceAgent: duty.standbyAgent,
+    sourceProvider: duty.standbyProvider,
+    targetAgent: duty.originAgent,
+    targetProvider: duty.originProvider,
   });
 
-  const nowIso = ctx.nowIso();
-  const updated = (await ctx.store.updateDuty(duty.id, {
-    status: 'returned',
-    returnedAt: nowIso,
-    updatedAt: nowIso,
-  })) ?? { ...duty, status: 'returned' as const, returnedAt: nowIso, updatedAt: nowIso };
-  ctx.pendingRecoveryDutyIds.delete(duty.id);
-
-  await ctx.recordEvent({
-    kind: 'return_completed',
-    dutyId: updated.id,
-    sessionId: handover.toSessionId,
-    ...(updated.matterId && { matterId: updated.matterId }),
-    originChannelKey: updated.standbyChannelKey,
-    targetChannelKey: updated.originChannelKey,
-    reason: 'returned_to_origin',
-    detail: `${updated.standbyLabel} -> ${updated.originLabel}`,
+  const requestId = randomUUID();
+  const claimed = await ctx.store.claimDutyForSwitch(duty.id, {
+    pendingRequestId: requestId,
+    pendingAction: 'return',
+    pendingFromSessionId: duty.standbySessionId,
+    pendingTargetChannelKey: duty.originChannelKey,
+    pendingTargetLabel: duty.originLabel,
+    pendingTargetAgent: duty.originAgent,
+    pendingTargetProvider: duty.originProvider,
+    pendingTargetModel: duty.originModel ?? null,
+    pendingTargetEffort: duty.originEffort ?? null,
+    pendingReason: 'returned_to_origin',
+    updatedAt: ctx.nowIso(),
   });
-  ctx.publishChange(
-    'standby.returned',
-    {
-      dutyId: updated.id,
-      status: updated.status,
-      newSessionId: handover.toSessionId,
-      originLabel: updated.originLabel,
-    },
-    handover.toSessionId,
-    updated.id,
-  );
-  return { duty: updated, newSessionId: handover.toSessionId };
+  if (!claimed) {
+    throw new PierError('standby_switch_in_progress', '该会话正在切换通道，请稍后再试。', 409);
+  }
+
+  let toSessionId: string;
+  try {
+    const classification: ClassifiedStandbyTarget =
+      duty.targetKind === 'session'
+        ? { targetKind: 'session' }
+        : await classifyTarget(ctx.host, duty.standbySessionId, duty.matterId);
+    const handover = await executeStandbyHandover(ctx.host, {
+      fromSessionId: duty.standbySessionId,
+      matterId: duty.matterId,
+      classification,
+      target: {
+        agent: duty.originAgent,
+        provider: duty.originProvider,
+        ...(duty.originModel && { model: duty.originModel }),
+        ...(duty.originEffort && { effort: duty.originEffort }),
+      },
+      note: `原通道 ${duty.originLabel} 已恢复，正在将最新进展交接切回原号。`,
+      requestId,
+      request,
+    });
+    toSessionId = handover.toSessionId;
+  } catch (err) {
+    const created = ctx.host.readCreatedSessionId?.(requestId);
+    if (!created) {
+      await rollbackPendingSwitch(ctx, claimed);
+    }
+    throw err;
+  }
+
+  const updated = await commitDurableReturn(ctx, {
+    duty: claimed,
+    fromSessionId: duty.standbySessionId,
+    toSessionId,
+  });
+  return { duty: updated, newSessionId: toSessionId };
 }
 
 export async function executeManualSwitch(
@@ -128,17 +211,17 @@ export async function executeManualSwitch(
   request?: unknown,
 ): Promise<StandbySwitchResponse> {
   const policy = await ctx.store.getPolicy();
-  const resolved = await resolveTargetSessionForSwitch(ctx, input);
-  const lockKey = resolved.matterId
-    ? `matter:${resolved.matterId}`
-    : `session:${resolved.sessionId}`;
+  const frozen = await resolveFrozenTargetForSwitch(ctx, input);
+  const lockKey = frozen.classification.matterId
+    ? `matter:${frozen.classification.matterId}`
+    : `session:${frozen.sessionId}`;
   if (ctx.inFlightLocks.has(lockKey)) {
     throw new PierError('standby_switch_in_progress', '该会话正在切换通道，请稍后再试。', 409);
   }
 
   ctx.inFlightLocks.add(lockKey);
   try {
-    const cfg = await ctx.host.readSessionConfiguration(resolved.sessionId);
+    const cfg = await ctx.host.readSessionConfiguration(frozen.sessionId);
     const currentAgent = cfg.session.agent;
     const currentProvider = normalizeProviderId(cfg.provider ?? cfg.session.provider);
     const currentKey = buildChannelKey(currentAgent, currentProvider);
@@ -146,6 +229,7 @@ export async function executeManualSwitch(
     const providers = ctx.host.listProviders();
     const runtimes = ctx.host.listRuntimeSources?.() ?? [];
     const candidates = discoverStandbyCandidates(ctx.host, policy, ctx.now());
+    const trustMatterId = frozen.classification.groupId ?? frozen.activeDuty?.matterId;
 
     let targetAgent = input.agent?.trim();
     let targetProvider = input.provider ? normalizeProviderId(input.provider) : undefined;
@@ -169,76 +253,53 @@ export async function executeManualSwitch(
       targetEffort = targetEffort ?? picked.effort;
       targetLabel = picked.label;
     } else if (!targetAgent) {
-      const sourceTrust =
-        resolved.activeDuty?.trustDomain ??
-        resolveSourceTrustDomain(
-          ctx.host,
-          policy,
-          currentAgent,
-          currentProvider,
-          resolved.matterId,
-        );
-      const nextPoolEntry = await pickNextCandidate(ctx, {
+      const next = await pickNextCandidate(ctx, {
         policy,
-        pool: effectivePoolForMatter(policy, resolved.matterId),
-        currentChannelKey: currentKey,
-        sourceTrustDomain: sourceTrust,
-        sessionId: resolved.sessionId,
-        matterId: resolved.matterId,
+        pool: effectivePoolForMatter(policy, trustMatterId),
+        currentAgent,
+        currentProvider,
+        persistedTrustDomain: frozen.activeDuty?.trustDomain,
+        sessionId: frozen.sessionId,
+        originSessionId: frozen.activeDuty?.originSessionId,
+        matterId: trustMatterId,
+        dutyId: frozen.activeDuty?.id,
+        action: 'manual_switch',
       });
-      if (!nextPoolEntry) {
+      if (!next) {
         throw new PierError(
           'no_available_standby',
           '当前没有可用的顺位备用通道（均在冷却中或受安全域限制）。',
           409,
         );
       }
-      targetAgent = nextPoolEntry.agent;
-      targetProvider = normalizeProviderId(nextPoolEntry.provider);
-      targetModel = nextPoolEntry.model;
-      targetEffort = nextPoolEntry.effort;
-      targetLabel = nextPoolEntry.label;
+      targetAgent = next.entry.agent;
+      targetProvider = normalizeProviderId(next.entry.provider);
+      targetModel = next.entry.model;
+      targetEffort = next.entry.effort;
+      targetLabel = next.entry.label;
     }
 
     const normalizedTargetProvider = normalizeProviderId(targetProvider);
     const targetChannelKey = buildChannelKey(targetAgent, normalizedTargetProvider);
-    const sourceTrustDomain =
-      resolved.activeDuty?.trustDomain ??
-      resolveSourceTrustDomain(ctx.host, policy, currentAgent, currentProvider, resolved.matterId);
-    const candidateTrust = resolveChannelTrustDomain(
-      targetAgent,
-      normalizedTargetProvider,
-      providers,
-      runtimes,
-    );
 
-    if (
-      !isTrustDomainCompliant({
-        sourceTrustDomain,
-        candidateTrustDomain: candidateTrust,
-        strictTrustDomain: policy.strictTrustDomain,
-      })
-    ) {
-      await ctx.recordEvent({
-        kind: 'trust_domain_blocked',
-        sessionId: resolved.sessionId,
-        ...(resolved.matterId && { matterId: resolved.matterId }),
-        originChannelKey: currentKey,
-        targetChannelKey,
-        reason: 'strict_trust_domain',
-        detail: `manual_switch blocked: source=${sourceTrustDomain ?? 'none'} candidate=${candidateTrust ?? 'undeclared'}`,
-      });
-      throw new PierError(
-        'trust_domain_blocked',
-        '当前会话受合规安全域保护，无法切换到非同安全域通道。',
-        403,
-      );
-    }
-
-    if (resolved.activeDuty && resolved.activeDuty.originChannelKey === targetChannelKey) {
-      const ret = await executeReturnLocked(ctx, resolved.activeDuty, request);
+    if (frozen.activeDuty && frozen.activeDuty.originChannelKey === targetChannelKey) {
+      const ret = await executeReturnLocked(ctx, frozen.activeDuty, request);
       return { duty: ret.duty, newSessionId: ret.newSessionId, returned: true };
     }
+
+    const trustCheck = await assertStandbyTrustDomain(ctx, {
+      policy,
+      action: 'manual_switch',
+      sessionId: frozen.sessionId,
+      originSessionId: frozen.activeDuty?.originSessionId,
+      dutyId: frozen.activeDuty?.id,
+      matterId: trustMatterId,
+      persistedTrustDomain: frozen.activeDuty?.trustDomain,
+      sourceAgent: currentAgent,
+      sourceProvider: currentProvider,
+      targetAgent,
+      targetProvider: normalizedTargetProvider,
+    });
 
     const resolvedTargetLabel =
       targetLabel ??
@@ -251,7 +312,7 @@ export async function executeManualSwitch(
         targetModel,
       );
     const originLabel =
-      resolved.activeDuty?.originLabel ??
+      frozen.activeDuty?.originLabel ??
       resolveChannelLabel(
         currentAgent,
         currentProvider,
@@ -261,88 +322,32 @@ export async function executeManualSwitch(
         cfg.replySelection?.model,
       );
 
-    const handover = await executeStandbyHandover(ctx.host, {
-      fromSessionId: resolved.sessionId,
-      matterId: resolved.matterId,
+    return await executeDurableSwitch(ctx, {
+      action: 'manual_switch',
+      fromSessionId: frozen.sessionId,
+      classification: frozen.classification,
+      activeDuty: frozen.activeDuty,
+      origin: {
+        channelKey: currentKey,
+        label: originLabel,
+        agent: currentAgent,
+        provider: currentProvider,
+        ...(cfg.replySelection?.model && { model: cfg.replySelection.model }),
+        ...(cfg.replySelection?.effort && { effort: cfg.replySelection.effort }),
+      },
       target: {
+        channelKey: targetChannelKey,
+        label: resolvedTargetLabel,
         agent: targetAgent,
         provider: normalizedTargetProvider,
         ...(targetModel && { model: targetModel }),
         ...(targetEffort && { effort: targetEffort }),
       },
+      sourceTrustDomain: trustCheck.sourceTrustDomain,
+      reason: input.reason || 'manual_switch',
       note: `已手动切换至 ${resolvedTargetLabel} 继续接力当前工作。`,
       request,
     });
-
-    const nowIso = ctx.nowIso();
-    let duty: StandbyDuty;
-    if (resolved.activeDuty) {
-      const updated = await ctx.store.updateDuty(resolved.activeDuty.id, {
-        standbySessionId: handover.toSessionId,
-        standbyChannelKey: targetChannelKey,
-        standbyLabel: resolvedTargetLabel,
-        standbyAgent: targetAgent,
-        standbyProvider: normalizedTargetProvider,
-        standbyModel: targetModel ?? null,
-        standbyEffort: targetEffort ?? null,
-        status: 'on_duty',
-        switchedAt: nowIso,
-        recoveredAt: null,
-        dismissedReturnAt: null,
-        lastReason: input.reason || 'manual_switch',
-        updatedAt: nowIso,
-      });
-      duty = updated ?? resolved.activeDuty;
-    } else {
-      duty = await ctx.store.createDuty({
-        id: randomUUID(),
-        ...(handover.matterId && { matterId: handover.matterId }),
-        targetKind: handover.targetKind,
-        originSessionId: resolved.sessionId,
-        standbySessionId: handover.toSessionId,
-        originChannelKey: currentKey,
-        originLabel,
-        standbyChannelKey: targetChannelKey,
-        standbyLabel: resolvedTargetLabel,
-        originAgent: currentAgent,
-        originProvider: currentProvider,
-        ...(cfg.replySelection?.model && { originModel: cfg.replySelection.model }),
-        ...(cfg.replySelection?.effort && { originEffort: cfg.replySelection.effort }),
-        standbyAgent: targetAgent,
-        standbyProvider: normalizedTargetProvider,
-        ...(targetModel && { standbyModel: targetModel }),
-        ...(targetEffort && { standbyEffort: targetEffort }),
-        ...(sourceTrustDomain && { trustDomain: sourceTrustDomain }),
-        status: 'on_duty',
-        switchedAt: nowIso,
-        lastReason: input.reason || 'manual_switch',
-        updatedAt: nowIso,
-      });
-    }
-
-    await ctx.recordEvent({
-      kind: 'manual_switch',
-      dutyId: duty.id,
-      sessionId: handover.toSessionId,
-      ...(duty.matterId && { matterId: duty.matterId }),
-      originChannelKey: currentKey,
-      targetChannelKey,
-      reason: input.reason || 'manual_switch',
-      detail: `${originLabel} -> ${resolvedTargetLabel}`,
-    });
-    ctx.publishChange(
-      'standby.duty_changed',
-      {
-        dutyId: duty.id,
-        status: duty.status,
-        originSessionId: duty.originSessionId,
-        standbySessionId: duty.standbySessionId,
-        standbyLabel: duty.standbyLabel,
-      },
-      duty.standbySessionId,
-      duty.id,
-    );
-    return { duty, newSessionId: handover.toSessionId };
   } finally {
     ctx.inFlightLocks.delete(lockKey);
   }
@@ -356,7 +361,13 @@ export async function executeReturnToOrigin(
   const duty = input.dutyId
     ? await ctx.store.getDuty(input.dutyId)
     : await ctx.store.getActiveDutyBySession(input.sessionId!);
-  if (!duty || (duty.status !== 'on_duty' && duty.status !== 'origin_recovered')) {
+  if (!duty) {
+    throw new PierError('standby_duty_not_found', '未找到活跃的顶班记录。', 404);
+  }
+  if (duty.status === 'switching') {
+    throw new PierError('standby_switch_in_progress', '该会话正在切换通道，请稍后再试。', 409);
+  }
+  if (duty.status !== 'on_duty' && duty.status !== 'origin_recovered') {
     throw new PierError('standby_duty_not_found', '未找到活跃的顶班记录。', 404);
   }
   const lockKey = duty.matterId ? `matter:${duty.matterId}` : `session:${duty.standbySessionId}`;

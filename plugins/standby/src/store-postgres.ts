@@ -1,5 +1,5 @@
 import { PierError } from '@ai-pier/core';
-import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
+import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   DEFAULT_MAX_STANDBY_EVENTS,
   type StandbyDuty,
@@ -8,15 +8,25 @@ import {
   type StandbyPolicyPutInput,
 } from './model.ts';
 import {
+  ACTIVE_DUTY_STATUS_SQL,
+  collectDutyPatchColumns,
+  DUTY_MIGRATION_COLUMNS,
   hydratePolicyRow,
   mapDutyRow,
   mapEventRow,
+  mapUniqueConstraintError,
   mergeStandbyPolicy,
   type DutyRow,
   type EventRow,
   type PolicyRow,
 } from './store-helpers.ts';
-import type { ListDutiesFilter, StandbyStoreLike, UpdateDutyPatch } from './store-types.ts';
+import type {
+  ClaimDutySwitchPatch,
+  ListDutiesFilter,
+  StandaloneRedirectWrite,
+  StandbyStoreLike,
+  UpdateDutyPatch,
+} from './store-types.ts';
 
 function q(schema: string, name: string): string {
   return `"${schema.replaceAll('"', '""')}"."${name}"`;
@@ -27,6 +37,7 @@ export class PostgresStandbyStore implements StandbyStoreLike {
   private readonly policiesTable: string;
   private readonly dutiesTable: string;
   private readonly dutiesSeq: string;
+  private readonly redirectsTable: string;
   private readonly eventsTable: string;
   private readonly eventsSeq: string;
 
@@ -35,6 +46,7 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     this.policiesTable = q(db.schema, 'standby_policies');
     this.dutiesTable = q(db.schema, 'standby_duties');
     this.dutiesSeq = q(db.schema, 'standby_duties_seq');
+    this.redirectsTable = q(db.schema, 'standby_redirects');
     this.eventsTable = q(db.schema, 'standby_events');
     this.eventsSeq = q(db.schema, 'standby_events_seq');
   }
@@ -78,9 +90,24 @@ export class PostgresStandbyStore implements StandbyStoreLike {
           returned_at TEXT,
           last_reason TEXT,
           dismissed_return_at TEXT,
+          pending_request_id TEXT,
+          pending_action TEXT,
+          pending_from_session_id TEXT,
+          pending_target_channel_key TEXT,
+          pending_target_label TEXT,
+          pending_target_agent TEXT,
+          pending_target_provider TEXT,
+          pending_target_model TEXT,
+          pending_target_effort TEXT,
+          pending_reason TEXT,
+          pending_previous_status TEXT,
+          next_recovery_check_at TEXT,
           updated_at TEXT NOT NULL
         )
       `);
+      for (const [col, type] of DUTY_MIGRATION_COLUMNS) {
+        await tx.query(`ALTER TABLE ${this.dutiesTable} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+      }
       await tx.query(`
         CREATE INDEX IF NOT EXISTS idx_standby_duties_status_updated
           ON ${this.dutiesTable}(status, updated_at DESC, seq DESC)
@@ -96,6 +123,48 @@ export class PostgresStandbyStore implements StandbyStoreLike {
       await tx.query(`
         CREATE INDEX IF NOT EXISTS idx_standby_duties_matter
           ON ${this.dutiesTable}(matter_id, status)
+      `);
+      await tx.query(`
+        CREATE INDEX IF NOT EXISTS idx_standby_duties_next_recovery
+          ON ${this.dutiesTable}(next_recovery_check_at)
+          WHERE status = 'on_duty' AND next_recovery_check_at IS NOT NULL
+      `);
+      await tx.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_matter
+          ON ${this.dutiesTable}(matter_id)
+          WHERE matter_id IS NOT NULL AND status IN ${ACTIVE_DUTY_STATUS_SQL}
+      `);
+      await tx.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_origin
+          ON ${this.dutiesTable}(origin_session_id)
+          WHERE status IN ${ACTIVE_DUTY_STATUS_SQL}
+      `);
+      await tx.query(`
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_standby
+          ON ${this.dutiesTable}(standby_session_id)
+          WHERE standby_session_id <> '' AND status IN ${ACTIVE_DUTY_STATUS_SQL}
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS ${this.redirectsTable} (
+          from_session_id TEXT PRIMARY KEY,
+          to_session_id TEXT NOT NULL,
+          root_session_id TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        )
+      `);
+      await tx.query(`
+        CREATE INDEX IF NOT EXISTS idx_standby_redirects_to
+          ON ${this.redirectsTable}(to_session_id)
+      `);
+      await tx.query(`
+        INSERT INTO ${this.redirectsTable} (from_session_id, to_session_id, root_session_id, updated_at)
+        SELECT origin_session_id, standby_session_id, origin_session_id, updated_at
+        FROM ${this.dutiesTable}
+        WHERE target_kind = 'session'
+          AND status IN ('on_duty', 'origin_recovered')
+          AND standby_session_id <> ''
+          AND origin_session_id <> standby_session_id
+        ON CONFLICT(from_session_id) DO NOTHING
       `);
       await tx.query(`
         CREATE TABLE IF NOT EXISTS ${this.eventsTable} (
@@ -167,7 +236,7 @@ export class PostgresStandbyStore implements StandbyStoreLike {
   async getActiveDutyBySession(sessionId: string): Promise<StandbyDuty | undefined> {
     const res = await this.db.query<DutyRow & Record<string, unknown>>(
       `SELECT * FROM ${this.dutiesTable}
-       WHERE status IN ('on_duty', 'origin_recovered')
+       WHERE status IN ${ACTIVE_DUTY_STATUS_SQL}
          AND (standby_session_id = $1 OR origin_session_id = $1)
        ORDER BY updated_at DESC, seq DESC
        LIMIT 1`,
@@ -179,7 +248,7 @@ export class PostgresStandbyStore implements StandbyStoreLike {
   async getActiveDutyByMatter(matterId: string): Promise<StandbyDuty | undefined> {
     const res = await this.db.query<DutyRow & Record<string, unknown>>(
       `SELECT * FROM ${this.dutiesTable}
-       WHERE status IN ('on_duty', 'origin_recovered')
+       WHERE status IN ${ACTIVE_DUTY_STATUS_SQL}
          AND matter_id = $1
        ORDER BY updated_at DESC, seq DESC
        LIMIT 1`,
@@ -188,24 +257,59 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     return res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
   }
 
+  async listPendingRecoveryDuties(): Promise<StandbyDuty[]> {
+    const res = await this.db.query<DutyRow & Record<string, unknown>>(
+      `SELECT * FROM ${this.dutiesTable}
+       WHERE status = 'on_duty' AND next_recovery_check_at IS NOT NULL
+       ORDER BY next_recovery_check_at ASC, seq ASC`,
+    );
+    return res.rows.map(mapDutyRow);
+  }
+
   async getLatestStandaloneRedirect(
     fromSessionId: string,
   ): Promise<{ targetSessionId: string; reason: string } | undefined> {
-    const res = await this.db.query<{ standby_session_id: string } & Record<string, unknown>>(
-      `SELECT standby_session_id FROM ${this.dutiesTable}
-       WHERE target_kind = 'session'
-         AND origin_session_id = $1
-         AND status IN ('on_duty', 'origin_recovered')
-       ORDER BY updated_at DESC, seq DESC
-       LIMIT 1`,
+    const res = await this.db.query<{ to_session_id: string } & Record<string, unknown>>(
+      `SELECT to_session_id FROM ${this.redirectsTable} WHERE from_session_id = $1`,
       [fromSessionId],
     );
-    const target = res.rows[0]?.standby_session_id;
+    const target = res.rows[0]?.to_session_id;
     if (!target || target === fromSessionId) return undefined;
     return {
       targetSessionId: target,
       reason: 'standby_session_handover',
     };
+  }
+
+  private async writeStandaloneRedirectInTx(
+    tx: PluginSqlExecutor,
+    input: StandaloneRedirectWrite,
+  ): Promise<void> {
+    if (!input.fromSessionId || !input.toSessionId || input.fromSessionId === input.toSessionId) {
+      return;
+    }
+    await tx.query(
+      `INSERT INTO ${this.redirectsTable} (from_session_id, to_session_id, root_session_id, updated_at)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT(from_session_id) DO UPDATE SET
+         to_session_id = EXCLUDED.to_session_id,
+         root_session_id = EXCLUDED.root_session_id,
+         updated_at = EXCLUDED.updated_at`,
+      [input.fromSessionId, input.toSessionId, input.rootSessionId, input.updatedAt],
+    );
+    await tx.query(
+      `UPDATE ${this.redirectsTable}
+       SET to_session_id = $1, updated_at = $2
+       WHERE to_session_id = $3 AND from_session_id <> $1`,
+      [input.toSessionId, input.updatedAt, input.fromSessionId],
+    );
+    await tx.query(`DELETE FROM ${this.redirectsTable} WHERE from_session_id = $1`, [
+      input.toSessionId,
+    ]);
+  }
+
+  async upsertStandaloneRedirect(input: StandaloneRedirectWrite): Promise<void> {
+    await this.db.transaction((tx) => this.writeStandaloneRedirectInTx(tx, input));
   }
 
   async listDuties(filter: ListDutiesFilter = {}): Promise<StandbyDuty[]> {
@@ -239,82 +343,173 @@ export class PostgresStandbyStore implements StandbyStoreLike {
   }
 
   async createDuty(duty: StandbyDuty): Promise<StandbyDuty> {
-    await this.db.query(
-      `INSERT INTO ${this.dutiesTable} (
-        id, matter_id, target_kind, origin_session_id, standby_session_id,
-        origin_channel_key, origin_label, standby_channel_key, standby_label,
-        origin_agent, origin_provider, origin_model, origin_effort,
-        standby_agent, standby_provider, standby_model, standby_effort,
-        trust_domain, status, switched_at, recovered_at, returned_at,
-        last_reason, dismissed_return_at, updated_at
-      ) VALUES (
-        $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-        $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25
-      )`,
-      [
-        duty.id,
-        duty.matterId ?? null,
-        duty.targetKind,
-        duty.originSessionId,
-        duty.standbySessionId,
-        duty.originChannelKey,
-        duty.originLabel,
-        duty.standbyChannelKey,
-        duty.standbyLabel,
-        duty.originAgent,
-        duty.originProvider,
-        duty.originModel ?? null,
-        duty.originEffort ?? null,
-        duty.standbyAgent,
-        duty.standbyProvider,
-        duty.standbyModel ?? null,
-        duty.standbyEffort ?? null,
-        duty.trustDomain ?? null,
-        duty.status,
-        duty.switchedAt,
-        duty.recoveredAt ?? null,
-        duty.returnedAt ?? null,
-        duty.lastReason ?? null,
-        duty.dismissedReturnAt ?? null,
-        duty.updatedAt,
-      ],
-    );
-    return duty;
+    try {
+      await this.db.query(
+        `INSERT INTO ${this.dutiesTable} (
+          id, matter_id, target_kind, origin_session_id, standby_session_id,
+          origin_channel_key, origin_label, standby_channel_key, standby_label,
+          origin_agent, origin_provider, origin_model, origin_effort,
+          standby_agent, standby_provider, standby_model, standby_effort,
+          trust_domain, status, switched_at, recovered_at, returned_at,
+          last_reason, dismissed_return_at,
+          pending_request_id, pending_action, pending_from_session_id,
+          pending_target_channel_key, pending_target_label, pending_target_agent,
+          pending_target_provider, pending_target_model, pending_target_effort,
+          pending_reason, pending_previous_status, next_recovery_check_at,
+          updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
+          $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
+          $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37
+        )`,
+        [
+          duty.id,
+          duty.matterId ?? null,
+          duty.targetKind,
+          duty.originSessionId,
+          duty.standbySessionId,
+          duty.originChannelKey,
+          duty.originLabel,
+          duty.standbyChannelKey,
+          duty.standbyLabel,
+          duty.originAgent,
+          duty.originProvider,
+          duty.originModel ?? null,
+          duty.originEffort ?? null,
+          duty.standbyAgent,
+          duty.standbyProvider,
+          duty.standbyModel ?? null,
+          duty.standbyEffort ?? null,
+          duty.trustDomain ?? null,
+          duty.status,
+          duty.switchedAt,
+          duty.recoveredAt ?? null,
+          duty.returnedAt ?? null,
+          duty.lastReason ?? null,
+          duty.dismissedReturnAt ?? null,
+          duty.pendingRequestId ?? null,
+          duty.pendingAction ?? null,
+          duty.pendingFromSessionId ?? null,
+          duty.pendingTargetChannelKey ?? null,
+          duty.pendingTargetLabel ?? null,
+          duty.pendingTargetAgent ?? null,
+          duty.pendingTargetProvider ?? null,
+          duty.pendingTargetModel ?? null,
+          duty.pendingTargetEffort ?? null,
+          duty.pendingReason ?? null,
+          duty.pendingPreviousStatus ?? null,
+          duty.nextRecoveryCheckAt ?? null,
+          duty.updatedAt,
+        ],
+      );
+      return duty;
+    } catch (err) {
+      mapUniqueConstraintError(err);
+    }
+  }
+
+  async claimDutyForSwitch(
+    id: string,
+    patch: ClaimDutySwitchPatch,
+  ): Promise<StandbyDuty | undefined> {
+    try {
+      const res = await this.db.query<DutyRow & Record<string, unknown>>(
+        `UPDATE ${this.dutiesTable}
+         SET pending_previous_status = status,
+             status = 'switching',
+             pending_request_id = $1,
+             pending_action = $2,
+             pending_from_session_id = $3,
+             pending_target_channel_key = $4,
+             pending_target_label = $5,
+             pending_target_agent = $6,
+             pending_target_provider = $7,
+             pending_target_model = $8,
+             pending_target_effort = $9,
+             pending_reason = $10,
+             updated_at = $11
+         WHERE id = $12 AND status IN ('on_duty', 'origin_recovered')
+         RETURNING *`,
+        [
+          patch.pendingRequestId,
+          patch.pendingAction,
+          patch.pendingFromSessionId,
+          patch.pendingTargetChannelKey,
+          patch.pendingTargetLabel,
+          patch.pendingTargetAgent,
+          patch.pendingTargetProvider,
+          patch.pendingTargetModel ?? null,
+          patch.pendingTargetEffort ?? null,
+          patch.pendingReason ?? null,
+          patch.updatedAt,
+          id,
+        ],
+      );
+      return res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
+    } catch (err) {
+      mapUniqueConstraintError(err);
+    }
+  }
+
+  async completeDutySwitch(
+    id: string,
+    patch: UpdateDutyPatch,
+    redirect?: StandaloneRedirectWrite,
+  ): Promise<StandbyDuty | undefined> {
+    const entries = collectDutyPatchColumns(patch);
+    try {
+      return await this.db.transaction(async (tx) => {
+        let updated: StandbyDuty | undefined;
+        if (entries.length > 0) {
+          const sets = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
+          const params: unknown[] = entries.map(([, val]) => val);
+          params.push(id);
+          const res = await tx.query<DutyRow & Record<string, unknown>>(
+            `UPDATE ${this.dutiesTable} SET ${sets} WHERE id = $${params.length} RETURNING *`,
+            params,
+          );
+          if (!res.rows[0]) return undefined;
+          updated = mapDutyRow(res.rows[0]);
+        } else {
+          const res = await tx.query<DutyRow & Record<string, unknown>>(
+            `SELECT * FROM ${this.dutiesTable} WHERE id = $1`,
+            [id],
+          );
+          updated = res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
+        }
+        if (updated && redirect) {
+          await this.writeStandaloneRedirectInTx(tx, redirect);
+        }
+        return updated;
+      });
+    } catch (err) {
+      mapUniqueConstraintError(err);
+    }
   }
 
   async updateDuty(id: string, patch: UpdateDutyPatch): Promise<StandbyDuty | undefined> {
-    const sets: string[] = [];
-    const params: unknown[] = [];
-    const setField = (col: string, val: string | null | undefined) => {
-      if (val !== undefined) {
-        params.push(val);
-        sets.push(`${col} = $${params.length}`);
-      }
-    };
-    setField('standby_session_id', patch.standbySessionId);
-    setField('standby_channel_key', patch.standbyChannelKey);
-    setField('standby_label', patch.standbyLabel);
-    setField('standby_agent', patch.standbyAgent);
-    setField('standby_provider', patch.standbyProvider);
-    setField('standby_model', patch.standbyModel);
-    setField('standby_effort', patch.standbyEffort);
-    setField('status', patch.status);
-    setField('switched_at', patch.switchedAt);
-    setField('recovered_at', patch.recoveredAt);
-    setField('returned_at', patch.returnedAt);
-    setField('last_reason', patch.lastReason);
-    setField('dismissed_return_at', patch.dismissedReturnAt);
-    setField('updated_at', patch.updatedAt);
-    if (sets.length === 0) return this.getDuty(id);
+    const entries = collectDutyPatchColumns(patch);
+    if (entries.length === 0) return this.getDuty(id);
+    const sets = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
+    const params: unknown[] = entries.map(([, val]) => val);
     params.push(id);
-    const res = await this.db.query<DutyRow & Record<string, unknown>>(
-      `UPDATE ${this.dutiesTable}
-       SET ${sets.join(', ')}
-       WHERE id = $${params.length}
-       RETURNING *`,
-      params,
-    );
-    return res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
+    try {
+      const res = await this.db.query<DutyRow & Record<string, unknown>>(
+        `UPDATE ${this.dutiesTable}
+         SET ${sets}
+         WHERE id = $${params.length}
+         RETURNING *`,
+        params,
+      );
+      return res.rows[0] ? mapDutyRow(res.rows[0]) : undefined;
+    } catch (err) {
+      mapUniqueConstraintError(err);
+    }
+  }
+
+  async deleteDuty(id: string): Promise<boolean> {
+    const res = await this.db.query(`DELETE FROM ${this.dutiesTable} WHERE id = $1`, [id]);
+    return (res.rowCount ?? 0) > 0;
   }
 
   async appendEvent(

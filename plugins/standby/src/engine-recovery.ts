@@ -1,0 +1,389 @@
+import { PierError } from '@ai-pier/core';
+import { buildActiveExhaustionMap, extractRemainingPercent } from './candidates.ts';
+import type { StandbyEngineContext } from './engine-context.ts';
+import {
+  commitDurableReturn,
+  commitDurableSwitch,
+  rollbackPendingSwitch,
+} from './engine-durability.ts';
+import { executeReturnToOrigin } from './engine-switch.ts';
+import type { StandbyDuty, StandbyPolicy } from './model.ts';
+
+export const MAX_RECOVERY_TIMER_DELAY_MS = 60 * 60_000;
+export const RECOVERY_RETRY_DELAY_MS = 60_000;
+
+export type StandbySessionIdleState = 'idle' | 'running' | 'unknown';
+
+export interface RecoverPendingSwitchesResult {
+  recovered: number;
+  rolledBack: number;
+  pending: number;
+}
+
+async function resolveCompletedHandoverSessionId(
+  ctx: StandbyEngineContext,
+  duty: StandbyDuty,
+): Promise<
+  { status: 'completed'; toSessionId: string } | { status: 'in_flight' } | { status: 'failed' }
+> {
+  const reqId = duty.pendingRequestId;
+  const fromSessionId = duty.pendingFromSessionId ?? duty.originSessionId;
+
+  if (reqId) {
+    const created = ctx.host.readCreatedSessionId?.(reqId);
+    if (created && created !== fromSessionId) {
+      return { status: 'completed', toSessionId: created };
+    }
+    try {
+      const op = await ctx.host.readOperation(reqId);
+      if (op) {
+        if (op.state === 'completed') {
+          const opSessionId = op.receipt?.sessionId ?? op.sessionId;
+          if (opSessionId && opSessionId !== fromSessionId) {
+            return { status: 'completed', toSessionId: opSessionId };
+          }
+        }
+        if (op.state === 'submitted') {
+          return { status: 'in_flight' };
+        }
+        if (op.state === 'failed') {
+          return { status: 'failed' };
+        }
+      }
+    } catch (err) {
+      ctx.host.log('warn', 'pier.standby.recover_read_operation_failed', {
+        dutyId: duty.id,
+        requestId: reqId,
+        code: err instanceof PierError ? err.code : 'read_operation_failed',
+      });
+      return { status: 'in_flight' };
+    }
+  }
+
+  if (fromSessionId && ctx.host.resolveSessionTarget) {
+    try {
+      const resolved = await ctx.host.resolveSessionTarget(fromSessionId);
+      if (
+        resolved?.targetSessionId &&
+        resolved.targetSessionId !== fromSessionId &&
+        resolved.targetSessionId !== duty.standbySessionId
+      ) {
+        return { status: 'completed', toSessionId: resolved.targetSessionId };
+      }
+    } catch (err) {
+      ctx.host.log('debug', 'pier.standby.recover_resolve_target_failed', {
+        dutyId: duty.id,
+        code: err instanceof PierError ? err.code : 'resolve_target_failed',
+      });
+    }
+  }
+
+  return { status: 'failed' };
+}
+
+export async function recoverPendingSwitches(
+  ctx: StandbyEngineContext,
+): Promise<RecoverPendingSwitchesResult> {
+  const pendingDuties = await ctx.store.listDuties({ statuses: ['switching'], limit: 200 });
+  let recovered = 0;
+  let rolledBack = 0;
+  let pending = 0;
+
+  for (const duty of pendingDuties) {
+    const outcome = await resolveCompletedHandoverSessionId(ctx, duty);
+    if (outcome.status === 'in_flight') {
+      pending += 1;
+      continue;
+    }
+    if (outcome.status === 'failed') {
+      await rollbackPendingSwitch(ctx, duty);
+      rolledBack += 1;
+      continue;
+    }
+
+    const fromSessionId = duty.pendingFromSessionId ?? duty.originSessionId;
+    if (duty.pendingAction === 'return') {
+      await commitDurableReturn(ctx, {
+        duty,
+        fromSessionId,
+        toSessionId: outcome.toSessionId,
+      });
+    } else {
+      await commitDurableSwitch(ctx, {
+        duty,
+        action: duty.pendingReason === 'manual_switch' ? 'manual_switch' : 'auto_switch',
+        fromSessionId,
+        toSessionId: outcome.toSessionId,
+        target: {
+          channelKey: duty.pendingTargetChannelKey ?? duty.standbyChannelKey,
+          label: duty.pendingTargetLabel ?? duty.standbyLabel,
+          agent: duty.pendingTargetAgent ?? duty.standbyAgent,
+          provider: duty.pendingTargetProvider ?? duty.standbyProvider,
+          ...(duty.pendingTargetModel
+            ? { model: duty.pendingTargetModel }
+            : duty.standbyModel
+              ? { model: duty.standbyModel }
+              : {}),
+          ...(duty.pendingTargetEffort
+            ? { effort: duty.pendingTargetEffort }
+            : duty.standbyEffort
+              ? { effort: duty.standbyEffort }
+              : {}),
+        },
+        reason: duty.pendingReason ?? duty.lastReason ?? 'recovered_switch',
+        originLabel: duty.originLabel,
+        originChannelKey: duty.originChannelKey,
+      });
+    }
+    recovered += 1;
+  }
+
+  return { recovered, rolledBack, pending };
+}
+
+export async function readSessionIdleState(
+  ctx: StandbyEngineContext,
+  sessionId: string,
+): Promise<StandbySessionIdleState> {
+  try {
+    const detail = await ctx.host.readSession(sessionId, 1);
+    const state = detail.session.activity?.state;
+    if (state === 'idle' || state === 'failed' || state === 'interrupted') {
+      return 'idle';
+    }
+    if (state === 'running' || state === 'waiting-approval' || state === 'waiting-input') {
+      return 'running';
+    }
+    return 'unknown';
+  } catch (err) {
+    ctx.host.log('debug', 'pier.standby.read_session_state_failed', {
+      sessionId,
+      code: err instanceof PierError ? err.code : 'read_failed',
+    });
+    return 'unknown';
+  }
+}
+
+export interface EvaluateRecoveryOptions {
+  remainingPercentOverride?: number;
+  confirmedByRecoveryEvent?: boolean;
+}
+
+export async function evaluateDutyRecovery(
+  ctx: StandbyEngineContext,
+  duty: StandbyDuty,
+  policy: StandbyPolicy,
+  options: EvaluateRecoveryOptions = {},
+): Promise<void> {
+  if (duty.status !== 'on_duty') return;
+
+  const nowMs = ctx.now();
+  const activeExhaustions = buildActiveExhaustionMap(
+    ctx.host.listQuotaExhaustions?.() ?? [],
+    nowMs,
+  );
+  const activeExhaustion = activeExhaustions.get(duty.originChannelKey);
+  if (!options.confirmedByRecoveryEvent && activeExhaustion) {
+    const expMs = Date.parse(activeExhaustion.expiresAt);
+    const nextCheckAt =
+      Number.isFinite(expMs) && expMs > nowMs ? new Date(expMs).toISOString() : null;
+    if (duty.nextRecoveryCheckAt !== nextCheckAt) {
+      await ctx.store.updateDuty(duty.id, {
+        nextRecoveryCheckAt: nextCheckAt,
+        updatedAt: ctx.nowIso(),
+      });
+      ctx.scheduleRecoveryCheck();
+    }
+    return;
+  }
+
+  const switchedMs = Date.parse(duty.switchedAt);
+  const hysteresisMs = policy.hysteresisMinutes * 60_000;
+  const dueMs = switchedMs + hysteresisMs;
+  if (Number.isFinite(switchedMs) && nowMs < dueMs) {
+    await ctx.store.updateDuty(duty.id, {
+      nextRecoveryCheckAt: new Date(dueMs).toISOString(),
+      updatedAt: ctx.nowIso(),
+    });
+    ctx.scheduleRecoveryCheck();
+    return;
+  }
+
+  let remainingPercent = options.remainingPercentOverride;
+  let quotaReadFailed = false;
+  if (remainingPercent === undefined && ctx.host.readQuotaOverview) {
+    try {
+      const overview = await ctx.host.readQuotaOverview();
+      remainingPercent = extractRemainingPercent(overview, duty.originAgent, duty.originProvider);
+    } catch (err) {
+      quotaReadFailed = true;
+      ctx.host.log('debug', 'pier.standby.quota_overview_unavailable', {
+        dutyId: duty.id,
+        code: err instanceof PierError ? err.code : 'quota_overview_failed',
+      });
+    }
+  }
+
+  const deferCheck = async () => {
+    await ctx.store.updateDuty(duty.id, {
+      nextRecoveryCheckAt: new Date(nowMs + RECOVERY_RETRY_DELAY_MS).toISOString(),
+      updatedAt: ctx.nowIso(),
+    });
+    ctx.scheduleRecoveryCheck();
+  };
+
+  if (remainingPercent !== undefined && remainingPercent < policy.recoveryMinRemainPct) {
+    await deferCheck();
+    return;
+  }
+  if (quotaReadFailed && policy.recoveryMinRemainPct > 0) {
+    await deferCheck();
+    return;
+  }
+  if (
+    policy.returnMode === 'auto_idle' &&
+    policy.recoveryMinRemainPct > 0 &&
+    remainingPercent === undefined &&
+    !options.confirmedByRecoveryEvent
+  ) {
+    await deferCheck();
+    return;
+  }
+
+  // Fail-closed: only proceed when standby session is positively confirmed idle.
+  const idleState = await readSessionIdleState(ctx, duty.standbySessionId);
+  if (idleState !== 'idle') {
+    await deferCheck();
+    return;
+  }
+
+  const nowIso = ctx.nowIso();
+  const updated = await ctx.store.updateDuty(duty.id, {
+    status: 'origin_recovered',
+    recoveredAt: nowIso,
+    dismissedReturnAt: null,
+    nextRecoveryCheckAt: null,
+    updatedAt: nowIso,
+  });
+  if (!updated) return;
+
+  await ctx.recordEvent({
+    kind: 'origin_recovered',
+    dutyId: updated.id,
+    sessionId: updated.standbySessionId,
+    ...(updated.matterId && { matterId: updated.matterId }),
+    originChannelKey: updated.originChannelKey,
+    targetChannelKey: updated.standbyChannelKey,
+    reason: 'quota_recovered',
+    ...(remainingPercent !== undefined && { detail: `remainingPct=${remainingPercent}` }),
+  });
+  ctx.publishChange(
+    'standby.origin_recovered',
+    {
+      dutyId: updated.id,
+      status: updated.status,
+      standbySessionId: updated.standbySessionId,
+      originLabel: updated.originLabel,
+    },
+    updated.standbySessionId,
+    updated.id,
+  );
+  ctx.scheduleRecoveryCheck();
+
+  if (policy.returnMode === 'auto_idle') {
+    await executeReturnToOrigin(ctx, { dutyId: updated.id });
+  }
+}
+
+export class StandbyRecoveryDriver {
+  private readonly ctx: StandbyEngineContext;
+  private timerHandle: unknown;
+  private closed = false;
+  private processing: Promise<void> | undefined;
+  private scheduleSeq = 0;
+
+  constructor(ctx: StandbyEngineContext) {
+    this.ctx = ctx;
+  }
+
+  private clearTimer(): void {
+    if (this.timerHandle !== undefined) {
+      this.ctx.scheduler.clearTimeout(this.timerHandle);
+      this.timerHandle = undefined;
+    }
+  }
+
+  async scheduleNext(): Promise<void> {
+    if (this.closed) return;
+    const seq = ++this.scheduleSeq;
+    this.clearTimer();
+
+    const pending = await this.ctx.store.listPendingRecoveryDuties();
+    if (this.closed || seq !== this.scheduleSeq) return;
+    if (pending.length === 0) return;
+
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const duty of pending) {
+      if (!duty.nextRecoveryCheckAt) continue;
+      const ms = Date.parse(duty.nextRecoveryCheckAt);
+      if (Number.isFinite(ms) && ms < earliestMs) {
+        earliestMs = ms;
+      }
+    }
+    if (!Number.isFinite(earliestMs)) return;
+
+    const delayMs = Math.min(Math.max(0, earliestMs - this.ctx.now()), MAX_RECOVERY_TIMER_DELAY_MS);
+    this.timerHandle = this.ctx.scheduler.setTimeout(() => {
+      this.timerHandle = undefined;
+      void this.processDue().catch((err) => {
+        this.ctx.host.log('warn', 'pier.standby.recovery_timer_failed', {
+          code: err instanceof PierError ? err.code : 'recovery_timer_failed',
+        });
+      });
+    }, delayMs);
+  }
+
+  async processDue(): Promise<void> {
+    if (this.closed) return;
+    if (this.processing) {
+      await this.processing;
+      return;
+    }
+    const run = (async () => {
+      const [policy, pending] = await Promise.all([
+        this.ctx.store.getPolicy(),
+        this.ctx.store.listPendingRecoveryDuties(),
+      ]);
+      const nowMs = this.ctx.now();
+      for (const duty of pending) {
+        if (this.closed) break;
+        if (!duty.nextRecoveryCheckAt) continue;
+        const dueMs = Date.parse(duty.nextRecoveryCheckAt);
+        if (Number.isFinite(dueMs) && dueMs > nowMs) continue;
+        try {
+          await evaluateDutyRecovery(this.ctx, duty, policy);
+        } catch (err) {
+          this.ctx.host.log('warn', 'pier.standby.due_recovery_evaluate_failed', {
+            dutyId: duty.id,
+            code: err instanceof PierError ? err.code : 'due_recovery_failed',
+          });
+        }
+      }
+    })();
+    this.processing = run;
+    try {
+      await run;
+    } finally {
+      if (this.processing === run) this.processing = undefined;
+      if (!this.closed) {
+        await this.scheduleNext();
+      }
+    }
+  }
+
+  close(): void {
+    this.closed = true;
+    this.scheduleSeq += 1;
+    this.clearTimer();
+  }
+}

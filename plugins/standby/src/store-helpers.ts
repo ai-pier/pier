@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import type { TrustDomain } from '@ai-pier/core';
+import { PierError, type TrustDomain } from '@ai-pier/core';
 import {
   DEFAULT_HYSTERESIS_MINUTES,
   DEFAULT_RECOVERY_MIN_REMAIN_PCT,
@@ -10,11 +10,36 @@ import {
   type StandbyEventKind,
   type StandbyEventRecord,
   type StandbyMatterOverride,
+  type StandbyPendingAction,
   type StandbyPolicy,
   type StandbyPolicyPutInput,
   type StandbyPoolEntry,
   type StandbyTargetKind,
 } from './model.ts';
+
+export const ACTIVE_DUTY_STATUS_SQL = "('switching', 'on_duty', 'origin_recovered')";
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as { code?: unknown; errcode?: unknown; message?: unknown };
+  if (rec.code === '23505') return true;
+  if (rec.errcode === 2067 || rec.errcode === 1555) return true;
+  if (typeof rec.message === 'string' && rec.message.includes('UNIQUE constraint failed')) {
+    return true;
+  }
+  return false;
+}
+
+export function mapUniqueConstraintError(err: unknown): never {
+  if (isUniqueConstraintError(err)) {
+    throw new PierError(
+      'standby_switch_in_progress',
+      '该会话或事项已有活跃的顶班记录或正在切换通道。',
+      409,
+    );
+  }
+  throw err;
+}
 
 export interface PolicyRow {
   id: number;
@@ -48,6 +73,18 @@ export interface DutyRow {
   returned_at: string | null;
   last_reason: string | null;
   dismissed_return_at: string | null;
+  pending_request_id: string | null;
+  pending_action: string | null;
+  pending_from_session_id: string | null;
+  pending_target_channel_key: string | null;
+  pending_target_label: string | null;
+  pending_target_agent: string | null;
+  pending_target_provider: string | null;
+  pending_target_model: string | null;
+  pending_target_effort: string | null;
+  pending_reason: string | null;
+  pending_previous_status: string | null;
+  next_recovery_check_at: string | null;
   updated_at: string;
 }
 
@@ -213,6 +250,23 @@ export function mapDutyRow(row: DutyRow): StandbyDuty {
     ...(row.returned_at && { returnedAt: row.returned_at }),
     ...(row.last_reason && { lastReason: row.last_reason }),
     ...(row.dismissed_return_at && { dismissedReturnAt: row.dismissed_return_at }),
+    ...(row.pending_request_id && { pendingRequestId: row.pending_request_id }),
+    ...(row.pending_action && { pendingAction: row.pending_action as StandbyPendingAction }),
+    ...(row.pending_from_session_id && { pendingFromSessionId: row.pending_from_session_id }),
+    ...(row.pending_target_channel_key && {
+      pendingTargetChannelKey: row.pending_target_channel_key,
+    }),
+    ...(row.pending_target_label && { pendingTargetLabel: row.pending_target_label }),
+    ...(row.pending_target_agent && { pendingTargetAgent: row.pending_target_agent }),
+    ...(row.pending_target_provider && { pendingTargetProvider: row.pending_target_provider }),
+    ...(row.pending_target_model && { pendingTargetModel: row.pending_target_model }),
+    ...(row.pending_target_effort && { pendingTargetEffort: row.pending_target_effort }),
+    ...(row.pending_reason && { pendingReason: row.pending_reason }),
+    ...((row.pending_previous_status === 'on_duty' ||
+      row.pending_previous_status === 'origin_recovered') && {
+      pendingPreviousStatus: row.pending_previous_status,
+    }),
+    ...(row.next_recovery_check_at && { nextRecoveryCheckAt: row.next_recovery_check_at }),
     updatedAt: row.updated_at,
   };
 }
@@ -230,4 +284,55 @@ export function mapEventRow(row: EventRow): StandbyEventRecord {
     ...(row.detail && { detail: row.detail }),
     createdAt: row.created_at,
   };
+}
+
+export const DUTY_MIGRATION_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['pending_request_id', 'TEXT'],
+  ['pending_action', 'TEXT'],
+  ['pending_from_session_id', 'TEXT'],
+  ['pending_target_channel_key', 'TEXT'],
+  ['pending_target_label', 'TEXT'],
+  ['pending_target_agent', 'TEXT'],
+  ['pending_target_provider', 'TEXT'],
+  ['pending_target_model', 'TEXT'],
+  ['pending_target_effort', 'TEXT'],
+  ['pending_reason', 'TEXT'],
+  ['pending_previous_status', 'TEXT'],
+  ['next_recovery_check_at', 'TEXT'],
+];
+
+export function collectDutyPatchColumns(
+  patch: import('./store-types.ts').UpdateDutyPatch,
+): Array<[string, string | null]> {
+  const entries: Array<[string, string | null]> = [];
+  const push = (col: string, val: string | null | undefined) => {
+    if (val !== undefined) entries.push([col, val]);
+  };
+  push('standby_session_id', patch.standbySessionId);
+  push('standby_channel_key', patch.standbyChannelKey);
+  push('standby_label', patch.standbyLabel);
+  push('standby_agent', patch.standbyAgent);
+  push('standby_provider', patch.standbyProvider);
+  push('standby_model', patch.standbyModel);
+  push('standby_effort', patch.standbyEffort);
+  push('status', patch.status);
+  push('switched_at', patch.switchedAt);
+  push('recovered_at', patch.recoveredAt);
+  push('returned_at', patch.returnedAt);
+  push('last_reason', patch.lastReason);
+  push('dismissed_return_at', patch.dismissedReturnAt);
+  push('pending_request_id', patch.pendingRequestId);
+  push('pending_action', patch.pendingAction);
+  push('pending_from_session_id', patch.pendingFromSessionId);
+  push('pending_target_channel_key', patch.pendingTargetChannelKey);
+  push('pending_target_label', patch.pendingTargetLabel);
+  push('pending_target_agent', patch.pendingTargetAgent);
+  push('pending_target_provider', patch.pendingTargetProvider);
+  push('pending_target_model', patch.pendingTargetModel);
+  push('pending_target_effort', patch.pendingTargetEffort);
+  push('pending_reason', patch.pendingReason);
+  push('pending_previous_status', patch.pendingPreviousStatus);
+  push('next_recovery_check_at', patch.nextRecoveryCheckAt);
+  push('updated_at', patch.updatedAt);
+  return entries;
 }

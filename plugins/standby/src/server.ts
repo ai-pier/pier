@@ -44,6 +44,9 @@ export async function registerStandbyServer(
   // Standalone (non-matter/non-captain) sessions handed over by Standby get 1-hop target redirect.
   host.registerSessionTargetResolver?.((sessionId) => store.getLatestStandaloneRedirect(sessionId));
 
+  // Reconcile any interrupted in-flight switches and restore persisted hysteresis recovery timers.
+  await engine.start();
+
   unsubscribes.push(host.onEvent((event) => engine.handleEvent(event)));
   if (host.onPluginEvent) {
     unsubscribes.push(host.onPluginEvent((event) => engine.handleEvent(event)));
@@ -133,6 +136,7 @@ export async function registerStandbyServer(
   return {
     async close() {
       for (const stop of unsubscribes.splice(0)) stop();
+      engine.close();
       await store.close();
     },
   };

@@ -42,7 +42,8 @@ export function resolveChannelTrustDomain(
   const normalizedProvider = normalizeProviderId(provider);
   if (normalizedProvider !== nativeProviderId) {
     const matchedProvider = providers.find((p) => p.id === normalizedProvider);
-    if (matchedProvider?.trustDomain) return matchedProvider.trustDomain;
+    if (matchedProvider) return matchedProvider.trustDomain;
+    return fallback;
   }
   const matchedRuntime = runtimes.find((r) => r.id === agent);
   if (matchedRuntime?.trustDomain) return matchedRuntime.trustDomain;
@@ -210,7 +211,7 @@ export function discoverStandbyCandidates(
         providerLabel: provider.label,
         mode: 'proxy',
         ...(provider.defaultModel && { model: provider.defaultModel }),
-        trustDomain: provider.trustDomain ?? rt.trustDomain,
+        ...(provider.trustDomain && { trustDomain: provider.trustDomain }),
       });
     }
   }

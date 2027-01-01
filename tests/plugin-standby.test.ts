@@ -12,13 +12,16 @@ import {
   type NativeSession,
   type PierEvent,
   type ProviderProfile,
+  type QuotaOverviewItem,
   type RuntimeSource,
   type Session,
+  type SessionTopologyInfo,
 } from '../packages/core/src/index.ts';
 import type {
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
   PierPluginServerHost,
+  PluginOperationRecord,
   PluginPostgresDatabaseContext,
   PluginSqlExecutor,
   SessionSuccessionCandidate,
@@ -29,13 +32,16 @@ import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import {
+  classifyTarget,
   createStandbyPlugin,
   PostgresStandbyStore,
   registerCli,
+  resolveChannelTrustDomain,
   SqliteStandbyStore,
   StandbyClient,
   StandbyEngine,
   standbyTools,
+  type StandbyScheduler,
   type StandbyStoreLike,
 } from '../plugins/standby/src/index.ts';
 
@@ -75,6 +81,7 @@ function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgre
 interface MockEngineHarness {
   host: PierPluginServerHost;
   sessions: Map<string, Session & { running?: boolean }>;
+  topologyExtras: Map<string, SessionTopologyInfo>;
   exhaustions: Array<{
     agent: string;
     providerId: string;
@@ -83,8 +90,15 @@ interface MockEngineHarness {
     code?: string;
   }>;
   successionCalls: ExecuteSessionSuccessionInput[];
+  createdSessionCalls: Array<{ agent: string; cwd: string; requestId: string; provider?: string }>;
   emittedEvents: Array<{ type: string; payload?: Record<string, unknown> }>;
+  createdByRequestId: Map<string, string>;
+  operations: Map<string, PluginOperationRecord>;
+  quotaOverviewItems: QuotaOverviewItem[];
+  quotaOverviewError?: Error;
+  readSessionErrorFor: Set<string>;
   setCandidateSession(matterId: string, sessionId: string, title?: string): void;
+  setTopologyEntry(sessionId: string, info: SessionTopologyInfo): void;
   setSessionRunning(sessionId: string, running: boolean): void;
 }
 
@@ -94,9 +108,20 @@ function createMockEngineHarness(opts: {
 }): MockEngineHarness {
   const sessions = new Map<string, Session & { running?: boolean }>();
   const candidates = new Map<string, SessionSuccessionCandidate>();
+  const topologyExtras = new Map<string, SessionTopologyInfo>();
   const exhaustions: MockEngineHarness['exhaustions'] = [];
   const successionCalls: ExecuteSessionSuccessionInput[] = [];
+  const createdSessionCalls: MockEngineHarness['createdSessionCalls'] = [];
   const emittedEvents: MockEngineHarness['emittedEvents'] = [];
+  const createdByRequestId = new Map<string, string>();
+  const operations = new Map<string, PluginOperationRecord>();
+  const readSessionErrorFor = new Set<string>();
+  const harnessState: {
+    quotaOverviewItems: QuotaOverviewItem[];
+    quotaOverviewError?: Error;
+  } = {
+    quotaOverviewItems: [],
+  };
   let seq = 0;
 
   const setCandidateSession = (matterId: string, sessionId: string, title = 'Core Matter') => {
@@ -107,6 +132,10 @@ function createMockEngineHarness(opts: {
       isCutoverBlocked: false,
       openWorkCount: 0,
     });
+  };
+
+  const setTopologyEntry = (sessionId: string, info: SessionTopologyInfo) => {
+    topologyExtras.set(sessionId, info);
   };
 
   const setSessionRunning = (sessionId: string, running: boolean) => {
@@ -152,15 +181,24 @@ function createMockEngineHarness(opts: {
     listRuntimeRoots: () => [],
     listRuntimeSources: () => opts.runtimes,
     listQuotaExhaustions: () => exhaustions,
+    readQuotaOverview: async () => {
+      if (harnessState.quotaOverviewError) {
+        throw harnessState.quotaOverviewError;
+      }
+      return harnessState.quotaOverviewItems;
+    },
     registerAttentionProvider() {},
     listSuccessionCandidates: async () => [...candidates.values()],
-    readSessionTopology: async () =>
-      new Map(
-        [...candidates.values()].map((c) => [
-          c.sessionId,
-          { groupId: c.groupId, role: 'coordinator' as const },
-        ]),
-      ),
+    readSessionTopology: async () => {
+      const map = new Map<string, SessionTopologyInfo>(
+        [...candidates.values()].map((c) => [c.sessionId, { groupId: c.groupId, role: 'lead' }]),
+      );
+      for (const [sid, info] of topologyExtras.entries()) {
+        map.set(sid, info);
+      }
+      return map;
+    },
+    readCreatedSessionId: (requestId: string) => createdByRequestId.get(requestId),
     async executeSessionSuccession(
       input: ExecuteSessionSuccessionInput,
     ): Promise<ExecuteSessionSuccessionResult> {
@@ -185,6 +223,9 @@ function createMockEngineHarness(opts: {
       if (existing) {
         candidates.set(matterId, { ...existing, sessionId: toSessionId });
       }
+      if (input.requestId) {
+        createdByRequestId.set(input.requestId, toSessionId);
+      }
       return {
         fromSessionId: input.fromSessionId,
         toSessionId,
@@ -200,13 +241,16 @@ function createMockEngineHarness(opts: {
     onEvent: () => () => {},
     onHumanSend: () => () => {},
     onHumanSendLifecycle: () => () => {},
-    readOperation: async () => undefined,
+    readOperation: async (requestId: string) => operations.get(requestId),
     onSessionCreated: () => () => {},
     registerCreatePromptContributor() {},
     registerSendPromptContributor() {},
     notifyWorkspaceChange() {},
     listSessions: async () => ({ sessions: [...sessions.values()], issues: [] }),
     async readSession(sessionId: string) {
+      if (readSessionErrorFor.has(sessionId)) {
+        throw new PierError('session_read_unavailable', '会话状态暂时不可读取。', 503);
+      }
       const s = sessions.get(sessionId);
       if (!s) throw new PierError('not_found', '会话不存在。', 404);
       return {
@@ -235,6 +279,12 @@ function createMockEngineHarness(opts: {
       requestId: string;
       settings?: { provider?: string };
     }) {
+      createdSessionCalls.push({
+        agent: input.agent,
+        cwd: input.cwd,
+        requestId: input.requestId,
+        provider: input.settings?.provider,
+      });
       seq += 1;
       const sessionId = `standalone-standby-${seq}`;
       sessions.set(sessionId, {
@@ -247,6 +297,7 @@ function createMockEngineHarness(opts: {
         updatedAt: new Date().toISOString(),
         activity: { state: 'idle' },
       });
+      createdByRequestId.set(input.requestId, sessionId);
       return { sessionId, requestId: input.requestId, accepted: true };
     },
     log() {},
@@ -255,10 +306,28 @@ function createMockEngineHarness(opts: {
   return {
     host,
     sessions,
+    topologyExtras,
     exhaustions,
     successionCalls,
+    createdSessionCalls,
     emittedEvents,
+    createdByRequestId,
+    operations,
+    get quotaOverviewItems() {
+      return harnessState.quotaOverviewItems;
+    },
+    set quotaOverviewItems(items: QuotaOverviewItem[]) {
+      harnessState.quotaOverviewItems = items;
+    },
+    get quotaOverviewError() {
+      return harnessState.quotaOverviewError;
+    },
+    set quotaOverviewError(err: Error | undefined) {
+      harnessState.quotaOverviewError = err;
+    },
+    readSessionErrorFor,
     setCandidateSession,
+    setTopologyEntry,
     setSessionRunning,
   };
 }
@@ -530,6 +599,10 @@ for (const driver of ['sqlite', 'postgres'] as const) {
     await store.close();
     store = await openStore();
     const restartedEngine = new StandbyEngine(store, harness.host, { clock: () => nowMs });
+    t.after(() => {
+      engine.close();
+      restartedEngine.close();
+    });
     const afterRestart = await restartedEngine.getStatus();
     assert.equal(afterRestart.activeDuties.length, 1);
     assert.equal(afterRestart.activeDuties[0]!.id, duty.id);
@@ -544,6 +617,652 @@ for (const driver of ['sqlite', 'postgres'] as const) {
     assert.equal(returned.duty.status, 'returned');
     assert.ok(returned.duty.returnedAt);
     assert.equal(harness.successionCalls.at(-1)?.targetOverride?.provider, 'corp-primary');
+  });
+
+  test(`[${driver}] P0-2 + P0-3: exact target isolation (member cannot hijack lead) & fail-closed trustDomain across all 3 paths`, async (t) => {
+    const stateDir = await mkdtemp(join(tmpdir(), `pier-standby-sec-${driver}-`));
+    let pglite: PGlite | undefined;
+    const store: StandbyStoreLike =
+      driver === 'sqlite'
+        ? new SqliteStandbyStore(stateDir)
+        : await (async () => {
+            pglite = new PGlite();
+            const pg = new PostgresStandbyStore(createPgliteDbContext(pglite, 'public'));
+            await pg.init();
+            return pg;
+          })();
+    t.after(async () => {
+      await store.close();
+      await pglite?.close();
+      await rm(stateDir, { recursive: true, force: true });
+    });
+
+    const nowMs = Date.parse('2027-01-01T11:00:00.000Z');
+    const providers: ProviderProfile[] = [
+      {
+        id: 'corp-primary',
+        label: 'Internal Primary',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'corp-backup',
+        label: 'Internal Backup',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'undeclared-proxy',
+        label: 'Undeclared Proxy',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        hasCredentials: true,
+      },
+      {
+        id: 'ext-proxy',
+        label: 'External Proxy',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'external',
+        hasCredentials: true,
+      },
+    ];
+    // Base runtime is marked 'internal' — proxy without trustDomain MUST NOT inherit it.
+    const runtimes: RuntimeSource[] = [
+      {
+        id: 'codex',
+        label: 'Codex',
+        canCreate: true,
+        trustDomain: 'internal',
+        supportedWireApis: ['openai-responses'],
+      },
+    ];
+
+    assert.equal(
+      resolveChannelTrustDomain('codex', 'undeclared-proxy', providers, runtimes),
+      undefined,
+      'undeclared proxy must never inherit base runtime internal trustDomain',
+    );
+    assert.equal(
+      resolveChannelTrustDomain('codex', 'native', providers, runtimes),
+      'internal',
+      'native runtime retains its declared trustDomain',
+    );
+
+    const harness = createMockEngineHarness({ providers, runtimes });
+    const leadA = 'codex.lead-a';
+    const memberB = 'codex.member-b';
+    const childC = 'codex.child-c';
+    const standaloneS = 'codex.standalone-s';
+
+    for (const [id, provider] of [
+      [leadA, 'corp-primary'],
+      [memberB, 'undeclared-proxy'],
+      [childC, 'corp-primary'],
+      [standaloneS, 'undeclared-proxy'],
+    ] as const) {
+      harness.sessions.set(id, {
+        id,
+        nativeId: id,
+        agent: 'codex',
+        provider,
+        title: id,
+        cwd: stateDir,
+        updatedAt: new Date(nowMs).toISOString(),
+        activity: { state: 'idle' },
+      });
+    }
+    harness.setCandidateSession('matter-M', leadA, 'Matter M');
+    harness.setTopologyEntry(memberB, { groupId: 'matter-M', role: 'member' });
+    harness.setTopologyEntry(childC, {
+      groupId: 'matter-M',
+      role: 'managed_child',
+      isManagedChild: true,
+    });
+
+    // P0-2: classifyTarget exactness
+    const leadClass = await classifyTarget(harness.host, leadA, 'matter-M');
+    assert.equal(leadClass.targetKind, 'matter_lead');
+    assert.equal(leadClass.matterId, 'matter-M');
+    assert.equal(leadClass.successionCandidate?.sessionId, leadA);
+
+    const memberClass = await classifyTarget(harness.host, memberB, 'matter-M');
+    assert.equal(memberClass.targetKind, 'session');
+    assert.equal(memberClass.matterId, undefined);
+    assert.equal(memberClass.groupId, 'matter-M');
+    assert.equal(memberClass.successionCandidate, undefined);
+
+    const childClass = await classifyTarget(harness.host, childC, 'matter-M');
+    assert.equal(childClass.targetKind, 'session');
+    assert.equal(childClass.matterId, undefined);
+    assert.equal(childClass.successionCandidate, undefined);
+
+    await assert.rejects(
+      () => classifyTarget(harness.host, memberB, 'matter-OTHER'),
+      (err: unknown) => err instanceof PierError && err.code === 'standby_target_mismatch',
+    );
+    await assert.rejects(
+      () => classifyTarget(harness.host, standaloneS, 'matter-M'),
+      (err: unknown) => err instanceof PierError && err.code === 'standby_target_mismatch',
+    );
+
+    const engine = new StandbyEngine(store, harness.host, { clock: () => nowMs });
+    t.after(() => engine.close());
+    await engine.updatePolicy({
+      enabled: true,
+      strictTrustDomain: true,
+      matterOverrides: {
+        'matter-M': { trustDomain: 'internal' },
+      },
+      priorityPool: [
+        {
+          id: 'codex:undeclared-proxy',
+          label: 'Undeclared Proxy',
+          agent: 'codex',
+          provider: 'undeclared-proxy',
+        },
+        {
+          id: 'codex:corp-backup',
+          label: 'Internal Backup',
+          agent: 'codex',
+          provider: 'corp-backup',
+          trustDomain: 'internal',
+        },
+      ],
+    });
+
+    // P0-3 path 1: discovered candidate for undeclared-proxy must NOT inherit runtime internal
+    const cands = await engine.listCandidates();
+    const undeclaredCand = cands.candidates.find((c) => c.id === 'codex:undeclared-proxy');
+    assert.ok(undeclaredCand);
+    assert.equal(undeclaredCand.trustDomain, undefined);
+
+    // P0-2: member-B & child-C quota turn.failed MUST NOT trigger failover or touch lead-A
+    for (const sid of [memberB, childC]) {
+      engine.handleEvent({
+        cursor: 10,
+        source: 'native',
+        type: 'turn.failed',
+        agent: 'codex',
+        sessionId: sid,
+        observedAt: new Date(nowMs).toISOString(),
+        lastFailure: {
+          kind: 'quota_exhausted',
+          agent: 'codex',
+          providerId: 'corp-primary',
+          code: 'quota_exhausted',
+          detail: 'exhausted',
+          retryable: false,
+          observedAt: new Date(nowMs).toISOString(),
+        },
+      });
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(harness.successionCalls.length, 0, 'member quota failure must never hijack lead');
+    assert.equal(harness.createdSessionCalls.length, 0);
+
+    // P0-3 path 2: manual switch with ONLY sessionId=memberB (no matterId!) resolves matter-M from topology
+    // and blocks switching to external/undeclared proxy because matterOverrides['matter-M'].trustDomain === 'internal'
+    await assert.rejects(
+      () => engine.manualSwitch({ sessionId: memberB, candidateId: 'codex:ext-proxy' }),
+      (err: unknown) => err instanceof PierError && err.code === 'trust_domain_blocked',
+    );
+    await assert.rejects(
+      () => engine.manualSwitch({ sessionId: memberB, candidateId: 'codex:undeclared-proxy' }),
+      (err: unknown) => err instanceof PierError && err.code === 'trust_domain_blocked',
+    );
+
+    // P0-2: manual switch with mismatched sessionId + matterId throws 409 standby_target_mismatch
+    await assert.rejects(
+      () =>
+        engine.manualSwitch({
+          sessionId: memberB,
+          matterId: 'matter-OTHER',
+          candidateId: 'codex:corp-backup',
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'standby_target_mismatch' && err.status === 409,
+    );
+
+    // P0-2: manual switch with sessionId=memberB, matterId=matter-M switches ONLY memberB as standalone session, never lead-A!
+    const memberSwitch = await engine.manualSwitch({
+      sessionId: memberB,
+      matterId: 'matter-M',
+      candidateId: 'codex:corp-backup',
+    });
+    assert.equal(harness.successionCalls.length, 0, 'must never invoke lead succession for member');
+    assert.equal(memberSwitch.duty.targetKind, 'session');
+    assert.equal(memberSwitch.duty.matterId, undefined);
+    assert.equal(memberSwitch.duty.originSessionId, memberB);
+
+    // P0-3 path 3: returnToOrigin re-validates live provider trustDomain (blocks if origin flipped to external)
+    const leadSwitch = await engine.manualSwitch({
+      sessionId: leadA,
+      candidateId: 'codex:corp-backup',
+    });
+    assert.equal(harness.successionCalls.length, 1);
+    assert.equal(harness.successionCalls[0]!.fromSessionId, leadA);
+
+    // Mutate corp-primary to external after failover
+    providers[0] = { ...providers[0]!, trustDomain: 'external' };
+    await assert.rejects(
+      () => engine.returnToOrigin({ dutyId: leadSwitch.duty.id }),
+      (err: unknown) => err instanceof PierError && err.code === 'trust_domain_blocked',
+    );
+    assert.equal(
+      (await store.getDuty(leadSwitch.duty.id))?.status,
+      'on_duty',
+      'blocked return must leave duty on_duty',
+    );
+
+    // Mutate corp-primary to undeclared -> also blocked on return!
+    const { trustDomain: _removed, ...undeclaredOrigin } = providers[0]!;
+    providers[0] = undeclaredOrigin;
+    await assert.rejects(
+      () =>
+        engine.manualSwitch({
+          sessionId: leadSwitch.duty.standbySessionId,
+          candidateId: 'codex:corp-primary',
+        }),
+      (err: unknown) => err instanceof PierError && err.code === 'trust_domain_blocked',
+    );
+  });
+
+  test(`[${driver}] P1-3 + P1-5 + P1-6: DB active unique constraints, switching crash recovery, persisted hysteresis timer & fail-closed, 1-hop standalone redirect chain A->B->C->D`, async (t) => {
+    const stateDir = await mkdtemp(join(tmpdir(), `pier-standby-dur-${driver}-`));
+    let pglite: PGlite | undefined;
+    const openStore = async (): Promise<StandbyStoreLike> => {
+      if (driver === 'sqlite') return new SqliteStandbyStore(stateDir);
+      if (!pglite) pglite = new PGlite();
+      const pg = new PostgresStandbyStore(createPgliteDbContext(pglite, 'public'));
+      await pg.init();
+      return pg;
+    };
+    let store = await openStore();
+    t.after(async () => {
+      await store.close();
+      await pglite?.close();
+      await rm(stateDir, { recursive: true, force: true });
+    });
+
+    let nowMs = Date.parse('2027-01-01T12:00:00.000Z');
+    const providers: ProviderProfile[] = [
+      {
+        id: 'corp-primary',
+        label: 'Internal Primary',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'corp-backup',
+        label: 'Internal Backup',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'corp-fallback',
+        label: 'Internal Fallback',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+    ];
+    const runtimes: RuntimeSource[] = [
+      {
+        id: 'codex',
+        label: 'Codex',
+        canCreate: true,
+        supportedWireApis: ['openai-responses'],
+      },
+    ];
+    const harness = createMockEngineHarness({ providers, runtimes });
+
+    // --- P1-3a: Dual-DB active unique constraints ---
+    const ts = new Date(nowMs).toISOString();
+    await store.createDuty({
+      id: 'duty-uq-1',
+      matterId: 'matter-uq',
+      targetKind: 'matter_lead',
+      originSessionId: 'sess-uq-origin',
+      standbySessionId: '',
+      originChannelKey: 'codex:corp-primary',
+      originLabel: 'Primary',
+      standbyChannelKey: 'codex:corp-backup',
+      standbyLabel: 'Backup',
+      originAgent: 'codex',
+      originProvider: 'corp-primary',
+      standbyAgent: 'codex',
+      standbyProvider: 'corp-backup',
+      status: 'switching',
+      switchedAt: ts,
+      pendingRequestId: 'req-uq-1',
+      pendingAction: 'switch',
+      pendingFromSessionId: 'sess-uq-origin',
+      updatedAt: ts,
+    });
+    // Duplicate active matterId rejected with 409
+    await assert.rejects(
+      async () =>
+        store.createDuty({
+          id: 'duty-uq-dup-matter',
+          matterId: 'matter-uq',
+          targetKind: 'matter_lead',
+          originSessionId: 'sess-uq-origin-2',
+          standbySessionId: '',
+          originChannelKey: 'codex:corp-primary',
+          originLabel: 'Primary',
+          standbyChannelKey: 'codex:corp-backup',
+          standbyLabel: 'Backup',
+          originAgent: 'codex',
+          originProvider: 'corp-primary',
+          standbyAgent: 'codex',
+          standbyProvider: 'corp-backup',
+          status: 'switching',
+          switchedAt: ts,
+          updatedAt: ts,
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'standby_switch_in_progress' && err.status === 409,
+    );
+    // Duplicate active originSessionId rejected with 409
+    await assert.rejects(
+      async () =>
+        store.createDuty({
+          id: 'duty-uq-dup-origin',
+          targetKind: 'session',
+          originSessionId: 'sess-uq-origin',
+          standbySessionId: '',
+          originChannelKey: 'codex:corp-primary',
+          originLabel: 'Primary',
+          standbyChannelKey: 'codex:corp-backup',
+          standbyLabel: 'Backup',
+          originAgent: 'codex',
+          originProvider: 'corp-primary',
+          standbyAgent: 'codex',
+          standbyProvider: 'corp-backup',
+          status: 'on_duty',
+          switchedAt: ts,
+          updatedAt: ts,
+        }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'standby_switch_in_progress' && err.status === 409,
+    );
+    // Second concurrent fresh switching row for a DIFFERENT session (both standbySessionId='') succeeds!
+    await store.createDuty({
+      id: 'duty-uq-other-switching',
+      targetKind: 'session',
+      originSessionId: 'sess-crash-committed',
+      standbySessionId: '',
+      originChannelKey: 'codex:corp-primary',
+      originLabel: 'Primary',
+      standbyChannelKey: 'codex:corp-backup',
+      standbyLabel: 'Backup',
+      originAgent: 'codex',
+      originProvider: 'corp-primary',
+      standbyAgent: 'codex',
+      standbyProvider: 'corp-backup',
+      status: 'switching',
+      switchedAt: ts,
+      pendingRequestId: 'req-crash-committed',
+      pendingAction: 'switch',
+      pendingFromSessionId: 'sess-crash-committed',
+      pendingTargetChannelKey: 'codex:corp-backup',
+      pendingTargetLabel: 'Backup',
+      pendingTargetAgent: 'codex',
+      pendingTargetProvider: 'corp-backup',
+      pendingReason: 'manual_switch',
+      updatedAt: ts,
+    });
+
+    // --- P1-3b: Crash recovery via recoverPendingSwitches() ---
+    // req-uq-1 has no created session / failed op -> rolled back (deleted)
+    harness.operations.set('req-uq-1', {
+      requestId: 'req-uq-1',
+      sessionId: 'sess-uq-origin',
+      state: 'failed',
+    });
+    // req-crash-committed created 'sess-crash-new' before crash -> recovered & committed!
+    harness.createdByRequestId.set('req-crash-committed', 'sess-crash-new');
+
+    const recoveryEngine = new StandbyEngine(store, harness.host, { clock: () => nowMs });
+    t.after(() => recoveryEngine.close());
+    const recResult = await recoveryEngine.start();
+    assert.equal(recResult.recovered, 1);
+    assert.equal(recResult.rolledBack, 1);
+    assert.equal(await store.getDuty('duty-uq-1'), undefined, 'failed fresh switch deleted');
+    const recoveredDuty = await store.getDuty('duty-uq-other-switching');
+    assert.equal(recoveredDuty?.status, 'on_duty');
+    assert.equal(recoveredDuty?.standbySessionId, 'sess-crash-new');
+    assert.equal(recoveredDuty?.pendingRequestId, undefined);
+    assert.deepEqual(await store.getLatestStandaloneRedirect('sess-crash-committed'), {
+      targetSessionId: 'sess-crash-new',
+      reason: 'standby_session_handover',
+    });
+    // Clean up recovered standalone duty so subsequent P1-5 timer test only observes its own duty
+    await store.deleteDuty('duty-uq-other-switching');
+
+    // --- P1-6: Standalone chained failover A -> B -> C and return to D (1-hop path compression + restart) ---
+    const sessA = 'codex.standalone-a';
+    harness.sessions.set(sessA, {
+      id: sessA,
+      nativeId: 'standalone-a',
+      agent: 'codex',
+      provider: 'corp-primary',
+      title: 'Standalone A',
+      cwd: stateDir,
+      updatedAt: ts,
+      activity: { state: 'idle' },
+    });
+    const swAB = await recoveryEngine.manualSwitch({
+      sessionId: sessA,
+      candidateId: 'codex:corp-backup',
+    });
+    const sessB = swAB.newSessionId;
+    assert.equal((await store.getLatestStandaloneRedirect(sessA))?.targetSessionId, sessB);
+
+    const swBC = await recoveryEngine.manualSwitch({
+      sessionId: sessB,
+      candidateId: 'codex:corp-fallback',
+    });
+    const sessC = swBC.newSessionId;
+    assert.equal((await store.getLatestStandaloneRedirect(sessA))?.targetSessionId, sessC);
+    assert.equal((await store.getLatestStandaloneRedirect(sessB))?.targetSessionId, sessC);
+    assert.equal(await store.getLatestStandaloneRedirect(sessC), undefined);
+
+    const retCD = await recoveryEngine.returnToOrigin({ sessionId: sessC });
+    const sessD = retCD.newSessionId;
+    assert.equal(retCD.duty.status, 'returned');
+    assert.equal((await store.getLatestStandaloneRedirect(sessA))?.targetSessionId, sessD);
+    assert.equal((await store.getLatestStandaloneRedirect(sessB))?.targetSessionId, sessD);
+    assert.equal((await store.getLatestStandaloneRedirect(sessC))?.targetSessionId, sessD);
+    assert.equal(await store.getLatestStandaloneRedirect(sessD), undefined);
+
+    // Reopen store to confirm redirect table survives restart
+    recoveryEngine.close();
+    await store.close();
+    store = await openStore();
+    assert.equal((await store.getLatestStandaloneRedirect(sessA))?.targetSessionId, sessD);
+    assert.equal((await store.getLatestStandaloneRedirect(sessB))?.targetSessionId, sessD);
+    assert.equal((await store.getLatestStandaloneRedirect(sessC))?.targetSessionId, sessD);
+
+    // --- P1-5: Persisted nextRecoveryCheckAt + bounded due timer + fail-closed readSession/quota ---
+    let nextTimerId = 0;
+    const activeTimers = new Map<number, { fn: () => void; delayMs: number }>();
+    const clearedTimerIds: number[] = [];
+    const mockScheduler: StandbyScheduler = {
+      setTimeout(fn, delayMs) {
+        const id = ++nextTimerId;
+        activeTimers.set(id, { fn, delayMs });
+        return id;
+      },
+      clearTimeout(handle) {
+        const id = handle as number;
+        if (activeTimers.delete(id)) clearedTimerIds.push(id);
+      },
+    };
+
+    const leadTimerSess = 'codex.lead-timer';
+    harness.sessions.set(leadTimerSess, {
+      id: leadTimerSess,
+      nativeId: 'lead-timer',
+      agent: 'codex',
+      provider: 'corp-primary',
+      title: 'Timer Lead',
+      cwd: stateDir,
+      updatedAt: new Date(nowMs).toISOString(),
+      activity: { state: 'idle' },
+    });
+    harness.setCandidateSession('matter-timer', leadTimerSess, 'Timer Matter');
+
+    const timerEngine = new StandbyEngine(store, harness.host, {
+      clock: () => nowMs,
+      scheduler: mockScheduler,
+    });
+    await timerEngine.updatePolicy({
+      enabled: true,
+      hysteresisMinutes: 30,
+      recoveryMinRemainPct: 20,
+      returnMode: 'auto_idle',
+      strictTrustDomain: true,
+      priorityPool: [
+        {
+          id: 'codex:corp-backup',
+          label: 'Internal Backup',
+          agent: 'codex',
+          provider: 'corp-backup',
+          trustDomain: 'internal',
+        },
+      ],
+    });
+    const timerSwitch = await timerEngine.manualSwitch({
+      sessionId: leadTimerSess,
+      candidateId: 'codex:corp-backup',
+    });
+    const switchedAtMs = nowMs;
+
+    // Origin recovers early at +10m while standby session is idle -> must persist nextRecoveryCheckAt (+30m) & arm 20m timer
+    nowMs = switchedAtMs + 10 * 60_000;
+    timerEngine.handleEvent({
+      cursor: 100,
+      source: 'native',
+      type: 'quota.channel_recovered',
+      agent: 'codex',
+      sessionId: 'codex:corp-primary',
+      observedAt: new Date(nowMs).toISOString(),
+      payload: { agent: 'codex', provider: 'corp-primary', remainingPercent: 85 },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const deferredDuty = await store.getDuty(timerSwitch.duty.id);
+    assert.equal(deferredDuty?.status, 'on_duty');
+    assert.equal(
+      deferredDuty?.nextRecoveryCheckAt,
+      new Date(switchedAtMs + 30 * 60_000).toISOString(),
+    );
+    assert.equal(activeTimers.size, 1, 'exactly 1 bounded timer armed');
+    assert.equal([...activeTimers.values()][0]!.delayMs, 20 * 60_000);
+
+    // Close & restart engine -> old timer cleared, new engine restores timer from DB!
+    timerEngine.close();
+    assert.equal(activeTimers.size, 0, 'close() must clear bounded timer with zero leaks');
+    assert.ok(clearedTimerIds.length >= 1);
+
+    const restartedTimerEngine = new StandbyEngine(store, harness.host, {
+      clock: () => nowMs,
+      scheduler: mockScheduler,
+    });
+    t.after(() => restartedTimerEngine.close());
+    await restartedTimerEngine.start();
+    assert.equal(
+      activeTimers.size,
+      1,
+      'start() must re-arm persisted recovery timer after restart',
+    );
+
+    // Advance to due time (+30m) with readSession throwing -> Fail-Closed! Must NOT promote or auto-return
+    nowMs = switchedAtMs + 30 * 60_000;
+    harness.readSessionErrorFor.add(timerSwitch.duty.standbySessionId);
+    harness.quotaOverviewItems = [
+      {
+        providerId: 'corp-primary',
+        label: 'Internal Primary',
+        views: [
+          {
+            id: 'v1',
+            target: { owner: { kind: 'provider', providerId: 'corp-primary' } },
+            current: {
+              kind: 'available',
+              snapshot: {
+                fetchedAt: new Date(nowMs).toISOString(),
+                windows: [
+                  { id: 'w1', label: '5h', metric: { kind: 'percent', remainingPercent: 80 } },
+                ],
+              },
+            },
+          },
+        ],
+      } as unknown as QuotaOverviewItem,
+    ];
+    const [firstTimerId, firstTimer] = [...activeTimers.entries()][0]!;
+    activeTimers.delete(firstTimerId);
+    firstTimer.fn();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      (await store.getDuty(timerSwitch.duty.id))?.status,
+      'on_duty',
+      'readSession failure must fail-closed and not return',
+    );
+    assert.equal(activeTimers.size, 1, 'deferred check re-arms bounded retry timer');
+
+    // Restore readSession, now inject readQuotaOverview failure -> Fail-Closed! Must NOT skip recoveryMinRemainPct
+    harness.readSessionErrorFor.delete(timerSwitch.duty.standbySessionId);
+    harness.quotaOverviewError = new Error('quota backend timeout');
+    nowMs += 60_000;
+    const [secondTimerId, secondTimer] = [...activeTimers.entries()][0]!;
+    activeTimers.delete(secondTimerId);
+    secondTimer.fn();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      (await store.getDuty(timerSwitch.duty.id))?.status,
+      'on_duty',
+      'readQuotaOverview failure must fail-closed when recoveryMinRemainPct > 0',
+    );
+
+    // Clear error but return empty quotaOverviewItems (no explicit remainingPercent in auto_idle) -> Fail-Closed!
+    const savedQuotaItems = harness.quotaOverviewItems;
+    harness.quotaOverviewError = undefined;
+    harness.quotaOverviewItems = [];
+    nowMs += 60_000;
+    const [emptyQuotaTimerId, emptyQuotaTimer] = [...activeTimers.entries()][0]!;
+    activeTimers.delete(emptyQuotaTimerId);
+    emptyQuotaTimer.fn();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      (await store.getDuty(timerSwitch.duty.id))?.status,
+      'on_duty',
+      'auto_idle with recoveryMinRemainPct > 0 must not blindly return when remainingPercent is unknown',
+    );
+
+    // Restore explicit remainingPercent=80 -> due timer fires, promotes & auto_idle executes return to origin!
+    harness.quotaOverviewItems = savedQuotaItems;
+    nowMs += 60_000;
+    const [thirdTimerId, thirdTimer] = [...activeTimers.entries()][0]!;
+    activeTimers.delete(thirdTimerId);
+    thirdTimer.fn();
+    await new Promise((r) => setTimeout(r, 50));
+    const finalDuty = await store.getDuty(timerSwitch.duty.id);
+    assert.equal(finalDuty?.status, 'returned', 'due timer must complete auto_idle return');
+    assert.equal(finalDuty?.nextRecoveryCheckAt, undefined);
+    assert.equal(activeTimers.size, 0, 'no dangling timer once returned');
   });
 }
 

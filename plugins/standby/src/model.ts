@@ -11,12 +11,16 @@ export const standbyTargetKinds = ['matter_lead', 'captain', 'session'] as const
 export type StandbyTargetKind = (typeof standbyTargetKinds)[number];
 
 export const standbyDutyStatuses = [
+  'switching',
   'on_duty',
   'origin_recovered',
   'returned',
   'cancelled',
 ] as const;
 export type StandbyDutyStatus = (typeof standbyDutyStatuses)[number];
+
+export const standbyPendingActions = ['switch', 'return'] as const;
+export type StandbyPendingAction = (typeof standbyPendingActions)[number];
 
 export const standbyEventKinds = [
   'auto_switch',
@@ -89,6 +93,18 @@ export interface StandbyDuty {
   returnedAt?: string;
   lastReason?: string;
   dismissedReturnAt?: string;
+  pendingRequestId?: string;
+  pendingAction?: StandbyPendingAction;
+  pendingFromSessionId?: string;
+  pendingTargetChannelKey?: string;
+  pendingTargetLabel?: string;
+  pendingTargetAgent?: string;
+  pendingTargetProvider?: string;
+  pendingTargetModel?: string;
+  pendingTargetEffort?: string;
+  pendingReason?: string;
+  pendingPreviousStatus?: 'on_duty' | 'origin_recovered';
+  nextRecoveryCheckAt?: string;
   updatedAt: string;
 }
 
@@ -156,9 +172,16 @@ export interface StandbyReturnResponse {
   newSessionId: string;
 }
 
+export interface StandbyScheduler {
+  setTimeout(fn: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
 export interface StandbyPluginOptions {
   /** Optional deterministic clock for tests. */
   clock?: () => number;
+  /** Optional timer scheduler override for deterministic recovery tests. */
+  scheduler?: StandbyScheduler;
   /** Maximum retained audit event rows (default 500). */
   maxEvents?: number;
 }
