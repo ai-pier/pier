@@ -3,6 +3,7 @@ import type { PluginAgentToolDefinition } from '@ai-pier/core/plugin';
 import { resolveTrustedMcpCaptain } from './identity.ts';
 import { captainCandidatesInputSchema, captainRouteInputSchema } from './schemas.ts';
 import type { CaptainService } from './service.ts';
+import { createCaptainContextTools } from './tools-context.ts';
 import { createCaptainInboxTools } from './tools-inbox.ts';
 import { createCaptainOpsTools } from './tools-ops.ts';
 import { createCaptainOverviewTools } from './tools-overview.ts';
@@ -115,5 +116,6 @@ export function createCaptainTools(service: CaptainService): PluginAgentToolDefi
     ...createCaptainInboxTools(service),
     ...createCaptainOverviewTools(service),
     ...createCaptainOpsTools(service),
+    ...createCaptainContextTools(service),
   ];
 }

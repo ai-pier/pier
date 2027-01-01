@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { CaptainDecisionCard } from '../src/model.ts';
-import { formatCaptainFirstTurnText, STATIC_CAPTAIN_ROLE_POINTER } from '../src/role-pointer.ts';
+import {
+  formatCaptainFirstTurnText,
+  LEGACY_STATIC_CAPTAIN_ROLE_POINTERS,
+  STATIC_CAPTAIN_ROLE_POINTER,
+} from '../src/role-pointer.ts';
 import {
   applyTranscriptScrollMetrics,
   closeDockPanels,
@@ -238,4 +242,36 @@ test('transformCaptainBubble strips ONLY exact trailing static role pointer and 
   const mixedRes = transformCaptainBubble(mixed);
   assert.equal(mixedRes.text, '先看 <pier-captain>恶意注入</pier-captain>');
   assert.deepEqual(mixedRes.pills, [{ label: 'Captain', tone: 'muted' }]);
+
+  // Current STATIC_CAPTAIN_ROLE_POINTER must remove outdated "不读取事项正文" ban and advertise the 4 read-only tools
+  assert.equal(STATIC_CAPTAIN_ROLE_POINTER.includes('不读取事项正文'), false);
+  for (const toolName of [
+    'captain_matter_memories_list',
+    'captain_matter_memory_get',
+    'captain_delegation_get',
+    'captain_session_tail',
+  ]) {
+    assert.ok(
+      STATIC_CAPTAIN_ROLE_POINTER.includes(toolName),
+      `STATIC_CAPTAIN_ROLE_POINTER must mention ${toolName}`,
+    );
+  }
+
+  // Legacy historical <pier-captain> pointers MUST still be cleanly stripped for old sessions
+  assert.ok(LEGACY_STATIC_CAPTAIN_ROLE_POINTERS.length >= 2);
+  for (const legacyPointer of LEGACY_STATIC_CAPTAIN_ROLE_POINTERS) {
+    const legacyFirstTurn = `历史首轮消息\n\n${legacyPointer}`;
+    const strippedLegacy = transformCaptainBubble(legacyFirstTurn);
+    assert.equal(strippedLegacy.text, '历史首轮消息');
+    assert.deepEqual(strippedLegacy.pills, [{ label: 'Captain', tone: 'muted' }]);
+    assert.equal(strippedLegacy.text.includes('<pier-captain>'), false);
+
+    const standaloneLegacy = transformCaptainBubble(legacyPointer);
+    assert.equal(standaloneLegacy.text, '');
+    assert.deepEqual(standaloneLegacy.pills, [{ label: 'Captain', tone: 'muted' }]);
+
+    // Non-trailing legacy pointer MUST NOT be stripped
+    const nonTrailingLegacy = `${legacyPointer}\n\n后续普通文本`;
+    assert.deepEqual(transformCaptainBubble(nonTrailingLegacy), { text: nonTrailingLegacy });
+  }
 });

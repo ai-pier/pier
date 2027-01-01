@@ -1,6 +1,6 @@
 ---
 name: pier-captain
-description: Operate AI Pier Captain Mode (inbox full-lifecycle governance with untruncated detail/snooze/batch/atomic handoff, global Matters & cross-device runtime situational overview, route progress tracking, anomaly diagnosis, matter ops, and triage policy/mute management) via `pier captain` CLI and `captain_*` MCP tools.
+description: Operate AI Pier Captain Mode (inbox full-lifecycle governance with untruncated detail/snooze/batch/atomic handoff, global Matters & cross-device runtime situational overview, on-demand read-only memory/delegation/session-tail inspection, route progress tracking, anomaly diagnosis, matter ops, and triage policy/mute management) via `pier captain` CLI and `captain_*` MCP tools.
 ---
 
 # AI Pier Captain Mode (`@ai-pier/plugin-captain`)
@@ -34,19 +34,25 @@ pier captain overview-routes [--state <state>] [--matter <matterId>] [--limit <n
 pier captain routes [--captain <id>] [--limit <n>] [--json]
 pier captain projection [--captain <id>] [--limit <n>] [--json]
 
+# On-demand read-only shared memory, delegation & session conclusion tools (Scope ACL enforced)
+pier captain memories <matterId> [--include-inherited | --no-include-inherited] [--captain <id>] [--json]
+pier captain memory <matterId> <key> [--include-inherited | --no-include-inherited] [--captain <id>] [--json]
+pier captain delegation <delegationId> [--captain <id>] [--json]
+pier captain session-tail <sessionId> [--turns <n>] [--captain <id>] [--json]
+
 # Anomaly diagnostics, matter ops & triage policy governance
 pier captain diagnose <sessionId> [--turns <n>] [--json]
 pier captain ops pause_retries <matterId> [--reason <text>] [--minutes <n>] [--json]
-pier captain ops notify_parent <matterId> --summary <text> [--session <sessionId>] [--json]
-pier captain ops handover_lead <matterId> --authorization <basis> (--to-session <sessionId> | --create-replacement) [--json]
+pier captain ops notify_parent <matterId> --summary <text> [--child-session <sessionId>] [--json]
+pier captain ops handover_lead <matterId> --auth-basis <basis> (--to-session <sessionId> | --create-replacement) [--json]
 pier captain policy list [--matter <matterId>] [--json]
-pier captain policy add --pattern-kind matter|category|keyword|source_kind --pattern-value <val> --action digest|ignore|decision [--matter <matterId>] [--note <text>] [--json]
+pier captain policy add --kind matter|category|keyword|source_kind --value <val> --action digest|ignore|decision [--matter <matterId>] [--note <text>] [--json]
 pier captain policy remove <policyId> [--json]
 pier captain mute <matterId> [--json]
 pier captain unmute <matterId> [--json]
 ```
 
-## MCP Tools (13 Official Tools)
+## MCP Tools (17 Official Tools)
 
 ### 1. Routing & Candidate Discovery
 
@@ -69,7 +75,14 @@ pier captain unmute <matterId> [--json]
 - `captain_runtime_overview({ states?, deviceId?, matterId?, limit? })`: Cross-device summary of `running`, `failed`, `waiting-approval`, `waiting-input`, and active delegations in scope.
 - `captain_routes_list({ state?, matterId?, limit?, offset? })`: Historical `captain_route` deliveries enriched with live target Matter status and lead activity.
 
-### 4. Anomaly Diagnostics, Matter Ops & Policy Governance
+### 4. On-Demand Read-Only Memory, Delegation & Session Conclusions
+
+- `captain_matter_memories_list({ matterId, includeInherited? })`: Read-only ACL-scoped catalog of shared memory keys for a Matter (`includeInherited` defaults to `true`), returning `key`, `title`, `tags`, `scope`/`sourceMatterId`/`inherited`, `updatedAt`, `bytes`/`chars`, and a short first-line preview (never dumps full long bodies).
+- `captain_matter_memory_get({ matterId, key, includeInherited? })`: Read-only ACL-scoped fetch of the **complete, untruncated** `content` of a single shared memory entry (with `matterId`, `sourceMatterId`, `inherited`, `updatedAt`, `tags`, `bytes`, `chars`).
+- `captain_delegation_get({ delegationId })`: Read-only ACL-scoped full detail for a delegation within Captain scope (`goal`, `status`, `rounds`, `doneWhen`, `childSessionId`, `supervisorSessionId`, `worktree`, and untruncated visible `receipt` / `digest` / `latestChildConclusion` / `escalation` with all thinking/reasoning strictly stripped).
+- `captain_session_tail({ sessionId, turns? })`: Read-only ACL-scoped tail of the last `N` turns (default `3`, max `10`) for any session in Captain scope, returning complete untruncated visible user/assistant replies, turn status, and timestamps while strictly stripping thinking/reasoning drafts and tool output noise.
+
+### 5. Anomaly Diagnostics, Matter Ops & Policy Governance
 
 - `captain_session_diagnose({ sessionId, turns? })`: Read-only failure & bloat diagnostics (`lastFailure`, `consecutiveFailureCount`, failed turns, `bloatHint`, and sanitized visible summary with thinking/reasoning strictly stripped).
 - `captain_matter_ops({ action, matterId, ... })`:
@@ -80,8 +93,9 @@ pier captain unmute <matterId> [--json]
 
 ## Authority & Safety Boundaries
 
-- **Broad Captain governance authority**: Full read-only global visibility, session diagnosis, silent inbox cleanup (`dismiss` / `archive_progress` / `snooze` / `batch` / `handoff`), cross-Matter coordination, and triage rule/mute management within `captain.scope`.
+- **Broad Captain governance authority**: Default to lightweight situational tools (`captain_candidates`, `captain_matters_overview`, `captain_runtime_overview`) to keep context slim; lazily invoke on-demand read-only memory/delegation/session-tail tools (`captain_matter_memories_list`, `captain_matter_memory_get`, `captain_delegation_get`, `captain_session_tail`) whenever answering detailed Matter status, gaps, plans, or progress evidence; plus session diagnosis, silent inbox cleanup (`dismiss` / `archive_progress` / `snooze` / `batch` / `handoff`), cross-Matter coordination, and triage rule/mute management within `captain.scope`.
 - **Explicit human confirmation required (Fail-Closed)**:
   1. Irreversible production releases, online config/data mutations, external broadcasts, or high-risk business trade-offs MUST NOT be decided on the user's behalf without explicit `authorizationBasis`.
-  2. Never bypass `isolatedGroupIds` or cross-tenant ACL boundaries.
-  3. Always read `captain_inbox_get` (untruncated detail) before acting on delegated cards; close false positives/receipts silently without messaging the origin lead.
+  2. Never bypass `isolatedGroupIds`, `scope.kind === 'groups'`, or cross-tenant ACL boundaries.
+  3. Never directly implement business development tasks or alter Matter bindings on your own initiative.
+  4. Always read `captain_inbox_get` (untruncated detail) before acting on delegated cards; close false positives/receipts silently without messaging the origin lead.

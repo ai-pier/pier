@@ -15,6 +15,12 @@ import type {
   CaptainTriagePolicy,
 } from './model.ts';
 import type { SendCaptainMessageInput } from './schemas.ts';
+import type {
+  CaptainDelegationDetailResponse,
+  CaptainMatterMemoriesListResponse,
+  CaptainMatterMemoryDetail,
+  CaptainSessionTailResponse,
+} from './schemas-context.ts';
 
 export interface CaptainRequester {
   request<T>(path: string, init?: RequestInit): Promise<T>;
@@ -292,5 +298,61 @@ export class CaptainClient {
     return this.transport.request(`/api/plugins/captain/policies/${encodeURIComponent(policyId)}`, {
       method: 'DELETE',
     });
+  }
+
+  listMatterMemories(
+    matterId: string,
+    options?: { captainId?: string; includeInherited?: boolean },
+  ): Promise<CaptainMatterMemoriesListResponse> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.includeInherited !== undefined) {
+      qs.set('includeInherited', options.includeInherited ? '1' : '0');
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(
+      `/api/plugins/captain/context/matters/${encodeURIComponent(matterId)}/memories${suffix}`,
+    );
+  }
+
+  getMatterMemory(
+    matterId: string,
+    key: string,
+    options?: { captainId?: string; includeInherited?: boolean },
+  ): Promise<CaptainMatterMemoryDetail> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.includeInherited !== undefined) {
+      qs.set('includeInherited', options.includeInherited ? '1' : '0');
+    }
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(
+      `/api/plugins/captain/context/matters/${encodeURIComponent(matterId)}/memories/${encodeURIComponent(key)}${suffix}`,
+    );
+  }
+
+  getDelegation(
+    delegationId: string,
+    options?: { captainId?: string },
+  ): Promise<CaptainDelegationDetailResponse> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(
+      `/api/plugins/captain/context/delegations/${encodeURIComponent(delegationId)}${suffix}`,
+    );
+  }
+
+  getSessionTail(
+    sessionId: string,
+    options?: { captainId?: string; turns?: number },
+  ): Promise<CaptainSessionTailResponse> {
+    const qs = new URLSearchParams();
+    if (options?.captainId) qs.set('captainId', options.captainId);
+    if (options?.turns !== undefined) qs.set('turns', String(options.turns));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.transport.request(
+      `/api/plugins/captain/context/sessions/${encodeURIComponent(sessionId)}/tail${suffix}`,
+    );
   }
 }

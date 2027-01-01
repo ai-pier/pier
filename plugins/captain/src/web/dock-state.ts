@@ -1,25 +1,29 @@
 import type { BubblePresentation } from '@ai-pier/core/plugin';
 import type { CaptainDecisionCard, CaptainDecisionOption } from '../model.ts';
-import { STATIC_CAPTAIN_ROLE_POINTER } from '../role-pointer.ts';
+import { KNOWN_STATIC_CAPTAIN_ROLE_POINTERS } from '../role-pointer.ts';
 
-const TRAILING_STATIC_CAPTAIN_POINTER = `\n\n${STATIC_CAPTAIN_ROLE_POINTER}`;
+const KNOWN_TRAILING_STATIC_POINTERS = KNOWN_STATIC_CAPTAIN_ROLE_POINTERS.map((pointer) => ({
+  pointer,
+  trailing: `\n\n${pointer}`,
+}));
 
 /**
- * Strips ONLY the exact static trailing `<pier-captain>` role pointer emitted by
- * `formatCaptainFirstTurnText`. Arbitrary or injected `<pier-captain>` tags anywhere
- * else in user/external messages are preserved verbatim to prevent hidden prompt injection.
+ * Strips ONLY an exact known static trailing `<pier-captain>` role pointer emitted by
+ * `formatCaptainFirstTurnText` (current or historical versions). Arbitrary or injected
+ * `<pier-captain>` tags anywhere else in user/external messages are preserved verbatim
+ * to prevent hidden prompt injection.
  */
 export function transformCaptainBubble(text: string): BubblePresentation {
   const normalized = text.includes('\r\n') ? text.replace(/\r\n/g, '\n') : text;
   const trimmedEnd = normalized.trimEnd();
-  if (trimmedEnd === STATIC_CAPTAIN_ROLE_POINTER) {
-    return { text: '', pills: [{ label: 'Captain', tone: 'muted' }] };
-  }
-  if (trimmedEnd.endsWith(TRAILING_STATIC_CAPTAIN_POINTER)) {
-    const cleaned = trimmedEnd
-      .slice(0, trimmedEnd.length - TRAILING_STATIC_CAPTAIN_POINTER.length)
-      .trimEnd();
-    return { text: cleaned, pills: [{ label: 'Captain', tone: 'muted' }] };
+  for (const entry of KNOWN_TRAILING_STATIC_POINTERS) {
+    if (trimmedEnd === entry.pointer) {
+      return { text: '', pills: [{ label: 'Captain', tone: 'muted' }] };
+    }
+    if (trimmedEnd.endsWith(entry.trailing)) {
+      const cleaned = trimmedEnd.slice(0, trimmedEnd.length - entry.trailing.length).trimEnd();
+      return { text: cleaned, pills: [{ label: 'Captain', tone: 'muted' }] };
+    }
   }
   return { text };
 }

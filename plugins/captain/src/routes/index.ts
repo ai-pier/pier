@@ -3,6 +3,7 @@ import { PierError } from '@ai-pier/core';
 import type { CaptainService } from '../service.ts';
 import { registerCaptainBootstrapRoutes } from './bootstrap.ts';
 import { registerCaptainInstanceRoutes } from './captains.ts';
+import { registerCaptainContextRoutes } from './context.ts';
 import { registerCaptainInboxRoutes } from './inbox.ts';
 import { registerCaptainOpsRoutes } from './ops.ts';
 import { registerCaptainOverviewRoutes } from './overview.ts';
@@ -25,5 +26,6 @@ export function registerCaptainRoutes(api: FastifyInstance, service: CaptainServ
   registerCaptainInboxRoutes(api, service);
   registerCaptainOverviewRoutes(api, service);
   registerCaptainOpsRoutes(api, service);
+  registerCaptainContextRoutes(api, service);
   registerCaptainProjectionRoutes(api, service);
 }
