@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -253,9 +253,10 @@ test(
     const docsReal = join(realHome, 'artifacts', 'session-abc');
     const subAssetsReal = join(docsReal, 'assets');
     await Promise.all([
-      mkdir(stateDir, { recursive: true }),
+      mkdir(stateDir, { recursive: true, mode: 0o700 }),
       mkdir(subAssetsReal, { recursive: true }),
     ]);
+    await chmod(stateDir, 0o700);
     await symlink(realHome, aliasHome);
 
     const docsAlias = join(aliasHome, 'artifacts', 'session-abc');

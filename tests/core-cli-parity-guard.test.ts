@@ -384,6 +384,8 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
   'GET /healthz': 'Unauthenticated container/supervisor liveness probe',
   'GET /readyz': 'Unauthenticated container/supervisor readiness probe',
   'GET /api/access': 'Browser/SDK principal role probe for gating admin UI widgets',
+  'GET /api/sessions/:id/prompts':
+    'Browser Codex-style conversation navigator lightweight full-prompt index (SDK/UI only)',
   'GET /api/access/password/status': 'Browser login screen local password and approval state',
   'POST /api/access/password/login': 'Browser login screen password authentication cookie flow',
   'POST /api/access/redeem': 'Browser one-time pier open invite link redemption flow',

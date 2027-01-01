@@ -510,7 +510,8 @@ test(
       );
       const header = mobile.locator('.thread-head');
       await header.locator('.thread-attention-count').filter({ hasText: /^1$/ }).waitFor();
-      assert.equal(await header.locator('button:visible').count(), 3);
+      await header.getByTestId('conversation-nav-trigger').waitFor();
+      assert.equal(await header.locator('button:visible').count(), 4);
       await openSessionMenu(mobile);
       assert.equal(await mobile.locator('.session-context').isVisible(), false);
       await mobile.getByTestId('thread-provider-badge').click();

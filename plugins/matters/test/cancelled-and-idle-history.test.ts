@@ -375,6 +375,8 @@ test('isFocusVisibleSession & computeSubtreeStats: cancelled/done failed remnant
       cancelledFailedBinding,
       cancelledFailedDel,
       emptyNeedsHuman,
+      undefined,
+      NOW_MS,
     ),
     false,
   );
@@ -390,7 +392,14 @@ test('isFocusVisibleSession & computeSubtreeStats: cancelled/done failed remnant
     false,
   );
   assert.equal(
-    isMatterSessionAttention(failedDoneSession, doneFailedBinding, undefined, emptyNeedsHuman),
+    isMatterSessionAttention(
+      failedDoneSession,
+      doneFailedBinding,
+      undefined,
+      emptyNeedsHuman,
+      undefined,
+      NOW_MS,
+    ),
     false,
   );
   // Active (unsettled) member with failed state MUST stay visible and raise attention.
@@ -406,7 +415,14 @@ test('isFocusVisibleSession & computeSubtreeStats: cancelled/done failed remnant
     true,
   );
   assert.equal(
-    isMatterSessionAttention(failedActiveSession, activeFailedBinding, undefined, emptyNeedsHuman),
+    isMatterSessionAttention(
+      failedActiveSession,
+      activeFailedBinding,
+      undefined,
+      emptyNeedsHuman,
+      undefined,
+      NOW_MS,
+    ),
     true,
   );
 

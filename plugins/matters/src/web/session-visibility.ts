@@ -77,10 +77,11 @@ export function isMatterSessionAttention(
   delegation: MatterDelegation | undefined,
   needsHumanIds: ReadonlySet<string>,
   dismissals?: Readonly<Record<string, string>>,
+  now = Date.now(),
 ): boolean {
   if (isActiveBlockingAttention(s, needsHumanIds, binding, delegation)) return true;
   if (isExplicitlySettledMember(binding, delegation)) return false;
-  return isAttentionSession(s, dismissals);
+  return isAttentionSession(s, dismissals, now);
 }
 
 export function maxValidTimestampMs(a?: string, b?: string): number {
