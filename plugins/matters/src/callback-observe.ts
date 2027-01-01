@@ -11,9 +11,34 @@ export type CallbackSignal =
   | { kind: 'reconcile_retry'; code: string; retryLimit?: number }
   | { kind: 'unconfirmed_timeout'; reason: string }
   | { kind: 'failure'; code: string; busyLimit?: number }
-  | { kind: 'abort_ineligible'; requestId: string; attempt: number };
+  | {
+      kind: 'abort_ineligible';
+      requestId: string;
+      attempt: number;
+      preserveReplay?: boolean;
+    };
 
 export type ObserveChange = { patch: DelegationTransitionPatch; delivery?: Delivery };
+
+function stripPendingPayload(delivery: Delivery): Delivery {
+  const {
+    pendingTargetSessionId: _target,
+    pendingPayloadText: _payload,
+    replayRequestId: _replay,
+    ...rest
+  } = delivery;
+  return rest;
+}
+
+function replaySnapshotFields(delivery: Delivery): Partial<Delivery> {
+  return {
+    ...(delivery.pendingTargetSessionId && {
+      pendingTargetSessionId: delivery.pendingTargetSessionId,
+    }),
+    ...(delivery.pendingPayloadText && { pendingPayloadText: delivery.pendingPayloadText }),
+    replayRequestId: true,
+  };
+}
 
 function matches(delivery: Delivery, event: ReviewTerminal): boolean {
   if (event.requestId && event.requestId !== delivery.requestId) return false;
@@ -98,6 +123,17 @@ export function observeCallbackDelivery(
     ) {
       return;
     }
+    if (signal.preserveReplay && delivery.replayRequestId && delivery.pendingPayloadText) {
+      return {
+        delivery: {
+          phase: 'retry_wait',
+          requestId,
+          attempt,
+          ...replaySnapshotFields(delivery),
+        },
+        patch: { pendingCallback: true },
+      };
+    }
     return { delivery: undefined, patch: { pendingCallback: true } };
   }
   if (delivery.phase === 'delivered') return;
@@ -133,12 +169,13 @@ export function observeCallbackDelivery(
           requestId,
           attempt: attempt + 1,
           recoverableCode: signal.code,
+          ...replaySnapshotFields(delivery),
         },
         patch: { pendingCallback: true },
       };
     }
     return {
-      delivery: { ...delivery, phase: 'stopped' },
+      delivery: stripPendingPayload({ ...delivery, phase: 'stopped' }),
       patch: {
         status: 'needs-human',
         pendingCallback: false,
@@ -153,7 +190,7 @@ export function observeCallbackDelivery(
   }
   if (signal.kind === 'unconfirmed_timeout') {
     return {
-      delivery: { ...delivery, phase: 'stopped' },
+      delivery: stripPendingPayload({ ...delivery, phase: 'stopped' }),
       patch: {
         status: 'needs-human',
         pendingCallback: false,
@@ -202,6 +239,7 @@ export function observeCallbackDelivery(
     };
   }
   const { code, busyLimit } = signal;
+  const preserveReplay = delivery.replayRequestId === true && Boolean(delivery.pendingPayloadText);
   // Shutdown/broker-detach pre-delivery rejections NEVER mark `needs-human`; always roll back
   // to `pendingCallback = true` (`retry_wait`) so the restarted daemon cleanly delivers once.
   if (isShutdownPreDeliveryFailure(code)) {
@@ -211,6 +249,7 @@ export function observeCallbackDelivery(
         requestId,
         attempt,
         recoverableCode: code,
+        ...(preserveReplay && replaySnapshotFields(delivery)),
       },
       patch: { pendingCallback: true },
     };
@@ -223,6 +262,7 @@ export function observeCallbackDelivery(
         requestId,
         attempt: attempt + 1,
         ...(code !== 'send_in_progress' && { recoverableCode: code }),
+        ...(preserveReplay && replaySnapshotFields(delivery)),
       },
       patch: { pendingCallback: true },
     };
@@ -233,13 +273,13 @@ export function observeCallbackDelivery(
       : `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`;
   return {
     delivery: isTransient
-      ? {
+      ? stripPendingPayload({
           ...delivery,
           phase: 'supervisor_unavailable',
           recoverableCode: code,
           resumeStatus: d.status,
-        }
-      : { ...delivery, phase: 'stopped' },
+        })
+      : stripPendingPayload({ ...delivery, phase: 'stopped' }),
     patch: {
       status: 'needs-human',
       pendingCallback: false,

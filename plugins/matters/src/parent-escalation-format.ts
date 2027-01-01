@@ -1,4 +1,7 @@
-import { delegationEscalationAlertedRevision } from './callback-state.ts';
+import {
+  delegationEscalationAlertedRevision,
+  delegationEscalationAlertState,
+} from './callback-state.ts';
 import type { Matter, MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
@@ -39,10 +42,33 @@ export interface VerifiedParentAlert {
   parentCoordinatorSessionId: string;
 }
 
+export interface ResolveSingleHopParentTargetOptions {
+  /**
+   * When `true`, evaluate structural single-hop parent eligibility even if the current
+   * `escalationRevision` has already been claimed or delivered (used both for authoritative
+   * `parentAlertHandled` fact projection and for recovering `claimed` alerts).
+   * Permanent alert delivery failures (`escalationAlertState === 'failed'`) on the current
+   * revision still resolve to `undefined` so upstream consumers are not falsely suppressed.
+   */
+  includeAlerted?: boolean;
+}
+
+export type ParentAlertHandlingFact =
+  | {
+      parentAlertHandled: true;
+      parentAlertMatterId: string;
+      parentAlertSessionId: string;
+    }
+  | {
+      parentAlertHandled: false;
+    };
+
 /**
  * Resolve the single-hop active parent coordinator for a system/agent-escalated `needs-human`
  * delegation. Strictly enforces:
- * 1. `status === 'needs-human'`, `raisedBy` classified as `'system' | 'agent'`, unalerted revision;
+ * 1. `status === 'needs-human'`, `raisedBy` classified as `'system' | 'agent'`, unalerted revision
+ *    (unless `options.includeAlerted === true`, while still excluding permanently failed alerts
+ *    for the current revision);
  * 2. Direct active parent matter (`parentId !== null && parent.status === 'active'`) with
  *    identical tenant `ownerId`;
  * 3. Active non-handed-over parent coordinator distinct from `delegation.supervisorSessionId`
@@ -52,12 +78,19 @@ export interface VerifiedParentAlert {
 export async function resolveSingleHopParentTarget(
   store: MattersStoreLike,
   delegation: MatterDelegation,
+  options?: ResolveSingleHopParentTargetOptions,
 ): Promise<VerifiedParentAlert | undefined> {
   const raisedByKind = classifyParentEscalationRaisedBy(delegation);
   if (!raisedByKind) return undefined;
   const alerted = delegationEscalationAlertedRevision(delegation);
   if (alerted !== undefined && alerted >= delegation.escalationRevision) {
-    return undefined;
+    if (!options?.includeAlerted) return undefined;
+    if (
+      alerted === delegation.escalationRevision &&
+      delegationEscalationAlertState(delegation) === 'failed'
+    ) {
+      return undefined;
+    }
   }
   const childMatter = await store.getMatter(delegation.matterId);
   if (!childMatter || !childMatter.parentId) return undefined;
@@ -81,6 +114,25 @@ export async function resolveSingleHopParentTarget(
     childMatter,
     parentMatter,
     parentCoordinatorSessionId: parentCoord.sessionId,
+  };
+}
+
+/**
+ * Authoritative single-hop parent escalation handling fact derived strictly from
+ * `resolveSingleHopParentTarget()`. Exposed on `plugin.matters.delegation.escalated`
+ * events and `/api/attention` item metadata so upstream orchestrators never suppress
+ * escalations that Matters cannot single-hop route to a direct active parent coordinator.
+ */
+export async function resolveParentAlertHandling(
+  store: MattersStoreLike,
+  delegation: MatterDelegation,
+): Promise<ParentAlertHandlingFact> {
+  const target = await resolveSingleHopParentTarget(store, delegation, { includeAlerted: true });
+  if (!target) return { parentAlertHandled: false };
+  return {
+    parentAlertHandled: true,
+    parentAlertMatterId: target.parentMatter.id,
+    parentAlertSessionId: target.parentCoordinatorSessionId,
   };
 }
 

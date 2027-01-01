@@ -178,6 +178,8 @@ export type DelegationRow = {
   escalation_json: string | null;
   escalation_revision?: number | string;
   escalation_alerted_revision?: number | string | null;
+  escalation_alert_state?: string | null;
+  escalation_alert_request_id?: string | null;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
   input_rev: number | string;
@@ -550,13 +552,26 @@ export interface MattersStoreLike {
   claimDelegationEscalationAlert(
     id: string,
     escalationRevision: number,
+    requestId?: string,
   ): MaybePromise<import('./store-escalation-alerts.ts').EscalationAlertClaimResult>;
+  markDelegationEscalationAlertDelivered(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+  ): MaybePromise<boolean>;
+  markDelegationEscalationAlertFailed(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+  ): MaybePromise<boolean>;
   releaseDelegationEscalationAlert(
     id: string,
     escalationRevision: number,
     previousRevision: number | null,
+    requestId?: string,
   ): MaybePromise<void>;
   listUnalertedSystemEscalations(): MaybePromise<MatterDelegation[]>;
+  listClaimedEscalationAlerts(): MaybePromise<MatterDelegation[]>;
   deleteDelegation(id: string): MaybePromise<boolean>;
   listExternalCoordinators(
     filter?: ListExternalCoordinatorsFilter,

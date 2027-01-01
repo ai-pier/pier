@@ -57,8 +57,13 @@ const deliverySchema = z.object({
   unconfirmedSince: z.iso.datetime().optional(),
   unconfirmedAttempts: z.int().nonnegative().optional(),
   unconfirmedCode: z.string().min(1).optional(),
+  pendingTargetSessionId: z.string().min(1).optional(),
+  pendingPayloadText: z.string().min(1).optional(),
+  replayRequestId: z.boolean().optional(),
 });
 export type Delivery = z.infer<typeof deliverySchema>;
+
+export type EscalationAlertState = 'claimed' | 'delivered' | 'failed';
 
 // Store metadata is intentionally absent from the wire representation of a delegation.
 const metadata = Symbol('callback');
@@ -70,6 +75,8 @@ type Callback = {
   closeReason?: DelegationCloseReason;
   rearmMeta?: DelegationRearmMeta;
   escalationAlertedRevision?: number;
+  escalationAlertState?: EscalationAlertState;
+  escalationAlertRequestId?: string;
 };
 // Both stores write the child checkpoint and the callback in one locked update.
 // Existing delivery records predate child checkpoints and remain readable.
@@ -97,6 +104,16 @@ export function delegationEscalationAlertedRevision(d: MatterDelegation): number
   return callback(d).escalationAlertedRevision;
 }
 
+export function delegationEscalationAlertState(
+  d: MatterDelegation,
+): EscalationAlertState | undefined {
+  return callback(d).escalationAlertState;
+}
+
+export function delegationEscalationAlertRequestId(d: MatterDelegation): string | undefined {
+  return callback(d).escalationAlertRequestId;
+}
+
 export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
   const revision = z.int().nonnegative().parse(Number(row.callback_revision));
   const record =
@@ -111,6 +128,18 @@ export function storedDelegation(row: DelegationRow, delegation: MatterDelegatio
       : Number.NaN;
   const escalationAlertedRevision =
     Number.isInteger(rawAlerted) && rawAlerted >= 0 ? rawAlerted : undefined;
+  const rawAlertState = row.escalation_alert_state;
+  const escalationAlertState: EscalationAlertState | undefined =
+    rawAlertState === 'claimed' || rawAlertState === 'delivered' || rawAlertState === 'failed'
+      ? rawAlertState
+      : escalationAlertedRevision !== undefined
+        ? 'delivered'
+        : undefined;
+  const rawAlertReqId =
+    typeof row.escalation_alert_request_id === 'string'
+      ? row.escalation_alert_request_id.trim()
+      : '';
+  const escalationAlertRequestId = rawAlertReqId || undefined;
   return Object.defineProperty(delegation, metadata, {
     value: {
       revision,
@@ -118,6 +147,8 @@ export function storedDelegation(row: DelegationRow, delegation: MatterDelegatio
       ...(closeReason && { closeReason }),
       ...(rearmMeta && { rearmMeta }),
       ...(escalationAlertedRevision !== undefined && { escalationAlertedRevision }),
+      ...(escalationAlertState !== undefined && { escalationAlertState }),
+      ...(escalationAlertRequestId !== undefined && { escalationAlertRequestId }),
     },
   });
 }
@@ -238,6 +269,17 @@ export interface CallbackBatch {
   supervisor: string;
   requestId: string;
   candidates: CallbackCandidate[];
+  /**
+   * Optional deterministic envelope formatter invoked under the claim lock against the
+   * exact claimed subset so `pendingTargetSessionId` + `pendingPayloadText` persist
+   * atomically with `phase: 'sending'`.
+   */
+  formatEnvelope?: (claimed: readonly MatterDelegation[], requestId: string) => string;
+  /**
+   * Pre-rendered exact payload text when replaying an unconfirmed `operation_not_found`
+   * batch under its original `requestId`.
+   */
+  replayPayloadText?: string;
 }
 
 export function childBusy(d: MatterDelegation) {
@@ -251,7 +293,12 @@ export function childBusy(d: MatterDelegation) {
 
 export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
   const candidates = new Map(batch.candidates.map((c) => [c.delegation.id, c]));
-  const claims: { id: string; digest?: string; child: string; json: string }[] = [];
+  const isReplay = batch.replayPayloadText !== undefined;
+  const matched: Array<{
+    delegation: MatterDelegation;
+    candidate: CallbackCandidate;
+    delivery?: Delivery;
+  }> = [];
   for (const d of current) {
     const { delivery, revision } = callback(d);
     if (blockingSupervisor(d) !== undefined) return [];
@@ -271,7 +318,26 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
       callback(candidate.delegation).revision !== revision
     )
       continue;
-    if (delivery) {
+    if (isReplay) {
+      if (
+        !delivery ||
+        delivery.replayRequestId !== true ||
+        (delivery.phase !== 'retry_wait' && delivery.phase !== 'busy') ||
+        delivery.requestId !== batch.requestId ||
+        delivery.pendingTargetSessionId !== batch.supervisor ||
+        delivery.pendingPayloadText !== batch.replayPayloadText
+      ) {
+        continue;
+      }
+      const candidateDelivery = callback(candidate.delegation).delivery;
+      if (
+        candidateDelivery?.phase !== delivery.phase ||
+        candidateDelivery.requestId !== delivery.requestId ||
+        candidateDelivery.attempt !== delivery.attempt
+      )
+        continue;
+    } else if (delivery) {
+      if (delivery.replayRequestId) continue;
       if (delivery.phase === 'busy' || delivery.phase === 'retry_wait') {
         const candidateDelivery = callback(candidate.delegation).delivery;
         if (
@@ -284,19 +350,33 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
         continue;
       }
     }
+    matched.push({ delegation: d, candidate, delivery });
+  }
+  if (!matched.length) return [];
+  const payloadText =
+    batch.replayPayloadText ??
+    batch.formatEnvelope?.(
+      matched.map((m) => m.delegation),
+      batch.requestId,
+    );
+  return matched.map(({ delegation: d, candidate, delivery }) => {
     const state: Delivery = {
       phase: 'sending',
       requestId: batch.requestId,
       attempt: delivery?.attempt ?? 0,
+      ...(payloadText && {
+        pendingTargetSessionId: batch.supervisor,
+        pendingPayloadText: payloadText,
+      }),
+      ...(isReplay && { replayRequestId: true }),
     };
-    claims.push({
+    return {
       id: d.id,
       digest: candidate.digest,
       child: d.childSessionId,
       json: encode(state, callback(d).child)!,
-    });
-  }
-  return claims;
+    };
+  });
 }
 
 // Called under the delegation write lock. A normal state transition starts a new

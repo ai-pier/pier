@@ -9,6 +9,7 @@ import {
   CallbackFlushScheduler,
   groupPendingBySupervisor,
   resolveSupervisorBatchDelayMs,
+  selectSupervisorCallbackBatch,
 } from './callback-batching.ts';
 import {
   PierError,
@@ -104,6 +105,7 @@ export class RecursiveDelegationEngine {
       supervisorRecoverySweepMs?: number;
       memberAnomalyDebounceMs?: number;
       parentEscalationDebounceMs?: number;
+      parentEscalationRetryBackoffMs?: readonly number[];
       unconfirmedBackoffMs?: readonly number[];
       unconfirmedMaxWindowMs?: number;
       now?: () => number;
@@ -148,6 +150,7 @@ export class RecursiveDelegationEngine {
     this.replies = new SessionReplies(store, host, () => this.isStopping());
     this.parentEscalationNotifier = new ParentEscalationNotifier(store, host, {
       debounceMs: options?.parentEscalationDebounceMs,
+      retryBackoffMs: options?.parentEscalationRetryBackoffMs,
       getActivity: (id) => this.activityBySession.get(id),
       stopped: () => this.closed,
       isShuttingDown: () => this.isStopping(),
@@ -239,6 +242,7 @@ export class RecursiveDelegationEngine {
     if (this.isStopping() || !record.requestId || !record.sessionId) return;
     try {
       await this.callbacks.reconcileByOperation(record);
+      await this.parentEscalationNotifier.handleOperationReconciled(record);
     } catch (error) {
       if (!this.isStopping()) {
         this.host.log('warn', 'pier.matters.operation_reconcile_failed', {
@@ -1245,23 +1249,12 @@ export class RecursiveDelegationEngine {
       });
       if (!eligibleBatch.length) return;
 
-      // From the remaining sendable candidates, prefer a `busy` retry group if any member
-      // is sendable; otherwise pick normal/retry_wait candidates, capped at 32 items.
-      const deferredBusy = eligibleBatch.find((d) => callback(d).delivery?.phase === 'busy');
-      const deferredRequestId = deferredBusy && callback(deferredBusy).delivery?.requestId;
-      const orderedBatch = (
-        deferredRequestId
-          ? eligibleBatch.filter((d) => callback(d).delivery?.requestId === deferredRequestId)
-          : eligibleBatch.filter((d) => {
-              const phase = callback(d).delivery?.phase;
-              return phase === undefined || phase === 'retry_wait';
-            })
-      ).sort((a, b) => {
-        const aAnchor = a.pendingSince ?? a.updatedAt;
-        const bAnchor = b.pendingSince ?? b.updatedAt;
-        return aAnchor.localeCompare(bAnchor) || a.id.localeCompare(b.id);
-      });
-      const selectedBatch = orderedBatch.slice(0, CALLBACK_BATCH_LIMIT);
+      // Prefer isolated exact-replay (`replayRequestId`) batches first, then `busy` retry
+      // groups, then normal/retry_wait candidates, capped at 32 items.
+      const { selected: selectedBatch, isolatedRequestId } = selectSupervisorCallbackBatch(
+        eligibleBatch,
+        CALLBACK_BATCH_LIMIT,
+      );
       if (!selectedBatch.length) return;
 
       const titles = new Map<string, string>();
@@ -1344,10 +1337,11 @@ export class RecursiveDelegationEngine {
       });
       if (!candidates.length) {
         if (
-          deferredRequestId &&
+          isolatedRequestId &&
           eligibleBatch.some((d) => {
-            const phase = callback(d).delivery?.phase;
-            return phase === undefined || phase === 'retry_wait';
+            const del = callback(d).delivery;
+            const phase = del?.phase;
+            return !del?.replayRequestId && (phase === undefined || phase === 'retry_wait');
           })
         ) {
           this.flushing.set(supervisorSessionId, true);

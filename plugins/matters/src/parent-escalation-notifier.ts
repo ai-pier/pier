@@ -1,17 +1,28 @@
-import { randomUUID } from 'node:crypto';
 import { PierError, type Activity, type Session } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/runtime';
-import { delegationEscalationAlertedRevision } from './callback-state.ts';
+import type { PierPluginServerHost, PluginOperationRecord } from '@ai-pier/core/runtime';
+import {
+  delegationEscalationAlertedRevision,
+  delegationEscalationAlertRequestId,
+  delegationEscalationAlertState,
+} from './callback-state.ts';
 import { isSupervisorBusy } from './child-round.ts';
 import { setBoundedMap, type TrustedIdleContext } from './member-anomaly-state.ts';
 import type { MatterDelegation } from './model.ts';
 import {
+  dispatchParentEscalationGroup,
+  type ParentEscalationDispatchGroup,
+} from './parent-escalation-dispatch.ts';
+import {
   classifyParentEscalationRaisedBy,
-  formatParentEscalationAlertEnvelope,
-  MAX_PARENT_ESCALATION_BATCH,
   resolveSingleHopParentTarget,
   type VerifiedParentAlert,
 } from './parent-escalation-format.ts';
+import {
+  MAX_PARENT_ESCALATION_AUTO_RETRIES,
+  reconcileEscalationAlertOperation,
+  recoverClaimedEscalationAlerts,
+  resolveParentAlertRetryDelayMs,
+} from './parent-escalation-recovery.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 export {
@@ -28,26 +39,18 @@ const MAX_PENDING_ENTRIES = 512;
 const MAX_DEFERRED_ENTRIES = 256;
 const MAX_IDLE_SEQ_ENTRIES = 2048;
 
-const PRE_DELIVERY_ROLLBACK_CODES = new Set<string>([
-  'send_in_progress',
-  'server_shutting_down',
-  'broker_detached',
-]);
-
 interface PendingParentAlert {
   delegationId: string;
   escalationRevision: number;
   parentMatterId?: string;
   dueAt?: number;
-}
-
-interface ClaimedParentAlert {
-  item: VerifiedParentAlert;
-  previousRevision: number | null;
+  /** Non-empty only when replaying a `claimed` alert after `operation_not_found` recovery. */
+  claimedRequestId?: string;
 }
 
 export interface ParentEscalationNotifierOptions {
   debounceMs?: number;
+  retryBackoffMs?: readonly number[];
   getActivity(sessionId: string): Activity | undefined;
   stopped(): boolean;
   isShuttingDown?(): boolean;
@@ -61,21 +64,23 @@ export interface ParentEscalationNotifierOptions {
  *
  * Guardrails:
  * 1. Strict 1-hop (`replyMode="none"`), failure isolated to warn log.
- * 2. Symmetric SQLite + PostgreSQL CAS deduplication on `escalation_alerted_revision`.
- * 3. Busy deferral + 10s coalescing debounce + startup recovery + pre-send TOCTOU check.
- * 4. Hard batch cap of 16 delegation summaries per alert message.
+ * 2. Symmetric SQLite + PostgreSQL two-phase CAS (`claimed` -> `delivered`) with durable `requestId`.
+ * 3. Unified pre-delivery transient failure rollback (via `callback-errors.ts`) with bounded backoff.
+ * 4. Busy deferral + debounce + SendJournal startup recovery + pre-send TOCTOU + 16-item batch cap.
  */
 export class ParentEscalationNotifier {
   private readonly store: MattersStoreLike;
   private readonly host: PierPluginServerHost;
   private readonly options: ParentEscalationNotifierOptions;
   private readonly debounceMs: number;
+  private readonly retryBackoffMs?: readonly number[];
   private readonly pending = new Map<string, PendingParentAlert>();
   private readonly queuedEntries = new Map<string, PendingParentAlert>();
   private readonly queuedTrustedIdle = new Map<string, number>();
   private readonly deferred = new Map<string, PendingParentAlert>();
   private readonly idleSeqBySession = new Map<string, number>();
   private readonly busyAfterIdleSeq = new Map<string, number>();
+  private readonly retryAttempts = new Map<string, number>();
   private flushTimer: NodeJS.Timeout | undefined;
   private flushTimerDueAt: number | undefined;
   private isFlushing = false;
@@ -91,6 +96,7 @@ export class ParentEscalationNotifier {
     this.host = host;
     this.options = options;
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_PARENT_ESCALATION_DEBOUNCE_MS);
+    this.retryBackoffMs = options.retryBackoffMs;
   }
 
   hasPendingTimers(): boolean {
@@ -116,6 +122,7 @@ export class ParentEscalationNotifier {
     this.deferred.clear();
     this.idleSeqBySession.clear();
     this.busyAfterIdleSeq.clear();
+    this.retryAttempts.clear();
   }
 
   private clearFlushTimer(): void {
@@ -162,18 +169,18 @@ export class ParentEscalationNotifier {
     );
   }
 
-  observe(delegation: MatterDelegation): void {
+  observe(delegation: MatterDelegation, options?: { delayMs?: number }): void {
     if (this.isStopping()) return;
-    if (!classifyParentEscalationRaisedBy(delegation)) {
-      return;
-    }
+    if (!classifyParentEscalationRaisedBy(delegation)) return;
     const alerted = delegationEscalationAlertedRevision(delegation);
-    if (alerted !== undefined && alerted >= delegation.escalationRevision) {
-      return;
-    }
+    if (alerted !== undefined && alerted >= delegation.escalationRevision) return;
     const now = Date.now();
     const existing = this.pending.get(delegation.id);
-    const dueAt = existing?.dueAt ?? now + this.debounceMs;
+    const delayMs = options?.delayMs ?? this.debounceMs;
+    const dueAt =
+      options?.delayMs !== undefined
+        ? now + Math.max(0, delayMs)
+        : (existing?.dueAt ?? now + delayMs);
     setBoundedMap(
       this.pending,
       delegation.id,
@@ -188,6 +195,25 @@ export class ParentEscalationNotifier {
     this.scheduleNextFlush();
   }
 
+  private scheduleClaimedReplay(requestId: string, group: readonly MatterDelegation[]): void {
+    if (this.isStopping() || group.length === 0) return;
+    const dueAt = Date.now() + this.debounceMs;
+    for (const d of group) {
+      setBoundedMap(
+        this.pending,
+        d.id,
+        {
+          delegationId: d.id,
+          escalationRevision: d.escalationRevision,
+          claimedRequestId: requestId,
+          dueAt,
+        },
+        MAX_PENDING_ENTRIES,
+      );
+    }
+    this.scheduleNextFlush();
+  }
+
   async recoverPending(): Promise<void> {
     if (this.isStopping()) return;
     const unalerted = await this.store.listUnalertedSystemEscalations();
@@ -195,6 +221,23 @@ export class ParentEscalationNotifier {
     for (const d of unalerted) {
       this.observe(d);
     }
+    await recoverClaimedEscalationAlerts({
+      store: this.store,
+      host: this.host,
+      isStopping: () => this.isStopping(),
+      onReleased: (d) => this.observe(d),
+      onReplayClaimed: (requestId, group) => this.scheduleClaimedReplay(requestId, group),
+    });
+  }
+
+  async handleOperationReconciled(record: PluginOperationRecord): Promise<void> {
+    await reconcileEscalationAlertOperation({
+      store: this.store,
+      host: this.host,
+      record,
+      isStopping: () => this.isStopping(),
+      onReleased: (d) => this.observe(d),
+    });
   }
 
   async onSupervisorIdle(idleSessionId: string): Promise<void> {
@@ -246,6 +289,7 @@ export class ParentEscalationNotifier {
         delegationId: entry.delegationId,
         escalationRevision: entry.escalationRevision,
         ...(entry.parentMatterId && { parentMatterId: entry.parentMatterId }),
+        ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
       });
     }
     this.scheduleNextFlush();
@@ -268,37 +312,50 @@ export class ParentEscalationNotifier {
         delegationId: entry.delegationId,
         escalationRevision: entry.escalationRevision,
         ...(entry.parentMatterId && { parentMatterId: entry.parentMatterId }),
+        ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
       },
       MAX_DEFERRED_ENTRIES,
     );
   }
 
-  private deferVerified(items: readonly VerifiedParentAlert[]): void {
+  private deferVerified(items: readonly VerifiedParentAlert[], claimedRequestId?: string): void {
     for (const item of items) {
       this.deferEntry({
         delegationId: item.delegation.id,
         escalationRevision: item.delegation.escalationRevision,
         parentMatterId: item.parentMatter.id,
+        ...(claimedRequestId && { claimedRequestId }),
       });
     }
   }
 
-  private async rollbackClaims(claimed: readonly ClaimedParentAlert[]): Promise<void> {
-    if (this.closed) return;
-    for (const { item, previousRevision } of claimed) {
-      try {
-        await this.store.releaseDelegationEscalationAlert(
-          item.delegation.id,
-          item.delegation.escalationRevision,
-          previousRevision,
-        );
-      } catch (error) {
-        this.host.log('warn', 'pier.matters.parent_escalation_rollback_failed', {
+  private scheduleTransientBackoff(items: readonly VerifiedParentAlert[]): void {
+    for (const item of items) {
+      const key = `${item.delegation.id}:${item.delegation.escalationRevision}`;
+      const attempt = (this.retryAttempts.get(key) ?? 0) + 1;
+      if (attempt > MAX_PARENT_ESCALATION_AUTO_RETRIES) {
+        this.deferEntry({
           delegationId: item.delegation.id,
-          code: error instanceof PierError ? error.code : 'rollback_failed',
+          escalationRevision: item.delegation.escalationRevision,
+          parentMatterId: item.parentMatter.id,
         });
+        continue;
       }
+      setBoundedMap(this.retryAttempts, key, attempt, MAX_PENDING_ENTRIES);
+      const delayMs = resolveParentAlertRetryDelayMs(attempt, this.retryBackoffMs);
+      setBoundedMap(
+        this.pending,
+        item.delegation.id,
+        {
+          delegationId: item.delegation.id,
+          escalationRevision: item.delegation.escalationRevision,
+          parentMatterId: item.parentMatter.id,
+          dueAt: Date.now() + delayMs,
+        },
+        MAX_PENDING_ENTRIES,
+      );
     }
+    this.scheduleNextFlush();
   }
 
   private async flushDeferredForSupervisor(idleSessionId: string, idleSeq: number): Promise<void> {
@@ -326,9 +383,7 @@ export class ParentEscalationNotifier {
 
     const matched: PendingParentAlert[] = [];
     for (const [key, entry] of this.deferred) {
-      if (entry.parentMatterId && !activeCoordinatorMatters.has(entry.parentMatterId)) {
-        continue;
-      }
+      if (entry.parentMatterId && !activeCoordinatorMatters.has(entry.parentMatterId)) continue;
       this.deferred.delete(key);
       matched.push(entry);
     }
@@ -349,6 +404,7 @@ export class ParentEscalationNotifier {
           delegationId: entry.delegationId,
           escalationRevision: entry.escalationRevision,
           ...(entry.parentMatterId && { parentMatterId: entry.parentMatterId }),
+          ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
         },
         MAX_PENDING_ENTRIES,
       );
@@ -404,12 +460,25 @@ export class ParentEscalationNotifier {
       return;
     }
 
-    const readyByParentCoord = new Map<string, VerifiedParentAlert[]>();
+    const readyByGroup = new Map<string, ParentEscalationDispatchGroup>();
     for (const entry of entries) {
       if (this.isStopping()) return;
       const latest = await this.store.getDelegation(entry.delegationId);
       if (this.isStopping() || !latest) continue;
-      const target = await resolveSingleHopParentTarget(this.store, latest);
+      if (entry.claimedRequestId) {
+        if (
+          delegationEscalationAlertedRevision(latest) !== latest.escalationRevision ||
+          delegationEscalationAlertState(latest) !== 'claimed' ||
+          delegationEscalationAlertRequestId(latest) !== entry.claimedRequestId
+        ) {
+          continue;
+        }
+      }
+      const target = await resolveSingleHopParentTarget(
+        this.store,
+        latest,
+        entry.claimedRequestId ? { includeAlerted: true } : undefined,
+      );
       if (this.isStopping() || !target) continue;
 
       const parentCoordId = target.parentCoordinatorSessionId;
@@ -441,130 +510,60 @@ export class ParentEscalationNotifier {
           delegationId: latest.id,
           escalationRevision: latest.escalationRevision,
           parentMatterId: target.parentMatter.id,
+          ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
         });
         continue;
       }
 
-      const bucket = readyByParentCoord.get(parentCoordId);
-      if (bucket) bucket.push(target);
-      else readyByParentCoord.set(parentCoordId, [target]);
+      const groupKey = entry.claimedRequestId
+        ? `claimed:${parentCoordId}:${entry.claimedRequestId}`
+        : `new:${parentCoordId}`;
+      const bucket = readyByGroup.get(groupKey);
+      if (bucket) bucket.items.push(target);
+      else {
+        readyByGroup.set(groupKey, {
+          parentCoordId,
+          ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
+          items: [target],
+        });
+      }
     }
 
-    if (this.isStopping() || readyByParentCoord.size === 0) return;
+    if (this.isStopping() || readyByGroup.size === 0) return;
 
-    for (const [parentCoordId, rawBucket] of readyByParentCoord) {
-      if (this.isStopping()) return;
-      const batchSlice = rawBucket.slice(0, MAX_PARENT_ESCALATION_BATCH);
-      this.deferVerified(rawBucket.slice(MAX_PARENT_ESCALATION_BATCH));
-
-      if (isSupervisorBusy(this.options.getActivity(parentCoordId))) {
-        this.deferVerified(batchSlice);
-        continue;
-      }
-
-      // Final pre-send TOCTOU re-verification: discard delegations resolved/changed before send.
-      const verified: VerifiedParentAlert[] = [];
-      for (const item of batchSlice) {
-        if (this.isStopping()) return;
-        const fresh = await this.store.getDelegation(item.delegation.id);
-        if (this.isStopping() || !fresh) continue;
-        const freshTarget = await resolveSingleHopParentTarget(this.store, fresh);
-        if (this.isStopping() || !freshTarget) continue;
-        if (freshTarget.parentCoordinatorSessionId !== parentCoordId) {
-          this.deferVerified([freshTarget]);
-          continue;
-        }
-        verified.push(freshTarget);
-      }
-      if (this.isStopping() || verified.length === 0) continue;
-
-      if (isSupervisorBusy(this.options.getActivity(parentCoordId))) {
-        this.deferVerified(verified);
-        continue;
-      }
-
-      // Atomic SQLite/PostgreSQL CAS claim before send so multi-instance/restart never double-alerts.
-      const claimed: ClaimedParentAlert[] = [];
-      for (const item of verified) {
-        if (this.isStopping()) break;
-        const res = await this.store.claimDelegationEscalationAlert(
-          item.delegation.id,
-          item.delegation.escalationRevision,
-        );
-        if (res.claimed) claimed.push({ item, previousRevision: res.previousRevision });
-      }
-      if (claimed.length === 0) continue;
-
-      if (this.isStopping()) {
-        await this.rollbackClaims(claimed);
-        return;
-      }
-
-      const text = formatParentEscalationAlertEnvelope(
-        claimed.map(({ item }) => ({
-          delegationId: item.delegation.id,
-          matterId: item.childMatter.id,
-          matterTitle: item.childMatter.title,
-          supervisorSessionId: item.delegation.supervisorSessionId,
-          childSessionId: item.delegation.childSessionId,
-          escalationRevision: item.delegation.escalationRevision,
-          raisedBy: item.raisedByKind,
-          goal: item.delegation.goal,
-          reason:
-            item.delegation.escalation?.reason ??
-            item.delegation.lastSummary ??
-            (item.raisedByKind === 'system' ? '系统阻断升级' : '子事项主动升级'),
-        })),
-      );
-      const requestId = randomUUID();
-      const seqBeforeSend = this.getIdleSeq(parentCoordId);
-      try {
-        await this.host.sendSystemMessage(parentCoordId, text, requestId);
-        this.host.log('info', 'pier.matters.parent_escalation_alert_sent', {
-          parentCoordinatorSessionId: parentCoordId,
-          requestId,
-          delegationCount: claimed.length,
-          delegationIds: claimed.map((c) => c.item.delegation.id),
-        });
-      } catch (error) {
-        const code = error instanceof PierError ? error.code : 'send_failed';
-        this.host.log('warn', 'pier.matters.parent_escalation_alert_failed', {
-          parentCoordinatorSessionId: parentCoordId,
-          requestId,
-          delegationCount: claimed.length,
-          delegationIds: claimed.map((c) => c.item.delegation.id),
-          code,
-        });
-        // Strict single-hop isolation: never bubble to grandparent, never create needs-human.
-        // Only roll back CAS on definite pre-delivery transient busy/shutdown rejections.
-        if (PRE_DELIVERY_ROLLBACK_CODES.has(code) && !this.closed) {
-          await this.rollbackClaims(claimed);
-          if (code === 'send_in_progress' && !this.isStopping()) {
-            this.deferVerified(claimed.map((c) => c.item));
-            const retryIdleSeq = this.getIdleSeq(parentCoordId);
-            if (
-              retryIdleSeq !== seqBeforeSend &&
-              !this.hasBusySinceIdle(parentCoordId, retryIdleSeq) &&
-              !isSupervisorBusy(this.options.getActivity(parentCoordId))
-            ) {
-              queueMicrotask(() => {
-                if (!this.isStopping()) {
-                  void this.flushDeferredForSupervisor(parentCoordId, retryIdleSeq).catch(
-                    (retryError) => {
-                      if (!this.isStopping()) {
-                        this.host.log('warn', 'pier.matters.parent_escalation_retry_failed', {
-                          parentCoordinatorSessionId: parentCoordId,
-                          code: retryError instanceof PierError ? retryError.code : 'retry_failed',
-                        });
-                      }
-                    },
-                  );
-                }
-              });
-            }
+    for (const group of readyByGroup.values()) {
+      await dispatchParentEscalationGroup(this.store, this.host, group, {
+        getActivity: (id) => this.options.getActivity(id),
+        isStopping: () => this.isStopping(),
+        isClosed: () => this.closed,
+        getIdleSeq: (id) => this.getIdleSeq(id),
+        hasBusySinceIdle: (id, seq) => this.hasBusySinceIdle(id, seq),
+        deferVerified: (items, claimedReqId) => this.deferVerified(items, claimedReqId),
+        scheduleTransientBackoff: (items) => this.scheduleTransientBackoff(items),
+        clearRetryAttempts: (items) => {
+          for (const item of items) {
+            this.retryAttempts.delete(
+              `${item.delegation.id}:${item.delegation.escalationRevision}`,
+            );
           }
-        }
-      }
+        },
+        scheduleDeferredIdleRetry: (parentCoordId, retryIdleSeq) => {
+          queueMicrotask(() => {
+            if (!this.isStopping()) {
+              void this.flushDeferredForSupervisor(parentCoordId, retryIdleSeq).catch(
+                (retryError) => {
+                  if (!this.isStopping()) {
+                    this.host.log('warn', 'pier.matters.parent_escalation_retry_failed', {
+                      parentCoordinatorSessionId: parentCoordId,
+                      code: retryError instanceof PierError ? retryError.code : 'retry_failed',
+                    });
+                  }
+                },
+              );
+            }
+          });
+        },
+      });
     }
   }
 }

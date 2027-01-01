@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -22,12 +22,26 @@ import type {
   PluginSqlExecutor,
 } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { createSystemCallbackSender } from '../apps/daemon/src/server/system-callback-send.ts';
 import { ShutdownPhases } from '../apps/daemon/src/shutdown-phases.ts';
+import { PostgresJournalStorage } from '../apps/daemon/src/storage/postgres-journal.ts';
+import {
+  POSTGRES_MIGRATIONS,
+  postgresTables,
+  runPostgresMigrations,
+} from '../apps/daemon/src/storage/postgres-schema.ts';
+import type { PgRunner } from '../apps/daemon/src/storage/postgres.ts';
+import { asEventStorage, asJournalStorage } from '../apps/daemon/src/storage/sqlite.ts';
+import type { JournalStorage, SqlExecutor } from '../apps/daemon/src/storage/types.ts';
+import { createMatterAttentionProvider } from '../plugins/matters/src/attention-provider.ts';
 import {
   callback,
   delegationEscalationAlertedRevision,
+  delegationEscalationAlertRequestId,
+  delegationEscalationAlertState,
 } from '../plugins/matters/src/callback-state.ts';
 import { RecursiveDelegationEngine } from '../plugins/matters/src/engine.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
@@ -110,6 +124,13 @@ interface TestHostHarness {
   host: PierPluginServerHost;
   sent: Array<{ sessionId: string; text: string; requestId: string }>;
   emittedEvents: string[];
+  emittedEventRecords: Array<{
+    type: string;
+    resourceId?: string;
+    sessionId?: string;
+    ownerId?: string;
+    payload?: Record<string, unknown>;
+  }>;
   logs: Array<{ level: string; msg: string; fields?: Record<string, unknown> }>;
   setShuttingDown(value: boolean): void;
   triggerShutdownBegin(): void;
@@ -131,6 +152,13 @@ function createMockHost(initialSessions: Session[]): TestHostHarness {
   const reconciledListeners = new Set<(record: PluginOperationRecord) => void>();
   const sent: Array<{ sessionId: string; text: string; requestId: string }> = [];
   const emittedEvents: string[] = [];
+  const emittedEventRecords: Array<{
+    type: string;
+    resourceId?: string;
+    sessionId?: string;
+    ownerId?: string;
+    payload?: Record<string, unknown>;
+  }> = [];
   const logs: Array<{ level: string; msg: string; fields?: Record<string, unknown> }> = [];
   let sendHandler: (
     sessionId: string,
@@ -181,6 +209,13 @@ function createMockHost(initialSessions: Session[]): TestHostHarness {
     },
     emitPluginEvent(event) {
       emittedEvents.push(event.type);
+      emittedEventRecords.push({
+        type: event.type,
+        resourceId: event.resourceId,
+        sessionId: event.sessionId,
+        ownerId: event.ownerId,
+        payload: event.payload,
+      });
     },
     notifyWorkspaceChange() {},
     log(level, msg, fields) {
@@ -192,6 +227,7 @@ function createMockHost(initialSessions: Session[]): TestHostHarness {
     host: host as PierPluginServerHost,
     sent,
     emittedEvents,
+    emittedEventRecords,
     logs,
     setShuttingDown(value: boolean) {
       shuttingDown = value;
@@ -654,12 +690,13 @@ test('T2.2: SendJournal=unknown reconciles positively via <pier-matter-events re
 });
 
 // ============================================================================
-// T2.3: Local operation_not_found + readable clean history -> safe single retry
-//       with fresh requestId; remote session or unreadable history -> NEVER
+// T2.3: Local operation_not_found + readable clean history + exact persisted
+//       payload snapshot -> safe single idempotent replay with SAME requestId;
+//       missing payload snapshot, remote session, or unreadable history -> NEVER
 //       resends and fails closed to needs-human on window expiry.
 // ============================================================================
-test('T2.3: local operation_not_found with clean readable history retries once with fresh requestId, while remote or unreadable supervisor never resends', async (t) => {
-  // Part A: Local session, operation_not_found, clean readable history -> safe resend with fresh requestId.
+test('T2.3: local operation_not_found with clean readable history replays exact original requestId and payload, while missing snapshot, remote, or unreadable supervisor fails closed', async (t) => {
+  // Part A: Local session, operation_not_found, clean readable history -> safe idempotent replay with SAME requestId.
   const dirLocal = await mkdtemp(join(tmpdir(), 'pier-t23-local-'));
   t.after(() => rm(dirLocal, { recursive: true, force: true }));
 
@@ -697,6 +734,7 @@ test('T2.3: local operation_not_found with clean readable history retries once w
   });
   await engL1.flushSupervisor(localSup);
   const firstReqId = hLocal.sent[0]!.requestId;
+  const firstText = hLocal.sent[0]!.text;
   engL1.close();
   storeL1.close();
 
@@ -708,10 +746,19 @@ test('T2.3: local operation_not_found with clean readable history retries once w
       messages: [{ id: 'old-u1', role: 'user', text: 'Previous unrelated prompt' }],
     }),
   );
+  // Even if child reply changes before replay, replay MUST send the exact original snapshot text!
+  hLocal.setDetail(
+    localChild,
+    makeDetail(makeSession(localChild), {
+      messages: [
+        { id: 'child-reply-changed', role: 'assistant', text: 'Changed summary after restart' },
+      ],
+    }),
+  );
   hLocal.setSendHandler(async (sessionId) => ({
     nativeId: sessionId,
     sessionId,
-    turnId: 'fresh-retry-turn',
+    turnId: 'idempotent-replay-turn',
   }));
 
   const storeL2 = new MattersStore(dirLocal);
@@ -728,10 +775,79 @@ test('T2.3: local operation_not_found with clean readable history retries once w
   await engL2.recoverCallbacks();
   await waitFor(() => callback(storeL2.requireDelegation(delL.id)).delivery?.phase === 'delivered');
 
-  assert.equal(hLocal.sent.length, 2, 'must perform exactly 1 fresh resend after negative proof');
+  assert.equal(
+    hLocal.sent.length,
+    2,
+    'must perform exactly 1 idempotent replay after negative proof',
+  );
   const secondReqId = hLocal.sent[1]!.requestId;
-  assert.notEqual(secondReqId, firstReqId, 'retry must mint a brand-new requestId');
-  assert.equal(callback(storeL2.requireDelegation(delL.id)).delivery?.requestId, secondReqId);
+  assert.equal(
+    secondReqId,
+    firstReqId,
+    'operation_not_found replay MUST reuse the exact original requestId for SendJournal deduplication',
+  );
+  assert.equal(
+    hLocal.sent[1]!.text,
+    firstText,
+    'operation_not_found replay MUST preserve byte-identical payload text to avoid 409 request_conflict',
+  );
+  assert.equal(callback(storeL2.requireDelegation(delL.id)).delivery?.requestId, firstReqId);
+  assert.equal(
+    callback(storeL2.requireDelegation(delL.id)).delivery?.pendingPayloadText,
+    undefined,
+    'delivered callback must clear pendingPayloadText snapshot',
+  );
+
+  // Part A2: Missing payload snapshot -> MUST fail closed (never mint a fresh UUID to risk double-send).
+  const dirNoSnap = await mkdtemp(join(tmpdir(), 'pier-t23-nosnap-'));
+  t.after(() => rm(dirNoSnap, { recursive: true, force: true }));
+  const noSnapSup = 'codex.local.sup-nosnap';
+  const noSnapChild = 'codex.local.child-nosnap';
+  const hNoSnap = createMockHost([makeSession(noSnapSup), makeSession(noSnapChild)]);
+  const storeNS = new MattersStore(dirNoSnap);
+  const matterNS = storeNS.createMatter({ title: 'T2.3 No Snapshot Fail-Closed' });
+  storeNS.assignSession(matterNS.id, {
+    sessionId: noSnapSup,
+    role: 'coordinator',
+    contextMode: 'collaborate',
+  });
+  const delNS = storeNS.createDelegation({
+    matterId: matterNS.id,
+    supervisorSessionId: noSnapSup,
+    childSessionId: noSnapChild,
+    goal: 'Fail closed when payload snapshot is missing',
+  });
+  storeNS.transitionDelegation(delNS.id, {
+    status: 'reviewing',
+    autoRounds: 1,
+    pendingCallback: true,
+    lastChildActivity: 'idle',
+  });
+  const legacyReqId = randomUUID();
+  storeNS.claimCallbacks({
+    supervisor: noSnapSup,
+    requestId: legacyReqId,
+    candidates: [{ delegation: storeNS.requireDelegation(delNS.id) }],
+  });
+  hNoSnap.setOperation(legacyReqId, undefined);
+  hNoSnap.setDetail(noSnapSup, makeDetail(makeSession(noSnapSup), { messages: [] }));
+  const engNS = new RecursiveDelegationEngine(storeNS, hNoSnap.host, {
+    coalesceMs: 10,
+    unconfirmedBackoffMs: [15, 25],
+    unconfirmedMaxWindowMs: 60,
+  });
+  t.after(() => {
+    engNS.close();
+    storeNS.close();
+  });
+  await engNS.recoverCallbacks();
+  await waitFor(() => storeNS.requireDelegation(delNS.id).status === 'needs-human');
+  assert.equal(
+    hNoSnap.sent.length,
+    0,
+    'missing payload snapshot must fail closed without minting a new requestId',
+  );
+  assert.equal(callback(storeNS.requireDelegation(delNS.id)).delivery?.phase, 'stopped');
 
   // Part B: Remote supervisor session (`device.<uuid>...`) -> NEVER resends, times out to needs-human.
   const dirRemote = await mkdtemp(join(tmpdir(), 'pier-t23-remote-'));
@@ -1466,3 +1582,828 @@ test('T3.2: busy parent defers & batches escalations (max 16/msg) and cancels vi
     'overflow 2 items remain queued for next idle',
   );
 });
+
+async function createDualBackendStoreFactory(
+  t: TestContext,
+  backend: 'sqlite' | 'postgres',
+  prefix: string,
+): Promise<() => Promise<MattersStoreLike>> {
+  if (backend === 'sqlite') {
+    const dir = await mkdtemp(join(tmpdir(), `${prefix}-sqlite-`));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    return async () => new MattersStore(dir);
+  }
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const ctx = createPGliteContext(pg);
+  return async () => {
+    const store = new PostgresMattersStore(ctx);
+    await store.init();
+    return store;
+  };
+}
+
+async function createDualBackendJournalPair(
+  t: TestContext,
+  backend: 'sqlite' | 'postgres',
+  dir: string,
+): Promise<{
+  openStore: () => Promise<MattersStoreLike>;
+  openJournal: () => Promise<JournalStorage>;
+}> {
+  if (backend === 'sqlite') {
+    return {
+      openStore: async () => new MattersStore(dir),
+      openJournal: async () => asJournalStorage(new SendJournal(dir)),
+    };
+  }
+  const pg = new PGlite();
+  t.after(() => pg.close());
+  const schema = 'pier';
+  const makeExec = (runner: Pick<PGlite, 'query'>): SqlExecutor => ({
+    query: (sql, params) => runner.query(sql, params as never[] | undefined),
+  });
+  const pgRunner: PgRunner = {
+    query: (sql, params) => pg.query(sql, params as never[] | undefined),
+    transaction<T>(fn: (tx: SqlExecutor) => Promise<T>): Promise<T> {
+      return pg.transaction((tx) => fn(makeExec(tx)));
+    },
+    async withAdvisoryLock<T>(_key: string, fn: () => Promise<T>) {
+      return { acquired: true as const, value: await fn() };
+    },
+    async ping() {
+      await pg.query('SELECT 1');
+      return true;
+    },
+    async close() {
+      // Closed by outer t.after(pg.close()).
+    },
+  };
+  await runPostgresMigrations(pgRunner.transaction.bind(pgRunner), schema, POSTGRES_MIGRATIONS);
+  const tables = postgresTables(schema);
+  const pluginDb = createPGliteContext(pg);
+  return {
+    openStore: async () => {
+      const store = new PostgresMattersStore(pluginDb);
+      await store.init();
+      return store;
+    },
+    openJournal: async () => {
+      const journal = new PostgresJournalStorage(pgRunner, tables, dir);
+      await journal.init();
+      return journal;
+    },
+  };
+}
+
+// ============================================================================
+// CR-01 [SQLite + PGlite]: Authoritative single-hop parentAlertHandled fact
+//       on `delegation.escalated` and `/api/attention` eliminates 3-tier
+//       ancestor black hole (A active lead -> B no active lead -> C needs-human).
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`CR-01 [${backend}]: 3-tier A(active lead)->B(no lead)->C(needs-human) exposes parentAlertHandled=false on event & /api/attention, flipping to true with B coordinates when B has an active lead`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-cr01');
+    const store = await openStore();
+    t.after(() => store.close());
+
+    const leadA = `codex.local.lead-a-${backend}`;
+    const leadB = `codex.local.lead-b-${backend}`;
+    const supC = `codex.local.sup-c-${backend}`;
+    const workerC1 = `codex.local.worker-c1-${backend}`;
+    const workerC2 = `codex.local.worker-c2-${backend}`;
+    const workerCHuman = `codex.local.worker-ch-${backend}`;
+    const h = createMockHost([
+      makeSession(leadA),
+      makeSession(leadB),
+      makeSession(supC),
+      makeSession(workerC1),
+      makeSession(workerC2),
+      makeSession(workerCHuman),
+    ]);
+    const engine = new RecursiveDelegationEngine(store, h.host, {
+      coalesceMs: 10,
+      parentEscalationDebounceMs: 15,
+    });
+    t.after(() => engine.close());
+
+    const matterA = await store.createMatter({ title: 'Grandparent A', ownerId: 'owner-1' });
+    const matterB = await store.createMatter({
+      title: 'Middle Parent B',
+      parentId: matterA.id,
+      ownerId: 'owner-1',
+    });
+    const matterC = await store.createMatter({
+      title: 'Child C',
+      parentId: matterB.id,
+      ownerId: 'owner-1',
+    });
+
+    // A has an active coordinator; direct parent B intentionally has NO active coordinator.
+    await store.assignSession(matterA.id, {
+      sessionId: leadA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(matterC.id, {
+      sessionId: supC,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const delNoLeadB = await store.createDelegation({
+      matterId: matterC.id,
+      supervisorSessionId: supC,
+      childSessionId: workerC1,
+      goal: 'Escalation while middle parent B lacks active coordinator',
+    });
+    await engine.escalate(delNoLeadB.id, {
+      reason: 'Need decision while B has no lead',
+      raisedBy: 'agent',
+      toHuman: true,
+    });
+
+    const eventNoLeadB = h.emittedEventRecords.find(
+      (e) => e.type === 'delegation.escalated' && e.resourceId === delNoLeadB.id,
+    );
+    assert.ok(eventNoLeadB, 'delegation.escalated must be emitted');
+    assert.equal(eventNoLeadB.payload?.parentAlertHandled, false);
+    assert.equal(eventNoLeadB.payload?.parentAlertMatterId, undefined);
+    assert.equal(eventNoLeadB.payload?.parentAlertSessionId, undefined);
+
+    const attentionProvider = createMatterAttentionProvider(
+      {
+        async authorizeResource() {
+          return true;
+        },
+      },
+      store,
+    );
+    const itemsBeforeLeadB = await attentionProvider({});
+    const attBefore = itemsBeforeLeadB.find((item) => item.resourceId === delNoLeadB.id);
+    assert.ok(attBefore, 'needs-human delegation must surface in /api/attention');
+    assert.equal(attBefore.metadata?.parentAlertHandled, false);
+    assert.equal(attBefore.metadata?.parentAlertMatterId, undefined);
+    assert.equal(attBefore.metadata?.parentAlertSessionId, undefined);
+
+    // Wait past parent alert debounce and verify grandparent leadA NEVER receives a bubble alert.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+      h.sent.filter((m) => m.sessionId === leadA).length,
+      0,
+      'strict single-hop invariant: grandparent A must never receive alert',
+    );
+
+    // Now assign an active non-handed-over coordinator `leadB` to direct parent B!
+    await store.assignSession(matterB.id, {
+      sessionId: leadB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const delWithLeadB = await store.createDelegation({
+      matterId: matterC.id,
+      supervisorSessionId: supC,
+      childSessionId: workerC2,
+      goal: 'Escalation while direct parent B has active coordinator',
+    });
+    await engine.escalate(delWithLeadB.id, {
+      reason: 'Need direct parent B coordination',
+      raisedBy: 'system',
+      toHuman: true,
+    });
+
+    const eventWithLeadB = h.emittedEventRecords.find(
+      (e) => e.type === 'delegation.escalated' && e.resourceId === delWithLeadB.id,
+    );
+    assert.ok(eventWithLeadB);
+    assert.equal(eventWithLeadB.payload?.parentAlertHandled, true);
+    assert.equal(eventWithLeadB.payload?.parentAlertMatterId, matterB.id);
+    assert.equal(eventWithLeadB.payload?.parentAlertSessionId, leadB);
+
+    // Wait until parent alert is actually delivered to leadB, then confirm `/api/attention`
+    // STILL reports `parentAlertHandled: true` (startup catch-up must not flip to false!).
+    await waitFor(
+      async () =>
+        delegationEscalationAlertState(await store.requireDelegation(delWithLeadB.id)) ===
+        'delivered',
+    );
+    assert.equal(h.sent.filter((m) => m.sessionId === leadB).length, 1);
+
+    const itemsAfterDelivery = await attentionProvider({});
+    const attWithLeadB = itemsAfterDelivery.find((item) => item.resourceId === delWithLeadB.id);
+    assert.ok(attWithLeadB);
+    assert.equal(attWithLeadB.metadata?.parentAlertHandled, true);
+    assert.equal(attWithLeadB.metadata?.parentAlertMatterId, matterB.id);
+    assert.equal(attWithLeadB.metadata?.parentAlertSessionId, leadB);
+
+    // Guard check: explicit human escalation must STILL expose `parentAlertHandled: false`.
+    const delHuman = await store.createDelegation({
+      matterId: matterC.id,
+      supervisorSessionId: supC,
+      childSessionId: workerCHuman,
+      goal: 'Explicit human escalation',
+    });
+    await engine.escalate(delHuman.id, {
+      reason: 'Flagged by human operator',
+      raisedBy: 'human',
+      toHuman: true,
+    });
+    const eventHuman = h.emittedEventRecords.find(
+      (e) => e.type === 'delegation.escalated' && e.resourceId === delHuman.id,
+    );
+    assert.equal(eventHuman?.payload?.parentAlertHandled, false);
+    const attHuman = (await attentionProvider({})).find((item) => item.resourceId === delHuman.id);
+    assert.equal(attHuman?.metadata?.parentAlertHandled, false);
+  });
+}
+
+// ============================================================================
+// CR-02 [SQLite + PGlite]:
+//   (a) Pre-write `503 runtime_unavailable` releases claim so a fresh instance
+//       recovers and delivers exactly once (while `delivery_unknown` stays
+//       `claimed` and never auto-resends).
+//   (b) Crash after CAS writes `claimed` before send completes: fresh instance
+//       reconciles against SendJournal (`operation_not_found` replays with same
+//       alertReqId once; `completed` marks `delivered` with 0 resends; `unknown`
+//       stays `claimed` with 0 resends; transient `failed` releases & sends once).
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`CR-02 [${backend}]: runtime_unavailable rolls back claim for fresh recovery, delivery_unknown stays fail-closed, and post-CAS crash reconciles via SendJournal`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-cr02');
+
+    const parentCoord = `agy.local.parent-${backend}`;
+    const childSup = `codex.local.child-sup-${backend}`;
+    const h = createMockHost([makeSession(parentCoord), makeSession(childSup)]);
+
+    // --- Part (a): 503 runtime_unavailable releases CAS claim -> fresh instance sends once ---
+    const store1 = await openStore();
+    const parentMatter = await store1.createMatter({ title: `CR-02 Parent ${backend}` });
+    const childMatter = await store1.createMatter({
+      title: `CR-02 Child ${backend}`,
+      parentId: parentMatter.id,
+    });
+    await store1.assignSession(parentMatter.id, {
+      sessionId: parentCoord,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store1.assignSession(childMatter.id, {
+      sessionId: childSup,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const delRuntimeUnavail = await store1.createDelegation({
+      matterId: childMatter.id,
+      supervisorSessionId: childSup,
+      childSessionId: `worker-unavail-${backend}`,
+      goal: 'Recover after Agy 503 runtime_unavailable',
+    });
+    const delUnknown = await store1.createDelegation({
+      matterId: childMatter.id,
+      supervisorSessionId: childSup,
+      childSessionId: `worker-unknown-${backend}`,
+      goal: 'Never auto-resend on delivery_unknown',
+    });
+
+    h.setSendHandler(async (_sessionId, text) => {
+      if (text.includes(delRuntimeUnavail.id)) {
+        throw new PierError('runtime_unavailable', 'agy disconnected before write', 503);
+      }
+      throw new PierError('delivery_unknown', 'connection dropped mid-write', 502);
+    });
+
+    const engine1 = new RecursiveDelegationEngine(store1, h.host, {
+      coalesceMs: 10,
+      parentEscalationDebounceMs: 15,
+      parentEscalationRetryBackoffMs: [60_000],
+    });
+    await engine1.escalate(delRuntimeUnavail.id, {
+      reason: 'Blocked while Agy disconnected',
+      raisedBy: 'system',
+      toHuman: true,
+    });
+    await waitFor(() =>
+      h.logs.some(
+        (entry) =>
+          entry.msg === 'pier.matters.parent_escalation_alert_failed' &&
+          entry.fields?.code === 'runtime_unavailable',
+      ),
+    );
+    // Claim MUST be rolled back immediately on 503 runtime_unavailable!
+    const after503 = await store1.requireDelegation(delRuntimeUnavail.id);
+    assert.equal(delegationEscalationAlertedRevision(after503), undefined);
+    assert.equal(delegationEscalationAlertState(after503), undefined);
+    assert.equal(delegationEscalationAlertRequestId(after503), undefined);
+    assert.deepEqual(
+      (await store1.listUnalertedSystemEscalations()).map((d) => d.id),
+      [delRuntimeUnavail.id],
+    );
+
+    // Control check: `delivery_unknown` MUST keep `claimed` and NEVER roll back!
+    await engine1.escalate(delUnknown.id, {
+      reason: 'Ambiguous write outcome',
+      raisedBy: 'system',
+      toHuman: true,
+    });
+    await waitFor(() =>
+      h.logs.some(
+        (entry) =>
+          entry.msg === 'pier.matters.parent_escalation_alert_failed' &&
+          entry.fields?.code === 'delivery_unknown',
+      ),
+    );
+    const afterUnknown = await store1.requireDelegation(delUnknown.id);
+    const unknownAlertReqId = delegationEscalationAlertRequestId(afterUnknown);
+    assert.equal(delegationEscalationAlertedRevision(afterUnknown), 1);
+    assert.equal(delegationEscalationAlertState(afterUnknown), 'claimed');
+    assert.ok(unknownAlertReqId, 'claimed alert must persist its deterministic alertReqId');
+    h.setOperation(unknownAlertReqId, {
+      requestId: unknownAlertReqId,
+      sessionId: parentCoord,
+      kind: 'message',
+      state: 'unknown',
+    });
+
+    engine1.close();
+    await store1.close();
+
+    // Fresh instance #2 recovers `delRuntimeUnavail` and delivers it EXACTLY ONCE while keeping
+    // `delUnknown` (`SendJournal=unknown`) strictly untouched (0 resends).
+    const successfulSends: Array<{ requestId: string; text: string }> = [];
+    h.setSendHandler(async (sessionId, text, requestId) => {
+      successfulSends.push({ requestId, text });
+      return { nativeId: sessionId, sessionId, turnId: `ok-${successfulSends.length}` };
+    });
+
+    const store2 = await openStore();
+    const engine2 = new RecursiveDelegationEngine(store2, h.host, {
+      coalesceMs: 10,
+      parentEscalationDebounceMs: 15,
+    });
+    await engine2.recoverCallbacks();
+    await waitFor(
+      async () =>
+        delegationEscalationAlertState(await store2.requireDelegation(delRuntimeUnavail.id)) ===
+        'delivered',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    assert.equal(
+      successfulSends.filter((s) => s.text.includes(delRuntimeUnavail.id)).length,
+      1,
+      'fresh instance must deliver recovered runtime_unavailable alert strictly once',
+    );
+    assert.equal(
+      successfulSends.filter((s) => s.text.includes(delUnknown.id)).length,
+      0,
+      'delivery_unknown alert with SendJournal=unknown must NEVER be resent',
+    );
+    assert.equal(
+      delegationEscalationAlertState(await store2.requireDelegation(delUnknown.id)),
+      'claimed',
+    );
+
+    // --- Part (b): Process crash right after CAS writes `claimed` (before send settles) ---
+    const delCrashNotFound = await store2.createDelegation({
+      matterId: childMatter.id,
+      supervisorSessionId: childSup,
+      childSessionId: `worker-crash-nf-${backend}`,
+      goal: 'Crash after CAS claimed before SendJournal registration',
+    });
+    const delCrashCompleted = await store2.createDelegation({
+      matterId: childMatter.id,
+      supervisorSessionId: childSup,
+      childSessionId: `worker-crash-done-${backend}`,
+      goal: 'Crash after SendJournal completed before markDelivered',
+    });
+    const delCrashFailedTransient = await store2.createDelegation({
+      matterId: childMatter.id,
+      supervisorSessionId: childSup,
+      childSessionId: `worker-crash-fail-${backend}`,
+      goal: 'Crash after SendJournal failed(runtime_unavailable)',
+    });
+    for (const d of [delCrashNotFound, delCrashCompleted, delCrashFailedTransient]) {
+      await store2.transitionDelegation(d.id, {
+        status: 'needs-human',
+        escalation: {
+          reason: `Crash recovery test for ${d.id}`,
+          raisedBy: 'system',
+          raisedAt: new Date().toISOString(),
+        },
+        bumpEscalationRevision: true,
+      });
+    }
+
+    const reqCrashNotFound = randomUUID();
+    const reqCrashCompleted = randomUUID();
+    const reqCrashFailedTransient = randomUUID();
+    assert.equal(
+      (await store2.claimDelegationEscalationAlert(delCrashNotFound.id, 1, reqCrashNotFound))
+        .claimed,
+      true,
+    );
+    assert.equal(
+      (await store2.claimDelegationEscalationAlert(delCrashCompleted.id, 1, reqCrashCompleted))
+        .claimed,
+      true,
+    );
+    assert.equal(
+      (
+        await store2.claimDelegationEscalationAlert(
+          delCrashFailedTransient.id,
+          1,
+          reqCrashFailedTransient,
+        )
+      ).claimed,
+      true,
+    );
+    engine2.close();
+    await store2.close();
+
+    // Configure SendJournal observations for the brand-new post-crash instance #3.
+    h.setOperation(reqCrashNotFound, undefined);
+    h.setOperation(reqCrashCompleted, {
+      requestId: reqCrashCompleted,
+      sessionId: parentCoord,
+      kind: 'message',
+      state: 'completed',
+      receipt: { nativeId: parentCoord, sessionId: parentCoord, turnId: 'already-sent' },
+    });
+    h.setOperation(reqCrashFailedTransient, {
+      requestId: reqCrashFailedTransient,
+      sessionId: parentCoord,
+      kind: 'message',
+      state: 'failed',
+      error: { code: 'runtime_unavailable', message: 'offline', status: 503 },
+    });
+
+    const sendsBeforeCrashRecovery = successfulSends.length;
+    const store3 = await openStore();
+    const engine3 = new RecursiveDelegationEngine(store3, h.host, {
+      coalesceMs: 10,
+      parentEscalationDebounceMs: 15,
+    });
+    t.after(async () => {
+      engine3.close();
+      await store3.close();
+    });
+
+    await engine3.recoverCallbacks();
+    await waitFor(async () => {
+      const s1 = delegationEscalationAlertState(
+        await store3.requireDelegation(delCrashNotFound.id),
+      );
+      const s2 = delegationEscalationAlertState(
+        await store3.requireDelegation(delCrashCompleted.id),
+      );
+      const s3 = delegationEscalationAlertState(
+        await store3.requireDelegation(delCrashFailedTransient.id),
+      );
+      return s1 === 'delivered' && s2 === 'delivered' && s3 === 'delivered';
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    const recoverySends = successfulSends.slice(sendsBeforeCrashRecovery);
+    const nfSends = recoverySends.filter((s) => s.text.includes(delCrashNotFound.id));
+    assert.equal(
+      nfSends.length,
+      1,
+      'operation_not_found crash must recover and send strictly once',
+    );
+    assert.equal(
+      nfSends[0]!.requestId,
+      reqCrashNotFound,
+      'operation_not_found crash replay must reuse the exact persisted alertReqId',
+    );
+    assert.equal(
+      recoverySends.filter((s) => s.text.includes(delCrashCompleted.id)).length,
+      0,
+      'SendJournal=completed crash must mark delivered with 0 resends',
+    );
+    assert.equal(
+      recoverySends.filter((s) => s.text.includes(delCrashFailedTransient.id)).length,
+      1,
+      'SendJournal=failed(runtime_unavailable) crash must release and deliver strictly once',
+    );
+
+    // Instance #4 cold restart confirms zero duplicate sends after all delivered.
+    const countAfterAll = successfulSends.length;
+    const store4 = await openStore();
+    const engine4 = new RecursiveDelegationEngine(store4, h.host, {
+      coalesceMs: 10,
+      parentEscalationDebounceMs: 15,
+    });
+    t.after(async () => {
+      engine4.close();
+      await store4.close();
+    });
+    await engine4.recoverCallbacks();
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.equal(
+      successfulSends.length,
+      countAfterAll,
+      'subsequent restart must send 0 duplicates',
+    );
+  });
+}
+
+// ============================================================================
+// CR-03 [SQLite + PGlite]: Dual-instance slow `prepareSend(R1)` (3s > 2s first
+//       backoff) race against real SendJournal / PostgresJournalStorage +
+//       createSystemCallbackSender proves strict native `adapter.send === 1`
+//       for R1 AND isolates new concurrent delegations from R1's payload.
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`CR-03 [${backend}]: dual-instance slow prepareSend(R1) 3s race with concurrent operation_not_found replay proves native adapter.send === 1 and isolates new batches`, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), `pier-cr03-${backend}-`));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+
+    const supNative: NativeSession = {
+      nativeId: `sup-cr03-${backend}`,
+      title: `Lead CR-03 ${backend}`,
+      cwd: dir,
+      updatedAt: '2027-01-01T02:41:00.000Z',
+      activity: { state: 'idle' },
+    };
+    const child1Native: NativeSession = {
+      nativeId: `child1-cr03-${backend}`,
+      title: `Worker 1 ${backend}`,
+      cwd: dir,
+      updatedAt: '2027-01-01T02:41:10.000Z',
+      activity: { state: 'idle' },
+    };
+    const child2Native: NativeSession = {
+      nativeId: `child2-cr03-${backend}`,
+      title: `Worker 2 ${backend}`,
+      cwd: dir,
+      updatedAt: '2027-01-01T02:41:20.000Z',
+      activity: { state: 'idle' },
+    };
+
+    const nativeAdapterSends: Array<{ nativeId: string; text: string; requestId?: string }> = [];
+    const createService = () =>
+      new PierService(
+        [
+          {
+            source: '/local',
+            adapter: {
+              agent: 'codex',
+              list: async () => [supNative, child1Native, child2Native],
+              lookup: async (id: string) => {
+                if (id === supNative.nativeId) return supNative;
+                if (id === child1Native.nativeId) return child1Native;
+                if (id === child2Native.nativeId) return child2Native;
+                throw new PierError('session_not_found', 'missing', 404);
+              },
+              read: async (id: string) => {
+                const target =
+                  id === supNative.nativeId
+                    ? supNative
+                    : id === child1Native.nativeId
+                      ? child1Native
+                      : child2Native;
+                return {
+                  session: target,
+                  access: { mode: 'reply' as const },
+                  messages:
+                    id === supNative.nativeId
+                      ? []
+                      : [{ id: `reply-${id}`, role: 'assistant' as const, text: `Done ${id}` }],
+                };
+              },
+              send: async (id: string, text: string): Promise<Receipt> => {
+                nativeAdapterSends.push({
+                  nativeId: id,
+                  text,
+                  requestId: extractCallbackEnvelopeRequestId(text),
+                });
+                return { nativeId: id, turnId: `native-turn-${nativeAdapterSends.length}` };
+              },
+            } as unknown as Adapter,
+          },
+        ],
+        () => true,
+      );
+
+    const { openStore, openJournal } = await createDualBackendJournalPair(t, backend, dir);
+
+    // Resolve canonical session IDs and seed delegation #1 (`del1`) waiting for callback.
+    const serviceA = createService();
+    const serviceB = createService();
+    t.after(async () => {
+      await serviceA.close();
+      await serviceB.close();
+    });
+    const listed = await serviceA.list();
+    const supId = listed.sessions.find((s) => s.nativeId === supNative.nativeId)!.id;
+    const child1Id = listed.sessions.find((s) => s.nativeId === child1Native.nativeId)!.id;
+    const child2Id = listed.sessions.find((s) => s.nativeId === child2Native.nativeId)!.id;
+
+    const storeA = await openStore();
+    const storeB = await openStore();
+    const journalA = await openJournal();
+    const journalB = await openJournal();
+    const eventsDirA = join(dir, 'events-a');
+    const eventsDirB = join(dir, 'events-b');
+    await mkdir(eventsDirA, { recursive: true });
+    await mkdir(eventsDirB, { recursive: true });
+    const eventsA = asEventStorage(new EventStore(eventsDirA));
+    const eventsB = asEventStorage(new EventStore(eventsDirB));
+    t.after(async () => {
+      await eventsA.close();
+      await eventsB.close();
+      await journalA.close();
+      await journalB.close();
+      await storeA.close();
+      await storeB.close();
+    });
+
+    const matter = await storeA.createMatter({ title: `CR-03 Race ${backend}` });
+    await storeA.assignSession(matter.id, {
+      sessionId: supId,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    const del1 = await storeA.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      childSessionId: child1Id,
+      goal: 'Primary delegation R1 subject to slow prepareSend race',
+    });
+    await storeA.transitionDelegation(del1.id, {
+      status: 'reviewing',
+      autoRounds: 1,
+      pendingCallback: true,
+      lastChildActivity: 'idle',
+    });
+
+    // Inject a 3-second slow `prepareSend(R1)` ONLY on Instance A (exceeding the 2s first backoff).
+    let prepareSendEntered!: () => void;
+    const prepareSendEnteredPromise = new Promise<void>((resolve) => {
+      prepareSendEntered = resolve;
+    });
+    let releasePrepareSend!: () => void;
+    const prepareSendGate = new Promise<void>((resolve) => {
+      releasePrepareSend = resolve;
+    });
+    let slowedOnce = false;
+    const origPrepareSendA = serviceA.prepareSend.bind(serviceA);
+    serviceA.prepareSend = async (...args) => {
+      if (!slowedOnce) {
+        slowedOnce = true;
+        prepareSendEntered();
+        // Stay blocked for 3 seconds (and until Instance B finishes its replay) before entering SendJournal.
+        await Promise.all([new Promise((resolve) => setTimeout(resolve, 3_000)), prepareSendGate]);
+      }
+      return origPrepareSendA(...args);
+    };
+
+    const makeRealHost = (
+      service: PierService,
+      journal: JournalStorage,
+      events: ReturnType<typeof asEventStorage>,
+      sentLog: Array<{ sessionId: string; text: string; requestId: string }>,
+    ): PierPluginServerHost => {
+      const phases = new ShutdownPhases({ drainTimeoutMs: 2_000, cancelGraceMs: 200 });
+      const sendSystem = createSystemCallbackSender({
+        service,
+        hub: undefined,
+        journal,
+        events,
+        isDraining: () => false,
+        shutdownPhases: phases,
+        resolvePermissionPolicy: async () => ({ settings: undefined, permissionRevision: 0 }),
+        verifyShareableSession: async () => {},
+      });
+      const partial: Partial<PierPluginServerHost> = {
+        isShuttingDown: () => false,
+        listSessions: () => service.list(),
+        readSession: (sessionId, recentTurns) => service.read(sessionId, { recentTurns }),
+        async readOperation(requestId) {
+          try {
+            return await journal.operation(requestId);
+          } catch (error) {
+            if (error instanceof PierError && error.code === 'operation_not_found') {
+              return undefined;
+            }
+            throw error;
+          }
+        },
+        async sendSystemMessage(sessionId, text, requestId) {
+          sentLog.push({ sessionId, text, requestId });
+          return sendSystem(sessionId, text, requestId);
+        },
+        emitPluginEvent() {},
+        notifyWorkspaceChange() {},
+        log() {},
+      };
+      return partial as PierPluginServerHost;
+    };
+
+    const sentByA: Array<{ sessionId: string; text: string; requestId: string }> = [];
+    const sentByB: Array<{ sessionId: string; text: string; requestId: string }> = [];
+    const hostA = makeRealHost(serviceA, journalA, eventsA, sentByA);
+    const hostB = makeRealHost(serviceB, journalB, eventsB, sentByB);
+
+    const engineA = new RecursiveDelegationEngine(storeA, hostA, {
+      coalesceMs: 10,
+      transientRetryBaseMs: 30,
+      unconfirmedBackoffMs: [2_000],
+      unconfirmedMaxWindowMs: 180_000,
+    });
+    const engineB = new RecursiveDelegationEngine(storeB, hostB, {
+      coalesceMs: 10,
+      transientRetryBaseMs: 30,
+      unconfirmedBackoffMs: [2_000],
+      unconfirmedMaxWindowMs: 180_000,
+    });
+    t.after(() => {
+      releasePrepareSend();
+      engineA.close();
+      engineB.close();
+    });
+
+    // T0: Instance A claims `del1` as `sending (R1)` and stalls inside `prepareSend(R1)` for 3s.
+    const flushAPromise = engineA.flushSupervisor(supId);
+    await prepareSendEnteredPromise;
+    assert.equal(sentByA.length, 1);
+    const r1 = sentByA[0]!.requestId;
+    const r1Text = sentByA[0]!.text;
+    assert.equal(
+      nativeAdapterSends.length,
+      0,
+      'Instance A must still be blocked before SendJournal',
+    );
+
+    // T1: Instance B starts recovery -> sees `sending (R1)` + `operation_not_found` -> demotes to `unconfirmed`.
+    await engineB.recoverCallbacks();
+    assert.equal(callback(await storeB.requireDelegation(del1.id)).delivery?.phase, 'unconfirmed');
+
+    // While R1 is waiting for replay, a brand-new delegation `del2` becomes ready on the same supervisor!
+    // Instance B MUST NOT merge `del2` into R1's payload (which would cause 409 request_conflict).
+    const del2 = await storeB.createDelegation({
+      matterId: matter.id,
+      supervisorSessionId: supId,
+      childSessionId: child2Id,
+      goal: 'New delegation arriving while R1 is pending replay',
+    });
+    await storeB.transitionDelegation(del2.id, {
+      status: 'reviewing',
+      autoRounds: 1,
+      pendingCallback: true,
+      lastChildActivity: 'idle',
+    });
+
+    // T1 + 2s: Instance B's backoff fires while Instance A is STILL inside 3s `prepareSend(R1)`.
+    // Instance B replays R1 using the EXACT SAME `requestId = r1` and byte-identical `r1Text`!
+    await waitFor(
+      async () => callback(await storeB.requireDelegation(del1.id)).delivery?.phase === 'delivered',
+      5_000,
+    );
+    assert.equal(
+      sentByB.length,
+      1,
+      'Instance B must have sent R1 replay before Instance A unblocks',
+    );
+    assert.equal(sentByB[0]!.requestId, r1, 'Instance B replay MUST reuse exact original R1');
+    assert.equal(sentByB[0]!.text, r1Text, 'Instance B replay MUST send byte-identical R1 payload');
+    assert.ok(!sentByB[0]!.text.includes(del2.id), 'del2 MUST NOT be merged into R1 replay text');
+
+    // Release Instance A (after its 3s stall completes) -> Instance A enters SendJournal.dispatch(R1)
+    // and is idempotently deduplicated by SendJournal's primary-key constraint!
+    releasePrepareSend();
+    await flushAPromise;
+
+    const r1NativeSends = nativeAdapterSends.filter((s) => s.requestId === r1);
+    assert.equal(
+      r1NativeSends.length,
+      1,
+      `[${backend}] underlying native adapter.send for R1 MUST be called strictly ONCE`,
+    );
+    assert.equal(
+      nativeAdapterSends.filter((s) => s.text.includes(del1.id)).length,
+      1,
+      `[${backend}] del1 must never be double-sent across slow prepareSend race`,
+    );
+
+    // After R1 settles, `del2` is cleanly flushed as a separate batch with a fresh UUID `R2`.
+    await engineB.flushSupervisor(supId);
+    await waitFor(
+      async () => callback(await storeB.requireDelegation(del2.id)).delivery?.phase === 'delivered',
+    );
+    const del2Delivery = callback(await storeB.requireDelegation(del2.id)).delivery!;
+    assert.notEqual(del2Delivery.requestId, r1, 'subsequent del2 batch must use a fresh requestId');
+    assert.equal(
+      nativeAdapterSends.filter((s) => s.text.includes(del2.id)).length,
+      1,
+      `[${backend}] del2 must be sent cleanly once after R1 settles`,
+    );
+    assert.equal(
+      nativeAdapterSends.length,
+      2,
+      `[${backend}] total native sends: 1 for R1 + 1 for R2`,
+    );
+  });
+}

@@ -54,7 +54,10 @@ import {
 import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
 import {
   claimDelegationEscalationAlertPostgres,
+  listClaimedEscalationAlertsPostgres,
   listUnalertedSystemEscalationsPostgres,
+  markDelegationEscalationAlertDeliveredPostgres,
+  markDelegationEscalationAlertFailedPostgres,
   releaseDelegationEscalationAlertPostgres,
   type EscalationAlertClaimResult,
 } from './store-escalation-alerts.ts';
@@ -1208,15 +1211,53 @@ export abstract class PostgresMattersDelegationsBase {
   async claimDelegationEscalationAlert(
     id: string,
     escalationRevision: number,
+    requestId?: string,
   ): Promise<EscalationAlertClaimResult> {
     this.ensureOpen();
-    return claimDelegationEscalationAlertPostgres(this.db, this.tables, id, escalationRevision);
+    return claimDelegationEscalationAlertPostgres(
+      this.db,
+      this.tables,
+      id,
+      escalationRevision,
+      requestId,
+    );
+  }
+
+  async markDelegationEscalationAlertDelivered(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return markDelegationEscalationAlertDeliveredPostgres(
+      this.db,
+      this.tables,
+      id,
+      escalationRevision,
+      requestId,
+    );
+  }
+
+  async markDelegationEscalationAlertFailed(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+  ): Promise<boolean> {
+    this.ensureOpen();
+    return markDelegationEscalationAlertFailedPostgres(
+      this.db,
+      this.tables,
+      id,
+      escalationRevision,
+      requestId,
+    );
   }
 
   async releaseDelegationEscalationAlert(
     id: string,
     escalationRevision: number,
     previousRevision: number | null,
+    requestId?: string,
   ): Promise<void> {
     this.ensureOpen();
     await releaseDelegationEscalationAlertPostgres(
@@ -1225,12 +1266,18 @@ export abstract class PostgresMattersDelegationsBase {
       id,
       escalationRevision,
       previousRevision,
+      requestId,
     );
   }
 
   async listUnalertedSystemEscalations(): Promise<MatterDelegation[]> {
     this.ensureOpen();
     return listUnalertedSystemEscalationsPostgres(this.db, this.tables);
+  }
+
+  async listClaimedEscalationAlerts(): Promise<MatterDelegation[]> {
+    this.ensureOpen();
+    return listClaimedEscalationAlertsPostgres(this.db, this.tables);
   }
 
   async deleteDelegation(id: string): Promise<boolean> {

@@ -150,9 +150,12 @@ function receiptFromHistory(
  * - Tier 1 (`SendJournal`): `completed` -> `ack`; transient `failed` -> safe `retry_wait`;
  *   permanent `failed` -> `needs-human`; `submitted` -> wait (history check on timeout).
  * - Tier 2 (`operation_not_found`): remote sessions never infer unsent from local absence;
- *   local same-DB sessions run double-insurance history verification (readable & online &
- *   absent of `requestId` -> safe `retry_wait` with fresh requestId; positive match -> `ack`;
- *   unreadable/offline -> backoff and fail-closed on timeout).
+ *   local same-DB sessions run double-insurance history verification AND verify an exact
+ *   persisted payload snapshot (`pendingTargetSessionId` + `pendingPayloadText` anchored to `R`).
+ *   Only when both hold does it unlock an idempotent same-`requestId` replay (so SendJournal's
+ *   atomic primary-key deduplication mathematically prevents double-send even if a peer instance
+ *   is still blocked inside `prepareSend()`). Missing snapshots or unreadable/offline history
+ *   strictly fail closed until `unconfirmedMaxWindowMs`.
  * - Tier 3 (`unknown` / missing receipt): positive history proof (`sourceMessageId === R` or
  *   `<pier-matter-events requestId="R">`) -> `ack`; otherwise strict fail-closed (never resend).
  * - Tier 4 (window exhaustion): after `unconfirmedMaxWindowMs` (default 180s), escalate to
@@ -297,10 +300,16 @@ export async function reconcileUnconfirmedDelivery(
         detail.session.device?.online === false ||
         (detail.access.mode === 'read-only' &&
           detail.access.reasonCode === 'native_context_unavailable');
-      if (!remoteOrOffline) {
+      const hasExactReplaySnapshot =
+        typeof state.pendingPayloadText === 'string' &&
+        state.pendingPayloadText.length > 0 &&
+        state.pendingTargetSessionId === supervisor &&
+        hasCallbackRequestIdAnchor(state.pendingPayloadText, requestId);
+      if (!remoteOrOffline && hasExactReplaySnapshot) {
         // Guard concurrent two-engine `claimCallbacks -> sendSystemMessage` races:
-        // when `unconfirmed` originated from `sending` (not from a finished `delivery_unknown`
-        // return), wait one backoff interval before treating local journal absence as unsent.
+        // when `unconfirmed` originated from `sending`, wait one backoff interval before
+        // replaying under the EXACT SAME `requestId` + payload snapshot (which SendJournal
+        // deduplicates atomically even if the original sender is still inside `prepareSend()`).
         const fromLiveSendingRaceWindow =
           state.unconfirmedCode === 'operation_not_found' && elapsedMs < firstBackoffMs;
         if (!fromLiveSendingRaceWindow) {

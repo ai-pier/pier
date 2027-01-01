@@ -1,7 +1,10 @@
 import { coordinatorColumns } from './store-intake.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { migrateBootstrapOpsPostgresV33 } from './store-bootstrap-ops.ts';
-import { migrateEscalationAlertPostgresV34 } from './store-escalation-alerts.ts';
+import {
+  migrateEscalationAlertPostgresV34,
+  migrateEscalationAlertStatePostgresV35,
+} from './store-escalation-alerts.ts';
 import { migrateSettingsPostgres } from './settings-migration.ts';
 import type { PluginPostgresDatabaseContext } from '@ai-pier/core/plugin';
 import { matterLimits } from './model.ts';
@@ -648,6 +651,7 @@ export async function migrateMattersPostgresSchema(
     }
     await migrateBootstrapOpsPostgresV33(tx, tables, db.schema);
     await migrateEscalationAlertPostgresV34(tx, tables);
+    await migrateEscalationAlertStatePostgresV35(tx, tables);
     await migrateSettingsPostgres(tx, tables.settings);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,

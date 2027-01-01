@@ -6,6 +6,7 @@ import {
   type MatterDelegation,
   type MatterSessionRole,
 } from './model.ts';
+import { resolveParentAlertHandling } from './parent-escalation-format.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 function delegationMetadata(d: MatterDelegation) {
@@ -62,6 +63,8 @@ export async function emitTransition(
 ) {
   const matter = await store.getMatter(d.matterId);
   const { payload, ...ids } = delegationMetadata(d);
+  const parentAlertFact =
+    type === 'delegation.escalated' ? await resolveParentAlertHandling(store, d) : undefined;
   host.emitPluginEvent({
     type,
     ...ids,
@@ -69,7 +72,10 @@ export async function emitTransition(
     payload: {
       ...payload,
       status: d.status,
-      ...(type === 'delegation.escalated' && { escalationRevision: d.escalationRevision }),
+      ...(type === 'delegation.escalated' && {
+        escalationRevision: d.escalationRevision,
+        ...parentAlertFact,
+      }),
       ...(trigger && { trigger }),
     },
   });

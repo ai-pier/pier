@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PierError, type Detail, type Receipt, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginOperationRecord } from '@ai-pier/core/plugin';
+import { followHandoverChain, selectCallbackSendPlan } from './callback-batching.ts';
 import {
   findCommittedCallbackMessage,
   reconcileUnconfirmedDelivery,
@@ -281,43 +282,60 @@ export class CallbackDelivery {
     await this.reconcile(pending);
   }
 
+  private async abortClaimed(claimed: readonly MatterDelegation[], preserveReplay = false) {
+    for (const d of claimed) {
+      const claimedDelivery = callback(d).delivery;
+      if (!claimedDelivery) continue;
+      await this.record(d, {
+        kind: 'abort_ineligible',
+        requestId: claimedDelivery.requestId,
+        attempt: claimedDelivery.attempt,
+        ...(preserveReplay && { preserveReplay: true }),
+      });
+    }
+  }
+
+  private async markBatchUnconfirmed(claimed: readonly MatterDelegation[], code: string) {
+    const delayMs = resolveUnconfirmedBackoffMs(0, this.options.unconfirmedBackoffMs);
+    for (const d of claimed) {
+      const updated = await this.record(d, { kind: 'unconfirmed', code });
+      if (
+        updated &&
+        callback(updated).delivery?.phase === 'unconfirmed' &&
+        !this.isShuttingDown()
+      ) {
+        this.options.scheduleUnconfirmed?.(updated.id, delayMs);
+      }
+    }
+  }
+
   async send(
     supervisor: string,
     candidates: CallbackCandidate[],
     sessions: Map<string, Session>,
     titles: Map<string, string>,
   ) {
-    const busy = candidates.find((c) => callback(c.delegation).delivery?.phase === 'busy');
-    const deferred = busy && callback(busy.delegation).delivery;
-    // Both `busy` (`send_in_progress`) and `retry_wait` are definite pre-delivery
-    // rejections, and every retry re-renders the callback envelope from the latest
-    // child state (title/digest may legitimately change). Mint a fresh requestId on
-    // every retry so SendJournal / operationRoute digest checks never collide, while
-    // keeping `busy` batch isolation via `deferred.requestId`.
-    const requestId = randomUUID();
-    // Bound metadata even for batches of escalations. Remaining pending
-    // rows are picked up when this supervisor next goes idle.
-    const selected = (
-      deferred
-        ? candidates.filter(
-            (c) => callback(c.delegation).delivery?.requestId === deferred.requestId,
-          )
-        : candidates.filter((c) => {
-            const phase = callback(c.delegation).delivery?.phase;
-            return phase === undefined || phase === 'retry_wait';
-          })
-    ).slice(0, 32);
+    // CR-03 zero-duplicate invariant:
+    // - `replayRequestId === true` (`operation_not_found` reconcile retry) MUST replay the
+    //   EXACT original `requestId` and byte-identical `pendingPayloadText` without mixing
+    //   in any new delegations, so SendJournal primary-key deduplication blocks double-send
+    //   even when a peer instance is still blocked inside `prepareSend()`.
+    // - Normal pre-delivery rejections (`busy` / `retry_wait`) re-render from latest state
+    //   with a fresh UUID while preserving `busy` batch isolation.
+    const { selected, replayRequestId, replayPayloadText } = selectCallbackSendPlan(
+      supervisor,
+      candidates,
+      32,
+    );
+    const requestId = replayRequestId ?? randomUUID();
     if (!selected.length || this.options.stopped() || this.isShuttingDown()) return false;
     const supervisorBinding = await this.store.getBinding(supervisor);
     if (supervisorBinding?.handedOverTo) {
-      let liveTarget = supervisorBinding.handedOverTo;
-      const seen = new Set<string>([supervisor, liveTarget]);
-      for (let hop = 0; hop < 8; hop++) {
-        const nextBinding = await this.store.getBinding(liveTarget);
-        if (!nextBinding?.handedOverTo || seen.has(nextBinding.handedOverTo)) break;
-        seen.add(nextBinding.handedOverTo);
-        liveTarget = nextBinding.handedOverTo;
-      }
+      const liveTarget = await followHandoverChain(
+        this.store,
+        supervisor,
+        supervisorBinding.handedOverTo,
+      );
       this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
         supervisorSessionId: supervisor,
         redirectedToSessionId: liveTarget,
@@ -339,10 +357,35 @@ export class CallbackDelivery {
       });
       return false;
     }
+    const reports = new Map(selected.map((c) => [c.delegation.id, c]));
+    const formatEnvelope = (claimedSubset: readonly MatterDelegation[], reqId: string) =>
+      formatMatterCallbackEnvelope(
+        claimedSubset.map((d) => ({
+          delegationId: d.id,
+          childSessionId: d.childSessionId,
+          childTitle: sessions.get(d.childSessionId)?.title || d.childSessionId,
+          matterId: d.matterId,
+          matterTitle: titles.get(d.matterId)!,
+          goal: d.goal,
+          status: d.status,
+          autoRounds: d.autoRounds,
+          maxAutoRounds: d.maxAutoRounds,
+          finalReply: reports.get(d.id)?.finalReply,
+          digest: reports.get(d.id)?.digest ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
+          receipt: d.receipt,
+          lastChildActivity: d.lastChildActivity,
+          lastFailure: reports.get(d.id)?.lastFailure,
+          escalationReason: d.escalation?.reason,
+          escalationOptions: d.escalation?.options,
+          doneWhen: d.doneWhen,
+        })),
+        { requestId: reqId },
+      );
     const batch = await this.store.claimCallbacks({
       supervisor,
       requestId,
       candidates: selected,
+      ...(replayPayloadText !== undefined ? { replayPayloadText } : { formatEnvelope }),
     });
     if (!batch.length || this.options.stopped()) return false;
     // A handover can transfer only part of a multi-matter batch.
@@ -360,16 +403,16 @@ export class CallbackDelivery {
       if (target && target !== supervisor) this.options.scheduleImmediate?.(target);
     }
     if (!claimed.length || this.options.stopped()) return false;
+    // If a partial handover shrunk a brand-new batch between claim and send, release the
+    // remaining rows before dispatch so the persisted payload snapshot stays byte-identical
+    // to what is actually sent.
+    if (!replayPayloadText && claimed.length < batch.length) {
+      await this.abortClaimed(claimed);
+      this.options.scheduleImmediate?.(supervisor);
+      return false;
+    }
     if (this.isShuttingDown()) {
-      for (const d of claimed) {
-        const claimedDelivery = callback(d).delivery;
-        if (!claimedDelivery) continue;
-        await this.record(d, {
-          kind: 'abort_ineligible',
-          requestId: claimedDelivery.requestId,
-          attempt: claimedDelivery.attempt,
-        });
-      }
+      await this.abortClaimed(claimed, replayPayloadText !== undefined);
       this.host.log('info', 'pier.matters.callback_aborted_shutting_down', {
         supervisorSessionId: supervisor,
         requestId,
@@ -387,24 +430,13 @@ export class CallbackDelivery {
       liveSupervisor.workState === 'archived' ||
       Boolean(liveSupervisor.handedOverTo)
     ) {
-      for (const d of claimed) {
-        const claimedDelivery = callback(d).delivery;
-        if (!claimedDelivery) continue;
-        await this.record(d, {
-          kind: 'abort_ineligible',
-          requestId: claimedDelivery.requestId,
-          attempt: claimedDelivery.attempt,
-        });
-      }
+      await this.abortClaimed(claimed);
       if (liveSupervisor?.handedOverTo) {
-        let liveTarget = liveSupervisor.handedOverTo;
-        const seen = new Set<string>([supervisor, liveTarget]);
-        for (let hop = 0; hop < 8; hop++) {
-          const nextBinding = await this.store.getBinding(liveTarget);
-          if (!nextBinding?.handedOverTo || seen.has(nextBinding.handedOverTo)) break;
-          seen.add(nextBinding.handedOverTo);
-          liveTarget = nextBinding.handedOverTo;
-        }
+        const liveTarget = await followHandoverChain(
+          this.store,
+          supervisor,
+          liveSupervisor.handedOverTo,
+        );
         this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
           supervisorSessionId: supervisor,
           redirectedToSessionId: liveTarget,
@@ -421,46 +453,48 @@ export class CallbackDelivery {
       }
       return false;
     }
-    const reports = new Map(selected.map((c) => [c.delegation.id, c]));
-    const text = formatMatterCallbackEnvelope(
-      claimed.map((d) => ({
-        delegationId: d.id,
-        childSessionId: d.childSessionId,
-        childTitle: sessions.get(d.childSessionId)?.title || d.childSessionId,
-        matterId: d.matterId,
-        matterTitle: titles.get(d.matterId)!,
-        goal: d.goal,
-        status: d.status,
-        autoRounds: d.autoRounds,
-        maxAutoRounds: d.maxAutoRounds,
-        finalReply: reports.get(d.id)?.finalReply,
-        digest: reports.get(d.id)?.digest ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
-        receipt: d.receipt,
-        lastChildActivity: d.lastChildActivity,
-        lastFailure: reports.get(d.id)?.lastFailure,
-        escalationReason: d.escalation?.reason,
-        escalationOptions: d.escalation?.options,
-        doneWhen: d.doneWhen,
-      })),
-      { requestId },
-    );
+    const text =
+      replayPayloadText ??
+      callback(claimed[0]!).delivery?.pendingPayloadText ??
+      formatEnvelope(claimed, requestId);
     let receipt: Receipt;
     try {
       receipt = await this.host.sendSystemMessage(supervisor, text, requestId);
     } catch (error) {
       const code = error instanceof PierError ? error.code : 'send_failed';
-      if (code === 'delivery_unknown') {
-        const delayMs = resolveUnconfirmedBackoffMs(0, this.options.unconfirmedBackoffMs);
-        for (const d of claimed) {
-          const updated = await this.record(d, { kind: 'unconfirmed', code: 'delivery_unknown' });
+      if (
+        replayPayloadText !== undefined &&
+        code === 'send_in_progress' &&
+        typeof this.host.readOperation === 'function'
+      ) {
+        try {
+          const existingOp = await this.host.readOperation(requestId);
           if (
-            updated &&
-            callback(updated).delivery?.phase === 'unconfirmed' &&
-            !this.isShuttingDown()
+            existingOp &&
+            existingOp.requestId === requestId &&
+            existingOp.sessionId === supervisor
           ) {
-            this.options.scheduleUnconfirmed?.(updated.id, delayMs);
+            if (existingOp.state === 'completed' && existingOp.receipt) {
+              for (const d of claimed) {
+                await this.record(d, { kind: 'ack', receipt: existingOp.receipt });
+              }
+              return true;
+            }
+            if (existingOp.state === 'submitted' || existingOp.state === 'unknown') {
+              await this.markBatchUnconfirmed(claimed, existingOp.state);
+              return false;
+            }
           }
+        } catch (probeError) {
+          this.host.log('warn', 'pier.matters.callback_replay_probe_failed', {
+            supervisorSessionId: supervisor,
+            requestId,
+            code: probeError instanceof PierError ? probeError.code : 'operation_lookup_failed',
+          });
         }
+      }
+      if (code === 'delivery_unknown') {
+        await this.markBatchUnconfirmed(claimed, 'delivery_unknown');
         this.host.log('warn', 'pier.matters.supervisor_wake_unconfirmed', {
           supervisorSessionId: supervisor,
           requestId,

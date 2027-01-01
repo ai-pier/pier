@@ -7,6 +7,7 @@ import type {
 } from '@ai-pier/core/plugin';
 import { isExplicitlySettledMember, pickPreferredDelegation } from './delegation-precedence.ts';
 import type { Matter, MatterDelegation } from './model.ts';
+import { resolveParentAlertHandling } from './parent-escalation-format.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 async function canReadMatter(
@@ -59,6 +60,7 @@ export function createMatterAttentionProvider(
       }
       if (!matter) continue;
       if (!(await canReadMatter(host, ctx, matter, accessCache))) continue;
+      const parentAlertFact = await resolveParentAlertHandling(store, delegation);
       items.push({
         id: `plugin:matters:delegation:${delegation.id}`,
         source: 'matters',
@@ -82,6 +84,7 @@ export function createMatterAttentionProvider(
           status: delegation.status,
           escalationRevision: delegation.escalationRevision,
           options: delegation.escalation?.options ?? [],
+          ...parentAlertFact,
         },
       });
     }

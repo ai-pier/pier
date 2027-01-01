@@ -42,7 +42,10 @@ import {
 import {
   claimDelegationEscalationAlertSqlite,
   ensureEscalationAlertColumnSqlite,
+  listClaimedEscalationAlertsSqlite,
   listUnalertedSystemEscalationsSqlite,
+  markDelegationEscalationAlertDeliveredSqlite,
+  markDelegationEscalationAlertFailedSqlite,
   releaseDelegationEscalationAlertSqlite,
   type EscalationAlertClaimResult,
 } from './store-escalation-alerts.ts';
@@ -2988,20 +2991,48 @@ export class MattersStore {
   claimDelegationEscalationAlert(
     id: string,
     escalationRevision: number,
+    requestId?: string,
   ): EscalationAlertClaimResult {
-    return claimDelegationEscalationAlertSqlite(this.db, id, escalationRevision);
+    return claimDelegationEscalationAlertSqlite(this.db, id, escalationRevision, requestId);
+  }
+
+  markDelegationEscalationAlertDelivered(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+  ): boolean {
+    return markDelegationEscalationAlertDeliveredSqlite(this.db, id, escalationRevision, requestId);
+  }
+
+  markDelegationEscalationAlertFailed(
+    id: string,
+    escalationRevision: number,
+    requestId: string,
+  ): boolean {
+    return markDelegationEscalationAlertFailedSqlite(this.db, id, escalationRevision, requestId);
   }
 
   releaseDelegationEscalationAlert(
     id: string,
     escalationRevision: number,
     previousRevision: number | null,
+    requestId?: string,
   ): void {
-    releaseDelegationEscalationAlertSqlite(this.db, id, escalationRevision, previousRevision);
+    releaseDelegationEscalationAlertSqlite(
+      this.db,
+      id,
+      escalationRevision,
+      previousRevision,
+      requestId,
+    );
   }
 
   listUnalertedSystemEscalations(): MatterDelegation[] {
     return listUnalertedSystemEscalationsSqlite(this.db);
+  }
+
+  listClaimedEscalationAlerts(): MatterDelegation[] {
+    return listClaimedEscalationAlertsSqlite(this.db);
   }
 
   deleteDelegation(id: string): boolean {

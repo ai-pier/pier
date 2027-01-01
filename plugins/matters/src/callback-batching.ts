@@ -1,5 +1,5 @@
 import { PierError, type Activity } from '@ai-pier/core';
-import { callback } from './callback-state.ts';
+import { callback, type CallbackCandidate } from './callback-state.ts';
 import type { Matter, MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
@@ -81,7 +81,12 @@ export function computeCallbackBatchDelay(
   if (pending.some(isUrgentDelegation) || openForSupervisor.some(isUrgentDelegation)) {
     return { delayMs: 0, reason: 'urgent' };
   }
-  if (pending.some((d) => callback(d).delivery?.phase === 'busy')) {
+  if (
+    pending.some((d) => {
+      const delivery = callback(d).delivery;
+      return delivery?.phase === 'busy' || delivery?.replayRequestId === true;
+    })
+  ) {
     return { delayMs: baseCoalesceMs, reason: 'busy_retry' };
   }
 
@@ -137,7 +142,14 @@ export async function resolveSupervisorBatchDelayMs(
     }));
   if (stopped() || !pending.length) return undefined;
   if (pending.some(isUrgentDelegation)) return 0;
-  if (pending.some((d) => callback(d).delivery?.phase === 'busy')) return baseCoalesceMs;
+  if (
+    pending.some((d) => {
+      const delivery = callback(d).delivery;
+      return delivery?.phase === 'busy' || delivery?.replayRequestId === true;
+    })
+  ) {
+    return baseCoalesceMs;
+  }
 
   const mattersById = new Map<string, Pick<Matter, 'id' | 'policy'>>();
   let minWindow = Number.POSITIVE_INFINITY;
@@ -181,6 +193,158 @@ export function groupPendingBySupervisor(
     else bySupervisor.set(d.supervisorSessionId, [d]);
   }
   return bySupervisor;
+}
+
+export interface SelectedSupervisorCallbackBatch {
+  selected: MatterDelegation[];
+  isolatedRequestId?: string;
+  isReplayBatch: boolean;
+}
+
+/**
+ * Select the next sendable batch for a supervisor with strict replay isolation:
+ * 1. An exact same-`requestId` replay batch (`replayRequestId === true`) ALWAYS runs alone
+ *    so new delegations are never merged into an in-flight `R1` digest (preventing 409
+ *    `request_conflict` and preserving SendJournal primary-key deduplication).
+ * 2. Otherwise, an existing `busy` retry batch runs together.
+ * 3. Otherwise, normal new or non-replay `retry_wait` delegations are coalesced up to `limit`.
+ */
+export function selectSupervisorCallbackBatch(
+  eligibleBatch: readonly MatterDelegation[],
+  limit: number,
+): SelectedSupervisorCallbackBatch {
+  const sortStable = (items: readonly MatterDelegation[]) =>
+    [...items].sort((a, b) => {
+      const aAnchor = a.pendingSince ?? a.updatedAt;
+      const bAnchor = b.pendingSince ?? b.updatedAt;
+      return aAnchor.localeCompare(bAnchor) || a.id.localeCompare(b.id);
+    });
+
+  const replayLeader = eligibleBatch.find((d) => {
+    const del = callback(d).delivery;
+    return (
+      del?.replayRequestId === true &&
+      (del.phase === 'retry_wait' || del.phase === 'busy') &&
+      Boolean(del.pendingPayloadText)
+    );
+  });
+  if (replayLeader) {
+    const replayId = callback(replayLeader).delivery!.requestId;
+    const group = eligibleBatch.filter((d) => {
+      const del = callback(d).delivery;
+      return del?.replayRequestId === true && del.requestId === replayId;
+    });
+    return {
+      selected: sortStable(group).slice(0, limit),
+      isolatedRequestId: replayId,
+      isReplayBatch: true,
+    };
+  }
+
+  const deferredBusy = eligibleBatch.find((d) => {
+    const del = callback(d).delivery;
+    return del?.phase === 'busy' && !del.replayRequestId;
+  });
+  const deferredRequestId = deferredBusy && callback(deferredBusy).delivery?.requestId;
+  const group = deferredRequestId
+    ? eligibleBatch.filter((d) => {
+        const del = callback(d).delivery;
+        return !del?.replayRequestId && del?.requestId === deferredRequestId;
+      })
+    : eligibleBatch.filter((d) => {
+        const del = callback(d).delivery;
+        if (del?.replayRequestId) return false;
+        const phase = del?.phase;
+        return phase === undefined || phase === 'retry_wait';
+      });
+
+  return {
+    selected: sortStable(group).slice(0, limit),
+    ...(deferredRequestId && { isolatedRequestId: deferredRequestId }),
+    isReplayBatch: false,
+  };
+}
+
+export interface SelectedCallbackSendPlan {
+  selected: CallbackCandidate[];
+  replayRequestId?: string;
+  replayPayloadText?: string;
+}
+
+/**
+ * Partition `CallbackCandidate` rows for a single `CallbackDelivery.send()` invocation:
+ * 1. Exact same-`requestId` replay batch (`replayRequestId === true`) runs strictly alone.
+ * 2. Normal `busy` retry batch stays grouped by its deferred `requestId`.
+ * 3. Fresh or non-replay `retry_wait` candidates batch together up to `limit`.
+ */
+export function selectCallbackSendPlan(
+  supervisor: string,
+  candidates: readonly CallbackCandidate[],
+  limit = 32,
+): SelectedCallbackSendPlan {
+  const replayCandidate = candidates.find((c) => {
+    const del = callback(c.delegation).delivery;
+    return (
+      del?.replayRequestId === true &&
+      (del.phase === 'retry_wait' || del.phase === 'busy') &&
+      Boolean(del.pendingPayloadText) &&
+      del.pendingTargetSessionId === supervisor
+    );
+  });
+  const replayDelivery = replayCandidate && callback(replayCandidate.delegation).delivery;
+  if (replayDelivery?.pendingPayloadText) {
+    const replayPayloadText = replayDelivery.pendingPayloadText;
+    return {
+      selected: candidates
+        .filter((c) => {
+          const del = callback(c.delegation).delivery;
+          return (
+            del?.replayRequestId === true &&
+            del.requestId === replayDelivery.requestId &&
+            del.pendingTargetSessionId === supervisor &&
+            del.pendingPayloadText === replayPayloadText
+          );
+        })
+        .slice(0, limit),
+      replayRequestId: replayDelivery.requestId,
+      replayPayloadText,
+    };
+  }
+  const busy = candidates.find((c) => {
+    const del = callback(c.delegation).delivery;
+    return del?.phase === 'busy' && !del.replayRequestId;
+  });
+  const deferred = busy && callback(busy.delegation).delivery;
+  const selected = (
+    deferred
+      ? candidates.filter((c) => {
+          const del = callback(c.delegation).delivery;
+          return !del?.replayRequestId && del?.requestId === deferred.requestId;
+        })
+      : candidates.filter((c) => {
+          const del = callback(c.delegation).delivery;
+          if (del?.replayRequestId) return false;
+          const phase = del?.phase;
+          return phase === undefined || phase === 'retry_wait';
+        })
+  ).slice(0, limit);
+  return { selected };
+}
+
+export async function followHandoverChain(
+  store: MattersStoreLike,
+  fromSessionId: string,
+  firstTargetSessionId: string,
+): Promise<string> {
+  let liveTarget = firstTargetSessionId;
+  const seen = new Set<string>([fromSessionId, liveTarget]);
+  for (let hop = 0; hop < 8; hop++) {
+    const nextBinding = await store.getBinding(liveTarget);
+    if (!nextBinding?.handedOverTo || seen.has(nextBinding.handedOverTo)) break;
+    seen.add(nextBinding.handedOverTo);
+    liveTarget = nextBinding.handedOverTo;
+  }
+  return liveTarget;
 }
 
 export class CallbackFlushScheduler {
