@@ -1,10 +1,6 @@
 import { z } from 'zod';
 import {
-  PierError,
-  agentIdPattern,
   extractLastTurnFailure,
-  isAbnormalReadOnlyAccess,
-  providerIdPattern,
   sanitizeTurnFailure,
   type Activity,
   type Detail,
@@ -14,8 +10,35 @@ import type { PluginSubject, SessionTopologyInfo } from '@ai-pier/core/plugin';
 import { extractAssistantTextForTurn } from './collector-host-reads.ts';
 import type { CaptainInboxItem, CaptainInstance, CaptainTriagePolicy } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
+import {
+  assertHealthyHandoverDetail,
+  buildHandoverOutcome,
+  buildReplacementSessionPayload,
+  captainReplacementSessionSchema,
+  handoverLeadFields,
+  isAsyncPreDistillOnly,
+  type CaptainReplacementSessionInput,
+  type HandoverPreDistillMode,
+  type HandoverPreDistillReport,
+  type HandoverQuietWindowReport,
+  type MattersContextView,
+  type MattersHandoverResponse,
+} from './schemas-ops-handover.ts';
 import { evaluateCaptainScope } from './scope.ts';
 import type { CaptainDecisionSourceKind } from './triage-model.ts';
+
+export {
+  assertHealthyHandoverDetail,
+  buildHandoverOutcome,
+  buildReplacementSessionPayload,
+  captainReplacementSessionSchema,
+  type CaptainReplacementSessionInput,
+  type HandoverPreDistillMode,
+  type HandoverPreDistillReport,
+  type HandoverQuietWindowReport,
+  type MattersContextView,
+  type MattersHandoverResponse,
+};
 
 export const CAPTAIN_SOURCE_KINDS: readonly CaptainDecisionSourceKind[] = [
   'approval',
@@ -39,16 +62,6 @@ export const captainSessionDiagnoseInputSchema = z.strictObject({
   turns: z.number().int().min(1).max(20).optional(),
 });
 
-export const captainReplacementSessionSchema = z.strictObject({
-  agent: z.string().regex(agentIdPattern).optional(),
-  cwd: z.string().trim().min(1).max(4096).optional(),
-  deviceId: z.string().trim().min(1).max(128).optional(),
-  provider: z.string().regex(providerIdPattern).optional(),
-  model: z.string().trim().min(1).max(128).optional(),
-  title: z.string().trim().min(1).max(160).optional(),
-  prompt: z.string().trim().min(1).max(4000).optional(),
-});
-
 const pauseRetriesFields = {
   action: z.literal('pause_retries'),
   matterId: z.string().trim().min(1).max(128),
@@ -67,31 +80,27 @@ const notifyParentFields = {
   requestId: z.string().uuid().optional(),
 };
 
-const handoverLeadFields = {
-  action: z.literal('handover_lead'),
-  matterId: z.string().trim().min(1).max(128),
-  authorizationBasis: z.string().trim().min(4).max(500),
-  toSessionId: z.string().trim().min(1).max(200).optional(),
-  fromSessionId: z.string().trim().min(1).max(200).optional(),
-  createReplacement: captainReplacementSessionSchema.optional(),
-  note: z.string().trim().min(1).max(1500).optional(),
-  notify: z.boolean().optional(),
-  askBrief: z.boolean().optional(),
-  requestId: z.string().uuid().optional(),
-};
-
 function refineMatterOps(
   data: {
     action: 'pause_retries' | 'notify_parent' | 'handover_lead';
     toSessionId?: string;
     createReplacement?: unknown;
+    preDistill?: HandoverPreDistillMode;
+    waitForDistill?: boolean;
   },
   ctx: z.RefinementCtx,
 ): void {
-  if (
-    data.action === 'handover_lead' &&
-    Boolean(data.toSessionId) === Boolean(data.createReplacement)
-  ) {
+  if (data.action !== 'handover_lead') return;
+  const hasTo = Boolean(data.toSessionId);
+  const hasReplacement = Boolean(data.createReplacement);
+  if (hasTo && hasReplacement) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'handover_lead requires exactly one of toSessionId or createReplacement.',
+    });
+    return;
+  }
+  if (!hasTo && !hasReplacement && !isAsyncPreDistillOnly(data)) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'handover_lead requires exactly one of toSessionId or createReplacement.',
@@ -196,7 +205,6 @@ export const captainOpsMuteRestBodySchema = z.strictObject({
 });
 
 export type CaptainSessionDiagnoseInput = z.infer<typeof captainSessionDiagnoseInputSchema>;
-export type CaptainReplacementSessionInput = z.infer<typeof captainReplacementSessionSchema>;
 export type CaptainMatterOpsInput = z.infer<typeof captainMatterOpsInputSchema>;
 export type CaptainMatterOpsRestBody = z.infer<typeof captainMatterOpsRestBodySchema>;
 export type CaptainPolicyManageInput = z.infer<typeof captainPolicyManageInputSchema>;
@@ -243,27 +251,6 @@ export interface CaptainOpsCallerContext {
   req?: unknown;
 }
 
-export interface MattersContextView {
-  matter: { id: string; title: string; parentId?: string | null; status: string };
-  ancestors: Array<{ id: string; parentId?: string | null; title: string }>;
-}
-
-export interface MattersHandoverResponse {
-  matterId: string;
-  toSessionId: string;
-  demotedCoordinatorIds: string[];
-  transferredDelegations: Array<{ id: string }>;
-  reboundDirectoryIds: string[];
-  alreadySoleCoordinator: boolean;
-  notifications: Array<{
-    sessionId: string;
-    role: 'from' | 'to';
-    status: 'sent' | 'failed' | 'skipped';
-    requestId?: string;
-    errorCode?: string;
-  }>;
-}
-
 export function resolvePauseSnoozeUntil(until?: string, durationMinutes?: number): string {
   if (until) {
     const parsedMs = Date.parse(until);
@@ -303,24 +290,6 @@ export function buildOpsAclContext(
   return { topologyAvailable, topology, authorizedMatterIds, ancestorIdsByMatter, matterTitleById };
 }
 
-export function assertHealthyHandoverDetail(detail: Detail): void {
-  if (detail.session.archived) {
-    throw new PierError('target_session_archived', '目标接任会话已归档，禁止交接。', 409);
-  }
-  if (
-    detail.session.activity.state === 'failed' ||
-    detail.turns?.at(-1)?.status === 'failed' ||
-    Boolean(detail.lastFailure ?? detail.session.lastFailure) ||
-    isAbnormalReadOnlyAccess(detail.access)
-  ) {
-    throw new PierError(
-      'target_session_unhealthy',
-      '目标接任会话处于异常或不可写状态，禁止交接。',
-      409,
-    );
-  }
-}
-
 export function filterInScopePolicies(
   policies: readonly CaptainTriagePolicy[],
   captain: CaptainInstance,
@@ -340,56 +309,6 @@ export function filterInScopePolicies(
 
 export function isTurnFailureInboxItem(item: CaptainInboxItem): boolean {
   return item.triageReason === 'l0_turn_failed' || item.sourceKind === 'failed';
-}
-
-export function buildReplacementSessionPayload(params: {
-  deviceId: string;
-  captain: CaptainInstance;
-  matterTitle: string;
-  requestId: string;
-  rep: CaptainReplacementSessionInput;
-}): Record<string, unknown> {
-  const { deviceId, captain, matterTitle, requestId, rep } = params;
-  return {
-    deviceId,
-    agent: rep.agent ?? captain.agent,
-    cwd: rep.cwd ?? captain.cwd,
-    text: rep.prompt ?? `作为事项「${matterTitle}」的新任主控会话就绪，等待交接卡与后续推进。`,
-    requestId,
-    pierMcp: 'read-write',
-    ...(rep.title && { title: rep.title }),
-    ...((rep.provider || rep.model) && {
-      settings: {
-        ...(rep.provider && { provider: rep.provider }),
-        ...(rep.model && { model: rep.model }),
-      },
-    }),
-  };
-}
-
-export function buildHandoverOutcome(params: {
-  handover: MattersHandoverResponse;
-  createdReplacement: boolean;
-  authorizationBasis: string;
-  requestId: string;
-  auditEntryId: string;
-}): Record<string, unknown> {
-  const { handover, createdReplacement, authorizationBasis, requestId, auditEntryId } = params;
-  return {
-    ok: true,
-    action: 'handover_lead',
-    matterId: handover.matterId,
-    toSessionId: handover.toSessionId,
-    createdReplacement,
-    demotedCoordinatorIds: handover.demotedCoordinatorIds,
-    transferredDelegationCount: handover.transferredDelegations.length,
-    reboundDirectoryCount: handover.reboundDirectoryIds.length,
-    alreadySoleCoordinator: handover.alreadySoleCoordinator,
-    notifications: handover.notifications,
-    authorizationBasis,
-    requestId,
-    auditEntryId,
-  };
 }
 
 export function buildPauseRetriesOutcome(params: {

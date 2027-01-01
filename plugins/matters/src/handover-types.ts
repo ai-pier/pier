@@ -60,6 +60,12 @@ export const handoverCoordinatorRequestSchema = z.strictObject({
     .boolean()
     .default(true)
     .describe('是否向新旧主控发送交接通知与交接卡（默认 true，发送失败不会回滚已提交的交接）。'),
+  notifyIncoming: z
+    .boolean()
+    .default(true)
+    .describe(
+      '是否向新主控发送独立交接卡通知（默认 true；当交接元数据已合并进新建替代主控首轮提示时可传 false，避免与首轮并发触发 send_in_progress）。',
+    ),
   askBrief: z
     .boolean()
     .default(false)
@@ -76,6 +82,7 @@ export type HandoverCoordinatorInput = {
   worktrees?: string[];
   maxCardChars?: number;
   notify?: boolean;
+  notifyIncoming?: boolean;
   askBrief?: boolean;
   requestId?: string;
 };

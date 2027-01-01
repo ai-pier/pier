@@ -64,7 +64,7 @@ export function createCaptainOpsTools(service: CaptainService): PluginAgentToolD
     name: 'captain_matter_ops',
     title: 'Controlled Matter Recovery Operations',
     description:
-      'Execute scoped Matter recovery operations: pause_retries (snooze l0_turn_failed cards with audit and 0 lead messages), notify_parent (idempotent one-way replyMode="none" takeover alert to active parent lead), or handover_lead (authorized atomic coordinator switch via Matters handover).',
+      'Execute scoped Matter recovery operations: pause_retries (snooze l0_turn_failed cards with audit and 0 lead messages), notify_parent (idempotent one-way replyMode="none" takeover alert to active parent lead), or handover_lead (authorized atomic coordinator switch via Matters handover with default fail-closed quiet-window guard and optional preDistill guard; prefer preDistill="auto" for routine healthy lead hot-handovers so the outgoing lead flushes latest state to shared memory before cutover).',
     access: 'read-write',
     annotations: { readOnlyHint: false },
     inputSchema: {
@@ -83,7 +83,13 @@ export function createCaptainOpsTools(service: CaptainService): PluginAgentToolD
         reason: { type: 'string', minLength: 1, maxLength: 500 },
         muteMatter: { type: 'boolean' },
         childSessionId: { type: 'string', minLength: 1, maxLength: 200 },
-        summary: { type: 'string', minLength: 1, maxLength: 1000 },
+        summary: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 1000,
+          description:
+            'Sanitized failure summary for notify_parent, or handover summary merged with note for handover_lead.',
+        },
         authorizationBasis: {
           type: 'string',
           minLength: 4,
@@ -97,9 +103,20 @@ export function createCaptainOpsTools(service: CaptainService): PluginAgentToolD
           type: 'object',
           additionalProperties: false,
           properties: {
-            agent: { type: 'string', minLength: 1, maxLength: 64 },
+            agent: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 64,
+              description:
+                'Replacement runtime agent supporting Pier MCP (e.g. agy, codex, claude; omit to inherit or auto-map agy-app -> agy).',
+            },
             cwd: { type: 'string', minLength: 1, maxLength: 4096 },
-            deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+            deviceId: {
+              type: 'string',
+              minLength: 1,
+              maxLength: 128,
+              description: 'Target device ID; omit or pass "local" to target the local hub device.',
+            },
             provider: { type: 'string', minLength: 1, maxLength: 64 },
             model: { type: 'string', minLength: 1, maxLength: 128 },
             title: { type: 'string', minLength: 1, maxLength: 160 },
@@ -109,6 +126,29 @@ export function createCaptainOpsTools(service: CaptainService): PluginAgentToolD
         note: { type: 'string', minLength: 1, maxLength: 1500 },
         notify: { type: 'boolean' },
         askBrief: { type: 'boolean' },
+        force: {
+          type: 'boolean',
+          description:
+            'For handover_lead: emergency override to bypass the quiet-window guard or incomplete pre-handover distillation (explicitly audited in handover note and response).',
+        },
+        preDistill: {
+          type: 'string',
+          enum: ['skip', 'auto', 'request'],
+          description:
+            'For handover_lead: pre-handover distillation mode. Prefer "auto" for routine healthy hot-handovers (prompts outgoing lead to flush state into shared memory and waits until idle + memory updated before atomic cutover); use "request" for async 2-step distillation; default "skip".',
+        },
+        distillTimeoutMs: {
+          type: 'integer',
+          minimum: 100,
+          maximum: 180000,
+          description:
+            'For handover_lead with preDistill="auto": bounded wait timeout in milliseconds (default 30000, max 180000).',
+        },
+        waitForDistill: {
+          type: 'boolean',
+          description:
+            'For handover_lead with preDistill: whether to wait for distillation completion before cutting over (default true for "auto"; always false for "request").',
+        },
         requestId: { type: 'string', minLength: 1, maxLength: 64 },
       },
     },

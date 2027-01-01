@@ -768,8 +768,8 @@ async function runOpsAndPoliciesDualDbSuite(backend: 'sqlite' | 'postgres') {
       'coordinator',
     );
 
-    // Valid atomic handover via REST + createReplacement
-    const replaceHandoverRes = await hub.app.inject({
+    // Active running + activeTool childLead is blocked by quiet-window guard by default (409)
+    const blockedReplaceRes = await hub.app.inject({
       method: 'POST',
       url: '/api/plugins/captain/ops/matter',
       headers: hub.adminHeaders,
@@ -781,15 +781,39 @@ async function runOpsAndPoliciesDualDbSuite(backend: 'sqlite' | 'postgres') {
         createReplacement: { agent: 'codex', cwd: dir, title: '子事项新任主控' },
       },
     });
+    assert.equal(blockedReplaceRes.statusCode, 409, blockedReplaceRes.body);
+    assert.equal(
+      blockedReplaceRes.json<{ error: { code: string } }>().error.code,
+      'handover_quiet_window_blocked',
+    );
+
+    // Explicit force=true emergency cutover via REST + createReplacement succeeds and audits override
+    const replaceHandoverRes = await hub.app.inject({
+      method: 'POST',
+      url: '/api/plugins/captain/ops/matter',
+      headers: hub.adminHeaders,
+      payload: {
+        captainId: startedCaptain.id,
+        action: 'handover_lead',
+        matterId: childMatterId,
+        authorizationBasis: '子主控连续 3 轮失败熔断，自动创建新会话接管',
+        force: true,
+        createReplacement: { agent: 'codex', cwd: dir, title: '子事项新任主控' },
+      },
+    });
     assert.equal(replaceHandoverRes.statusCode, 200, replaceHandoverRes.body);
     const replaceBody = replaceHandoverRes.json<{
       ok: boolean;
       toSessionId: string;
       createdReplacement: boolean;
       demotedCoordinatorIds: string[];
+      quietWindow: { status: string; forced: boolean; skippedChecks?: string[] };
     }>();
     assert.equal(replaceBody.ok, true);
     assert.equal(replaceBody.createdReplacement, true);
+    assert.equal(replaceBody.quietWindow.status, 'forced');
+    assert.equal(replaceBody.quietWindow.forced, true);
+    assert.ok((replaceBody.quietWindow.skippedChecks?.length ?? 0) > 0);
     assert.ok(
       replaceBody.toSessionId.includes('.created-'),
       `unexpected replacement sessionId: ${replaceBody.toSessionId}`,
@@ -1033,6 +1057,13 @@ test('registerCaptainOpsCli wires diagnose, ops, policy, and mute/unmute subcomm
     'codex.aaa.s2',
     '--auth-basis',
     'approved handover',
+    '--summary',
+    'routine hot handover',
+    '--pre-distill',
+    'auto',
+    '--distill-timeout-ms',
+    '15000',
+    '--force',
   ]);
   await runCli(['policy', 'list', '--matter', 'm1']);
   await runCli(['policy', 'add', '--kind', 'keyword', '--value', 'green', '--action', 'digest']);
@@ -1045,7 +1076,12 @@ test('registerCaptainOpsCli wires diagnose, ops, policy, and mute/unmute subcomm
   assert.equal(calls[1]!.path, '/api/plugins/captain/ops/matter');
   assert.equal(JSON.parse(String(calls[1]!.init?.body)).action, 'pause_retries');
   assert.equal(JSON.parse(String(calls[2]!.init?.body)).action, 'notify_parent');
-  assert.equal(JSON.parse(String(calls[3]!.init?.body)).action, 'handover_lead');
+  const handoverCliPayload = JSON.parse(String(calls[3]!.init?.body)) as Record<string, unknown>;
+  assert.equal(handoverCliPayload.action, 'handover_lead');
+  assert.equal(handoverCliPayload.summary, 'routine hot handover');
+  assert.equal(handoverCliPayload.preDistill, 'auto');
+  assert.equal(handoverCliPayload.distillTimeoutMs, 15000);
+  assert.equal(handoverCliPayload.force, true);
   assert.equal(calls[4]!.path, '/api/plugins/captain/ops/policies?matterId=m1');
   assert.equal(calls[5]!.init?.method, 'POST');
   assert.equal(calls[6]!.path, '/api/plugins/captain/ops/policies/pol-1');

@@ -4,12 +4,9 @@ import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
 import type { CaptainInstance } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 import {
-  assertHealthyHandoverDetail,
-  buildHandoverOutcome,
   buildOpsAclContext,
   buildParentTakeoverBody,
   buildPauseRetriesOutcome,
-  buildReplacementSessionPayload,
   buildSessionDiagnoseReport,
   filterInScopePolicies,
   isTurnFailureInboxItem,
@@ -20,11 +17,11 @@ import {
   type CaptainSessionDiagnoseInput,
   type CaptainSessionDiagnoseReport,
   type MattersContextView,
-  type MattersHandoverResponse,
   type OpsAclContext,
 } from './schemas-ops.ts';
 import { evaluateCaptainScope } from './scope.ts';
 import type { CaptainService } from './service.ts';
+import { runHandoverLead } from './service-ops-handover.ts';
 
 interface OpsRunCtx {
   service: CaptainService;
@@ -401,123 +398,6 @@ async function runNotifyParent(
   };
 }
 
-async function resolveHandoverTargetSession(
-  ctx: OpsRunCtx,
-  matterTitle: string,
-  input: Extract<CaptainMatterOpsInput, { action: 'handover_lead' }>,
-): Promise<string> {
-  const { captain } = ctx.caller;
-  if (input.toSessionId) {
-    const toSessionId = input.toSessionId;
-    const captainSessions = new Set(await ctx.service.store.listAllCaptainSessionIds());
-    if (captain.sessionId) captainSessions.add(captain.sessionId);
-    if (captainSessions.has(toSessionId)) {
-      throw new PierError('cannot_handover_to_captain', '禁止将事项主控交接给船长自身会话。', 409);
-    }
-    if ((await ctx.service.host.readSessionProtection?.(toSessionId))?.preventGrouping) {
-      throw new PierError(
-        'session_group_protected',
-        '目标会话受防分组保护，禁止作为事项主控。',
-        409,
-      );
-    }
-    const targetTopo = ctx.acl.topology.get(toSessionId);
-    if (targetTopo?.groupId) {
-      assertScopeAllows(
-        captain,
-        targetTopo.groupId,
-        targetTopo.ancestorGroupIds ?? [],
-        '目标接任会话所属事项已被隔离或超出船长作用域。',
-      );
-    }
-    await assertHttpSession(ctx, 'reply', toSessionId);
-    assertHealthyHandoverDetail(await readSessionDetail(ctx, toSessionId, 4));
-    return toSessionId;
-  }
-  const rep = input.createReplacement;
-  if (!rep)
-    throw new PierError('invalid_request', '必须指定 toSessionId 或 createReplacement。', 400);
-  let deviceId = rep.deviceId;
-  if (!deviceId) {
-    const devRes = await requestAuto<{
-      devices?: Array<{ id: string; local?: boolean; online?: boolean }>;
-    }>(ctx, 'GET', '/api/workspace/devices');
-    const devices = devRes.devices ?? [];
-    deviceId =
-      devices.find((d) => d.local)?.id ?? devices.find((d) => d.online)?.id ?? devices[0]?.id;
-    if (!deviceId)
-      throw new PierError('device_unavailable', '未找到可用于创建替代主控会话的在线设备。', 503);
-  }
-  const receipt = await requestAuto<Receipt>(
-    ctx,
-    'POST',
-    '/api/workspace/sessions',
-    buildReplacementSessionPayload({
-      deviceId,
-      captain,
-      matterTitle,
-      requestId: randomUUID(),
-      rep,
-    }),
-  );
-  if (!receipt.sessionId) {
-    throw new PierError(
-      'replacement_session_create_failed',
-      '创建替代主控会话未返回 sessionId。',
-      502,
-    );
-  }
-  return receipt.sessionId;
-}
-
-async function runHandoverLead(
-  ctx: OpsRunCtx,
-  input: Extract<CaptainMatterOpsInput, { action: 'handover_lead' }>,
-): Promise<Record<string, unknown>> {
-  const cleanAuthBasis = sanitizeProjectionText(input.authorizationBasis, 300, '');
-  if (cleanAuthBasis.length < 4) {
-    throw new PierError('authorization_required', '主控交接必须提供授权依据或熔断说明。', 400);
-  }
-  if (ctx.service.host.workspace().sessionGroupingPluginId !== 'matters') {
-    throw new PierError('matters_unavailable', '事项底座未启用，无法执行原子主控交接。', 503);
-  }
-  const { matterTitle, matterCtx } = await assertMatterAccessible(ctx, input.matterId);
-  if (matterCtx?.matter.status === 'archived') {
-    throw new PierError('matter_archived', '目标事项已归档，禁止执行主控交接。', 409);
-  }
-  const targetSessionId = await resolveHandoverTargetSession(ctx, matterTitle, input);
-  const requestId = input.requestId ?? randomUUID();
-  const cleanNote = input.note ? sanitizeProjectionText(input.note, 800, '') : '';
-  const note = cleanNote
-    ? `[授权依据] ${cleanAuthBasis}\n${cleanNote}`
-    : `[授权依据] ${cleanAuthBasis}`;
-  const handoverUrl = `/api/matters/${encodeURIComponent(input.matterId)}/handover`;
-  const handover = await requestAuto<MattersHandoverResponse>(ctx, 'POST', handoverUrl, {
-    toSessionId: targetSessionId,
-    ...(input.fromSessionId && { fromSessionId: input.fromSessionId }),
-    note,
-    notify: input.notify ?? true,
-    askBrief: input.askBrief ?? false,
-    requestId,
-  });
-  const auditSummary = `新主控 ${handover.toSessionId}，降级旧主控 ${handover.demotedCoordinatorIds.length} 个，移交托管 ${handover.transferredDelegations.length} 条（依据：${cleanAuthBasis}）。`;
-  const auditEntryId = await recordOpsAudit(
-    ctx,
-    input.matterId,
-    matterTitle,
-    `已完成事项主控交接：${matterTitle}`,
-    auditSummary,
-    handover.toSessionId,
-  );
-  return buildHandoverOutcome({
-    handover,
-    createdReplacement: Boolean(input.createReplacement),
-    authorizationBasis: cleanAuthBasis,
-    requestId,
-    auditEntryId,
-  });
-}
-
 export async function executeCaptainMatterOps(
   service: CaptainService,
   caller: CaptainOpsCallerContext,
@@ -526,7 +406,14 @@ export async function executeCaptainMatterOps(
   const ctx = await createOpsCtx(service, caller);
   if (input.action === 'pause_retries') return runPauseRetries(ctx, input);
   if (input.action === 'notify_parent') return runNotifyParent(ctx, input);
-  return runHandoverLead(ctx, input);
+  return runHandoverLead(ctx, input, {
+    assertScopeAllows,
+    assertMatterAccessible,
+    assertHttpSession,
+    readSessionDetail,
+    requestAuto,
+    recordOpsAudit,
+  });
 }
 
 export async function manageCaptainPolicies(

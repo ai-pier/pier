@@ -45,7 +45,7 @@ pier captain session-tail <sessionId> [--turns <n>] [--captain <id>] [--json]
 pier captain diagnose <sessionId> [--turns <n>] [--json]
 pier captain ops pause_retries <matterId> [--reason <text>] [--minutes <n>] [--json]
 pier captain ops notify_parent <matterId> --summary <text> [--child-session <sessionId>] [--json]
-pier captain ops handover_lead <matterId> --auth-basis <basis> (--to-session <sessionId> | --create-replacement) [--json]
+pier captain ops handover_lead <matterId> --auth-basis <basis> (--to-session <sessionId> | --create-replacement [--device local|<id>] [--agent <agent>]) [--summary <text>] [--note <text>] [--pre-distill skip|auto|request] [--distill-timeout-ms <ms>] [--no-wait-for-distill] [--force] [--json]
 pier captain policy list [--matter <matterId>] [--json]
 pier captain policy add --kind matter|category|keyword|source_kind --value <val> --action digest|ignore|decision [--matter <matterId>] [--note <text>] [--json]
 pier captain policy remove <policyId> [--json]
@@ -90,7 +90,7 @@ pier captain unmute <matterId> [--json]
 - `captain_matter_ops({ action, matterId, ... })`:
   - `pause_retries`: Snooze open `l0_turn_failed` cards and record pause audit (`0` messages sent to origin lead).
   - `notify_parent`: Send an idempotent `replyMode="none"` escalation notice to the active direct parent lead (returns `409 no_active_parent_lead` when absent).
-  - `handover_lead`: Requires explicit `authorizationBasis`; atomically hands over a Matter lead to a verified healthy session (or fresh replacement) via Matters handover.
+  - `handover_lead`: Requires explicit `authorizationBasis`; enforces a **fail-closed quiet-window guard** before cutover (allows `idle` and terminal fault-recovery states such as `failed`/`archived`/`context_overflow`/abnormal read-only; rejects active `running`/`waiting-approval`/`waiting-input`/`activeTool`/queued turns or active `reviewing`/`pendingCallback` delegations with `409 handover_quiet_window_blocked` unless `force: true` is explicitly passed for audited emergency override). Supports **pre-handover distillation** (`preDistill: 'auto'` is recommended for routine healthy hot-handovers so the outgoing lead flushes latest state to shared memory via `matter_memory_upsert` before atomic cutover; `'request'` or `waitForDistill: false` returns `status: 'distill_requested'` for async 2-step cutover; incomplete distillation fails closed with `409 pre_distill_incomplete` unless `force: true`; unhealthy/dead leads automatically skip distillation with `skipped_unhealthy`). Accepts both `summary` and `note` (merged cleanly), resolves omitted/`"local"` `createReplacement.deviceId` to the local hub device, automatically maps `agy-app` or non-MCP runtimes to `agy` (or the first available MCP creation runtime on the target device) while returning clear `409 pier_mcp_unavailable` guidance if `agy-app` is explicitly requested, and merges compact handover metadata directly into `createReplacement` turn 1 (passing `notifyIncoming: false` to Matters handover) so a newly started replacement session never hits `send_in_progress` while the outgoing lead still receives its stop-work notice.
 - `captain_policy_manage({ action: 'list' | 'add' | 'remove' | 'mute' | 'unmute', ... })`: Manage automatic triage rules and temporary Matter muting (never modifies `isolatedGroupIds`).
 
 ## Authority & Safety Boundaries

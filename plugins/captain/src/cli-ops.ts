@@ -8,18 +8,30 @@ function getSdkClient(ctx: PierPluginCliContext): Pick<PierClient, 'requestJson'
   return ctx.client() as Pick<PierClient, 'requestJson'>;
 }
 
-function parsePositiveIntOption(raw: string, flagName: string, max: number): number {
+function parseIntRangeOption(raw: string, flagName: string, min: number, max: number): number {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`Invalid ${flagName} value "${raw}": expected a positive integer.`);
+    throw new Error(`Invalid ${flagName} value "${raw}": expected an integer.`);
   }
   const value = Number(trimmed);
-  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw new Error(
-      `Invalid ${flagName} value "${raw}": expected an integer between 1 and ${max}.`,
+      `Invalid ${flagName} value "${raw}": expected an integer between ${min} and ${max}.`,
     );
   }
   return value;
+}
+
+function parsePositiveIntOption(raw: string, flagName: string, max: number): number {
+  return parseIntRangeOption(raw, flagName, 1, max);
+}
+
+function parsePreDistillMode(raw: string): 'skip' | 'auto' | 'request' {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'skip' || normalized === 'auto' || normalized === 'request') {
+    return normalized;
+  }
+  throw new Error(`Invalid --pre-distill value "${raw}": expected one of skip, auto, or request.`);
 }
 
 function resolveMatterId(positional: string | undefined, option: string | undefined): string {
@@ -190,7 +202,9 @@ export function registerCaptainOpsCli(parent: Command, ctx: PierPluginCliContext
 
   opsCmd
     .command('handover_lead [matterId]')
-    .description('Atomically hand over a Matter coordinator with mandatory authorization basis')
+    .description(
+      'Atomically hand over a Matter coordinator with quiet-window guard, optional pre-distill, and mandatory authorization basis',
+    )
     .option('--matter <id>', 'Target Matter ID')
     .requiredOption('--auth-basis <text>', 'Explicit authorization basis or circuit-breaker note')
     .option('--to-session <id>', 'Existing healthy target session ID')
@@ -198,14 +212,19 @@ export function registerCaptainOpsCli(parent: Command, ctx: PierPluginCliContext
     .option('--create-replacement', 'Create a fresh replacement session before handover')
     .option('--agent <agent>', 'Replacement session agent')
     .option('--cwd <path>', 'Replacement session working directory')
-    .option('--device <id>', 'Replacement session device ID')
+    .option('--device <id>', 'Replacement session device ID (or "local" for hub device)')
     .option('--provider <id>', 'Replacement session provider ID')
     .option('--model <id>', 'Replacement session model ID')
     .option('--title <text>', 'Replacement session title')
     .option('--prompt <text>', 'Replacement session initial prompt')
+    .option('--summary <text>', 'Optional handover summary merged with note')
     .option('--note <text>', 'Optional handover note')
     .option('--no-notify', 'Skip handover notifications')
     .option('--ask-brief', 'Ask old coordinator to summarize into shared memory')
+    .option('--pre-distill <mode>', 'Pre-handover distillation mode (skip|auto|request)')
+    .option('--distill-timeout-ms <ms>', 'Pre-distill wait timeout in ms (100..180000)')
+    .option('--no-wait-for-distill', 'Return immediately after triggering pre-distill')
+    .option('--force', 'Emergency override: bypass quiet-window guard or incomplete pre-distill')
     .option('--request-id <uuid>', 'Idempotent request ID')
     .option('--captain <id>', 'Captain ID')
     .option('--json', 'Output JSON')
@@ -225,9 +244,14 @@ export function registerCaptainOpsCli(parent: Command, ctx: PierPluginCliContext
           model?: string;
           title?: string;
           prompt?: string;
+          summary?: string;
           note?: string;
           notify?: boolean;
           askBrief?: boolean;
+          preDistill?: string;
+          distillTimeoutMs?: string;
+          waitForDistill?: boolean;
+          force?: boolean;
           requestId?: string;
           captain?: string;
           json?: boolean;
@@ -235,6 +259,12 @@ export function registerCaptainOpsCli(parent: Command, ctx: PierPluginCliContext
         command: Command,
       ) => {
         const matterId = resolveMatterId(matterIdArg, opts.matter);
+        const preDistill =
+          opts.preDistill !== undefined ? parsePreDistillMode(opts.preDistill) : undefined;
+        const distillTimeoutMs =
+          opts.distillTimeoutMs !== undefined
+            ? parseIntRangeOption(opts.distillTimeoutMs, '--distill-timeout-ms', 100, 180_000)
+            : undefined;
         const createReplacement = opts.createReplacement
           ? {
               ...(opts.agent?.trim() && { agent: opts.agent.trim() }),
@@ -259,15 +289,26 @@ export function registerCaptainOpsCli(parent: Command, ctx: PierPluginCliContext
               ...(opts.toSession?.trim() && { toSessionId: opts.toSession.trim() }),
               ...(opts.fromSession?.trim() && { fromSessionId: opts.fromSession.trim() }),
               ...(createReplacement && { createReplacement }),
+              ...(opts.summary?.trim() && { summary: opts.summary.trim() }),
               ...(opts.note?.trim() && { note: opts.note.trim() }),
               ...(opts.notify === false && { notify: false }),
               ...(opts.askBrief && { askBrief: true }),
+              ...(preDistill && { preDistill }),
+              ...(distillTimeoutMs !== undefined && { distillTimeoutMs }),
+              ...(opts.waitForDistill === false && { waitForDistill: false }),
+              ...(opts.force && { force: true }),
               ...(opts.requestId?.trim() && { requestId: opts.requestId.trim() }),
             }),
           },
         );
         if (isJsonRequested(opts.json, command)) {
           console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+        if (res.status === 'distill_requested') {
+          console.log(
+            `Requested pre-handover distillation for matter ${matterId} (sessions=${Array.isArray(res.distillSessionIds) ? res.distillSessionIds.join(',') : '-'})`,
+          );
           return;
         }
         console.log(`Handed over matter ${matterId} lead -> ${String(res.toSessionId ?? '-')}`);
