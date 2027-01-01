@@ -128,12 +128,75 @@ test('Auto Standby Web E2E: 3-step minimalist flow (setup -> auto failover -> ma
   const service = new PierService([{ adapter: mock.adapter, source: stateDir }], () => true);
   const journal = new SendJournal(stateDir);
   const quotaExhaustions = new QuotaExhaustionStore(stateDir, { clock: () => nowMs });
+  const quotaProofPlugin = {
+    protocolVersion: 1 as const,
+    id: 'test-quota-proof',
+    name: 'Test Quota Proof',
+    server(host: import('../packages/core/src/plugin.ts').PierPluginServerHost) {
+      host.registerQuotaOverviewProvider?.(async () => [
+        {
+          deviceId: 'local',
+          status: 'ready' as const,
+          views: [
+            {
+              target: {
+                deviceId: 'local',
+                sourceBindingId: 'codex',
+                owner: { kind: 'runtime' as const, agent: 'codex' },
+                quotaScopeId: 'scope-codex',
+                accountGeneration: 'gen-1',
+              },
+              capabilities: { active: 'supported' as const, passive: false },
+              freshness: 'fresh' as const,
+              connectivity: 'online' as const,
+              fetchedAt: new Date(nowMs).toISOString(),
+              current: {
+                kind: 'available' as const,
+                snapshot: {
+                  version: 1 as const,
+                  target: {
+                    deviceId: 'local',
+                    sourceBindingId: 'codex',
+                    owner: { kind: 'runtime' as const, agent: 'codex' },
+                    quotaScopeId: 'scope-codex',
+                    accountGeneration: 'gen-1',
+                  },
+                  label: 'Codex',
+                  observedAt: new Date(nowMs).toISOString(),
+                  completeness: 'complete' as const,
+                  windows: [
+                    {
+                      id: 'w1',
+                      label: '5h',
+                      metric: {
+                        kind: 'percent' as const,
+                        usedPercent: 20,
+                        remainingPercent: 80,
+                      },
+                      modelMatch: { kind: 'all' as const },
+                      source: 'active' as const,
+                      observedAt: new Date(nowMs).toISOString(),
+                      windowSeconds: 18000,
+                    },
+                  ],
+                },
+              },
+            },
+          ],
+        },
+      ]);
+    },
+  };
   const app = buildServer({
     service,
     journal,
     quotaExhaustions,
     webRoot: webDistDir,
-    plugins: [createMattersPlugin({ coalesceMs: 25 }), createStandbyPlugin({ clock: () => nowMs })],
+    plugins: [
+      createMattersPlugin({ coalesceMs: 25 }),
+      createStandbyPlugin({ clock: () => nowMs }),
+      quotaProofPlugin,
+    ],
   });
   const baseUrl = await app.listen({ host: '127.0.0.1', port: 0 });
   const api = new PierClient({ baseUrl, token: journal.token });
@@ -244,7 +307,11 @@ test('Auto Standby Web E2E: 3-step minimalist flow (setup -> auto failover -> ma
         ?.getAttribute('aria-checked') === 'true',
   );
 
-  // Add Backup Balanced (#1) and Backup Fallback (#2)
+  // Expand collapsed legacy backup channel pool and add Backup Balanced (#1) and Backup Fallback (#2)
+  const legacyPoolDetails = setupPage.locator('[data-testid="standby-legacy-pool-details"]');
+  if ((await legacyPoolDetails.getAttribute('open')) === null) {
+    await legacyPoolDetails.locator('summary').click();
+  }
   await setupPage.locator('[data-testid="standby-add-channel-btn"]').click();
   await setupPage.locator('[data-testid="standby-pick-codex:backup-balanced"]').click();
   await setupPage.locator('[data-testid="standby-pool-item-1"]').waitFor({ state: 'visible' });
@@ -300,27 +367,29 @@ test('Auto Standby Web E2E: 3-step minimalist flow (setup -> auto failover -> ma
 
   const dutyBanner = dutyPage.locator('[data-testid="standby-duty-banner"]');
   await dutyBanner.waitFor({ state: 'visible', timeout: 10_000 });
-  const headerCapsule = dutyPage.locator('[data-standby-capsule="true"]').first();
-  await headerCapsule.waitFor({ state: 'visible', timeout: 10_000 });
-  assert.match((await headerCapsule.textContent()) ?? '', /顶班中/);
+  // V5: Core native SessionGroupSwitcher owns the topbar switcher pill (zero duplicate standby capsule)
+  const groupSwitcher = dutyPage.locator('[data-testid="session-group-switcher"]');
+  await groupSwitcher.waitFor({ state: 'visible', timeout: 10_000 });
+  assert.equal(await dutyPage.locator('[data-testid="standby-compact-capsule"]').count(), 0);
+  assert.equal(await dutyPage.locator('[data-standby-capsule="true"]').count(), 0);
 
   const dutyOverflow = await dutyPage.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   assert.ok(dutyOverflow <= 2, `desktop-duty overflow ${dutyOverflow}px`);
-
-  // Open header switch popover, verify cooling & available states, capture desktop duty screenshot
-  await headerCapsule.click();
-  const popover = dutyPage.locator('[data-testid="standby-switch-popover"]');
-  await popover.waitFor({ state: 'visible', timeout: 5_000 });
-  assert.match((await popover.textContent()) ?? '', /冷却中/);
   await maybeCapture(dutyPage, 'standby-e2e-desktop-duty.png');
 
-  // Manually switch to Backup Fallback (#2)
+  // Manually switch to Backup Fallback (#2) via ThreadBanner inline picker
+  await dutyPage.locator('[data-testid="standby-banner-switch-other"]').click();
+  await dutyPage.locator('[data-testid="standby-banner-picker"]').waitFor({ state: 'visible' });
   const switchDone = dutyPage.waitForResponse(
     (res) => res.url().includes('/api/plugins/standby/switch') && res.status() === 200,
   );
-  await dutyPage.locator('[data-testid="standby-switch-option-codex:backup-fallback"]').click();
+  await dutyPage
+    .locator('[data-testid="standby-banner-picker"] button')
+    .filter({ hasText: /Backup Fallback|sol-fallback/ })
+    .first()
+    .click();
   const switchRes = await switchDone;
   const switchedBody = (await switchRes.json()) as { newSessionId: string };
   standbySessionId = switchedBody.newSessionId;
@@ -386,16 +455,19 @@ test('Auto Standby Web E2E: 3-step minimalist flow (setup -> auto failover -> ma
   await mobDarkPage
     .locator('[data-testid="standby-recovered-banner"]')
     .waitFor({ state: 'visible', timeout: 10_000 });
-  // Open bottom sheet via compact or header capsule to check mobile popover fit
-  const mobCapsule = mobDarkPage
-    .locator('[data-testid="standby-compact-capsule"], [data-testid="standby-header-capsule"]')
-    .first();
-  if (await mobCapsule.isVisible()) {
-    await mobCapsule.click();
-    await mobDarkPage
-      .locator('[data-testid="standby-switch-popover"]')
-      .waitFor({ state: 'visible', timeout: 5_000 });
-  }
+  // Open Core native SessionGroupSwitcher drawer and verify Recovered badge on origin row
+  const mobSwitcher = mobDarkPage.locator('[data-testid="session-group-switcher"]');
+  await mobSwitcher.waitFor({ state: 'visible', timeout: 10_000 });
+  await mobSwitcher.click();
+  await mobDarkPage
+    .locator('[data-testid="session-group-menu-content"]')
+    .waitFor({ state: 'visible', timeout: 5_000 });
+  assert.match(
+    (await mobDarkPage
+      .locator(`[data-testid="session-group-plugin-badge-${originSessionId}"]`)
+      .textContent()) ?? '',
+    /已恢复/,
+  );
   const mobDarkOverflow = await mobDarkPage.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );

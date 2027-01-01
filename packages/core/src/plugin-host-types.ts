@@ -187,3 +187,26 @@ export type PeerMessageContributor = (input: {
   replyMode: PeerMessageReplyMode;
   text: string;
 }) => { text: string; onAccepted?(): void };
+
+export interface DispatchProfileOverrideContext {
+  readonly role: string;
+  readonly matterId?: string;
+  readonly currentProfile?: {
+    readonly agent?: Agent;
+    readonly provider?: string;
+    readonly model?: string;
+    readonly effort?: string;
+  };
+}
+
+export interface DispatchProfileOverrideResult {
+  readonly agent?: Agent;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly reason?: string;
+}
+
+export type DispatchProfileOverrideProvider = (
+  ctx: DispatchProfileOverrideContext,
+) => Promise<DispatchProfileOverrideResult | undefined> | DispatchProfileOverrideResult | undefined;

@@ -2,6 +2,8 @@ import { createRoot } from 'react-dom/client';
 import type { PierWebPluginHost, PierWebSlotContexts } from '@ai-pier/core/plugin';
 import { EscapeAction } from './EscapeAction.tsx';
 import { HeaderCapsule } from './HeaderCapsule.tsx';
+import { QuickConfigBanner } from './QuickConfigBanner.tsx';
+import { RecipeStandbyFooter } from './RecipeStandbyFooter.tsx';
 import { SettingsPanel } from './SettingsPanel.tsx';
 import { StandbyWebStore } from './store.ts';
 import { ThreadBanner } from './ThreadBanner.tsx';
@@ -9,6 +11,69 @@ import { ThreadBanner } from './ThreadBanner.tsx';
 export function register(host: PierWebPluginHost) {
   const store = new StandbyWebStore(host);
   store.start();
+
+  const disposeQuickConfigBanner = host.registerSlot(
+    'quick-config.banner',
+    (container, initialCtx) => {
+      const root = createRoot(container, {
+        onUncaughtError: () => console.error('Pier standby quick-config banner render failed'),
+      });
+      let ctx: PierWebSlotContexts['quick-config.banner'] = initialCtx;
+      const render = () => {
+        root.render(<QuickConfigBanner store={store} isEn={ctx.isEn} />);
+      };
+      render();
+      return {
+        update(nextCtx) {
+          ctx = nextCtx;
+          render();
+        },
+        dispose() {
+          queueMicrotask(() => root.unmount());
+        },
+      };
+    },
+  );
+
+  const disposeRecipeFooter = host.registerSlot(
+    'collaboration-recipe.footer',
+    (container, initialCtx) => {
+      const root = createRoot(container, {
+        onUncaughtError: () => console.error('Pier standby recipe footer render failed'),
+      });
+      let ctx: PierWebSlotContexts['collaboration-recipe.footer'] = initialCtx;
+      const render = () => {
+        root.render(<RecipeStandbyFooter host={host} store={store} ctx={ctx} />);
+      };
+      render();
+      return {
+        update(nextCtx) {
+          ctx = nextCtx;
+          render();
+        },
+        dispose() {
+          queueMicrotask(() => root.unmount());
+        },
+      };
+    },
+  );
+
+  const disposeMemberBadge = host.registerSessionGroupMemberBadgeProvider?.((ctx) => {
+    if (ctx.isActive) return undefined;
+    const recovered = store
+      .getSnapshot()
+      .activeDuties.some(
+        (d) =>
+          d.status === 'origin_recovered' &&
+          !d.dismissedReturnAt &&
+          d.originSessionId === ctx.sessionId,
+      );
+    if (!recovered) return undefined;
+    return {
+      label: ctx.isEn ? 'Recovered' : '已恢复',
+      tone: 'active',
+    };
+  });
 
   const disposeSettings = host.registerSlot('settings.plugin', (container, initialCtx) => {
     const root = createRoot(container, {
@@ -46,31 +111,6 @@ export function register(host: PierWebPluginHost) {
             isEn={ctx.isEn}
             compact={false}
           />,
-        );
-      };
-      render();
-      return {
-        update(nextCtx) {
-          ctx = nextCtx;
-          render();
-        },
-        dispose() {
-          queueMicrotask(() => root.unmount());
-        },
-      };
-    },
-  );
-
-  const disposeHeaderCompact = host.registerSlot(
-    'session.header.compact',
-    (container, initialCtx) => {
-      const root = createRoot(container, {
-        onUncaughtError: () => console.error('Pier standby compact capsule render failed'),
-      });
-      let ctx: PierWebSlotContexts['session.header.compact'] = initialCtx;
-      const render = () => {
-        root.render(
-          <HeaderCapsule host={host} store={store} session={ctx.session} isEn={ctx.isEn} compact />,
         );
       };
       render();
@@ -127,9 +167,11 @@ export function register(host: PierWebPluginHost) {
   });
 
   return () => {
+    disposeQuickConfigBanner();
+    disposeRecipeFooter();
+    disposeMemberBadge?.();
     disposeSettings();
     disposeHeaderActions();
-    disposeHeaderCompact();
     disposeThreadTop();
     disposeEscape();
     store.dispose();

@@ -72,7 +72,8 @@ export function HeaderCapsule({ host, store, session, isEn, compact }: HeaderCap
     };
   }, [open]);
 
-  if (compact && !duty) return null;
+  // Avoid duplicating Core's native SessionGroupSwitcher in the topbar when grouped.
+  if (compact || duty?.groupId) return null;
   if (!duty && !hasPool) return null;
 
   const isRecovered = duty?.status === 'origin_recovered';

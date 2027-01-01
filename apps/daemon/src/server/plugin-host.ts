@@ -1,6 +1,7 @@
 import type { FastifyRequest } from 'fastify';
 import { PierError, type PierEvent, type ReplySettings } from '@ai-pier/core';
 import type {
+  DispatchProfileOverrideProvider,
   PluginAttentionFilter,
   PluginAttentionProvider,
   PluginSessionTopologyProvider,
@@ -67,6 +68,10 @@ export function createPluginHost(context: RoutingContext) {
   const sessionProtectionProviders: Array<{
     pluginId: string;
     provider: SessionProtectionProvider;
+  }> = [];
+  const dispatchProfileOverrideProviders: Array<{
+    pluginId: string;
+    provider: DispatchProfileOverrideProvider;
   }> = [];
   const successionRegistry = createSessionSuccessionRegistry((fields, message) => {
     app.log.warn(fields, message);
@@ -395,6 +400,7 @@ export function createPluginHost(context: RoutingContext) {
     attentionFilters,
     sessionTopologyProviders,
     sessionProtectionProviders,
+    dispatchProfileOverrideProviders,
     successionRegistry,
     scopedShareRegistry,
     scopedShareHost,

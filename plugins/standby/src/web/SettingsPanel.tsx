@@ -183,158 +183,193 @@ export function SettingsPanel({ store, isEn }: SettingsPanelProps) {
         )}
       </section>
 
-      {/* 2. Priority pool list */}
-      <section className="pstb-card">
-        <div className="pstb-head">
-          <div className="pstb-copy">
-            <h5>{isEn ? 'Standby order' : '顶班顺位'}</h5>
-            <span className="pstb-muted">
-              {isEn
-                ? 'Drag or reorder — channels higher in the list are picked first.'
-                : '上下调整顺序，排前面的优先接力。'}
-            </span>
+      {/* 2. Linked recipe summary (V5 primary path) + legacy priority pool collapsed */}
+      {policy.linkedRecipe && (
+        <section className="pstb-card" data-testid="standby-linked-recipe-summary">
+          <div className="pstb-head">
+            <div className="pstb-copy">
+              <h5>{isEn ? 'Linked standby recipe' : '当前关联替补方案'}</h5>
+              <span className="pstb-muted">
+                {isEn
+                  ? `${policy.linkedRecipe.primaryRecipeName ?? policy.linkedRecipe.primaryRecipeId ?? 'Primary'} → ${policy.linkedRecipe.standbyRecipeName ?? policy.linkedRecipe.standbyRecipeId}`
+                  : `${policy.linkedRecipe.primaryRecipeName ?? policy.linkedRecipe.primaryRecipeId ?? '当前主力方案'} → ${policy.linkedRecipe.standbyRecipeName ?? policy.linkedRecipe.standbyRecipeId}`}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="pstb-btn"
+              disabled={saving}
+              onClick={() =>
+                void commit(
+                  { linkedRecipe: null },
+                  isEn ? 'Unlinked standby recipe' : '已取消关联替补方案',
+                )
+              }
+            >
+              {isEn ? 'Unlink' : '取消关联'}
+            </button>
           </div>
-        </div>
+        </section>
+      )}
 
-        {policy.priorityPool.length === 0 ? (
-          <div className="pstb-empty" data-testid="standby-pool-empty">
+      <details
+        className="pstb-advanced"
+        data-testid="standby-legacy-pool-details"
+        open={policy.priorityPool.length > 0 && !policy.linkedRecipe}
+      >
+        <summary>
+          <strong>
+            {isEn ? 'Advanced: Legacy backup channel pool' : '高级：旧版备用通道顺位池'}
+          </strong>
+          <span className="pstb-muted">
             {isEn
-              ? 'No backup channels added yet. Click below to pick from your available channels.'
-              : '还没有配置备用通道，点击下方按钮从本机已有通道中勾选接入。'}
-          </div>
-        ) : (
-          <ul className="pstb-pool-list" data-testid="standby-pool-list">
-            {policy.priorityPool.map((entry, idx) => {
-              const live =
-                candidateByKey.get(entry.id) ??
-                candidateByKey.get(`${entry.agent}:${entry.provider}`);
-              const cooling = live?.status === 'cooling';
-              return (
-                <li
-                  key={entry.id}
-                  className={'pstb-pool-item' + (dragIdx === idx ? ' is-dragging' : '')}
-                  data-testid={`standby-pool-item-${idx + 1}`}
-                  draggable
-                  onDragStart={handleDragStart(idx)}
-                  onDragOver={(e) => e.preventDefault()}
-                  onDrop={handleDrop(idx)}
-                  onDragEnd={() => setDragIdx(null)}
-                >
-                  <span className="pstb-rank" aria-hidden="true">
-                    #{idx + 1}
-                  </span>
-                  <div className="pstb-pool-info">
-                    <strong>{entry.label}</strong>
-                    <span className="pstb-pool-sub">
-                      {entry.model
-                        ? `${entry.agent} · ${entry.model}`
-                        : `${entry.agent} · ${entry.provider}`}
-                    </span>
-                  </div>
-                  <span className={'pstb-status-pill ' + (cooling ? 'is-cooling' : 'is-available')}>
-                    <i aria-hidden="true" />
-                    {cooling ? (isEn ? 'Cooling' : '冷却中') : isEn ? 'Available' : '可用'}
-                  </span>
-                  <div className="pstb-item-controls">
-                    <button
-                      type="button"
-                      className="pstb-icon-btn"
-                      data-testid={`standby-move-up-${idx + 1}`}
-                      aria-label={isEn ? 'Move up' : '上移'}
-                      title={isEn ? 'Move up' : '上移'}
-                      disabled={saving || idx === 0}
-                      onClick={() => moveItem(idx, idx - 1)}
-                    >
-                      ↑
-                    </button>
-                    <button
-                      type="button"
-                      className="pstb-icon-btn"
-                      data-testid={`standby-move-down-${idx + 1}`}
-                      aria-label={isEn ? 'Move down' : '下移'}
-                      title={isEn ? 'Move down' : '下移'}
-                      disabled={saving || idx === policy.priorityPool.length - 1}
-                      onClick={() => moveItem(idx, idx + 1)}
-                    >
-                      ↓
-                    </button>
-                    <button
-                      type="button"
-                      className="pstb-icon-btn is-danger"
-                      data-testid={`standby-remove-${idx + 1}`}
-                      aria-label={isEn ? 'Remove' : '移除'}
-                      title={isEn ? 'Remove' : '移除'}
-                      disabled={saving}
-                      onClick={() => removeItem(entry.id)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-
-        <div className="pstb-add-wrap">
-          <button
-            type="button"
-            className="pstb-add-btn"
-            data-testid="standby-add-channel-btn"
-            disabled={saving}
-            onClick={() => {
-              void store.refresh();
-              setPickerOpen((open) => !open);
-            }}
-          >
-            {isEn ? '+ Add backup channel' : '+ 添加备用通道'}
-          </button>
-
-          {pickerOpen && (
-            <div className="pstb-picker-panel" data-testid="standby-candidate-picker">
-              {addableCandidates.length === 0 ? (
-                <span className="pstb-muted">
-                  {isEn
-                    ? 'All discovered channels are already in the standby list.'
-                    : '本机已发现的通道均已加入顶班顺位。'}
-                </span>
-              ) : (
-                addableCandidates.map((cand) => (
-                  <button
-                    key={cand.id}
-                    type="button"
-                    className="pstb-picker-option"
-                    data-testid={`standby-pick-${cand.id}`}
-                    onClick={() => addCandidate(cand)}
+              ? 'Optional fallback when not using linked collaboration recipes in Quick Config.'
+              : '已在「常用配置 → 协作方案」关联替补方案时无需配置此项；仅用于旧版顺位池兼容。'}
+          </span>
+        </summary>
+        <div className="pstb-advanced-body">
+          {policy.priorityPool.length === 0 ? (
+            <div className="pstb-empty" data-testid="standby-pool-empty">
+              {isEn
+                ? 'No backup channels added yet. Click below to pick from your available channels.'
+                : '还没有配置备用通道，点击下方按钮从本机已有通道中勾选接入。'}
+            </div>
+          ) : (
+            <ul className="pstb-pool-list" data-testid="standby-pool-list">
+              {policy.priorityPool.map((entry, idx) => {
+                const live =
+                  candidateByKey.get(entry.id) ??
+                  candidateByKey.get(`${entry.agent}:${entry.provider}`);
+                const cooling = live?.status === 'cooling';
+                return (
+                  <li
+                    key={entry.id}
+                    className={'pstb-pool-item' + (dragIdx === idx ? ' is-dragging' : '')}
+                    data-testid={`standby-pool-item-${idx + 1}`}
+                    draggable
+                    onDragStart={handleDragStart(idx)}
+                    onDragOver={(e) => e.preventDefault()}
+                    onDrop={handleDrop(idx)}
+                    onDragEnd={() => setDragIdx(null)}
                   >
+                    <span className="pstb-rank" aria-hidden="true">
+                      #{idx + 1}
+                    </span>
                     <div className="pstb-pool-info">
-                      <strong>{cand.label}</strong>
+                      <strong>{entry.label}</strong>
                       <span className="pstb-pool-sub">
-                        {cand.agentLabel} · {cand.providerLabel}
+                        {entry.model
+                          ? `${entry.agent} · ${entry.model}`
+                          : `${entry.agent} · ${entry.provider}`}
                       </span>
                     </div>
                     <span
-                      className={
-                        'pstb-status-pill ' +
-                        (cand.status === 'cooling' ? 'is-cooling' : 'is-available')
-                      }
+                      className={'pstb-status-pill ' + (cooling ? 'is-cooling' : 'is-available')}
                     >
                       <i aria-hidden="true" />
-                      {cand.status === 'cooling'
-                        ? isEn
-                          ? 'Cooling'
-                          : '冷却中'
-                        : isEn
-                          ? 'Available'
-                          : '可用'}
+                      {cooling ? (isEn ? 'Cooling' : '冷却中') : isEn ? 'Available' : '可用'}
                     </span>
-                  </button>
-                ))
-              )}
-            </div>
+                    <div className="pstb-item-controls">
+                      <button
+                        type="button"
+                        className="pstb-icon-btn"
+                        data-testid={`standby-move-up-${idx + 1}`}
+                        aria-label={isEn ? 'Move up' : '上移'}
+                        title={isEn ? 'Move up' : '上移'}
+                        disabled={saving || idx === 0}
+                        onClick={() => moveItem(idx, idx - 1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="pstb-icon-btn"
+                        data-testid={`standby-move-down-${idx + 1}`}
+                        aria-label={isEn ? 'Move down' : '下移'}
+                        title={isEn ? 'Move down' : '下移'}
+                        disabled={saving || idx === policy.priorityPool.length - 1}
+                        onClick={() => moveItem(idx, idx + 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="pstb-icon-btn is-danger"
+                        data-testid={`standby-remove-${idx + 1}`}
+                        aria-label={isEn ? 'Remove' : '移除'}
+                        title={isEn ? 'Remove' : '移除'}
+                        disabled={saving}
+                        onClick={() => removeItem(entry.id)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
           )}
+
+          <div className="pstb-add-wrap">
+            <button
+              type="button"
+              className="pstb-add-btn"
+              data-testid="standby-add-channel-btn"
+              disabled={saving}
+              onClick={() => {
+                void store.refresh();
+                setPickerOpen((open) => !open);
+              }}
+            >
+              {isEn ? '+ Add backup channel' : '+ 添加备用通道'}
+            </button>
+
+            {pickerOpen && (
+              <div className="pstb-picker-panel" data-testid="standby-candidate-picker">
+                {addableCandidates.length === 0 ? (
+                  <span className="pstb-muted">
+                    {isEn
+                      ? 'All discovered channels are already in the standby list.'
+                      : '本机已发现的通道均已加入顶班顺位。'}
+                  </span>
+                ) : (
+                  addableCandidates.map((cand) => (
+                    <button
+                      key={cand.id}
+                      type="button"
+                      className="pstb-picker-option"
+                      data-testid={`standby-pick-${cand.id}`}
+                      onClick={() => addCandidate(cand)}
+                    >
+                      <div className="pstb-pool-info">
+                        <strong>{cand.label}</strong>
+                        <span className="pstb-pool-sub">
+                          {cand.agentLabel} · {cand.providerLabel}
+                        </span>
+                      </div>
+                      <span
+                        className={
+                          'pstb-status-pill ' +
+                          (cand.status === 'cooling' ? 'is-cooling' : 'is-available')
+                        }
+                      >
+                        <i aria-hidden="true" />
+                        {cand.status === 'cooling'
+                          ? isEn
+                            ? 'Cooling'
+                            : '冷却中'
+                          : isEn
+                            ? 'Available'
+                            : '可用'}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
         </div>
-      </section>
+      </details>
 
       {/* 3. Scope */}
       <section className="pstb-card">

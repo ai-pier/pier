@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { PierError, type TrustDomain } from '@ai-pier/core';
 import type { StandbyEngineContext } from './engine-context.ts';
 import { executeStandbyHandover, type ClassifiedStandbyTarget } from './engine-handover.ts';
-import type { StandbyDuty } from './model.ts';
+import type { StandbyDuty, StandbyRoleScope } from './model.ts';
 import type { StandaloneRedirectWrite, UpdateDutyPatch } from './store-types.ts';
 
 export const CLEAR_PENDING_DUTY_FIELDS: Omit<UpdateDutyPatch, 'updatedAt'> = {
@@ -89,6 +89,8 @@ export async function commitDurableSwitch(
     reason: string;
     originLabel: string;
     originChannelKey: string;
+    groupId?: string;
+    roleScope?: StandbyRoleScope;
   },
 ): Promise<StandbyDuty> {
   const commitIso = ctx.nowIso();
@@ -113,6 +115,8 @@ export async function commitDurableSwitch(
         standbyProvider: params.target.provider,
         standbyModel: params.target.model ?? null,
         standbyEffort: params.target.effort ?? null,
+        ...(params.groupId !== undefined && { groupId: params.groupId }),
+        ...(params.roleScope !== undefined && { roleScope: params.roleScope }),
         status: 'on_duty',
         switchedAt: commitIso,
         recoveredAt: null,
@@ -222,6 +226,7 @@ export async function executeDurableSwitch(
     origin: ChannelDescriptor;
     target: ChannelDescriptor;
     sourceTrustDomain?: TrustDomain;
+    roleScope?: StandbyRoleScope;
     reason: string;
     note: string;
     request?: unknown;
@@ -276,6 +281,7 @@ export async function executeDurableSwitch(
       ...(params.target.model && { standbyModel: params.target.model }),
       ...(params.target.effort && { standbyEffort: params.target.effort }),
       ...(params.sourceTrustDomain && { trustDomain: params.sourceTrustDomain }),
+      ...(params.roleScope && { roleScope: params.roleScope }),
       status: 'switching',
       switchedAt: nowIso,
       lastReason: params.reason,
@@ -294,6 +300,7 @@ export async function executeDurableSwitch(
   }
 
   let toSessionId: string;
+  let groupId: string | undefined;
   try {
     const handover = await executeStandbyHandover(ctx.host, {
       fromSessionId: params.fromSessionId,
@@ -310,6 +317,7 @@ export async function executeDurableSwitch(
       request: params.request,
     });
     toSessionId = handover.toSessionId;
+    groupId = handover.groupId;
   } catch (err) {
     if (await shouldRollbackFailedSwitch(ctx, pendingDuty, requestId, params.fromSessionId)) {
       await rollbackPendingSwitch(ctx, pendingDuty);
@@ -326,6 +334,8 @@ export async function executeDurableSwitch(
     reason: params.reason,
     originLabel: params.activeDuty?.originLabel ?? params.origin.label,
     originChannelKey: params.activeDuty?.originChannelKey ?? params.origin.channelKey,
+    ...(groupId && { groupId }),
+    ...(params.roleScope && { roleScope: params.roleScope }),
   });
   return { duty, newSessionId: toSessionId };
 }

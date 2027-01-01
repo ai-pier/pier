@@ -29,6 +29,11 @@ export const defaultStandbyScheduler: StandbyScheduler = {
   },
 };
 
+export interface ObservedRecoveryProof {
+  remainingPercent: number;
+  observedAtMs: number;
+}
+
 export interface StandbyEngineContext {
   readonly store: StandbyStoreLike;
   readonly host: PierPluginServerHost;
@@ -36,6 +41,7 @@ export interface StandbyEngineContext {
   readonly scheduler: StandbyScheduler;
   readonly maxEvents: number;
   readonly inFlightLocks: Set<string>;
+  readonly observedRecoveryProofs: Map<string, ObservedRecoveryProof>;
   scheduleRecoveryCheck: () => void;
   nowIso(): string;
   recordEvent(input: {
@@ -68,6 +74,7 @@ export function createStandbyEngineContext(params: {
   maxEvents: number;
 }): StandbyEngineContext {
   const inFlightLocks = new Set<string>();
+  const observedRecoveryProofs = new Map<string, ObservedRecoveryProof>();
   const nowIso = () => new Date(params.now()).toISOString();
 
   return {
@@ -77,6 +84,7 @@ export function createStandbyEngineContext(params: {
     scheduler: params.scheduler ?? defaultStandbyScheduler,
     maxEvents: params.maxEvents,
     inFlightLocks,
+    observedRecoveryProofs,
     scheduleRecoveryCheck: () => {},
     nowIso,
     async recordEvent(input) {

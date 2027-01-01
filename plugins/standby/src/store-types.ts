@@ -5,6 +5,8 @@ import type {
   StandbyPendingAction,
   StandbyPolicy,
   StandbyPolicyPutInput,
+  StandbyRoleScope,
+  StandbyWorkerDuty,
 } from './model.ts';
 
 export interface ListDutiesFilter {
@@ -22,6 +24,8 @@ export interface UpdateDutyPatch {
   standbyProvider?: string;
   standbyModel?: string | null;
   standbyEffort?: string | null;
+  roleScope?: StandbyRoleScope | null;
+  groupId?: string | null;
   status?: StandbyDutyStatus;
   switchedAt?: string;
   recoveredAt?: string | null;
@@ -113,5 +117,10 @@ export interface StandbyStoreLike {
     maxEvents?: number,
   ): StandbyEventRecord | Promise<StandbyEventRecord>;
   listEvents(limit?: number): StandbyEventRecord[] | Promise<StandbyEventRecord[]>;
+  getWorkerStandby(): StandbyWorkerDuty | null | Promise<StandbyWorkerDuty | null>;
+  setWorkerStandby(
+    state: StandbyWorkerDuty | null,
+    nowIso: string,
+  ): StandbyWorkerDuty | null | Promise<StandbyWorkerDuty | null>;
   close(): void | Promise<void>;
 }

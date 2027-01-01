@@ -18,6 +18,9 @@ import type {
 import type {
   CallDevicePluginOptions,
   DefaultPermissionModeResolver,
+  DispatchProfileOverrideContext,
+  DispatchProfileOverrideProvider,
+  DispatchProfileOverrideResult,
   HumanSendLifecycleEvent,
   ListDevicesOptions,
   OpenDeviceStreamOptions,
@@ -476,6 +479,12 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
     /** Supervising coordinator session for delegated children. */
     supervisorSessionId?: string;
   }): Promise<Receipt>;
+  /** Register a generic dispatch profile override provider for automated work routing. */
+  registerDispatchProfileOverrideProvider?(provider: DispatchProfileOverrideProvider): () => void;
+  /** Resolve an optional dispatch profile override across registered providers. */
+  resolveDispatchProfileOverride?(
+    ctx: DispatchProfileOverrideContext,
+  ): Promise<DispatchProfileOverrideResult | undefined>;
   /** Optional generic host port for registering scoped share providers. */
   readonly scopedShare?: PierScopedShareHost;
   /** Register an atomic switch hook invoked when a logical session group changes its active member. */

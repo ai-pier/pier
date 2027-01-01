@@ -6,6 +6,8 @@ import type {
   StandbyPolicy,
   StandbyPolicyPutInput,
   StandbyReturnInput,
+  StandbyReturnRecipeInput,
+  StandbyReturnRecipeResponse,
   StandbyReturnResponse,
   StandbyStatusResponse,
   StandbySwitchInput,
@@ -72,11 +74,27 @@ export class StandbyClient {
     });
   }
 
-  dismissReturn(input: StandbyDismissReturnInput): Promise<{ duty: StandbyDuty }> {
-    return this.client.requestJson<{ duty: StandbyDuty }>('/api/plugins/standby/dismiss-return', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    });
+  returnRecipe(input: StandbyReturnRecipeInput = {}): Promise<StandbyReturnRecipeResponse> {
+    return this.client.requestJson<StandbyReturnRecipeResponse>(
+      '/api/plugins/standby/return-recipe',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+  }
+
+  dismissReturn(
+    input: StandbyDismissReturnInput,
+  ): Promise<{ duty?: StandbyDuty; dismissedWorker?: boolean }> {
+    return this.client.requestJson<{ duty?: StandbyDuty; dismissedWorker?: boolean }>(
+      '/api/plugins/standby/dismiss-return',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
   }
 }

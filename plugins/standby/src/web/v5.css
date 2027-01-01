@@ -1,0 +1,158 @@
+/* Auto Standby — V5 Quick Config Banner & Collaboration Recipe Footer */
+
+.pstb-recipe-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 10px;
+  border-top: 1px dashed var(--pier-border);
+  font-size: 12.5px;
+  color: var(--pier-text);
+}
+
+.pstb-recipe-footer-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.pstb-recipe-link-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 500;
+  color: var(--pier-muted);
+  white-space: nowrap;
+}
+
+.pstb-recipe-link-branch {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--pier-muted);
+}
+
+.pstb-recipe-link-select {
+  flex: 1 1 180px;
+  min-width: 140px;
+  max-width: 280px;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-border);
+  background: var(--pier-surface);
+  color: var(--pier-text);
+  font-size: 12.5px;
+}
+
+.pstb-recipe-link-select:focus-visible {
+  outline: 2px solid var(--pier-accent);
+  outline-offset: 1px;
+}
+
+.pstb-recipe-footer-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.pstb-recipe-toggle-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.pstb-recipe-toggle-text {
+  font-size: 12px;
+  color: var(--pier-muted);
+  white-space: nowrap;
+}
+
+.pstb-recipe-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: var(--pier-radius-sm);
+  color: var(--pier-muted);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pstb-recipe-link-btn:hover {
+  color: var(--pier-text);
+  background: var(--pier-hover-fill);
+}
+
+.pstb-qc-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  border-radius: var(--pier-radius-md);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.pstb-qc-banner.is-duty {
+  background: var(--pier-warning-bg);
+  border: 1px solid var(--pier-warning-border);
+  color: var(--pier-warning);
+}
+
+.pstb-qc-banner.is-recovered {
+  background: var(--pier-success-bg);
+  border: 1px solid var(--pier-border);
+  color: var(--pier-success);
+}
+
+.pstb-qc-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.pstb-qc-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.pstb-qc-text {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.pstb-qc-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+@media (max-width: 640px) {
+  .pstb-recipe-link-select {
+    max-width: none;
+    width: 100%;
+    flex: 1 1 100%;
+  }
+
+  .pstb-recipe-footer-controls {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
+
+  .pstb-qc-banner {
+    padding: 10px 12px;
+  }
+}

@@ -7,12 +7,16 @@ import {
   type StandbyEventRecord,
   type StandbyPolicy,
   type StandbyPolicyPutInput,
+  type StandbyWorkerDuty,
 } from './model.ts';
 import {
   ACTIVE_DUTY_STATUS_SQL,
   collectDutyPatchColumns,
+  DUTY_INSERT_COLUMNS,
   DUTY_MIGRATION_COLUMNS,
+  dutyInsertValues,
   hydratePolicyRow,
+  hydrateWorkerStandbyRow,
   mapDutyRow,
   mapEventRow,
   mapUniqueConstraintError,
@@ -75,6 +79,8 @@ export class SqliteStandbyStore implements StandbyStoreLike {
         standby_model TEXT,
         standby_effort TEXT,
         trust_domain TEXT,
+        role_scope TEXT,
+        group_id TEXT,
         status TEXT NOT NULL,
         switched_at TEXT NOT NULL,
         recovered_at TEXT,
@@ -167,6 +173,12 @@ export class SqliteStandbyStore implements StandbyStoreLike {
 
       CREATE INDEX IF NOT EXISTS idx_standby_events_created
         ON standby_events(created_at DESC, seq DESC);
+
+      CREATE TABLE IF NOT EXISTS standby_worker_state (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        state_json TEXT,
+        updated_at TEXT NOT NULL
+      );
     `);
   }
 
@@ -341,65 +353,13 @@ export class SqliteStandbyStore implements StandbyStoreLike {
       const seqRow = this.db
         .prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM standby_duties')
         .get() as { next_seq: number };
+      const cols = ['seq', ...DUTY_INSERT_COLUMNS].join(', ');
+      const placeholders = Array.from({ length: DUTY_INSERT_COLUMNS.length + 1 }, () => '?').join(
+        ', ',
+      );
       this.db
-        .prepare(
-          `INSERT INTO standby_duties (
-            id, seq, matter_id, target_kind, origin_session_id, standby_session_id,
-            origin_channel_key, origin_label, standby_channel_key, standby_label,
-            origin_agent, origin_provider, origin_model, origin_effort,
-            standby_agent, standby_provider, standby_model, standby_effort,
-            trust_domain, status, switched_at, recovered_at, returned_at,
-            last_reason, dismissed_return_at,
-            pending_request_id, pending_action, pending_from_session_id,
-            pending_target_channel_key, pending_target_label, pending_target_agent,
-            pending_target_provider, pending_target_model, pending_target_effort,
-            pending_reason, pending_previous_status, next_recovery_check_at,
-            updated_at
-          ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-          )`,
-        )
-        .run(
-          duty.id,
-          seqRow.next_seq,
-          duty.matterId ?? null,
-          duty.targetKind,
-          duty.originSessionId,
-          duty.standbySessionId,
-          duty.originChannelKey,
-          duty.originLabel,
-          duty.standbyChannelKey,
-          duty.standbyLabel,
-          duty.originAgent,
-          duty.originProvider,
-          duty.originModel ?? null,
-          duty.originEffort ?? null,
-          duty.standbyAgent,
-          duty.standbyProvider,
-          duty.standbyModel ?? null,
-          duty.standbyEffort ?? null,
-          duty.trustDomain ?? null,
-          duty.status,
-          duty.switchedAt,
-          duty.recoveredAt ?? null,
-          duty.returnedAt ?? null,
-          duty.lastReason ?? null,
-          duty.dismissedReturnAt ?? null,
-          duty.pendingRequestId ?? null,
-          duty.pendingAction ?? null,
-          duty.pendingFromSessionId ?? null,
-          duty.pendingTargetChannelKey ?? null,
-          duty.pendingTargetLabel ?? null,
-          duty.pendingTargetAgent ?? null,
-          duty.pendingTargetProvider ?? null,
-          duty.pendingTargetModel ?? null,
-          duty.pendingTargetEffort ?? null,
-          duty.pendingReason ?? null,
-          duty.pendingPreviousStatus ?? null,
-          duty.nextRecoveryCheckAt ?? null,
-          duty.updatedAt,
-        );
+        .prepare(`INSERT INTO standby_duties (${cols}) VALUES (${placeholders})`)
+        .run(seqRow.next_seq, ...dutyInsertValues(duty));
       this.db.exec('COMMIT');
       return duty;
     } catch (err) {
@@ -580,5 +540,32 @@ export class SqliteStandbyStore implements StandbyStoreLike {
       )
       .all(bounded) as unknown as EventRow[];
     return rows.map(mapEventRow);
+  }
+
+  getWorkerStandby(): StandbyWorkerDuty | null {
+    const row = this.db
+      .prepare('SELECT state_json FROM standby_worker_state WHERE id = 1')
+      .get() as { state_json: string | null } | undefined;
+    return hydrateWorkerStandbyRow(row);
+  }
+
+  setWorkerStandby(state: StandbyWorkerDuty | null, nowIso: string): StandbyWorkerDuty | null {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO standby_worker_state (id, state_json, updated_at)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(state ? JSON.stringify(state) : null, nowIso);
+      this.db.exec('COMMIT');
+      return state;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 }

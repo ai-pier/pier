@@ -3,13 +3,18 @@ import type { PierWebPluginHost } from '@ai-pier/core/plugin';
 import type {
   StandbyCandidate,
   StandbyCandidatesResponse,
+  StandbyDismissReturnInput,
   StandbyDuty,
   StandbyPolicy,
   StandbyPolicyPutInput,
+  StandbyReturnRecipeInput,
+  StandbyReturnRecipeResponse,
   StandbyReturnResponse,
+  StandbyRoleScope,
   StandbyStatusResponse,
   StandbySwitchInput,
   StandbySwitchResponse,
+  StandbyWorkerDuty,
 } from '../model.ts';
 
 export interface StandbySnapshot {
@@ -17,6 +22,8 @@ export interface StandbySnapshot {
   error?: string;
   policy?: StandbyPolicy;
   activeDuties: StandbyDuty[];
+  activeWorkerStandby?: StandbyWorkerDuty | null;
+  effectiveRoleScope?: StandbyRoleScope;
   duties: StandbyDuty[];
   candidates: StandbyCandidate[];
   matters: StandbyStatusResponse['matters'];
@@ -105,6 +112,8 @@ export class StandbyWebStore {
           loading: false,
           policy: status.policy,
           activeDuties: status.activeDuties,
+          activeWorkerStandby: status.activeWorkerStandby ?? null,
+          ...(status.effectiveRoleScope && { effectiveRoleScope: status.effectiveRoleScope }),
           duties: status.duties,
           candidates: cand.candidates,
           matters: status.matters,
@@ -117,6 +126,7 @@ export class StandbyWebStore {
         };
       }
       this.emit();
+      this.host.invalidate();
     })();
     this.inFlight = task;
     try {
@@ -169,7 +179,21 @@ export class StandbyWebStore {
     return res;
   }
 
-  async dismissReturn(input: { dutyId?: string; sessionId?: string }): Promise<void> {
+  async returnRecipe(input: StandbyReturnRecipeInput = {}): Promise<StandbyReturnRecipeResponse> {
+    const res = await this.host.request<StandbyReturnRecipeResponse>(
+      '/api/plugins/standby/return-recipe',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(input),
+      },
+    );
+    await this.refresh();
+    this.host.refreshCatalog();
+    return res;
+  }
+
+  async dismissReturn(input: StandbyDismissReturnInput): Promise<void> {
     await this.host.request('/api/plugins/standby/dismiss-return', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

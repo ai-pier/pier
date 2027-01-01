@@ -405,7 +405,8 @@ export class CaptainRoutingService {
       throw new PierError('coordinator_unavailable', '目标事项当前无在线可用主控。', 409);
     }
 
-    const targetSessionId = candidate.activeCoordinatorSessionId;
+    const initialTargetSessionId = candidate.activeCoordinatorSessionId;
+    const logicalTarget = `matter:${candidate.matterId}`;
     const requestId = route.requestId ?? randomUUID();
 
     const claimed = await this.store.claimRoute(route.id, route.version, {
@@ -413,17 +414,18 @@ export class CaptainRoutingService {
       requestId,
       action: 'dispatch_existing',
       targetMatterId: candidate.matterId,
-      targetSessionId,
+      targetSessionId: initialTargetSessionId,
     });
     if (!claimed) {
       throw new PierError('version_conflict', '路由状态已变更，请勿重复提交。', 409);
     }
 
+    let sendReceipt: Receipt | undefined;
     try {
-      await this.host.requestAs<Receipt>(subject, {
+      sendReceipt = await this.host.requestAs<Receipt>(subject, {
         origin: 'automation',
         method: 'POST',
-        url: `/api/sessions/${encodeURIComponent(targetSessionId)}/messages`,
+        url: `/api/sessions/${encodeURIComponent(logicalTarget)}/messages`,
         payload: {
           text: formatCaptainRouteEnvelope({
             routeId: claimed.id,
@@ -447,13 +449,20 @@ export class CaptainRoutingService {
       throw error;
     }
 
+    const receiptSessionId =
+      sendReceipt?.sessionId && !sendReceipt.sessionId.includes(':')
+        ? sendReceipt.sessionId
+        : undefined;
+    const landedSessionId =
+      sendReceipt?.resolvedSessionId ?? receiptSessionId ?? initialTargetSessionId;
+
     const receipt: CaptainRouteReceipt = {
       id: claimed.id,
       captainId: captain.id,
       sourceTurnId: claimed.sourceTurnId,
       action: 'existing',
       targetMatterId: candidate.matterId,
-      targetSessionId,
+      targetSessionId: landedSessionId,
       label: candidate.title,
       status: candidate.status === 'running' ? 'running' : 'queued',
       worktreeManaged: false,
@@ -464,6 +473,7 @@ export class CaptainRoutingService {
       (await this.store.updateRoute(claimed.id, {
         expectedVersion: claimed.version,
         state: 'delivered',
+        targetSessionId: landedSessionId,
         receipt,
       })) ?? claimed;
 
@@ -471,12 +481,12 @@ export class CaptainRoutingService {
       type: 'route.dispatched',
       ownerId: captain.ownerId,
       resourceId: delivered.id,
-      sessionId: targetSessionId,
+      sessionId: landedSessionId,
       payload: {
         captainId: captain.id,
         action: 'existing',
         targetMatterId: candidate.matterId,
-        targetSessionId,
+        targetSessionId: landedSessionId,
         label: receipt.label,
         worktreeManaged: false,
       },

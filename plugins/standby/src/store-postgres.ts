@@ -6,12 +6,16 @@ import {
   type StandbyEventRecord,
   type StandbyPolicy,
   type StandbyPolicyPutInput,
+  type StandbyWorkerDuty,
 } from './model.ts';
 import {
   ACTIVE_DUTY_STATUS_SQL,
   collectDutyPatchColumns,
+  DUTY_INSERT_COLUMNS,
   DUTY_MIGRATION_COLUMNS,
+  dutyInsertValues,
   hydratePolicyRow,
+  hydrateWorkerStandbyRow,
   mapDutyRow,
   mapEventRow,
   mapUniqueConstraintError,
@@ -41,6 +45,7 @@ export class PostgresStandbyStore implements StandbyStoreLike {
   private readonly redirectsTable: string;
   private readonly eventsTable: string;
   private readonly eventsSeq: string;
+  private readonly workerStateTable: string;
 
   constructor(db: PluginPostgresDatabaseContext) {
     this.db = db;
@@ -50,6 +55,7 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     this.redirectsTable = q(db.schema, 'standby_redirects');
     this.eventsTable = q(db.schema, 'standby_events');
     this.eventsSeq = q(db.schema, 'standby_events_seq');
+    this.workerStateTable = q(db.schema, 'standby_worker_state');
   }
 
   async init(): Promise<void> {
@@ -85,6 +91,8 @@ export class PostgresStandbyStore implements StandbyStoreLike {
           standby_model TEXT,
           standby_effort TEXT,
           trust_domain TEXT,
+          role_scope TEXT,
+          group_id TEXT,
           status TEXT NOT NULL,
           switched_at TEXT NOT NULL,
           recovered_at TEXT,
@@ -185,6 +193,13 @@ export class PostgresStandbyStore implements StandbyStoreLike {
       await tx.query(`
         CREATE INDEX IF NOT EXISTS idx_standby_events_created
           ON ${this.eventsTable}(created_at DESC, seq DESC)
+      `);
+      await tx.query(`
+        CREATE TABLE IF NOT EXISTS ${this.workerStateTable} (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          state_json TEXT,
+          updated_at TEXT NOT NULL
+        )
       `);
     });
   }
@@ -345,63 +360,11 @@ export class PostgresStandbyStore implements StandbyStoreLike {
 
   async createDuty(duty: StandbyDuty): Promise<StandbyDuty> {
     try {
+      const cols = DUTY_INSERT_COLUMNS.join(', ');
+      const placeholders = DUTY_INSERT_COLUMNS.map((_, idx) => `$${idx + 1}`).join(', ');
       await this.db.query(
-        `INSERT INTO ${this.dutiesTable} (
-          id, matter_id, target_kind, origin_session_id, standby_session_id,
-          origin_channel_key, origin_label, standby_channel_key, standby_label,
-          origin_agent, origin_provider, origin_model, origin_effort,
-          standby_agent, standby_provider, standby_model, standby_effort,
-          trust_domain, status, switched_at, recovered_at, returned_at,
-          last_reason, dismissed_return_at,
-          pending_request_id, pending_action, pending_from_session_id,
-          pending_target_channel_key, pending_target_label, pending_target_agent,
-          pending_target_provider, pending_target_model, pending_target_effort,
-          pending_reason, pending_previous_status, next_recovery_check_at,
-          updated_at
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-          $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24,
-          $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37
-        )`,
-        [
-          duty.id,
-          duty.matterId ?? null,
-          duty.targetKind,
-          duty.originSessionId,
-          duty.standbySessionId,
-          duty.originChannelKey,
-          duty.originLabel,
-          duty.standbyChannelKey,
-          duty.standbyLabel,
-          duty.originAgent,
-          duty.originProvider,
-          duty.originModel ?? null,
-          duty.originEffort ?? null,
-          duty.standbyAgent,
-          duty.standbyProvider,
-          duty.standbyModel ?? null,
-          duty.standbyEffort ?? null,
-          duty.trustDomain ?? null,
-          duty.status,
-          duty.switchedAt,
-          duty.recoveredAt ?? null,
-          duty.returnedAt ?? null,
-          duty.lastReason ?? null,
-          duty.dismissedReturnAt ?? null,
-          duty.pendingRequestId ?? null,
-          duty.pendingAction ?? null,
-          duty.pendingFromSessionId ?? null,
-          duty.pendingTargetChannelKey ?? null,
-          duty.pendingTargetLabel ?? null,
-          duty.pendingTargetAgent ?? null,
-          duty.pendingTargetProvider ?? null,
-          duty.pendingTargetModel ?? null,
-          duty.pendingTargetEffort ?? null,
-          duty.pendingReason ?? null,
-          duty.pendingPreviousStatus ?? null,
-          duty.nextRecoveryCheckAt ?? null,
-          duty.updatedAt,
-        ],
+        `INSERT INTO ${this.dutiesTable} (${cols}) VALUES (${placeholders})`,
+        dutyInsertValues(duty),
       );
       return duty;
     } catch (err) {
@@ -576,5 +539,27 @@ export class PostgresStandbyStore implements StandbyStoreLike {
       [bounded],
     );
     return res.rows.map(mapEventRow);
+  }
+
+  async getWorkerStandby(): Promise<StandbyWorkerDuty | null> {
+    const res = await this.db.query<{ state_json: string | null } & Record<string, unknown>>(
+      `SELECT state_json FROM ${this.workerStateTable} WHERE id = 1`,
+    );
+    return hydrateWorkerStandbyRow(res.rows[0]);
+  }
+
+  async setWorkerStandby(
+    state: StandbyWorkerDuty | null,
+    nowIso: string,
+  ): Promise<StandbyWorkerDuty | null> {
+    await this.db.query(
+      `INSERT INTO ${this.workerStateTable} (id, state_json, updated_at)
+       VALUES (1, $1, $2)
+       ON CONFLICT(id) DO UPDATE SET
+         state_json = EXCLUDED.state_json,
+         updated_at = EXCLUDED.updated_at`,
+      [state ? JSON.stringify(state) : null, nowIso],
+    );
+    return state;
   }
 }

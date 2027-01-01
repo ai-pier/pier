@@ -39,6 +39,54 @@ export const DEFAULT_HYSTERESIS_MINUTES = 30;
 export const DEFAULT_RECOVERY_MIN_REMAIN_PCT = 20;
 export const DEFAULT_MAX_STANDBY_EVENTS = 500;
 
+export const standbyRoleScopes = ['lead_only', 'worker_only', 'both'] as const;
+export type StandbyRoleScope = (typeof standbyRoleScopes)[number];
+
+export interface StandbyRecipeSlot {
+  agent: string;
+  provider: string;
+  model?: string;
+  effort?: string;
+  trustDomain?: TrustDomain;
+}
+
+export interface StandbyLinkedRecipe {
+  primaryRecipeId?: string;
+  primaryRecipeName?: string;
+  primaryLead?: StandbyRecipeSlot;
+  primaryWorker?: StandbyRecipeSlot;
+  standbyRecipeId: string;
+  standbyRecipeName?: string;
+  standbyLead?: StandbyRecipeSlot;
+  standbyWorker?: StandbyRecipeSlot;
+}
+
+export interface StandbyWorkerDuty {
+  id: string;
+  status: 'on_duty' | 'origin_recovered';
+  primaryRecipeId?: string;
+  primaryRecipeName?: string;
+  standbyRecipeId?: string;
+  standbyRecipeName?: string;
+  originChannelKey: string;
+  originAgent: string;
+  originProvider: string;
+  originModel?: string;
+  originEffort?: string;
+  standbyChannelKey: string;
+  standbyAgent: string;
+  standbyProvider: string;
+  standbyModel?: string;
+  standbyEffort?: string;
+  trustDomain?: TrustDomain;
+  switchedAt: string;
+  recoveredAt?: string;
+  dismissedReturnAt?: string;
+  nextRecoveryCheckAt?: string;
+  lastReason?: string;
+  updatedAt: string;
+}
+
 export interface StandbyPoolEntry {
   id: string;
   label: string;
@@ -65,6 +113,8 @@ export interface StandbyPolicy {
   recoveryMinRemainPct: number;
   returnMode: StandbyReturnMode;
   strictTrustDomain: boolean;
+  linkedRecipe?: StandbyLinkedRecipe | null;
+  recipeLinks?: Record<string, string>;
   revision: number;
   updatedAt: string;
 }
@@ -88,6 +138,8 @@ export interface StandbyDuty {
   standbyModel?: string;
   standbyEffort?: string;
   trustDomain?: TrustDomain;
+  roleScope?: StandbyRoleScope;
+  groupId?: string;
   status: StandbyDutyStatus;
   switchedAt: string;
   recoveredAt?: string;
@@ -153,6 +205,8 @@ export interface StandbyStatusResponse {
   policy: StandbyPolicy;
   duties: StandbyDuty[];
   activeDuties: StandbyDuty[];
+  activeWorkerStandby?: StandbyWorkerDuty | null;
+  effectiveRoleScope?: StandbyRoleScope;
   events: StandbyEventRecord[];
   matters: StandbyMatterOption[];
 }
@@ -171,6 +225,14 @@ export interface StandbySwitchResponse {
 export interface StandbyReturnResponse {
   duty: StandbyDuty;
   newSessionId: string;
+}
+
+export interface StandbyReturnRecipeResponse {
+  returnedLeadDutyIds: string[];
+  returnedWorker: boolean;
+  remainingLeadDutyIds: string[];
+  remainingWorkerActive: boolean;
+  newSessionIds: string[];
 }
 
 export interface StandbyScheduler {
@@ -214,6 +276,25 @@ export function defaultStandbyPolicy(nowIso = new Date().toISOString()): Standby
 
 export const trustDomainSchema = z.enum(trustDomains);
 
+export const standbyRecipeSlotSchema = z.strictObject({
+  agent: z.string().trim().min(1).max(64),
+  provider: z.string().trim().min(1).max(64).default(nativeProviderId),
+  model: z.string().trim().min(1).max(160).optional(),
+  effort: z.string().trim().min(1).max(64).optional(),
+  trustDomain: trustDomainSchema.optional(),
+});
+
+export const standbyLinkedRecipeSchema = z.strictObject({
+  primaryRecipeId: z.string().trim().min(1).max(160).optional(),
+  primaryRecipeName: z.string().trim().min(1).max(160).optional(),
+  primaryLead: standbyRecipeSlotSchema.optional(),
+  primaryWorker: standbyRecipeSlotSchema.optional(),
+  standbyRecipeId: z.string().trim().min(1).max(160),
+  standbyRecipeName: z.string().trim().min(1).max(160).optional(),
+  standbyLead: standbyRecipeSlotSchema.optional(),
+  standbyWorker: standbyRecipeSlotSchema.optional(),
+});
+
 export const standbyPoolEntrySchema = z.strictObject({
   id: z.string().trim().min(1).max(160),
   label: z.string().trim().min(1).max(120),
@@ -240,6 +321,10 @@ export const standbyPolicyPutSchema = z.strictObject({
   recoveryMinRemainPct: z.number().int().min(0).max(100).optional(),
   returnMode: z.enum(standbyReturnModes).optional(),
   strictTrustDomain: z.boolean().optional(),
+  linkedRecipe: standbyLinkedRecipeSchema.nullable().optional(),
+  recipeLinks: z
+    .record(z.string().trim().min(1).max(160), z.string().trim().min(1).max(160))
+    .optional(),
   expectedRevision: z.number().int().min(1).optional(),
 });
 export type StandbyPolicyPutInput = z.infer<typeof standbyPolicyPutSchema>;
@@ -274,8 +359,16 @@ export const standbyDismissReturnInputSchema = z
   .strictObject({
     dutyId: z.string().trim().min(1).max(128).optional(),
     sessionId: z.string().trim().min(1).max(200).optional(),
+    workerOnly: z.boolean().optional(),
+    dismissAll: z.boolean().optional(),
   })
-  .refine((val) => Boolean(val.dutyId || val.sessionId), {
-    message: '必须提供 dutyId 或 sessionId。',
+  .refine((val) => Boolean(val.dutyId || val.sessionId || val.workerOnly || val.dismissAll), {
+    message: '必须提供 dutyId、sessionId、workerOnly 或 dismissAll。',
   });
 export type StandbyDismissReturnInput = z.infer<typeof standbyDismissReturnInputSchema>;
+
+export const standbyReturnRecipeInputSchema = z.strictObject({
+  scope: z.enum(['all', 'lead_only', 'worker_only']).optional(),
+  force: z.boolean().optional(),
+});
+export type StandbyReturnRecipeInput = z.infer<typeof standbyReturnRecipeInputSchema>;

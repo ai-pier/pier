@@ -10,6 +10,7 @@ import type { StandbyPluginOptions } from './model.ts';
 import { registerStandbyServer } from './server.ts';
 
 export * from './model.ts';
+export * from './recipe-links.ts';
 export * from './candidates.ts';
 export * from './client.ts';
 export { SqliteStandbyStore, resolveStandbyDataDir, standbyDatabaseFile } from './store-sqlite.ts';

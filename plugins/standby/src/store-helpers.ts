@@ -14,8 +14,15 @@ import {
   type StandbyPolicy,
   type StandbyPolicyPutInput,
   type StandbyPoolEntry,
+  type StandbyRoleScope,
   type StandbyTargetKind,
+  type StandbyWorkerDuty,
 } from './model.ts';
+import {
+  normalizeLinkedRecipe,
+  normalizeRecipeLinks,
+  validateAndMergeRecipeLinks,
+} from './recipe-links.ts';
 
 export const ACTIVE_DUTY_STATUS_SQL = "('switching', 'on_duty', 'origin_recovered')";
 
@@ -67,6 +74,8 @@ export interface DutyRow {
   standby_model: string | null;
   standby_effort: string | null;
   trust_domain: string | null;
+  role_scope?: string | null;
+  group_id?: string | null;
   status: string;
   switched_at: string;
   recovered_at: string | null;
@@ -190,6 +199,12 @@ export function hydratePolicyRow(row: PolicyRow | undefined): StandbyPolicy {
     returnMode: parsed.returnMode === 'auto_idle' ? 'auto_idle' : 'confirm',
     strictTrustDomain:
       typeof parsed.strictTrustDomain === 'boolean' ? parsed.strictTrustDomain : true,
+    ...(parsed.linkedRecipe !== undefined && {
+      linkedRecipe: normalizeLinkedRecipe(parsed.linkedRecipe) ?? null,
+    }),
+    ...(parsed.recipeLinks !== undefined && {
+      recipeLinks: normalizeRecipeLinks(parsed.recipeLinks),
+    }),
     revision: typeof row.revision === 'number' && row.revision >= 1 ? row.revision : 1,
     updatedAt: row.updated_at,
   };
@@ -200,6 +215,7 @@ export function mergeStandbyPolicy(
   patch: StandbyPolicyPutInput,
   nowIso: string,
 ): StandbyPolicy {
+  const { linkedRecipe, recipeLinks } = validateAndMergeRecipeLinks(current, patch);
   return {
     enabled: patch.enabled ?? current.enabled,
     scope: patch.scope ?? current.scope,
@@ -219,9 +235,26 @@ export function mergeStandbyPolicy(
     recoveryMinRemainPct: patch.recoveryMinRemainPct ?? current.recoveryMinRemainPct,
     returnMode: patch.returnMode ?? current.returnMode,
     strictTrustDomain: patch.strictTrustDomain ?? current.strictTrustDomain,
+    ...(linkedRecipe !== undefined && { linkedRecipe }),
+    ...(Object.keys(recipeLinks).length > 0 && { recipeLinks }),
     revision: current.revision + 1,
     updatedAt: nowIso,
   };
+}
+
+export function hydrateWorkerStandbyRow(
+  row: { state_json: string | null } | undefined,
+): StandbyWorkerDuty | null {
+  if (!row?.state_json) return null;
+  const parsed = parseJsonSafe<Partial<StandbyWorkerDuty> | null>(row.state_json, null);
+  if (
+    !parsed ||
+    !parsed.id ||
+    (parsed.status !== 'on_duty' && parsed.status !== 'origin_recovered')
+  ) {
+    return null;
+  }
+  return parsed as StandbyWorkerDuty;
 }
 
 export function mapDutyRow(row: DutyRow): StandbyDuty {
@@ -244,6 +277,8 @@ export function mapDutyRow(row: DutyRow): StandbyDuty {
     ...(row.standby_model && { standbyModel: row.standby_model }),
     ...(row.standby_effort && { standbyEffort: row.standby_effort }),
     ...(row.trust_domain && { trustDomain: row.trust_domain as TrustDomain }),
+    ...(row.role_scope && { roleScope: row.role_scope as StandbyRoleScope }),
+    ...(row.group_id && { groupId: row.group_id }),
     status: row.status as StandbyDutyStatus,
     switchedAt: row.switched_at,
     ...(row.recovered_at && { recoveredAt: row.recovered_at }),
@@ -299,7 +334,95 @@ export const DUTY_MIGRATION_COLUMNS: ReadonlyArray<readonly [string, string]> = 
   ['pending_reason', 'TEXT'],
   ['pending_previous_status', 'TEXT'],
   ['next_recovery_check_at', 'TEXT'],
+  ['role_scope', 'TEXT'],
+  ['group_id', 'TEXT'],
 ];
+
+export const DUTY_INSERT_COLUMNS = [
+  'id',
+  'matter_id',
+  'target_kind',
+  'origin_session_id',
+  'standby_session_id',
+  'origin_channel_key',
+  'origin_label',
+  'standby_channel_key',
+  'standby_label',
+  'origin_agent',
+  'origin_provider',
+  'origin_model',
+  'origin_effort',
+  'standby_agent',
+  'standby_provider',
+  'standby_model',
+  'standby_effort',
+  'trust_domain',
+  'role_scope',
+  'group_id',
+  'status',
+  'switched_at',
+  'recovered_at',
+  'returned_at',
+  'last_reason',
+  'dismissed_return_at',
+  'pending_request_id',
+  'pending_action',
+  'pending_from_session_id',
+  'pending_target_channel_key',
+  'pending_target_label',
+  'pending_target_agent',
+  'pending_target_provider',
+  'pending_target_model',
+  'pending_target_effort',
+  'pending_reason',
+  'pending_previous_status',
+  'next_recovery_check_at',
+  'updated_at',
+] as const;
+
+export function dutyInsertValues(duty: StandbyDuty): Array<string | null> {
+  return [
+    duty.id,
+    duty.matterId ?? null,
+    duty.targetKind,
+    duty.originSessionId,
+    duty.standbySessionId,
+    duty.originChannelKey,
+    duty.originLabel,
+    duty.standbyChannelKey,
+    duty.standbyLabel,
+    duty.originAgent,
+    duty.originProvider,
+    duty.originModel ?? null,
+    duty.originEffort ?? null,
+    duty.standbyAgent,
+    duty.standbyProvider,
+    duty.standbyModel ?? null,
+    duty.standbyEffort ?? null,
+    duty.trustDomain ?? null,
+    duty.roleScope ?? null,
+    duty.groupId ?? null,
+    duty.status,
+    duty.switchedAt,
+    duty.recoveredAt ?? null,
+    duty.returnedAt ?? null,
+    duty.lastReason ?? null,
+    duty.dismissedReturnAt ?? null,
+    duty.pendingRequestId ?? null,
+    duty.pendingAction ?? null,
+    duty.pendingFromSessionId ?? null,
+    duty.pendingTargetChannelKey ?? null,
+    duty.pendingTargetLabel ?? null,
+    duty.pendingTargetAgent ?? null,
+    duty.pendingTargetProvider ?? null,
+    duty.pendingTargetModel ?? null,
+    duty.pendingTargetEffort ?? null,
+    duty.pendingReason ?? null,
+    duty.pendingPreviousStatus ?? null,
+    duty.nextRecoveryCheckAt ?? null,
+    duty.updatedAt,
+  ];
+}
 
 export function collectDutyPatchColumns(
   patch: import('./store-types.ts').UpdateDutyPatch,
@@ -315,6 +438,8 @@ export function collectDutyPatchColumns(
   push('standby_provider', patch.standbyProvider);
   push('standby_model', patch.standbyModel);
   push('standby_effort', patch.standbyEffort);
+  push('role_scope', patch.roleScope);
+  push('group_id', patch.groupId);
   push('status', patch.status);
   push('switched_at', patch.switchedAt);
   push('recovered_at', patch.recoveredAt);

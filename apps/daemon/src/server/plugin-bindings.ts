@@ -64,6 +64,7 @@ export function createPluginBindings({
   attentionFilters,
   sessionTopologyProviders,
   sessionProtectionProviders,
+  dispatchProfileOverrideProviders,
   registry,
   successionRegistry,
   sessionGroups,
@@ -516,6 +517,44 @@ export function createPluginBindings({
     registerLogicalTargetResolver(pluginId, prefix, resolver) {
       return sessionGroups.registerLogicalTargetResolver(pluginId, prefix, resolver);
     },
+    registerDispatchProfileOverrideProvider(pluginId, provider) {
+      const entry = { pluginId, provider };
+      dispatchProfileOverrideProviders.push(entry);
+      let disposed = false;
+      return () => {
+        if (disposed) return;
+        disposed = true;
+        const idx = dispatchProfileOverrideProviders.indexOf(entry);
+        if (idx >= 0) dispatchProfileOverrideProviders.splice(idx, 1);
+      };
+    },
+    async resolveDispatchProfileOverride(ctx) {
+      for (const entry of [...dispatchProfileOverrideProviders]) {
+        try {
+          const result = await entry.provider(ctx);
+          if (
+            result &&
+            (result.agent !== undefined ||
+              result.provider !== undefined ||
+              result.model !== undefined ||
+              result.effort !== undefined)
+          ) {
+            return result;
+          }
+        } catch (err) {
+          if (err instanceof PierError) throw err;
+          app.log.warn(
+            {
+              pluginId: entry.pluginId,
+              role: ctx.role,
+              error: err instanceof Error ? err.message : String(err),
+            },
+            'pier.plugin.dispatch_profile_override_failed',
+          );
+        }
+      }
+      return undefined;
+    },
     emitPluginEvent(pluginId, event) {
       void events.publishPluginEvent(pluginId, event).catch((err) => {
         app.log.warn(
@@ -563,6 +602,11 @@ export function createPluginBindings({
         for (let i = sessionProtectionProviders.length - 1; i >= 0; i--) {
           if (sessionProtectionProviders[i].pluginId === pluginId) {
             sessionProtectionProviders.splice(i, 1);
+          }
+        }
+        for (let i = dispatchProfileOverrideProviders.length - 1; i >= 0; i--) {
+          if (dispatchProfileOverrideProviders[i].pluginId === pluginId) {
+            dispatchProfileOverrideProviders.splice(i, 1);
           }
         }
         capabilityProviders.unregisterPlugin(pluginId);

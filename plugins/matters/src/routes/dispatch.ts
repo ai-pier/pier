@@ -382,12 +382,50 @@ export function registerDispatchRoute(
       }
       if (effectiveSupervisorId && !candidateCallerIds.includes(effectiveSupervisorId))
         await checkConfirmation(effectiveSupervisorId);
-      const { agent, settings: explicitSettings } = resolveDispatchProfile(
-        matterSettings,
-        req.body,
-        childRole,
-        mode,
-      );
+      const resolvedInitial = resolveDispatchProfile(matterSettings, req.body, childRole, mode);
+      let agent = resolvedInitial.agent;
+      let explicitSettings: ReplySettings = resolvedInitial.settings;
+      if (!req.body.agent && !req.body.settings?.provider && host.resolveDispatchProfileOverride) {
+        const override = await host.resolveDispatchProfileOverride({
+          role: effectiveRole,
+          matterId,
+          currentProfile: {
+            ...(agent && { agent }),
+            ...(explicitSettings.provider && { provider: explicitSettings.provider }),
+            ...(explicitSettings.model && { model: explicitSettings.model }),
+            ...(explicitSettings.effort && { effort: explicitSettings.effort }),
+          },
+        });
+        if (
+          override &&
+          (override.agent !== undefined ||
+            override.provider !== undefined ||
+            override.model !== undefined ||
+            override.effort !== undefined)
+        ) {
+          if (override.agent) agent = override.agent;
+          const nextSettings: ReplySettings = { ...explicitSettings };
+          if (override.provider !== undefined) {
+            const providerChanged = override.provider !== explicitSettings.provider;
+            nextSettings.provider = override.provider;
+            if (providerChanged && override.model === undefined) {
+              delete nextSettings.model;
+              delete nextSettings.effort;
+            }
+          }
+          if (override.model !== undefined) {
+            const modelChanged = override.model !== explicitSettings.model;
+            nextSettings.model = override.model;
+            if (modelChanged && override.effort === undefined) {
+              delete nextSettings.effort;
+            }
+          }
+          if (override.effort !== undefined) {
+            nextSettings.effort = override.effort;
+          }
+          explicitSettings = nextSettings;
+        }
+      }
       if (!effectiveSupervisorId && req.body.worktree === 'create')
         throw new PierError('invalid_request', '创建托管工作副本需要关联主控托管单。', 400);
       let review: MatterDelegation | undefined;

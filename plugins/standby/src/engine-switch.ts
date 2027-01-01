@@ -16,6 +16,7 @@ import {
 import {
   classifyTarget,
   executeStandbyHandover,
+  tryReturnViaSessionGroup,
   type ClassifiedStandbyTarget,
 } from './engine-handover.ts';
 import {
@@ -171,25 +172,30 @@ export async function executeReturnLocked(
 
   let toSessionId: string;
   try {
-    const classification: ClassifiedStandbyTarget =
-      duty.targetKind === 'session'
-        ? { targetKind: 'session' }
-        : await classifyTarget(ctx.host, duty.standbySessionId, duty.matterId);
-    const handover = await executeStandbyHandover(ctx.host, {
-      fromSessionId: duty.standbySessionId,
-      matterId: duty.matterId,
-      classification,
-      target: {
-        agent: duty.originAgent,
-        provider: duty.originProvider,
-        ...(duty.originModel && { model: duty.originModel }),
-        ...(duty.originEffort && { effort: duty.originEffort }),
-      },
-      note: `原通道 ${duty.originLabel} 已恢复，正在将最新进展交接切回原号。`,
-      requestId,
-      request,
-    });
-    toSessionId = handover.toSessionId;
+    const groupReturn = await tryReturnViaSessionGroup(ctx.host, duty, requestId);
+    if (groupReturn) {
+      toSessionId = groupReturn.toSessionId;
+    } else {
+      const classification: ClassifiedStandbyTarget =
+        duty.targetKind === 'session'
+          ? { targetKind: 'session' }
+          : await classifyTarget(ctx.host, duty.standbySessionId, duty.matterId);
+      const handover = await executeStandbyHandover(ctx.host, {
+        fromSessionId: duty.standbySessionId,
+        matterId: duty.matterId,
+        classification,
+        target: {
+          agent: duty.originAgent,
+          provider: duty.originProvider,
+          ...(duty.originModel && { model: duty.originModel }),
+          ...(duty.originEffort && { effort: duty.originEffort }),
+        },
+        note: `原通道 ${duty.originLabel} 已恢复，正在将最新进展交接切回原号。`,
+        requestId,
+        request,
+      });
+      toSessionId = handover.toSessionId;
+    }
   } catch (err) {
     if (await shouldRollbackFailedSwitch(ctx, claimed, requestId, duty.standbySessionId)) {
       await rollbackPendingSwitch(ctx, claimed);
@@ -426,14 +432,56 @@ export async function executeReturnToOrigin(
 export async function executeDismissReturn(
   ctx: StandbyEngineContext,
   input: StandbyDismissReturnInput,
-): Promise<{ duty: StandbyDuty }> {
+): Promise<{ duty?: StandbyDuty; dismissedWorker?: boolean }> {
+  const nowIso = ctx.nowIso();
+  if (input.workerOnly || input.dismissAll) {
+    let dismissedWorker = false;
+    const worker = await ctx.store.getWorkerStandby();
+    if (worker) {
+      await ctx.store.setWorkerStandby(
+        { ...worker, dismissedReturnAt: nowIso, updatedAt: nowIso },
+        nowIso,
+      );
+      dismissedWorker = true;
+      await ctx.recordEvent({
+        kind: 'return_dismissed',
+        dutyId: worker.id,
+        originChannelKey: worker.originChannelKey,
+        reason: 'user_dismissed_return',
+      });
+    }
+    let lastDuty: StandbyDuty | undefined;
+    if (input.dismissAll) {
+      const recovered = await ctx.store.listDuties({ statuses: ['origin_recovered'] });
+      for (const item of recovered) {
+        lastDuty =
+          (await ctx.store.updateDuty(item.id, {
+            dismissedReturnAt: nowIso,
+            updatedAt: nowIso,
+          })) ?? item;
+        await ctx.recordEvent({
+          kind: 'return_dismissed',
+          dutyId: item.id,
+          sessionId: item.standbySessionId,
+          ...(item.matterId && { matterId: item.matterId }),
+          originChannelKey: item.originChannelKey,
+          reason: 'user_dismissed_return',
+        });
+      }
+    }
+    ctx.publishChange('standby.duty_changed', {
+      dismissedReturnAt: nowIso,
+      dismissedWorker,
+    });
+    return { ...(lastDuty && { duty: lastDuty }), dismissedWorker };
+  }
+
   const duty = input.dutyId
     ? await ctx.store.getDuty(input.dutyId)
     : await ctx.store.getActiveDutyBySession(input.sessionId!);
   if (!duty || (duty.status !== 'on_duty' && duty.status !== 'origin_recovered')) {
     throw new PierError('standby_duty_not_found', '未找到活跃的顶班记录。', 404);
   }
-  const nowIso = ctx.nowIso();
   const updated = (await ctx.store.updateDuty(duty.id, {
     dismissedReturnAt: nowIso,
     updatedAt: nowIso,

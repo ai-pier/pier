@@ -6,6 +6,7 @@ import {
   standbyDismissReturnInputSchema,
   standbyPolicyPutSchema,
   standbyReturnInputSchema,
+  standbyReturnRecipeInputSchema,
   standbySwitchInputSchema,
   type StandbyPluginOptions,
 } from './model.ts';
@@ -43,6 +44,15 @@ export async function registerStandbyServer(
 
   // Standalone (non-matter/non-captain) sessions handed over by Standby get 1-hop target redirect.
   host.registerSessionTargetResolver?.((sessionId) => store.getLatestStandaloneRedirect(sessionId));
+
+  // Generic worker dispatch profile override for 3-state standby (worker_only / both).
+  if (host.registerDispatchProfileOverrideProvider) {
+    unsubscribes.push(
+      host.registerDispatchProfileOverrideProvider((ctx) =>
+        engine.resolveDispatchProfileOverride(ctx),
+      ),
+    );
+  }
 
   // Reconcile any interrupted in-flight switches and restore persisted hysteresis recovery timers.
   await engine.start();
@@ -117,6 +127,19 @@ export async function registerStandbyServer(
         );
       }
       return engine.returnToOrigin(parsed.data, req);
+    });
+
+    api.post<{ Body: unknown }>('/plugins/standby/return-recipe', async (req) => {
+      requireAdmin(host, req);
+      const parsed = standbyReturnRecipeInputSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new PierError(
+          'invalid_request',
+          `切回主力方案参数无效：${parsed.error.issues[0]?.message ?? 'unknown'}`,
+          400,
+        );
+      }
+      return engine.returnRecipe(parsed.data, req);
     });
 
     api.post<{ Body: unknown }>('/plugins/standby/dismiss-return', async (req) => {

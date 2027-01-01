@@ -6,11 +6,14 @@ import {
   commitDurableSwitch,
   rollbackPendingSwitch,
 } from './engine-durability.ts';
+import { evaluateWorkerStandbyRecovery } from './engine-recipe.ts';
 import { executeReturnToOrigin } from './engine-switch.ts';
 import type { StandbyDuty, StandbyPolicy } from './model.ts';
+import { isSlotActivelyExhausted } from './recipe-links.ts';
 
 export const MAX_RECOVERY_TIMER_DELAY_MS = 60 * 60_000;
 export const RECOVERY_RETRY_DELAY_MS = 60_000;
+export const OBSERVED_RECOVERY_PROOF_TTL_MS = 5 * 60_000;
 
 export type StandbySessionIdleState = 'idle' | 'running' | 'unknown';
 
@@ -259,14 +262,21 @@ export async function evaluateDutyRecovery(
   };
 
   const nowMs = ctx.now();
-  const activeExhaustions = buildActiveExhaustionMap(
-    ctx.host.listQuotaExhaustions?.() ?? [],
+  const rawExhaustions = ctx.host.listQuotaExhaustions?.() ?? [];
+  const activeExhaustions = buildActiveExhaustionMap(rawExhaustions, nowMs);
+  const activeExhaustion = activeExhaustions.get(duty.originChannelKey);
+  const originSlotExhausted = isSlotActivelyExhausted(
+    {
+      agent: duty.originAgent,
+      provider: duty.originProvider,
+      ...(duty.originModel && { model: duty.originModel }),
+    },
+    rawExhaustions,
     nowMs,
   );
-  const activeExhaustion = activeExhaustions.get(duty.originChannelKey);
   const bypassCooldownCheck =
     Boolean(options.fromRecoveryEvent) && options.recoveryEventReason !== 'expired';
-  if (!bypassCooldownCheck && activeExhaustion) {
+  if (!bypassCooldownCheck && originSlotExhausted && activeExhaustion) {
     const expMs = Date.parse(activeExhaustion.expiresAt);
     const nextCheckAt =
       Number.isFinite(expMs) && expMs > nowMs ? new Date(expMs).toISOString() : null;
@@ -318,6 +328,12 @@ export async function evaluateDutyRecovery(
       });
     }
   }
+  if (remainingPercent === undefined && !quotaReadFailed && !options.fromRecoveryEvent) {
+    const cached = ctx.observedRecoveryProofs.get(duty.originChannelKey);
+    if (cached && nowMs - cached.observedAtMs <= OBSERVED_RECOVERY_PROOF_TTL_MS) {
+      remainingPercent = cached.remainingPercent;
+    }
+  }
 
   const deferCheck = async () => {
     const updated = await ctx.store.updateDuty(
@@ -339,13 +355,11 @@ export async function evaluateDutyRecovery(
     await deferCheck();
     return;
   }
-  // P1-R5: When recoveryMinRemainPct > 0, an auto_idle return (or a TTL-expiry recovery event
-  // without numeric quota proof) must NEVER bypass the remaining-quota threshold.
+  // V5 QA-5.7 / QA-5.8: Whenever recoveryMinRemainPct > 0, missing or non-finite
+  // remainingPercent MUST NEVER promote a duty to origin_recovered regardless of
+  // returnMode or recovery event reason.
   const missingRequiredRemainPct =
-    policy.recoveryMinRemainPct > 0 &&
-    remainingPercent === undefined &&
-    (policy.returnMode === 'auto_idle' ||
-      (Boolean(options.fromRecoveryEvent) && options.recoveryEventReason === 'expired'));
+    policy.recoveryMinRemainPct > 0 && remainingPercent === undefined;
   if (missingRequiredRemainPct) {
     await deferCheck();
     return;
@@ -423,14 +437,22 @@ export class StandbyRecoveryDriver {
     const seq = ++this.scheduleSeq;
     this.clearTimer();
 
-    const pending = await this.ctx.store.listPendingRecoveryDuties();
+    const [pending, workerDuty] = await Promise.all([
+      this.ctx.store.listPendingRecoveryDuties(),
+      this.ctx.store.getWorkerStandby(),
+    ]);
     if (this.closed || seq !== this.scheduleSeq) return;
-    if (pending.length === 0) return;
 
     let earliestMs = Number.POSITIVE_INFINITY;
     for (const duty of pending) {
       if (!duty.nextRecoveryCheckAt) continue;
       const ms = Date.parse(duty.nextRecoveryCheckAt);
+      if (Number.isFinite(ms) && ms < earliestMs) {
+        earliestMs = ms;
+      }
+    }
+    if (workerDuty?.status === 'on_duty' && workerDuty.nextRecoveryCheckAt) {
+      const ms = Date.parse(workerDuty.nextRecoveryCheckAt);
       if (Number.isFinite(ms) && ms < earliestMs) {
         earliestMs = ms;
       }
@@ -455,9 +477,10 @@ export class StandbyRecoveryDriver {
       return;
     }
     const run = (async () => {
-      const [policy, pending] = await Promise.all([
+      const [policy, pending, workerDuty] = await Promise.all([
         this.ctx.store.getPolicy(),
         this.ctx.store.listPendingRecoveryDuties(),
+        this.ctx.store.getWorkerStandby(),
       ]);
       const nowMs = this.ctx.now();
       for (const duty of pending) {
@@ -472,6 +495,19 @@ export class StandbyRecoveryDriver {
             dutyId: duty.id,
             code: err instanceof PierError ? err.code : 'due_recovery_failed',
           });
+        }
+      }
+      if (!this.closed && workerDuty?.status === 'on_duty' && workerDuty.nextRecoveryCheckAt) {
+        const dueMs = Date.parse(workerDuty.nextRecoveryCheckAt);
+        if (!Number.isFinite(dueMs) || dueMs <= nowMs) {
+          try {
+            await evaluateWorkerStandbyRecovery(this.ctx, workerDuty, policy);
+          } catch (err) {
+            this.ctx.host.log('warn', 'pier.standby.due_worker_recovery_failed', {
+              dutyId: workerDuty.id,
+              code: err instanceof PierError ? err.code : 'due_worker_recovery_failed',
+            });
+          }
         }
       }
     })();

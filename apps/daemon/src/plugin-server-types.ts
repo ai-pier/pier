@@ -16,6 +16,9 @@ import type {
   CallDevicePluginOptions,
   ConsumedPluginStreamTicket,
   DefaultPermissionModeResolver,
+  DispatchProfileOverrideContext,
+  DispatchProfileOverrideProvider,
+  DispatchProfileOverrideResult,
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
   InspectSessionSuccessionInput,
@@ -120,6 +123,8 @@ export type PluginServerHost = Omit<
   | 'verifySessionSuccession'
   | 'registerSessionGroupSwitchHook'
   | 'registerLogicalTargetResolver'
+  | 'registerDispatchProfileOverrideProvider'
+  | 'resolveDispatchProfileOverride'
   | 'registerQuotaOverviewProvider'
   | 'readQuotaOverview'
   | 'registerProviderExtension'
@@ -282,6 +287,13 @@ export interface PluginHostBindings {
     prefix: string,
     resolver: LogicalTargetResolver,
   ): () => void;
+  registerDispatchProfileOverrideProvider(
+    pluginId: string,
+    provider: DispatchProfileOverrideProvider,
+  ): () => void;
+  resolveDispatchProfileOverride(
+    ctx: DispatchProfileOverrideContext,
+  ): Promise<DispatchProfileOverrideResult | undefined>;
   emitPluginEvent(pluginId: string, event: PluginEventInput): void;
   forwardInternalAuth(req: FastifyRequest): {
     headers: Record<string, string>;

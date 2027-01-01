@@ -361,6 +361,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/wave2-security-storage.test.ts': 8,
     'tests/storage-pg-and-contract.test.ts': 8,
     'tests/session-groups-durability.test.ts': 10,
+    'tests/v5-standby-matters-group-integration.test.ts': 12,
+    'tests/v5-full-stack-web-e2e.test.ts': 20,
     'tests/session-content-search.test.ts': 6,
     'tests/session-content-search-api.test.ts': 6,
     'tests/device-link-large-payload.test.ts': 7,

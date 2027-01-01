@@ -13,8 +13,8 @@ import type {
   SessionSuccessionCandidate,
   SessionSuccessionTargetOverride,
 } from '@ai-pier/core/plugin';
-import { readTopologySnapshot } from './engine-context.ts';
-import { normalizeProviderId, type StandbyTargetKind } from './model.ts';
+import { readSessionConfigSafe, readTopologySnapshot } from './engine-context.ts';
+import { normalizeProviderId, type StandbyDuty, type StandbyTargetKind } from './model.ts';
 
 const execFileAsync = promisify(execFile);
 const GIT_TIMEOUT_MS = 1_500;
@@ -53,6 +53,8 @@ export interface StandbyHandoverResult {
   toSessionId: string;
   targetKind: StandbyTargetKind;
   matterId?: string;
+  groupId?: string;
+  reusedMember?: boolean;
 }
 
 async function readGitBreakpointSummary(cwd: string): Promise<string | undefined> {
@@ -192,6 +194,110 @@ function buildStandaloneReplySettings(
   return Object.keys(settings).length > 0 ? settings : undefined;
 }
 
+async function tryReuseSessionGroupMember(
+  host: PierPluginServerHost,
+  fromSessionId: string,
+  target: StandbyHandoverTarget,
+  requestId: string,
+): Promise<{ toSessionId: string; groupId: string } | undefined> {
+  if (!host.sessionGroups) return undefined;
+  const group = await host.sessionGroups.getBySessionId(fromSessionId);
+  if (!group || group.memberSessionIds.length < 2) return undefined;
+  const targetProvider = normalizeProviderId(target.provider);
+  const targetModel = target.model?.trim();
+
+  for (const memberId of group.memberSessionIds) {
+    if (memberId === fromSessionId) continue;
+    const cfg = await readSessionConfigSafe(host, memberId);
+    if (!cfg) continue;
+    if (cfg.session.agent !== target.agent) continue;
+    if (normalizeProviderId(cfg.provider ?? cfg.session.provider) !== targetProvider) continue;
+    if (targetModel && cfg.replySelection?.model && cfg.replySelection.model !== targetModel) {
+      continue;
+    }
+    if (targetModel && !cfg.replySelection?.model) continue;
+    await host.sessionGroups.switchActive(group.groupId, memberId, {
+      reason: 'standby_switch',
+      requestId,
+    });
+    return { toSessionId: memberId, groupId: group.groupId };
+  }
+  return undefined;
+}
+
+export async function ensureSessionsInSameGroup(
+  host: PierPluginServerHost,
+  fromSessionId: string,
+  toSessionId: string,
+  reason: string,
+): Promise<string | undefined> {
+  if (!host.sessionGroups || !fromSessionId || !toSessionId || fromSessionId === toSessionId) {
+    return undefined;
+  }
+  try {
+    const existingGroup =
+      (await host.sessionGroups.getBySessionId(fromSessionId)) ??
+      (await host.sessionGroups.getBySessionId(toSessionId));
+    if (
+      existingGroup &&
+      existingGroup.memberSessionIds.includes(fromSessionId) &&
+      existingGroup.memberSessionIds.includes(toSessionId) &&
+      existingGroup.activeSessionId === toSessionId
+    ) {
+      return existingGroup.groupId;
+    }
+    const members = existingGroup
+      ? [
+          ...existingGroup.memberSessionIds,
+          ...(existingGroup.memberSessionIds.includes(fromSessionId) ? [] : [fromSessionId]),
+          ...(existingGroup.memberSessionIds.includes(toSessionId) ? [] : [toSessionId]),
+        ]
+      : [fromSessionId, toSessionId];
+    const group = await host.sessionGroups.createOrJoin({
+      ...(existingGroup ? { groupId: existingGroup.groupId } : {}),
+      activeSessionId: toSessionId,
+      memberSessionIds: members,
+      activateSessionId: toSessionId,
+      reason,
+    });
+    return group.groupId;
+  } catch (err) {
+    host.log('warn', 'pier.standby.session_group_join_failed', {
+      fromSessionId,
+      toSessionId,
+      code: err instanceof PierError ? err.code : 'session_group_join_failed',
+    });
+    return undefined;
+  }
+}
+
+export async function tryReturnViaSessionGroup(
+  host: PierPluginServerHost,
+  duty: StandbyDuty,
+  requestId: string,
+): Promise<{ toSessionId: string; groupId: string } | undefined> {
+  if (!host.sessionGroups) return undefined;
+  const group =
+    (duty.groupId ? await host.sessionGroups.getByGroupId(duty.groupId) : undefined) ??
+    (await host.sessionGroups.getBySessionId(duty.standbySessionId)) ??
+    (await host.sessionGroups.getBySessionId(duty.originSessionId));
+  if (!group || !group.memberSessionIds.includes(duty.originSessionId)) {
+    return undefined;
+  }
+  try {
+    await host.readSession(duty.originSessionId, 1);
+  } catch {
+    return undefined;
+  }
+  if (group.activeSessionId !== duty.originSessionId) {
+    await host.sessionGroups.switchActive(group.groupId, duty.originSessionId, {
+      reason: 'standby_return',
+      requestId,
+    });
+  }
+  return { toSessionId: duty.originSessionId, groupId: group.groupId };
+}
+
 export async function executeStandbyHandover(
   host: PierPluginServerHost,
   input: StandbyHandoverInput,
@@ -199,6 +305,22 @@ export async function executeStandbyHandover(
   const requestId = input.requestId ?? randomUUID();
   const classification =
     input.classification ?? (await classifyTarget(host, input.fromSessionId, input.matterId));
+
+  const reused = await tryReuseSessionGroupMember(
+    host,
+    input.fromSessionId,
+    input.target,
+    requestId,
+  );
+  if (reused) {
+    return {
+      toSessionId: reused.toSessionId,
+      groupId: reused.groupId,
+      reusedMember: true,
+      targetKind: classification.targetKind,
+      ...(classification.matterId && { matterId: classification.matterId }),
+    };
+  }
 
   if (
     classification.targetKind !== 'session' &&
@@ -217,10 +339,17 @@ export async function executeStandbyHandover(
         targetOverride: buildTargetOverride(input.target),
         ...(input.request !== undefined && { request: input.request }),
       });
+      const groupId = await ensureSessionsInSameGroup(
+        host,
+        input.fromSessionId,
+        result.toSessionId,
+        'standby_switch',
+      );
       return {
         toSessionId: result.toSessionId,
         targetKind: classification.targetKind,
         matterId: result.groupId || classification.matterId,
+        ...(groupId && { groupId }),
       };
     } catch (error) {
       if (
@@ -263,9 +392,16 @@ export async function executeStandbyHandover(
   if (!toSessionId) {
     throw new PierError('standby_handover_failed', '创建顶班会话失败，未返回有效会话 ID。', 502);
   }
+  const groupId = await ensureSessionsInSameGroup(
+    host,
+    input.fromSessionId,
+    toSessionId,
+    'standby_switch',
+  );
   return {
     toSessionId,
     targetKind: classification.targetKind,
     ...(classification.matterId && { matterId: classification.matterId }),
+    ...(groupId && { groupId }),
   };
 }

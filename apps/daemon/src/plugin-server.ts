@@ -372,6 +372,14 @@ export function pluginServer(
                 bindings.registerLogicalTargetResolver(id, prefix, resolver),
               );
             },
+            registerDispatchProfileOverrideProvider(provider) {
+              return subscriptions.track(
+                bindings.registerDispatchProfileOverrideProvider(id, provider),
+              );
+            },
+            resolveDispatchProfileOverride(ctx) {
+              return bindings.resolveDispatchProfileOverride(ctx);
+            },
             emitPluginEvent(event) {
               bindings.emitPluginEvent(id, event);
             },

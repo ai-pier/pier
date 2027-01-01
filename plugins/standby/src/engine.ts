@@ -1,5 +1,10 @@
 import { nativeProviderId, PierError, type PierEvent, type Session } from '@ai-pier/core';
-import type { PierPluginServerHost, SessionSuccessionCandidate } from '@ai-pier/core/plugin';
+import type {
+  DispatchProfileOverrideContext,
+  DispatchProfileOverrideResult,
+  PierPluginServerHost,
+  SessionSuccessionCandidate,
+} from '@ai-pier/core/plugin';
 import {
   buildActiveExhaustionMap,
   discoverStandbyCandidates,
@@ -23,6 +28,12 @@ import {
 } from './engine-recovery.ts';
 import { executeDurableSwitch } from './engine-durability.ts';
 import {
+  evaluateWorkerStandbyRecovery,
+  executeReturnRecipe,
+  handleLinkedRecipeExhaustion,
+  resolveWorkerDispatchOverride,
+} from './engine-recipe.ts';
+import {
   executeDismissReturn,
   executeManualSwitch,
   executeReturnToOrigin,
@@ -39,11 +50,18 @@ import {
   type StandbyPolicy,
   type StandbyPolicyPutInput,
   type StandbyReturnInput,
+  type StandbyReturnRecipeInput,
+  type StandbyReturnRecipeResponse,
   type StandbyReturnResponse,
   type StandbyStatusResponse,
   type StandbySwitchInput,
   type StandbySwitchResponse,
 } from './model.ts';
+import {
+  computeEffectiveRoleScope,
+  extractChannelEventInfo,
+  matchesSlotExhaustion,
+} from './recipe-links.ts';
 import type { StandbyStoreLike } from './store-types.ts';
 
 export class StandbyEngine {
@@ -125,24 +143,27 @@ export class StandbyEngine {
     matterId?: string;
     limit?: number;
   }): Promise<StandbyStatusResponse> {
-    const [policy, duties, events, candidates, topoSnapshot] = await Promise.all([
-      this.ctx.store.getPolicy(),
-      this.ctx.store.listDuties({
-        ...(filter?.sessionId && { sessionId: filter.sessionId }),
-        ...(filter?.matterId && { matterId: filter.matterId }),
-        limit: filter?.limit ?? 50,
-      }),
-      this.ctx.store.listEvents(filter?.limit ?? 40),
-      this.ctx.host
-        .listSuccessionCandidates?.()
-        .catch(() => [] as readonly SessionSuccessionCandidate[]) ??
-        Promise.resolve([] as readonly SessionSuccessionCandidate[]),
-      readTopologySnapshot(this.ctx.host),
-    ]);
+    const [policy, duties, activeWorkerStandby, events, candidates, topoSnapshot] =
+      await Promise.all([
+        this.ctx.store.getPolicy(),
+        this.ctx.store.listDuties({
+          ...(filter?.sessionId && { sessionId: filter.sessionId }),
+          ...(filter?.matterId && { matterId: filter.matterId }),
+          limit: filter?.limit ?? 50,
+        }),
+        this.ctx.store.getWorkerStandby(),
+        this.ctx.store.listEvents(filter?.limit ?? 40),
+        this.ctx.host
+          .listSuccessionCandidates?.()
+          .catch(() => [] as readonly SessionSuccessionCandidate[]) ??
+          Promise.resolve([] as readonly SessionSuccessionCandidate[]),
+        readTopologySnapshot(this.ctx.host),
+      ]);
     const topology = topoSnapshot.items;
     const activeDuties = duties.filter(
       (d) => d.status === 'on_duty' || d.status === 'origin_recovered',
     );
+    const effectiveRoleScope = computeEffectiveRoleScope(activeDuties, activeWorkerStandby);
     const matters: StandbyMatterOption[] = candidates.map((c) => {
       const topo = topology?.get(c.sessionId);
       const isLead = Boolean(topo?.groupId && topo.role === 'lead' && !topo.isManagedChild);
@@ -153,7 +174,28 @@ export class StandbyEngine {
         kind: isLead ? 'matter_lead' : 'captain',
       };
     });
-    return { policy, duties, activeDuties, events, matters };
+    return {
+      policy,
+      duties,
+      activeDuties,
+      activeWorkerStandby,
+      ...(effectiveRoleScope && { effectiveRoleScope }),
+      events,
+      matters,
+    };
+  }
+
+  resolveDispatchProfileOverride(
+    ctx: DispatchProfileOverrideContext,
+  ): Promise<DispatchProfileOverrideResult | undefined> {
+    return resolveWorkerDispatchOverride(this.ctx, ctx);
+  }
+
+  returnRecipe(
+    input: StandbyReturnRecipeInput = {},
+    request?: unknown,
+  ): Promise<StandbyReturnRecipeResponse> {
+    return executeReturnRecipe(this.ctx, input, request);
   }
 
   manualSwitch(input: StandbySwitchInput, request?: unknown): Promise<StandbySwitchResponse> {
@@ -164,24 +206,28 @@ export class StandbyEngine {
     return executeReturnToOrigin(this.ctx, input, request);
   }
 
-  dismissReturn(input: StandbyDismissReturnInput): Promise<{ duty: StandbyDuty }> {
+  dismissReturn(input: { dutyId: string } | { sessionId: string }): Promise<{ duty: StandbyDuty }>;
+  dismissReturn(
+    input: StandbyDismissReturnInput,
+  ): Promise<{ duty?: StandbyDuty; dismissedWorker?: boolean }>;
+  dismissReturn(
+    input: StandbyDismissReturnInput,
+  ): Promise<{ duty?: StandbyDuty; dismissedWorker?: boolean }> {
     return executeDismissReturn(this.ctx, input);
   }
 
   handleEvent(event: PierEvent): void {
     if (event.type === 'quota.channel_exhausted') {
-      const payload = event.payload as
-        | { agent?: unknown; provider?: unknown; reason?: unknown }
-        | undefined;
-      const agent = typeof payload?.agent === 'string' ? payload.agent : event.agent;
-      const provider = normalizeProviderId(
-        typeof payload?.provider === 'string' ? payload.provider : undefined,
-      );
-      const reason = typeof payload?.reason === 'string' ? payload.reason : 'quota_exhausted';
-      void this.onChannelExhausted(agent, provider, reason).catch((err) => {
+      const info = extractChannelEventInfo(event.agent, event.payload);
+      void this.onChannelExhausted(
+        info.agent,
+        info.provider,
+        info.reason ?? 'quota_exhausted',
+        info.model,
+      ).catch((err) => {
         this.ctx.host.log('warn', 'pier.standby.channel_exhausted_failed', {
-          agent,
-          provider,
+          agent: info.agent,
+          provider: info.provider,
           code: err instanceof PierError ? err.code : 'standby_auto_switch_failed',
         });
       });
@@ -199,22 +245,15 @@ export class StandbyEngine {
     }
 
     if (event.type === 'quota.channel_recovered') {
-      const payload = event.payload as
-        | { agent?: unknown; provider?: unknown; remainingPercent?: unknown; reason?: unknown }
-        | undefined;
-      const agent = typeof payload?.agent === 'string' ? payload.agent : event.agent;
-      const provider = normalizeProviderId(
-        typeof payload?.provider === 'string' ? payload.provider : undefined,
-      );
-      const remainingPercent =
-        typeof payload?.remainingPercent === 'number' && Number.isFinite(payload.remainingPercent)
-          ? payload.remainingPercent
-          : undefined;
-      const reason = typeof payload?.reason === 'string' ? payload.reason : undefined;
-      void this.onChannelRecovered(agent, provider, { remainingPercent, reason }).catch((err) => {
+      const info = extractChannelEventInfo(event.agent, event.payload);
+      void this.onChannelRecovered(info.agent, info.provider, {
+        remainingPercent: info.remainingPercent,
+        reason: info.reason,
+        model: info.model,
+      }).catch((err) => {
         this.ctx.host.log('warn', 'pier.standby.channel_recovered_failed', {
-          agent,
-          provider,
+          agent: info.agent,
+          provider: info.provider,
           code: err instanceof PierError ? err.code : 'standby_recovery_failed',
         });
       });
@@ -235,9 +274,27 @@ export class StandbyEngine {
     }
   }
 
-  private async onChannelExhausted(agent: string, provider: string, reason: string): Promise<void> {
+  private async onChannelExhausted(
+    agent: string,
+    provider: string,
+    reason: string,
+    model?: string,
+  ): Promise<void> {
+    this.ctx.observedRecoveryProofs.delete(buildChannelKey(agent, provider));
     const policy = await this.ctx.store.getPolicy();
-    if (!policy.enabled || policy.priorityPool.length === 0) return;
+    if (!policy.enabled) return;
+
+    if (policy.linkedRecipe) {
+      await handleLinkedRecipeExhaustion(this.ctx, {
+        policy,
+        exhaustion: { agent, provider, ...(model && { model }) },
+        reason,
+        recentHandled: this.recentExhaustionHandled,
+      });
+      return;
+    }
+
+    if (policy.priorityPool.length === 0) return;
 
     const exhaustedKey = buildChannelKey(agent, provider);
     const [candidates, listed] = await Promise.all([
@@ -282,7 +339,42 @@ export class StandbyEngine {
   private async onSessionTurnQuotaFailed(event: PierEvent): Promise<void> {
     if (!event.sessionId) return;
     const policy = await this.ctx.store.getPolicy();
-    if (!policy.enabled || policy.priorityPool.length === 0) return;
+    if (!policy.enabled) return;
+
+    const payload = event.payload as { model?: unknown } | undefined;
+    let currentAgent = event.lastFailure?.agent ?? event.agent;
+    let currentProvider = normalizeProviderId(event.lastFailure?.providerId);
+    let currentModel =
+      typeof payload?.model === 'string' && payload.model.trim() ? payload.model.trim() : undefined;
+    if (!event.lastFailure?.providerId || !currentModel) {
+      const cfg = await readSessionConfigSafe(this.ctx.host, event.sessionId);
+      if (cfg) {
+        currentAgent = cfg.session.agent;
+        if (!event.lastFailure?.providerId) {
+          currentProvider = normalizeProviderId(cfg.provider ?? cfg.session.provider);
+        }
+        if (!currentModel && cfg.replySelection?.model) {
+          currentModel = cfg.replySelection.model;
+        }
+      }
+    }
+
+    if (policy.linkedRecipe) {
+      await handleLinkedRecipeExhaustion(this.ctx, {
+        policy,
+        exhaustion: {
+          agent: currentAgent,
+          provider: currentProvider,
+          ...(currentModel && { model: currentModel }),
+        },
+        reason: event.lastFailure?.code || 'quota_exhausted',
+        targetSessionId: event.sessionId,
+        recentHandled: this.recentExhaustionHandled,
+      });
+      return;
+    }
+
+    if (policy.priorityPool.length === 0) return;
 
     const classification = await classifyTarget(this.ctx.host, event.sessionId);
     const activeDuty = await this.ctx.store.getActiveDutyBySession(event.sessionId);
@@ -292,16 +384,6 @@ export class StandbyEngine {
     const isScopedLead =
       classification.targetKind !== 'session' && isMatterInScope(policy, classification.matterId);
     if (!isActiveStandby && !isScopedLead) return;
-
-    let currentAgent = event.lastFailure?.agent ?? event.agent;
-    let currentProvider = normalizeProviderId(event.lastFailure?.providerId);
-    if (!event.lastFailure?.providerId) {
-      const cfg = await readSessionConfigSafe(this.ctx.host, event.sessionId);
-      if (cfg) {
-        currentAgent = cfg.session.agent;
-        currentProvider = normalizeProviderId(cfg.provider ?? cfg.session.provider);
-      }
-    }
 
     const effectiveClassification: ClassifiedStandbyTarget =
       activeDuty && activeDuty.standbySessionId === event.sessionId
@@ -442,16 +524,55 @@ export class StandbyEngine {
   private async onChannelRecovered(
     agent: string,
     provider: string,
-    info?: { remainingPercent?: number; reason?: string },
+    info?: { remainingPercent?: number; reason?: string; model?: string },
   ): Promise<void> {
     const channelKey = buildChannelKey(agent, provider);
-    const [policy, duties] = await Promise.all([
+    if (typeof info?.remainingPercent === 'number' && Number.isFinite(info.remainingPercent)) {
+      this.ctx.observedRecoveryProofs.set(channelKey, {
+        remainingPercent: info.remainingPercent,
+        observedAtMs: this.ctx.now(),
+      });
+    }
+    const scope = { agent, provider, ...(info?.model && { model: info.model }) };
+    const [policy, duties, workerDuty] = await Promise.all([
       this.ctx.store.getPolicy(),
       this.ctx.store.listDuties({ statuses: ['on_duty'] }),
+      this.ctx.store.getWorkerStandby(),
     ]);
     for (const duty of duties) {
-      if (duty.originChannelKey !== channelKey) continue;
+      if (
+        !matchesSlotExhaustion(
+          {
+            agent: duty.originAgent,
+            provider: duty.originProvider,
+            ...(duty.originModel && { model: duty.originModel }),
+          },
+          scope,
+        )
+      ) {
+        continue;
+      }
       await evaluateDutyRecovery(this.ctx, duty, policy, {
+        ...(info?.remainingPercent !== undefined && {
+          remainingPercentOverride: info.remainingPercent,
+        }),
+        ...(info?.reason !== undefined && { recoveryEventReason: info.reason }),
+        fromRecoveryEvent: true,
+      });
+    }
+    if (
+      workerDuty &&
+      workerDuty.status === 'on_duty' &&
+      matchesSlotExhaustion(
+        {
+          agent: workerDuty.originAgent,
+          provider: workerDuty.originProvider,
+          ...(workerDuty.originModel && { model: workerDuty.originModel }),
+        },
+        scope,
+      )
+    ) {
+      await evaluateWorkerStandbyRecovery(this.ctx, workerDuty, policy, {
         ...(info?.remainingPercent !== undefined && {
           remainingPercentOverride: info.remainingPercent,
         }),
