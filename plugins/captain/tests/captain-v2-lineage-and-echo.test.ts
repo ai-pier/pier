@@ -124,7 +124,7 @@ function makeItem(overrides: Partial<CaptainInboxItem> = {}): CaptainInboxItem {
     captainId: 'cap-1',
     ownerId: 'admin',
     matterId: 'm-1',
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: 'codex.src.lead-1',
     sourceTurnId: 'turn-1',
     bucket: 'action_needed',
@@ -148,7 +148,7 @@ function makeDetail(messages: Message[], turns?: Detail['turns']): Detail {
       id: 'codex.src.lead-1',
       agent: 'codex',
       nativeId: 'lead-1',
-      title: 'CoDev 日常主控',
+      title: 'Platform Daily主控',
       cwd: '/workspace/demo',
       updatedAt: '2027-01-01T01:17:07.000Z',
       activity: { state: 'idle' },
@@ -192,7 +192,7 @@ const OPTION_DECISION_PROMPT = [
 test('isSyntheticUserEnvelopeMessage, extractTurnTriggerUserMessages & resolveActiveManagedParentLead cover all fallback reasons', async () => {
   const peerEnvelope = formatPeerMessageEnvelope('单向汇报父主控：已完成排查', {
     fromSessionId: 'codex.src.child-1',
-    fromTitle: 'CoDev 日常主控',
+    fromTitle: 'Platform Daily主控',
     replyMode: 'none',
   });
   assert.equal(isSyntheticUserEnvelopeMessage({ role: 'user', text: peerEnvelope }), true);
@@ -220,7 +220,7 @@ test('isSyntheticUserEnvelopeMessage, extractTurnTriggerUserMessages & resolveAc
   assert.equal(
     isSyntheticUserEnvelopeMessage({
       role: 'user',
-      text: '确认按方案 A 执行\n\n<pier-matter>\nmatter=CoDev\n</pier-matter>',
+      text: '确认按方案 A 执行\n\n<pier-matter>\nmatter=Platform\n</pier-matter>',
     }),
     false,
   );
@@ -492,7 +492,7 @@ async function runReplyEchoAcrossRestartSuite(backend: 'sqlite' | 'postgres') {
   if (pglite) await pglite.waitReady;
 
   const adapter = new LineageTestAdapter();
-  const lead = adapter.addSession('CoDev 日常主控', dir);
+  const lead = adapter.addSession('Platform Daily主控', dir);
   const captainId = 'cap-echo';
   let pubLead = '';
 
@@ -508,7 +508,7 @@ async function runReplyEchoAcrossRestartSuite(backend: 'sqlite' | 'postgres') {
       method: 'POST',
       url: '/api/matters/bootstrap',
       headers: hub1.adminHeaders,
-      payload: { title: 'CoDev 日常', summary: '日常研发治理', coordinatorSessionId: pubLead },
+      payload: { title: 'Platform Daily', summary: '日常研发治理', coordinatorSessionId: pubLead },
     });
     assert.equal(mRes.statusCode, 200, mRes.body);
 
@@ -702,9 +702,9 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
   const adapter = new LineageTestAdapter();
   const topSoloLead = adapter.addSession('顶层独立主控', dir);
   const topSoloWorker = adapter.addSession('顶层独立子工', dir);
-  const parentLead = adapter.addSession('CoDev × FakeModel 联合主控', dir);
-  const childLead = adapter.addSession('CoDev 日常主控', dir);
-  const childWorker = adapter.addSession('CoDev 日常子工', dir);
+  const parentLead = adapter.addSession('Platform × Gateway 联合主控', dir);
+  const childLead = adapter.addSession('Platform Daily主控', dir);
+  const childWorker = adapter.addSession('Platform Daily子工', dir);
   const grandChildLead = adapter.addSession('热点拆表孙主控', dir);
   const captainId = 'cap-hierarchy';
 
@@ -746,7 +746,7 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
       url: '/api/matters/bootstrap',
       headers: hub1.adminHeaders,
       payload: {
-        title: 'CoDev × FakeModel',
+        title: 'Platform × Gateway',
         summary: '顶层活跃父事项',
         coordinatorSessionId: pubParent,
       },
@@ -759,7 +759,7 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
       url: '/api/matters/bootstrap',
       headers: hub1.adminHeaders,
       payload: {
-        title: 'CoDev 日常',
+        title: 'Platform Daily',
         summary: '二级子事项',
         parentId: parentMatterId,
         coordinatorSessionId: pubChild,
@@ -1064,7 +1064,7 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
     // Parent cannot decide alone and asks the user -> exactly 1 open parent decision card!
     const peerFromChild = formatPeerMessageEnvelope('子事项汇总两套方案请父主控拍板', {
       fromSessionId: pubChild,
-      fromTitle: 'CoDev 日常主控',
+      fromTitle: 'Platform Daily主控',
       fromAgent: 'codex',
       replyMode: 'none',
     });
@@ -1073,9 +1073,9 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
       parentLead.id,
       [
         '- 请你拍板选哪条路：',
-        '- **方案 A（推荐 · 0 审批不打扰人）**：让 CoDev 主控挂今晚 18:02 CST 一次性定时自动灰度；',
+        '- **方案 A（推荐 · 0 审批不打扰人）**：让 Platform Lead挂今晚 18:02 CST 一次性定时自动灰度；',
         '- **方案 B（18:00 前提前切）**：走人工审批提前切换。',
-        '选 **方案 A**（18:02 自动无审批灰度）还是 **方案 B**？回复一声我就转给 CoDev 主控。',
+        '选 **方案 A**（18:02 自动无审批灰度）还是 **方案 B**？回复一声我就转给 Platform Lead。',
       ].join('\n'),
       'turn-parent-final',
     );

@@ -39,7 +39,7 @@ function runL1(
     event: makeTurnEvent(),
     captainId: 'cap-1',
     matterId: 'matter-child',
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: 'agy.dev.lead-1',
     assistantText,
     policies: [],
@@ -111,16 +111,16 @@ test('live production golden samples (d6dece03, 0f01385f, a75a9d62, e876fab2, 71
 
   // Sample 6: 0e975036 — genuine parent decision card with Markdown-bold options A/B + mid-line question
   const sample0e975036 = [
-    'CoDev 日常主控刚汇报了 Track B #2 的周五管控核查结果：',
+    'Platform Daily主控刚汇报了 Track B #2 的周五管控核查结果：',
     '- 请你拍板选哪条路：',
-    '- **方案 A（推荐 · 0 审批不打扰人）**：让 CoDev 主控挂一个今晚 18:02 CST 的一次性定时，周五窗口一解除（bes.fe.infra 免审）就自动跑完 dual_write（观察 10–15 分钟验绿）→ split_primary → T+0/T+10min 金丝雀全量实证；',
+    '- **方案 A（推荐 · 0 审批不打扰人）**：让 Platform Lead挂一个今晚 18:02 CST 的一次性定时，周五窗口一解除（svc.core.infra 免审）就自动跑完 dual_write（观察 10–15 分钟验绿）→ split_primary → T+0/T+10min 金丝雀全量实证；',
     '- **方案 B（18:00 前提前切）**：需要审批人确认后提前执行切换。',
     '',
-    '选 **方案 A**（18:02 自动无审批灰度）还是 **方案 B**？回复一声我就转给 CoDev 主控。',
+    '选 **方案 A**（18:02 自动无审批灰度）还是 **方案 B**？回复一声我就转给 Platform Lead。',
   ].join('\n');
   const res0e = runL1(sample0e975036, {
     matterId: 'matter-parent',
-    matterTitle: 'CoDev × FakeModel',
+    matterTitle: 'Platform × Gateway',
   });
   assert.equal(res0e.verdict, 'decision');
   assert.equal(res0e.triageReason, 'option_tradeoff');
@@ -147,11 +147,39 @@ test('live production golden samples (d6dece03, 0f01385f, a75a9d62, e876fab2, 71
 
   // Bonus Sample 8: 95999d86 — question with trailing parenthetical recommendation hint
   const sample959 =
-    'Track 10（SA Pi 内核）：是否开启 Phase 1 本人单人狗粮白名单（仅对自己生效）？（推荐开启）';
+    'Track 10（Runtime Core）：是否开启 Phase 1 本人单人狗粮白名单（仅对自己生效）？（推荐开启）';
   const res959 = runL1(sample959);
   assert.equal(res959.verdict, 'decision');
   assert.equal(res959.triageReason, 'explicit_confirmation');
   assert.equal(res959.question, sample959);
+
+  // Bonus Sample 9: ce81931a (10:57 live incident) — declarative release-dispatch receipt referencing chosen "方案 A" + "Prod"
+  const sampleCe81931a = [
+    '已全部放行下发：',
+    '1. Platform Lead：正常推进既定巡检与收尾。',
+    '2. Gateway 主控（325df75a）· 方案 A：立即趁此刻 Prod 低峰执行热点拆表并验证。',
+    '3. 503 根修小 MR：等待 CI 通过后自动合入。',
+    '两项收官后第一时间同步收据给你。',
+  ].join('\n');
+  const analyzedCe81 = analyzeTurnDiscourse(sampleCe81931a);
+  assert.equal(analyzedCe81.options.length, 0);
+  assert.equal(analyzedCe81.extractedQuestion, undefined);
+  const resCe81 = runL1(sampleCe81931a, {
+    matterId: 'matter-parent',
+    matterTitle: 'Platform × Gateway',
+  });
+  assert.equal(resCe81.verdict, 'digest');
+  assert.equal(resCe81.triageReason, 'completed_progress_digest');
+
+  // Bonus Sample 10: 8ab7e4fc (10:57 live incident) — confirmation ack referencing scheduled "方案 A" cron
+  const sample8ab7e4fc = [
+    '收到确认，当前全部状态均已核实就位、平稳待命：',
+    '- Task B #2 方案 A 定时任务已挂载就绪；',
+    '- 其余各项巡检均正常，按计划静默执行。',
+  ].join('\n');
+  const res8ab7 = runL1(sample8ab7e4fc);
+  assert.equal(res8ab7.verdict, 'digest');
+  assert.equal(res8ab7.triageReason, 'routine_progress_digest');
 });
 
 test('triage analyzer edge cases: recommended option B, colon lead-ins, no_actionable_question_downgraded, indirect clauses, English high-risk, code fences, and L0 immunity', () => {
@@ -279,7 +307,7 @@ test('triage analyzer edge cases: recommended option B, colon lead-ins, no_actio
     event: makeTurnEvent({ type: 'approval.requested', activity: { state: 'waiting-approval' } }),
     captainId: 'cap-1',
     matterId: 'm-1',
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: 'agy.dev.lead-1',
     assistantText: '收到确认，目前正常：',
     policies: [],
@@ -293,7 +321,7 @@ test('triage analyzer edge cases: recommended option B, colon lead-ins, no_actio
     event: makeTurnEvent({ type: 'turn.failed' }),
     captainId: 'cap-1',
     matterId: 'm-1',
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: 'agy.dev.lead-1',
     assistantText: '请确认：',
     policies: [],
@@ -346,7 +374,7 @@ async function runV4StoreSymmetryChecks(store: CaptainStore, label: string): Pro
     captainId: capId,
     ownerId,
     matterId: childMatterId,
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: childSession,
     sourceTurnId: 'turn-child-1',
     bucket: 'action_needed',
@@ -364,7 +392,7 @@ async function runV4StoreSymmetryChecks(store: CaptainStore, label: string): Pro
     captainId: capId,
     ownerId,
     matterId: childMatterId,
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: childSession,
     sourceTurnId: 'approval:appr-child-1',
     bucket: 'action_needed',
@@ -382,7 +410,7 @@ async function runV4StoreSymmetryChecks(store: CaptainStore, label: string): Pro
     captainId: capId,
     ownerId,
     matterId: childMatterId,
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: childSession,
     sourceTurnId: 'turn-child-claimed',
     bucket: 'action_needed',
@@ -407,7 +435,7 @@ async function runV4StoreSymmetryChecks(store: CaptainStore, label: string): Pro
     captainId: capId,
     ownerId,
     matterId: siblingMatterId,
-    matterTitle: 'FakeModel',
+    matterTitle: 'Gateway',
     sessionId: siblingSession,
     sourceTurnId: 'turn-sib-1',
     bucket: 'action_needed',
@@ -426,7 +454,7 @@ async function runV4StoreSymmetryChecks(store: CaptainStore, label: string): Pro
     captainId: capId,
     ownerId,
     matterId: parentMatterId,
-    matterTitle: 'CoDev × FakeModel',
+    matterTitle: 'Platform × Gateway',
     sessionId: parentSession,
     sourceTurnId: 'turn-parent-1',
     bucket: 'action_needed',

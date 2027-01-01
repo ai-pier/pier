@@ -162,7 +162,7 @@ export function normalizeQuestionFingerprint(question: string): string {
 
 /**
  * O(n) sentence splitter preserving parenthesized questions (`PASS（请确认是否推送？）`),
- * trailing recommendation hints (`是否开启？（推荐开启）`), and dotted identifiers (`bes.fe.infra`).
+ * trailing recommendation hints (`是否开启？（推荐开启）`), and dotted identifiers (`svc.core.infra`).
  */
 function splitLineIntoSentences(line: string): string[] {
   const sentences: string[] = [];

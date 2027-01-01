@@ -44,9 +44,9 @@ test('buildDelegateToCaptainPrompt builds complete redacted two-branch triage SO
     captainId: 'cap-1',
     ownerId: 'admin',
     matterId: 'matter-1',
-    matterTitle: 'CoDev 日常',
+    matterTitle: 'Platform Daily',
     sessionId: 'agy.source.lead-1',
-    sessionTitle: 'CoDev 日常主控',
+    sessionTitle: 'Platform Daily主控',
     sourceTurnId: 'turn-3292',
     bucket: 'action_needed',
     priority: 'high',
@@ -84,7 +84,7 @@ test('buildDelegateToCaptainPrompt builds complete redacted two-branch triage SO
   assert.ok(prompt.includes('itemId: item-delegate-unit-1'));
   assert.ok(prompt.includes('version: 3'));
   assert.ok(prompt.includes('matterId: matter-1'));
-  assert.ok(prompt.includes('matterTitle: CoDev 日常'));
+  assert.ok(prompt.includes('matterTitle: Platform Daily'));
   assert.ok(prompt.includes('sourceSessionId: agy.source.lead-1'));
   assert.ok(prompt.includes('sourceTurnId: turn-3292'));
   assert.ok(prompt.includes('sourceKind: triage'));

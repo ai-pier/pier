@@ -407,7 +407,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
       leadId,
       {
         groupId: matterId,
-        groupTitle: 'CoDev × FakeModel',
+        groupTitle: 'Platform × Gateway',
         role: 'lead',
         isManagedChild: false,
       },
@@ -425,7 +425,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
         source: 'matters',
         reason: 'needs-human',
         severity: 'urgent',
-        title: 'CoDev × FakeModel: 发布 Prod BFF 与 Web',
+        title: 'Platform × Gateway: 发布 Prod BFF 与 Web',
         summary: '主控唤醒遇 delivery_unknown，请人工核对子会话验收结论',
         sessionId: childId,
         resourceId: 'del-unreadable-503',
@@ -434,7 +434,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
         dismissible: false,
         metadata: {
           matterId,
-          matterTitle: 'CoDev × FakeModel',
+          matterTitle: 'Platform × Gateway',
           delegationId: 'del-unreadable-503',
           supervisorSessionId: leadId,
           childSessionId: childId,
@@ -448,7 +448,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
         source: 'matters',
         reason: 'needs-human',
         severity: 'urgent',
-        title: 'CoDev × FakeModel: 核验灰度配置',
+        title: 'Platform × Gateway: 核验灰度配置',
         summary: '子会话上报配置冲突等待裁决',
         sessionId: childId,
         resourceId: 'del-readable',
@@ -457,7 +457,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
         dismissible: false,
         metadata: {
           matterId,
-          matterTitle: 'CoDev × FakeModel',
+          matterTitle: 'Platform × Gateway',
           delegationId: 'del-readable',
           supervisorSessionId: leadId,
           childSessionId: childId,
@@ -537,7 +537,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
     assert.equal(card503.sourceKind, 'escalation');
     assert.equal(card503.severity, 'urgent');
     assert.equal(card503.matterId, matterId);
-    assert.equal(card503.matterTitle, 'CoDev × FakeModel');
+    assert.equal(card503.matterTitle, 'Platform × Gateway');
     assert.ok(card503.question?.includes('发布 Prod BFF 与 Web'));
     assert.ok(card503.whyNeedsUser?.includes('delivery_unknown'));
     assert.ok(card503.evidence?.some((line) => line.includes('del-unreadable-503')));
@@ -559,7 +559,7 @@ test('T3.3b: delegation.escalated builds complete L0 card from /api/attention + 
       observedAt: new Date().toISOString(),
       payload: {
         matterId,
-        matterTitle: 'CoDev × FakeModel',
+        matterTitle: 'Platform × Gateway',
         delegationId: 'del-payload-only',
         childSessionId: childId,
         supervisorSessionId: leadId,
@@ -645,7 +645,7 @@ async function runStartupAttentionCatchupSuite(backend: 'sqlite' | 'postgres') {
   if (pglite) await pglite.waitReady;
 
   const adapter = new TriageTestAdapter();
-  const lead = adapter.addSession('CoDev 主控', dir);
+  const lead = adapter.addSession('Platform Lead', dir);
   const child = adapter.addSession('发布子会话', dir);
 
   let matterId = '';
@@ -671,7 +671,7 @@ async function runStartupAttentionCatchupSuite(backend: 'sqlite' | 'postgres') {
       url: '/api/matters/bootstrap',
       headers: hub1.adminHeaders,
       payload: {
-        title: 'CoDev × FakeModel',
+        title: 'Platform × Gateway',
         summary: '夜间无人值守发布验收',
         coordinatorSessionId: pubLead,
       },
@@ -784,7 +784,7 @@ async function runStartupAttentionCatchupSuite(backend: 'sqlite' | 'postgres') {
     assert.equal(card.sourceKind, 'escalation');
     assert.equal(card.severity, 'urgent');
     assert.equal(card.matterId, matterId);
-    assert.equal(card.matterTitle, 'CoDev × FakeModel');
+    assert.equal(card.matterTitle, 'Platform × Gateway');
     assert.ok(card.question.includes('验证 Prod BFF 与 Web 零差异发布'));
     assert.ok(card.whyNeedsUser.includes('delivery_unknown'));
     assert.ok(card.evidence.some((line) => line.includes(delegationId)));

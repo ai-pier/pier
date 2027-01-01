@@ -340,7 +340,7 @@ test('T1.1: SIGTERM race during flushSupervisor (onShutdownBegin abort + 503 rol
   await seedService.close();
 
   const seedStore = new MattersStore(dir);
-  const matter = seedStore.createMatter({ title: 'CoDev Prod Release' });
+  const matter = seedStore.createMatter({ title: 'Platform Prod Release' });
   seedStore.assignSession(matter.id, {
     sessionId: supId,
     role: 'coordinator',
