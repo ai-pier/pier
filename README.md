@@ -13,6 +13,7 @@ _Unify your native Codex, Claude Code, Agy, Gemini, and OpenCode sessions across
 <p>
   <a href="https://ai-pier.github.io/pier/?lang=en"><strong>Docs Portal</strong></a> &nbsp;·&nbsp;
   <a href="https://ai-pier.github.io/pier/demo/?lang=en"><strong>60s Interactive Demo</strong></a> &nbsp;·&nbsp;
+  <a href="./CHANGELOG.md"><strong>Changelog</strong></a> &nbsp;·&nbsp;
   <a href="#1-minute-quick-start">1-Min Quick Start</a> &nbsp;·&nbsp;
   <a href="#three-pillars-parallel-plugins-and-gamified">Three Pillars</a> &nbsp;·&nbsp;
   <a href="#zero-intrusion-and-performance-baseline">Performance</a> &nbsp;·&nbsp;

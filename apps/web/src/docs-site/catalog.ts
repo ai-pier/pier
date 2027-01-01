@@ -57,7 +57,8 @@ export type BuiltinDocSlug =
   | 'runtime-extensions'
   | 'extensions'
   | 'hub-platform'
-  | 'development';
+  | 'development'
+  | 'changelog';
 
 export type DocSlug = string;
 
@@ -243,6 +244,16 @@ export const docCatalog: readonly DocNavItem[] = [
     },
     githubPath: { zh: 'docs/development.md', en: 'docs/development.en.md' },
   },
+  {
+    slug: 'changelog',
+    group: 'start',
+    title: { zh: '更新日志（Changelog）', en: 'Changelog' },
+    summary: {
+      zh: '按版本分类记录 AI Pier 开源底座的新增能力、体验优化与问题修复，与仓库 CHANGELOG.md 同源。',
+      en: 'Versioned release notes (Added / Changed / Fixed) for open-source AI Pier, single-sourced from CHANGELOG.md.',
+    },
+    githubPath: { zh: 'CHANGELOG.zh-CN.md', en: 'CHANGELOG.md' },
+  },
 ];
 
 export const docBySlug = new Map<DocSlug, DocNavItem>(docCatalog.map((item) => [item.slug, item]));
@@ -287,6 +298,8 @@ export const mdFilenameToSlug: Record<string, DocSlug> = {
   'extensions.en.md': 'extensions',
   'development.md': 'development',
   'development.en.md': 'development',
+  'CHANGELOG.md': 'changelog',
+  'CHANGELOG.zh-CN.md': 'changelog',
 };
 
 export function mergeDocCatalog(overlay?: DocsOverlayManifest | null): readonly DocNavItem[] {

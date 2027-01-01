@@ -13,6 +13,7 @@ _把 Mac、Linux 开发机与手机上的 Codex、Claude Code、Agy、Gemini、O
 <p>
   <a href="https://ai-pier.github.io/pier/?lang=zh"><strong>在线文档站</strong></a> &nbsp;·&nbsp;
   <a href="https://ai-pier.github.io/pier/demo/?lang=zh"><strong>60 秒在线交互体验</strong></a> &nbsp;·&nbsp;
+  <a href="./CHANGELOG.zh-CN.md"><strong>更新日志</strong></a> &nbsp;·&nbsp;
   <a href="#1-分钟开箱">1 分钟开箱</a> &nbsp;·&nbsp;
   <a href="#三大支柱并行插件与游戏化">三大支柱</a> &nbsp;·&nbsp;
   <a href="#零入侵与百倍性能基线">性能基线</a> &nbsp;·&nbsp;

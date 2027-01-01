@@ -27,6 +27,7 @@ export const BUILTIN_DOC_SOURCES = {
   extensions: { zh: 'docs/extensions.md', en: 'docs/extensions.en.md' },
   'hub-platform': { zh: 'packages/hub/README.md', en: 'packages/hub/README.md' },
   development: { zh: 'docs/development.md', en: 'docs/development.en.md' },
+  changelog: { zh: 'CHANGELOG.zh-CN.md', en: 'CHANGELOG.md' },
 };
 
 const BUILTIN_GROUP_IDS = new Set(['start', 'multidevice', 'customize', 'platform']);

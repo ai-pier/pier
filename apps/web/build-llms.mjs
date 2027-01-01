@@ -114,6 +114,13 @@ export const BUILTIN_DOC_METADATA = [
     summaryZh: '本地源码构建、端到端测试与跨平台离线安装包构建。',
     summaryEn: 'Local source builds, E2E verification & portable tarball packaging.',
   },
+  {
+    slug: 'changelog',
+    titleZh: '更新日志（Changelog）',
+    titleEn: 'Changelog',
+    summaryZh: '按版本记录 AI Pier 开源底座的新增能力、体验优化与问题修复。',
+    summaryEn: 'Versioned release notes covering Added, Changed, and Fixed items.',
+  },
 ];
 
 function hasExplicitIntegrationDoc(docsBundle) {
