@@ -408,6 +408,7 @@ test('builtinPluginAliases registers all official plugins without core coupling'
     eval: '@ai-pier/plugin-eval',
     briefing: '@ai-pier/plugin-briefing',
     captain: '@ai-pier/plugin-captain',
+    standby: '@ai-pier/plugin-standby',
   });
 });
 

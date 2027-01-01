@@ -1,0 +1,309 @@
+/* Auto Standby — Runtime Header Capsule, Popover, Thread Banner & Escape Button */
+
+.pstb-header-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.pstb-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  max-width: 185px;
+  border: 1px solid var(--pier-border);
+  background: var(--pier-subtle-fill);
+  color: var(--pier-text);
+}
+
+.pstb-capsule.is-compact {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 11px;
+  max-width: 150px;
+}
+
+.pstb-capsule.is-duty {
+  background: var(--pier-warning-bg);
+  border-color: var(--pier-warning-border);
+  color: var(--pier-warning);
+}
+
+.pstb-capsule.is-recovered {
+  background: var(--pier-success-bg);
+  border-color: var(--pier-border);
+  color: var(--pier-success);
+}
+
+.pstb-capsule-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.pstb-capsule-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pstb-capsule-caret {
+  flex: none;
+  font-size: 10px;
+  opacity: 0.75;
+}
+
+.pstb-sheet-backdrop {
+  display: none;
+}
+
+.pstb-popover {
+  position: fixed;
+  top: 52px;
+  right: 16px;
+  z-index: 95;
+  width: 280px;
+  max-width: calc(100vw - 24px);
+  padding: 12px;
+  border-radius: var(--pier-radius-md);
+  background: var(--pier-surface-elevated);
+  border: 1px solid var(--pier-border-strong);
+  box-shadow: var(--pier-shadow-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  color: var(--pier-text);
+}
+
+.pstb-popover-head strong {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.pstb-popover-return {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--pier-radius-sm);
+  background: var(--pier-success-bg);
+  border: 1px solid var(--pier-border);
+}
+
+.pstb-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.pstb-popover-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--pier-radius-sm);
+  background: transparent;
+  color: var(--pier-text);
+  text-align: left;
+}
+
+.pstb-popover-item:hover:not(:disabled) {
+  background: var(--pier-hover-fill);
+  border-color: var(--pier-border);
+}
+
+.pstb-popover-item.is-current {
+  background: var(--pier-subtle-fill);
+  border-color: var(--pier-border);
+}
+
+.pstb-option-tag {
+  flex: none;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pstb-option-tag.is-available {
+  color: var(--pier-info);
+}
+
+.pstb-option-tag.is-current {
+  color: var(--pier-warning);
+}
+
+.pstb-option-tag.is-cooling {
+  color: var(--pier-muted);
+}
+
+.pstb-thread-banner-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pstb-thread-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 7px 12px;
+  margin: 6px 12px 0;
+  border-radius: var(--pier-radius-sm);
+  font-size: 12.5px;
+  line-height: 1.4;
+  flex-wrap: wrap;
+}
+
+.pstb-thread-banner.is-duty {
+  background: var(--pier-warning-bg);
+  border: 1px solid var(--pier-warning-border);
+  color: var(--pier-warning);
+}
+
+.pstb-thread-banner.is-recovered {
+  background: var(--pier-success-bg);
+  border: 1px solid var(--pier-border);
+  color: var(--pier-success);
+}
+
+.pstb-banner-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-weight: 500;
+}
+
+.pstb-banner-actions {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pstb-btn-return {
+  padding: 4px 10px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-success);
+  background: var(--pier-success);
+  color: var(--pier-accent-fg);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pstb-btn-ghost {
+  padding: 4px 9px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-border);
+  background: var(--pier-surface);
+  color: var(--pier-text);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.pstb-btn-ghost:hover:not(:disabled) {
+  background: var(--pier-hover-fill);
+}
+
+.pstb-banner-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: var(--pier-radius-sm);
+}
+
+.pstb-inline-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 12px;
+  padding: 6px 8px;
+  border-radius: var(--pier-radius-sm);
+  background: var(--pier-surface-elevated);
+  border: 1px solid var(--pier-border);
+}
+
+.pstb-inline-chip {
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pier-border);
+  background: var(--pier-subtle-fill);
+  color: var(--pier-text);
+  font-size: 12px;
+}
+
+.pstb-inline-chip:hover:not(:disabled) {
+  background: var(--pier-hover-fill);
+}
+
+.pstb-banner-error {
+  font-size: 11.5px;
+  color: var(--pier-danger);
+  margin: 0 12px;
+}
+
+.pstb-escape-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.pstb-escape-btn {
+  padding: 6px 11px;
+  border-radius: var(--pier-radius-sm);
+  border: 1px solid var(--pier-warning-border);
+  background: var(--pier-warning-bg);
+  color: var(--pier-warning);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.pstb-escape-error {
+  font-size: 11.5px;
+  color: var(--pier-danger);
+}
+
+@media (max-width: 640px) {
+  .pstb-sheet-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 79;
+    background: var(--pier-overlay);
+  }
+  .pstb-popover {
+    position: fixed;
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    top: auto;
+    width: auto;
+    max-width: none;
+    border-radius: var(--pier-radius-lg);
+    padding: 14px;
+  }
+  .pstb-thread-banner {
+    margin: 6px 8px 0;
+    padding: 7px 10px;
+  }
+}

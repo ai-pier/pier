@@ -89,4 +89,10 @@ export const bundledPluginDisplay = {
     zh: '船长模式 · 前台单入口对话与后台事项真隔离、静态首轮定基、超薄路由与外置待拍板，默认不开启按需安装。',
     en: 'Captain Mode · Single-entry conversation with Matters isolation, static first-turn role pointer, ultra-thin routing and externalized decision inbox; off by default, installed on demand.',
   },
+  standby: {
+    name: 'Auto Standby',
+    icon: 'refresh',
+    zh: '自动顶班与备用账号 · 当前通道额度用完时按顺位无感接力，恢复后空闲一键切回，默认不开启按需安装。',
+    en: 'Auto Standby · Seamless failover to ordered backup channels on quota exhaustion with one-click return after recovery; off by default, installed on demand.',
+  },
 } as const;

@@ -1,0 +1,217 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import {
+  extractLastFailedUserText,
+  nativeProviderId,
+  PierError,
+  type Detail,
+  type ReplySettings,
+} from '@ai-pier/core';
+import type {
+  PierPluginServerHost,
+  SessionSuccessionCandidate,
+  SessionSuccessionTargetOverride,
+} from '@ai-pier/core/plugin';
+import { normalizeProviderId, type StandbyTargetKind } from './model.ts';
+
+const execFileAsync = promisify(execFile);
+const GIT_TIMEOUT_MS = 1_500;
+const EXCERPT_LIMIT = 1_000;
+
+export interface StandbyHandoverTarget {
+  agent: string;
+  provider: string;
+  model?: string;
+  effort?: string;
+}
+
+export interface StandbyHandoverInput {
+  fromSessionId: string;
+  matterId?: string;
+  target: StandbyHandoverTarget;
+  note: string;
+  requestId?: string;
+  request?: unknown;
+}
+
+export interface StandbyHandoverResult {
+  toSessionId: string;
+  targetKind: StandbyTargetKind;
+  matterId?: string;
+}
+
+async function readGitBreakpointSummary(cwd: string): Promise<string | undefined> {
+  if (!cwd) return undefined;
+  try {
+    const { stdout: statusOut } = await execFileAsync(
+      'git',
+      ['status', '--porcelain=v1', '--branch'],
+      { cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+    );
+    const lines = statusOut
+      .split('\n')
+      .map((l) => l.trimEnd())
+      .filter(Boolean);
+    if (lines.length === 0) return undefined;
+    const branchLine = lines[0]?.startsWith('## ') ? lines[0].slice(3) : undefined;
+    const dirtyFiles = lines.slice(branchLine ? 1 : 0).slice(0, 12);
+    const parts: string[] = [];
+    if (branchLine) parts.push(`分支：${branchLine}`);
+    if (dirtyFiles.length > 0) parts.push(`未提交变更：${dirtyFiles.join('；')}`);
+    return parts.length > 0 ? `工作区 Git 断点：${parts.join(' | ')}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function buildStandaloneHandoffPrompt(detail: Detail, note: string, gitSummary?: string): string {
+  const title = detail.session.title?.trim();
+  const latestAssistant = [...detail.messages]
+    .reverse()
+    .find((m) => m.role === 'assistant' && m.text.trim());
+  const excerpt = latestAssistant?.text.replace(/\s+/g, ' ').trim().slice(0, EXCERPT_LIMIT);
+  const lastFailedUserText = extractLastFailedUserText(detail.messages, detail.turns);
+  const lines = [
+    `【自动顶班接力】${note}`,
+    `源会话：${detail.session.id}${title ? `《${title}》` : ''}，请沿用既有目标与约束继续推进，不要重复已完成的工作。`,
+    excerpt ? `最近进展摘要：${excerpt}` : undefined,
+    gitSummary,
+    lastFailedUserText ? `请直接接续回复用户刚才未完成的请求：\n${lastFailedUserText}` : undefined,
+  ].filter((line): line is string => Boolean(line));
+  return lines.join('\n\n');
+}
+
+export async function classifyTarget(
+  host: PierPluginServerHost,
+  sessionId: string,
+  explicitMatterId?: string,
+): Promise<{
+  targetKind: StandbyTargetKind;
+  matterId?: string;
+  successionCandidate?: SessionSuccessionCandidate;
+}> {
+  const [candidates, topology] = await Promise.all([
+    host.listSuccessionCandidates?.().catch(() => [] as readonly SessionSuccessionCandidate[]) ??
+      Promise.resolve([] as readonly SessionSuccessionCandidate[]),
+    host.readSessionTopology?.().catch(() => undefined) ?? Promise.resolve(undefined),
+  ]);
+  const matchedCandidate = candidates.find(
+    (c) => c.sessionId === sessionId || (explicitMatterId && c.groupId === explicitMatterId),
+  );
+  const topo = topology?.get(sessionId);
+  if (topo?.groupId) {
+    return {
+      targetKind: 'matter_lead',
+      matterId: topo.groupId,
+      ...(matchedCandidate && { successionCandidate: matchedCandidate }),
+    };
+  }
+  if (matchedCandidate) {
+    return {
+      targetKind: explicitMatterId ? 'matter_lead' : 'captain',
+      matterId: matchedCandidate.groupId,
+      successionCandidate: matchedCandidate,
+    };
+  }
+  return {
+    targetKind: 'session',
+    ...(explicitMatterId && { matterId: explicitMatterId }),
+  };
+}
+
+function buildTargetOverride(target: StandbyHandoverTarget): SessionSuccessionTargetOverride {
+  const provider = normalizeProviderId(target.provider);
+  return {
+    agent: target.agent,
+    provider,
+    ...(target.model && { model: target.model }),
+    ...(target.effort && { effort: target.effort }),
+  };
+}
+
+function buildStandaloneReplySettings(
+  target: StandbyHandoverTarget,
+  inheritedPermissionMode?: string,
+): ReplySettings | undefined {
+  const provider = normalizeProviderId(target.provider);
+  const settings: ReplySettings = {
+    ...(provider !== nativeProviderId && { provider }),
+    ...(target.model && { model: target.model }),
+    ...(target.effort && { effort: target.effort }),
+    ...(inheritedPermissionMode && { permissionMode: inheritedPermissionMode }),
+  };
+  return Object.keys(settings).length > 0 ? settings : undefined;
+}
+
+export async function executeStandbyHandover(
+  host: PierPluginServerHost,
+  input: StandbyHandoverInput,
+): Promise<StandbyHandoverResult> {
+  const requestId = input.requestId ?? randomUUID();
+  const classification = await classifyTarget(host, input.fromSessionId, input.matterId);
+
+  if (classification.successionCandidate && host.executeSessionSuccession) {
+    try {
+      const result = await host.executeSessionSuccession({
+        fromSessionId: classification.successionCandidate.sessionId,
+        groupId: classification.successionCandidate.groupId,
+        reason: 'escape',
+        requestId,
+        distillBeforeCutover: false,
+        note: input.note,
+        targetOverride: buildTargetOverride(input.target),
+        ...(input.request !== undefined && { request: input.request }),
+      });
+      return {
+        toSessionId: result.toSessionId,
+        targetKind: classification.targetKind,
+        matterId: result.groupId || classification.matterId,
+      };
+    } catch (error) {
+      if (
+        !(error instanceof PierError) ||
+        (error.code !== 'succession_candidate_not_found' &&
+          error.code !== 'succession_adapter_unavailable')
+      ) {
+        throw error;
+      }
+    }
+  }
+
+  const [config, detail] = await Promise.all([
+    host.readSessionConfiguration(input.fromSessionId),
+    host.readSession(input.fromSessionId, 2),
+  ]);
+  const cwd = config.session.cwd;
+  const deviceId = config.session.device?.id;
+  const gitSummary = deviceId ? undefined : await readGitBreakpointSummary(cwd);
+  const promptText = buildStandaloneHandoffPrompt(detail, input.note, gitSummary);
+  const settings = buildStandaloneReplySettings(
+    input.target,
+    config.replySelection?.permissionMode,
+  );
+  const caps = await host.creationCapabilities(input.target.agent, deviceId);
+  const pierMcp = caps.pierMcp ? config.session.pierMcp : undefined;
+
+  const receipt = await host.createSession({
+    ...(deviceId && { deviceId }),
+    agent: input.target.agent,
+    cwd,
+    text: promptText,
+    requestId,
+    ...(pierMcp && { pierMcp }),
+    ...(settings && { settings }),
+    callerSessionId: input.fromSessionId,
+    ...(input.request !== undefined && { request: input.request }),
+  });
+  const toSessionId = receipt.sessionId ?? host.readCreatedSessionId?.(requestId);
+  if (!toSessionId) {
+    throw new PierError('standby_handover_failed', '创建顶班会话失败，未返回有效会话 ID。', 502);
+  }
+  return {
+    toSessionId,
+    targetKind: classification.targetKind,
+    ...(classification.matterId && { matterId: classification.matterId }),
+  };
+}

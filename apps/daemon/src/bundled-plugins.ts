@@ -30,6 +30,7 @@ export const builtinPluginAliases = {
   eval: '@ai-pier/plugin-eval',
   briefing: '@ai-pier/plugin-briefing',
   captain: '@ai-pier/plugin-captain',
+  standby: '@ai-pier/plugin-standby',
 };
 
 export function expandBuiltinPluginAlias(target: string) {

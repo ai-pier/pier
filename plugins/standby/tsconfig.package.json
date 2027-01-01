@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "declaration": true,
+    "baseUrl": ".",
+    "paths": {
+      "@ai-pier/core": ["../../packages/core/src/index.ts"],
+      "@ai-pier/core/*": ["../../packages/core/src/*.ts"],
+      "@ai-pier/sdk": ["../../packages/sdk/src/index.ts"]
+    }
+  },
+  "include": ["src/index.ts"]
+}

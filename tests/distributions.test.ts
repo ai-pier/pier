@@ -185,6 +185,10 @@ test(
       'node_modules/@ai-pier/plugin-captain/dist/index.d.ts',
       'node_modules/@ai-pier/plugin-captain/web/entry.js',
       'node_modules/@ai-pier/plugin-captain/SKILL.md',
+      'node_modules/@ai-pier/plugin-standby/dist/index.js',
+      'node_modules/@ai-pier/plugin-standby/dist/index.d.ts',
+      'node_modules/@ai-pier/plugin-standby/web/entry.js',
+      'node_modules/@ai-pier/plugin-standby/SKILL.md',
       ...officialPluginIds.flatMap((id) => [
         'node_modules/@ai-pier/cli/plugins/' + id + '/dist/index.js',
         'node_modules/@ai-pier/cli/plugins/' + id + '/web/entry.js',
@@ -337,6 +341,7 @@ test(
     import { createEvalPlugin, EvalClient } from '@ai-pier/plugin-eval';
     import { createCaptainPlugin } from '@ai-pier/plugin-captain';
     import { createBriefingPlugin, BriefingClient } from '@ai-pier/plugin-briefing';
+    import { createStandbyPlugin, StandbyClient } from '@ai-pier/plugin-standby';
     import { QueryClient } from '@tanstack/query-core';
     const _hubFactory: typeof createPierHub = createPierHub;
     const _nodeFactory: typeof createPierNode = createPierNode;
@@ -372,9 +377,10 @@ test(
       createEvalPlugin(),
       createBriefingPlugin(),
       createCaptainPlugin(),
+      createStandbyPlugin(),
     ];
     const pluginOptions: Parameters<typeof createPierHub>[0] = { stateDir: './state', plugins };
-    void [pluginOptions, new MattersClient(client), new SuccessionClient(client), new WorldClient(client), new EvalClient(client), new BriefingClient(client)];
+    void [pluginOptions, new MattersClient(client), new SuccessionClient(client), new WorldClient(client), new EvalClient(client), new BriefingClient(client), new StandbyClient(client)];
     // Structural compatibility: PierClient from @ai-pier/sdk passes directly to React & Vue embed props.
     const webHost = createPierWebPluginHost(client, { autoStart: false });
     const _hostProps: ReactHostProps & VueHostProps = { host: webHost };

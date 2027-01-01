@@ -171,6 +171,12 @@ export const OFFICIAL_SIMPLE_PLUGINS = [
     stagingName: 'plugin-captain',
     importedLibraries: ['node:sqlite'],
   },
+  {
+    id: 'standby',
+    dir: 'plugins/standby',
+    stagingName: 'plugin-standby',
+    importedLibraries: ['node:sqlite'],
+  },
 ];
 
 export async function buildOfficialPlugin({
