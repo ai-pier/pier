@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { AttentionItem, Detail, PierEvent } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type {
+  PierPluginServerHost,
+  PluginSubject,
+  SessionTopologyInfo,
+} from '@ai-pier/core/plugin';
 import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
 import { extractAssistantTextForTurn, type CollectorHostReader } from './collector-host-reads.ts';
+import { archiveDeferredChildDigest, resolveActiveManagedParentLead } from './collector-lineage.ts';
 import {
   buildEscalationDecisionOutcome,
   buildEscalationSourceTurnId,
@@ -52,6 +57,55 @@ export class CollectorEscalationHandler {
     this.events = deps.events;
     this.reader = deps.reader;
     this.isClosed = deps.isClosed;
+  }
+
+  private async deferIfManagedParentActive(params: {
+    ownerId: string;
+    winner: CaptainInstance;
+    winnerSubject: PluginSubject;
+    sessionId: string;
+    ancestorGroupIds: readonly string[];
+    ownerTopology: ReadonlyMap<string, SessionTopologyInfo>;
+    ownerCaptains: readonly CaptainInstance[];
+    defaultCaptainId?: string;
+    ctx: EscalationContext;
+    assistantText?: string;
+  }): Promise<boolean> {
+    const activeParent = await resolveActiveManagedParentLead({
+      sessionId: params.sessionId,
+      ancestorGroupIds: params.ancestorGroupIds,
+      ownerTopology: params.ownerTopology,
+      ownerCaptains: params.ownerCaptains,
+      defaultCaptainId: params.defaultCaptainId,
+      winnerCaptainId: params.winner.id,
+      verifyActiveMatters: (ids) => this.reader.readActiveManagedMatters(params.winnerSubject, ids),
+    });
+    if (!activeParent.deferred) return false;
+
+    const sourceTurnId = buildEscalationSourceTurnId(
+      params.ctx.delegationId,
+      params.ctx.escalationRevision,
+    );
+    const summaryText =
+      [params.ctx.goal, params.ctx.reason, params.assistantText]
+        .filter((s): s is string => Boolean(s && s.trim()))
+        .join('：') ||
+      `${params.ctx.matterTitle} 委托升级已交由父事项「${activeParent.parentMatterTitle}」统筹处理。`;
+    await archiveDeferredChildDigest({
+      store: this.store,
+      events: this.events,
+      captainId: params.winner.id,
+      ownerId: params.ownerId,
+      matterId: params.ctx.matterId,
+      matterTitle: params.ctx.matterTitle,
+      sessionId: params.sessionId,
+      sourceTurnId,
+      summaryText,
+      parentMatterId: activeParent.parentMatterId,
+      parentMatterTitle: activeParent.parentMatterTitle,
+      parentLeadSessionId: activeParent.parentLeadSessionId,
+    });
+    return true;
   }
 
   private async persistDecision(params: {
@@ -190,6 +244,27 @@ export class CollectorEscalationHandler {
       fallbackSupervisorSessionId: sessionId,
     });
 
+    const assistantText =
+      detailRes.status === 'ok'
+        ? extractAssistantTextForTurn(detailRes.detail.messages, eventTurnId)
+        : '';
+    if (
+      await this.deferIfManagedParentActive({
+        ownerId,
+        winner,
+        winnerSubject,
+        sessionId,
+        ancestorGroupIds: routing.ancestorGroupIds,
+        ownerTopology,
+        ownerCaptains,
+        defaultCaptainId,
+        ctx,
+        assistantText,
+      })
+    ) {
+      return;
+    }
+
     await this.persistDecision({
       ownerId,
       winner,
@@ -285,15 +360,33 @@ export class CollectorEscalationHandler {
           continue;
         }
 
+        const resolvedCtx = {
+          ...ctx,
+          matterId: routing.matterId,
+          matterTitle: ctx.matterTitle || routing.matterTitle,
+        };
+        if (
+          await this.deferIfManagedParentActive({
+            ownerId,
+            winner,
+            winnerSubject,
+            sessionId: targetSessionId,
+            ancestorGroupIds: routing.ancestorGroupIds,
+            ownerTopology,
+            ownerCaptains,
+            defaultCaptainId: pref?.defaultCaptainId,
+            ctx: resolvedCtx,
+          })
+        ) {
+          summary.skipped += 1;
+          continue;
+        }
+
         const created = await this.persistDecision({
           ownerId,
           winner,
           sessionId: targetSessionId,
-          ctx: {
-            ...ctx,
-            matterId: routing.matterId,
-            matterTitle: ctx.matterTitle || routing.matterTitle,
-          },
+          ctx: resolvedCtx,
           detail: detailRes.status === 'ok' ? detailRes.detail : undefined,
         });
         if (created) summary.created += 1;

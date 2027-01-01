@@ -134,6 +134,13 @@ export interface EscalationRoutingInfo {
   ancestorGroupIds: readonly string[];
 }
 
+export interface ActiveMatterCoordinatorEvidence {
+  matterId: string;
+  title: string;
+  hasActiveCoordinator: boolean;
+  activeCoordinatorSessionId?: string;
+}
+
 export function extractAssistantTextForTurn(
   messages: readonly { role: string; text?: string; turnId?: string }[],
   turnId?: string,
@@ -283,6 +290,63 @@ export class CollectorHostReader {
     }
   }
 
+  /**
+   * Verify which candidate ancestor matters are currently readable, `active`, and backed
+   * by at least one live non-handed-over coordinator via `/api/matters/routing-evidence`.
+   * Returns `undefined` when the workspace uses a non-Matters grouping plugin so callers
+   * can rely purely on generic `SessionTopologyInfo`.
+   */
+  async readActiveManagedMatters(
+    subject: PluginSubject,
+    matterIds: readonly string[],
+  ): Promise<ReadonlyMap<string, ActiveMatterCoordinatorEvidence> | undefined> {
+    if (this.host.workspace().sessionGroupingPluginId !== 'matters') return undefined;
+    const uniqueIds = [...new Set(matterIds.map((id) => id.trim()).filter(Boolean))];
+    if (!uniqueIds.length) return new Map();
+
+    try {
+      const limit = Math.max(1, Math.min(20, uniqueIds.length));
+      const evidence = await this.host.requestAs<MattersRoutingEvidenceResponse>(subject, {
+        origin: 'automation',
+        method: 'GET',
+        url: `/api/matters/routing-evidence?matterIds=${encodeURIComponent(uniqueIds.join(','))}&limit=${limit}`,
+      });
+      const result = new Map<string, ActiveMatterCoordinatorEvidence>();
+      for (const candidate of evidence.candidates ?? []) {
+        if (!candidate?.matterId) continue;
+        const hasCountField = typeof candidate.coordinatorCount === 'number';
+        const hasActiveCoordinator = hasCountField
+          ? candidate.coordinatorCount > 0 && candidate.status !== 'unavailable'
+          : candidate.status !== 'unavailable' && candidate.activeCoordinatorSessionId !== null;
+        result.set(candidate.matterId, {
+          matterId: candidate.matterId,
+          title: candidate.title || candidate.matterId,
+          hasActiveCoordinator,
+          ...(candidate.activeCoordinatorSessionId && {
+            activeCoordinatorSessionId: candidate.activeCoordinatorSessionId,
+          }),
+        });
+      }
+      return result;
+    } catch (error) {
+      if (isDefinitiveAccessDeniedError(error)) {
+        return new Map();
+      }
+      if (isTransientCollectorError(error)) {
+        console.warn(
+          '[pier.captain] Collector parent matter evidence read transiently unavailable:',
+          error instanceof Error ? error.message : String(error),
+        );
+        throw error;
+      }
+      console.warn(
+        '[pier.captain] Collector parent matter evidence read failed; degrading to direct capture:',
+        error instanceof Error ? error.message : String(error),
+      );
+      return new Map();
+    }
+  }
+
   async readAuthorizedSessionDetail(
     subject: PluginSubject,
     sessionId: string,
@@ -292,7 +356,7 @@ export class CollectorHostReader {
       const detail = await this.host.requestAs<Detail>(subject, {
         origin: 'automation',
         method: 'GET',
-        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=2`,
+        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=4`,
       });
       return { status: 'ok', detail };
     } catch (error) {

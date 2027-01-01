@@ -17,12 +17,21 @@ import {
   resolveNonEscalationSourceTurnId,
   resolveTargetSessionId,
 } from './collector-host-reads.ts';
+import {
+  archiveDeferredChildDigest,
+  persistTriagedDecision,
+  resolveTurnLineage,
+} from './collector-lineage.ts';
 import { isTransientCollectorError } from './escalation-card.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import type { CaptainInboxReconciler } from './inbox-reconciliation.ts';
 import { selectCaptainForUpstream } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
-import { isEscalationEventType, runCaptainTriagePipeline } from './triage-pipeline.ts';
+import {
+  evaluateL0HardGate,
+  isEscalationEventType,
+  runCaptainTriagePipeline,
+} from './triage-pipeline.ts';
 
 export type { AttentionEscalationReconcileSummary } from './collector-escalation.ts';
 
@@ -427,6 +436,63 @@ export class CaptainUpstreamCollector {
 
       const matterTitle = topo.groupTitle || topo.groupId;
       const sessionTitle = detail.session?.title || undefined;
+      const ancestorGroupIds = topo.ancestorGroupIds ?? [];
+      const lineage = await resolveTurnLineage({
+        store: this.store,
+        captainId: winner.id,
+        sessionId,
+        matterId: topo.groupId,
+        ancestorGroupIds,
+        ownerTopology,
+        ownerCaptains,
+        defaultCaptainId: pref?.defaultCaptainId,
+        detail,
+        event,
+        eventTurnId,
+        verifyActiveMatters: (ids) => this.reader.readActiveManagedMatters(winnerSubject, ids),
+      });
+
+      const sourceTurnId = resolveNonEscalationSourceTurnId(event, detail);
+      const isTurnEvent = isTurnOutcomeEvent(event);
+
+      // Entry-layer hierarchy gate: child matters under an active co-managed parent/ancestor
+      // lead never bypass the parent into Captain open inbox for L1 turns. L0 native physical
+      // gates (approval / input / fatal turn failure) remain explicitly exempt to avoid deadlock.
+      if (lineage.activeParent.deferred && !evaluateL0HardGate(event, detail)) {
+        if (assistantText.trim()) {
+          await archiveDeferredChildDigest({
+            store: this.store,
+            events: this.events,
+            captainId: winner.id,
+            ownerId,
+            matterId: topo.groupId,
+            matterTitle,
+            sessionId,
+            sourceTurnId,
+            summaryText: assistantText,
+            parentMatterId: lineage.activeParent.parentMatterId,
+            parentMatterTitle: lineage.activeParent.parentMatterTitle,
+            parentLeadSessionId: lineage.activeParent.parentLeadSessionId,
+            onBeforeArchive: isTurnEvent
+              ? async () => {
+                  await this.reconciler?.supersedeOlderForSession({
+                    captainId: winner.id,
+                    sessionId,
+                    excludeSourceTurnId: sourceTurnId,
+                  });
+                }
+              : undefined,
+          });
+        } else if (isTurnEvent) {
+          await this.reconciler?.supersedeOlderForSession({
+            captainId: winner.id,
+            sessionId,
+            excludeSourceTurnId: sourceTurnId,
+          });
+        }
+        continue;
+      }
+
       const outcome = runCaptainTriagePipeline({
         event,
         captainId: winner.id,
@@ -437,14 +503,18 @@ export class CaptainUpstreamCollector {
         assistantText,
         detail,
         policies,
+        ...(lineage.isReplyEcho && { isReplyEcho: true }),
+        ...(lineage.repliedQuestionFingerprint && {
+          repliedQuestionFingerprint: lineage.repliedQuestionFingerprint,
+        }),
+        ...(lineage.hasManagedParentLead && { hasManagedParentLead: true }),
       });
 
-      const sourceTurnId = resolveNonEscalationSourceTurnId(event, detail);
-      const isTurnEvent = isTurnOutcomeEvent(event);
-
       if (outcome.verdict === 'decision') {
-        const { item, created } = await this.store.createInboxItem({
-          id: randomUUID(),
+        await persistTriagedDecision({
+          store: this.store,
+          events: this.events,
+          reconciler: this.reconciler,
           captainId: winner.id,
           ownerId,
           matterId: topo.groupId,
@@ -453,46 +523,12 @@ export class CaptainUpstreamCollector {
           sessionTitle,
           sourceTurnId,
           eventCursor: event.cursor,
-          bucket: outcome.bucket,
-          priority: outcome.priority,
-          severity: outcome.severity,
-          sourceKind: outcome.sourceKind,
-          question: outcome.question,
-          whyNeedsUser: outcome.whyNeedsUser,
-          evidence: outcome.evidence,
-          options: outcome.options,
-          triageReason: outcome.triageReason,
-          verdict: 'decision',
-          summary: outcome.summary,
+          isTurnEvent,
+          ancestorGroupIds,
+          assistantText,
+          lineage,
+          outcome,
         });
-
-        if (isTurnEvent) {
-          await this.reconciler?.supersedeOlderForSession({
-            captainId: winner.id,
-            sessionId,
-            excludeSourceTurnId: sourceTurnId,
-            excludeItemId: item.id,
-          });
-        }
-
-        if (created) {
-          await this.events.emit({
-            type: 'inbox.updated',
-            ownerId,
-            resourceId: item.id,
-            sessionId,
-            payload: {
-              captainId: winner.id,
-              itemId: item.id,
-              matterId: item.matterId,
-              state: item.state,
-              bucket: item.bucket,
-              priority: item.priority,
-              severity: outcome.severity,
-              sourceKind: outcome.sourceKind,
-            },
-          });
-        }
         continue;
       }
 
