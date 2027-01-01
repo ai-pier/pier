@@ -5,10 +5,15 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { PierError, type Session } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
+import { callback } from '../src/callback-state.ts';
 import { RecursiveDelegationEngine } from '../src/engine.ts';
 import { MattersStore } from '../src/store.ts';
 
-async function pending(t: TestContext, error?: PierError) {
+async function pending(
+  t: TestContext,
+  error?: PierError,
+  options?: { unconfirmedMaxWindowMs?: number; unconfirmedBackoffMs?: readonly number[] },
+) {
   const dir = await mkdtemp(join(tmpdir(), 'pier-wake-'));
   const store = new MattersStore(dir);
   const { id: matterId } = store.createMatter({ title: 'Review' });
@@ -67,6 +72,8 @@ async function pending(t: TestContext, error?: PierError) {
   const engine = new RecursiveDelegationEngine(store, host as PierPluginServerHost, {
     transientRetryBaseMs: 60_000,
     transientRetryLimit: 1,
+    unconfirmedBackoffMs: options?.unconfirmedBackoffMs ?? [60_000],
+    unconfirmedMaxWindowMs: options?.unconfirmedMaxWindowMs ?? 180_000,
   });
   t.after(async () => {
     engine.close();
@@ -83,8 +90,6 @@ async function pending(t: TestContext, error?: PierError) {
 
 for (const [code, status] of [
   ['codex_rpc', 502],
-  ['delivery_unknown', 502],
-  ['delivery_unknown', 409],
   ['session_not_found', 404],
   ['permission_denied', 403],
 ] as const) {
@@ -103,7 +108,35 @@ for (const [code, status] of [
     const reason = current().escalation?.reason;
     assert.ok(reason);
     assert.ok(reason.includes(`（${code}）`));
-    if (code === 'delivery_unknown') assert.match(reason, /送达状态未知/);
+  });
+}
+
+for (const status of [502, 409] as const) {
+  test(`supervisor wake enters unconfirmed on delivery_unknown/${status} without resubmission and fails closed on window expiry`, async (t) => {
+    const { flush, current, attempts, events } = await pending(
+      t,
+      new PierError('delivery_unknown', 'error', status),
+      { unconfirmedMaxWindowMs: 40, unconfirmedBackoffMs: [60_000] },
+    );
+    await flush();
+    assert.equal(attempts.length, 1);
+    assert.equal(current().status, 'reviewing');
+    assert.equal(current().pendingCallback, false);
+    assert.equal(callback(current()).delivery?.phase, 'unconfirmed');
+    assert.equal(callback(current()).delivery?.unconfirmedCode, 'delivery_unknown');
+    assert.deepEqual(events, []);
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await flush();
+    assert.equal(attempts.length, 1);
+    assert.equal(current().status, 'needs-human');
+    assert.equal(current().pendingCallback, false);
+    assert.equal(callback(current()).delivery?.phase, 'stopped');
+    assert.equal(current().autoRounds, 1);
+    assert.deepEqual(events, ['delegation.escalated']);
+    const reason = current().escalation?.reason;
+    assert.ok(reason);
+    assert.match(reason, /送达状态未知/);
   });
 }
 

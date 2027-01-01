@@ -39,6 +39,8 @@ const PERMANENT_FAILURE_CODES = new Set<string>([
   'invalid_image',
 ]);
 
+const SHUTDOWN_PRE_DELIVERY_CODES = new Set<string>(['server_shutting_down', 'broker_detached']);
+
 export function classifyCallbackFailure(code: string): CallbackFailureClass {
   const normalized = code.trim();
   if (TRANSIENT_PRE_DELIVERY_CODES.has(normalized)) return 'transient_pre_delivery';
@@ -48,4 +50,8 @@ export function classifyCallbackFailure(code: string): CallbackFailureClass {
 
 export function isTransientCallbackFailure(code: string): boolean {
   return classifyCallbackFailure(code) === 'transient_pre_delivery';
+}
+
+export function isShutdownPreDeliveryFailure(code: string): boolean {
+  return SHUTDOWN_PRE_DELIVERY_CODES.has(code.trim());
 }

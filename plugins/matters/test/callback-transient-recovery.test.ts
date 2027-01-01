@@ -460,16 +460,28 @@ test('negative safety: delivery_unknown, permanent errors, and manual/child matt
     transientRetryLimit: 3,
   });
 
-  // 1. delivery_unknown
+  // 1. delivery_unknown (enters `unconfirmed` without immediate resend; once observation window
+  //    expires without delivery proof, fails closed to `stopped` + `needs-human` and NEVER auto-recovers).
   const unknownId = await h.createPendingDelegation('reviewing', 'child-unknown');
   h.setSendBehavior(async () => {
     throw new PierError('delivery_unknown', 'ambiguous outcome', 502);
   });
   await h.engine.flushSupervisor('parent');
   const unknownD = await h.store.requireDelegation(unknownId);
-  assert.equal(unknownD.status, 'needs-human');
-  assert.equal(callback(unknownD).delivery?.phase, 'stopped');
+  assert.equal(unknownD.status, 'reviewing');
+  assert.equal(unknownD.pendingCallback, false);
+  assert.equal(callback(unknownD).delivery?.phase, 'unconfirmed');
   assert.equal(isRecoverableSupervisorUnavailable(unknownD), false);
+
+  // Also verify that after fail-closed timeout to `stopped`, SupervisorRecovery NEVER auto-recovers it.
+  const timedOutUnknown = await h.store.transitionDelegation(unknownId, {
+    expected: unknownD,
+    observation: { kind: 'unconfirmed_timeout', reason: 'delivery_unknown timed out' },
+  });
+  assert.ok(timedOutUnknown);
+  assert.equal(timedOutUnknown.status, 'needs-human');
+  assert.equal(callback(timedOutUnknown).delivery?.phase, 'stopped');
+  assert.equal(isRecoverableSupervisorUnavailable(timedOutUnknown), false);
 
   // 2. Permanent failure: session_not_found
   const notFoundId = await h.createPendingDelegation('reviewing', 'child-missing');

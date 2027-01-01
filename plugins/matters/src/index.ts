@@ -2,7 +2,6 @@ import { collaborationPrompt } from './prompts.ts';
 import { Grouping } from './grouping.ts';
 import { roleVersion } from './coordinator.ts';
 import { formatIntakePrompt } from './intake.ts';
-import { registerGroupingRoutes } from './routes/grouping.ts';
 import { registerCli } from './cli.ts';
 import { matterTools } from './tools.ts';
 import type { FastifyInstance } from 'fastify';
@@ -24,19 +23,8 @@ import { MattersStore, type MatterMemoryStore } from './store.ts';
 import { PostgresMattersStore } from './store-postgres.ts';
 import type { MattersStoreLike } from './store-types.ts';
 import { createMatterRouteContext } from './routes/context.ts';
-import { registerMatterRoutes } from './routes/matters.ts';
-import { registerBootstrapRoute } from './routes/bootstrap.ts';
-import { registerRoutingEvidenceRoute } from './routes/routing-evidence.ts';
+import { registerAllMatterRoutes } from './register-routes.ts';
 import { isSessionGroupProtected } from './session-protection.ts';
-import { registerSettingsRoutes } from './routes/settings.ts';
-import { registerSessionRoutes } from './routes/sessions.ts';
-import { registerDelegationRoutes } from './routes/delegations.ts';
-import { registerDispatchRoute } from './routes/dispatch.ts';
-import { registerHandoverRoute } from './routes/handover.ts';
-import { registerResolveRoute } from './routes/resolve.ts';
-import { registerNativeGroupsRoutes } from './routes/native-groups.ts';
-import { registerDirectoryRoutes } from './routes/directory.ts';
-import { registerGlobalMemoryRoutes } from './routes/global-memory.ts';
 import { matchesGlobalMemoryAudience } from './global-memory-model.ts';
 import { contributeGlobalMemoryDelta } from './global-memory-contributor.ts';
 import { composeDeliveredHooks, prepareDelegationAutoRearm } from './delegation-rearm.ts';
@@ -127,7 +115,20 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       } else {
         store = new MattersStore(host.stateDir, options.memoryStore);
       }
-      const engine = new RecursiveDelegationEngine(store, host, { coalesceMs });
+      const engine = new RecursiveDelegationEngine(store, host, {
+        coalesceMs,
+        autoSubscribeHost: false,
+      });
+      if (host.onShutdownBegin) {
+        unsubscribes.push(host.onShutdownBegin(() => engine.beginShutdown()));
+      }
+      if (host.onOperationReconciled) {
+        unsubscribes.push(
+          host.onOperationReconciled((record) => {
+            void engine.handleOperationReconciled(record);
+          }),
+        );
+      }
 
       const grouping = new Grouping(store, host);
       host.registerSessionCreationHook?.(
@@ -507,21 +508,13 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
       // 4. Mount REST routes inside Pier's authenticated /api scope (multi-tenant & MatterGrant aware).
       host.registerRoutes(
         (rawApi) => {
-          const api = rawApi as FastifyInstance;
-
-          registerGroupingRoutes(api, context, grouping);
-          registerSettingsRoutes(api, context);
-          registerMatterRoutes(api, context);
-          registerRoutingEvidenceRoute(api, context);
-          registerBootstrapRoute(api, context, options.worktreeBase);
-          registerSessionRoutes(api, context);
-          registerDelegationRoutes(api, context);
-          registerDispatchRoute(api, context, options.worktreeBase);
-          registerHandoverRoute(api, context, progressReviews);
-          registerResolveRoute(api, context);
-          registerNativeGroupsRoutes(api, context);
-          registerDirectoryRoutes(api, context);
-          registerGlobalMemoryRoutes(api, context);
+          registerAllMatterRoutes(
+            rawApi as FastifyInstance,
+            context,
+            grouping,
+            progressReviews,
+            options.worktreeBase,
+          );
         },
         {
           allowUserPrincipals: true,
@@ -551,8 +544,10 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
           },
         },
       );
-      await engine.recoverCallbacks();
-      await grouping.recover();
+      if (!host.isShuttingDown?.()) {
+        await engine.recoverCallbacks();
+        await grouping.recover();
+      }
       return {
         async close() {
           pendingClaimSeqBeforeSend.clear();

@@ -537,6 +537,7 @@ export class MemberAnomalyNotifier {
         })),
       );
       const requestId = randomUUID();
+      if (this.isStopped() || this.host.isShuttingDown?.()) return;
       const seqBeforeSend = this.buffers.getIdleSeq(coordinatorSessionId);
       try {
         await this.host.sendSystemMessage(coordinatorSessionId, text, requestId);

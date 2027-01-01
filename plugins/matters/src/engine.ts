@@ -1,6 +1,10 @@
-import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
+import type { HumanSendLifecycleEvent, PluginOperationRecord } from '@ai-pier/core/plugin';
 import { callback, delegationRearmMeta } from './callback-state.ts';
 import { CallbackDelivery, resolveAnchoredReviewReply } from './callback-delivery.ts';
+import {
+  resolveUnconfirmedBackoffMs,
+  UnconfirmedReconcileScheduler,
+} from './callback-reconcile.ts';
 import {
   CallbackFlushScheduler,
   groupPendingBySupervisor,
@@ -37,6 +41,7 @@ import type { MattersStoreLike } from './store-types.ts';
 import { emitFollowup, emitTransition } from './events.ts';
 import { StallWatchdog, advanceStallProgress, type StallProgressKind } from './stall-watchdog.ts';
 import { MemberAnomalyNotifier } from './member-anomaly-notifier.ts';
+import { ParentEscalationNotifier } from './parent-escalation-notifier.ts';
 import { SupervisorRecovery } from './supervisor-recovery.ts';
 import {
   backfillRearmedHumanInput,
@@ -60,12 +65,15 @@ export class RecursiveDelegationEngine {
   private readonly transientRetryBaseMs: number;
   private readonly transientRetryMaxMs: number;
   private readonly transientRetryLimit: number;
+  private readonly unconfirmedBackoffMs?: readonly number[];
+  private readonly unconfirmedMaxWindowMs?: number;
   private readonly activityBySession = new Map<string, Activity>();
   private readonly failureBySession = new Map<string, SessionTurnFailure>();
   private readonly children: ChildReviews;
   private readonly replies: SessionReplies;
   private readonly sessionEventSeq = new Map<string, number>();
   private readonly flushScheduler: CallbackFlushScheduler;
+  private readonly reconcileScheduler: UnconfirmedReconcileScheduler;
   // A timer that matures during a flush owes one more pass after it completes.
   private readonly flushing = new Map<string, boolean>();
   private readonly onCallbackReleased = (supervisor: string) =>
@@ -73,11 +81,15 @@ export class RecursiveDelegationEngine {
   private readonly callbacks: CallbackDelivery;
   private readonly watchdog: StallWatchdog;
   private readonly memberAnomalyNotifier: MemberAnomalyNotifier;
+  private readonly parentEscalationNotifier: ParentEscalationNotifier;
   private readonly supervisorRecovery: SupervisorRecovery;
   private readonly humanSendPendingSince = new Map<string, number>();
   private readonly humanDispatchMeta = new Map<string, { seq: number; textPreview: string }>();
   private readonly closeAbort = new AbortController();
+  private readonly unsubscribeShutdownBegin?: () => void;
+  private readonly unsubscribeOperationReconciled?: () => void;
   private eventQueue: Promise<void> = Promise.resolve();
+  private draining = false;
   private closed = false;
 
   constructor(
@@ -91,6 +103,11 @@ export class RecursiveDelegationEngine {
       stallEscalationAlerts?: number;
       supervisorRecoverySweepMs?: number;
       memberAnomalyDebounceMs?: number;
+      parentEscalationDebounceMs?: number;
+      unconfirmedBackoffMs?: readonly number[];
+      unconfirmedMaxWindowMs?: number;
+      now?: () => number;
+      autoSubscribeHost?: boolean;
     },
   ) {
     this.store = store;
@@ -102,7 +119,10 @@ export class RecursiveDelegationEngine {
       options?.transientRetryMaxMs ?? TRANSIENT_WAKE_MAX_DELAY_MS,
     );
     this.transientRetryLimit = options?.transientRetryLimit ?? TRANSIENT_WAKE_RETRY_LIMIT;
+    this.unconfirmedBackoffMs = options?.unconfirmedBackoffMs;
+    this.unconfirmedMaxWindowMs = options?.unconfirmedMaxWindowMs;
     this.flushScheduler = new CallbackFlushScheduler((supervisorSessionId) => {
+      if (this.isStopping()) return;
       if (this.flushing.has(supervisorSessionId)) {
         this.flushing.set(supervisorSessionId, true);
         return;
@@ -114,21 +134,40 @@ export class RecursiveDelegationEngine {
         });
       });
     });
-    this.replies = new SessionReplies(store, host, () => this.closed);
+    this.reconcileScheduler = new UnconfirmedReconcileScheduler((delegationId) => {
+      if (this.isStopping()) return;
+      void this.callbacks.reconcileDelegation(delegationId).catch((error) => {
+        if (!this.isStopping()) {
+          this.host.log('warn', 'pier.matters.unconfirmed_reconcile_failed', {
+            delegationId,
+            code: error instanceof PierError ? error.code : 'reconcile_failed',
+          });
+        }
+      });
+    });
+    this.replies = new SessionReplies(store, host, () => this.isStopping());
+    this.parentEscalationNotifier = new ParentEscalationNotifier(store, host, {
+      debounceMs: options?.parentEscalationDebounceMs,
+      getActivity: (id) => this.activityBySession.get(id),
+      stopped: () => this.closed,
+      isShuttingDown: () => this.isStopping(),
+    });
     this.children = new ChildReviews(store, host, {
       read: (id, recentTurns) => this.replies.read(id, recentTurns),
       latest: (id) => this.activityBySession.get(id),
       schedule: (supervisor, opts) => this.scheduleCallbackFlush(supervisor, opts),
+      onSystemEscalated: (delegation) => this.parentEscalationNotifier.observe(delegation),
       stopped: () => this.closed,
     });
     this.supervisorRecovery = new SupervisorRecovery(store, host, {
-      stopped: () => this.closed,
+      stopped: () => this.isStopping(),
       scheduleImmediate: (supervisor) => this.scheduleFlush(supervisor, 0),
       sweepIntervalMs: options?.supervisorRecoverySweepMs,
     });
     this.callbacks = new CallbackDelivery(store, host, {
       retryLimit: this.transientRetryLimit,
       stopped: () => this.closed,
+      isShuttingDown: () => this.isStopping(),
       blocked: (child) =>
         blocksReview(this.activityBySession.get(child)) ||
         this.humanSendGraceRemainingMs(child) > 0,
@@ -141,22 +180,74 @@ export class RecursiveDelegationEngine {
           ),
         ),
       scheduleImmediate: (supervisor) => this.scheduleFlush(supervisor, 0),
+      scheduleUnconfirmed: (delegationId, delayMs) => {
+        if (!this.isStopping()) this.reconcileScheduler.schedule(delegationId, delayMs);
+      },
+      cancelUnconfirmed: (delegationId) => this.reconcileScheduler.cancel(delegationId),
       onSupervisorUnavailable: () => this.supervisorRecovery.arm(),
+      onSystemEscalated: (delegation) => this.parentEscalationNotifier.observe(delegation),
+      unconfirmedBackoffMs: this.unconfirmedBackoffMs,
+      unconfirmedMaxWindowMs: this.unconfirmedMaxWindowMs,
+      now: options?.now,
     });
     store.callbackReleases.on('released', this.onCallbackReleased);
     this.watchdog = new StallWatchdog(store, host, {
       readSession: (id, recentTurns) => this.replies.read(id, recentTurns),
       getActivity: (id) => this.activityBySession.get(id),
       scheduleSupervisorFlush: (supervisor, opts) => this.scheduleCallbackFlush(supervisor, opts),
-      stopped: () => this.closed,
+      onSystemEscalated: (delegation) => this.parentEscalationNotifier.observe(delegation),
+      stopped: () => this.isStopping(),
       defaultEscalationAlerts: options?.stallEscalationAlerts,
+      now: options?.now,
     });
     this.memberAnomalyNotifier = new MemberAnomalyNotifier(store, host, {
       debounceMs: options?.memberAnomalyDebounceMs,
       getActivity: (id) => this.activityBySession.get(id),
       getCachedFailure: (id) => this.failureBySession.get(id),
-      stopped: () => this.closed,
+      stopped: () => this.isStopping(),
     });
+    if (options?.autoSubscribeHost !== false) {
+      this.unsubscribeShutdownBegin = host.onShutdownBegin?.(() => this.beginShutdown());
+      this.unsubscribeOperationReconciled = host.onOperationReconciled?.((record) => {
+        void this.handleOperationReconciled(record);
+      });
+    }
+  }
+
+  private isStopping(): boolean {
+    return this.closed || this.draining || Boolean(this.host.isShuttingDown?.());
+  }
+
+  /**
+   * Enter graceful shutdown drain: stop scheduling new flushes/reconciles and abort
+   * in-flight read-only digest reads immediately while keeping the store open so any
+   * already-claimed transaction commits cleanly before `close()`.
+   */
+  beginShutdown(): void {
+    if (this.draining) return;
+    this.draining = true;
+    this.closeAbort.abort();
+    this.flushScheduler.clear();
+    this.reconcileScheduler.clear();
+    this.watchdog.close();
+    this.memberAnomalyNotifier.close();
+    this.supervisorRecovery.close();
+    this.parentEscalationNotifier.beginShutdown();
+  }
+
+  async handleOperationReconciled(record: PluginOperationRecord): Promise<void> {
+    if (this.isStopping() || !record.requestId || !record.sessionId) return;
+    try {
+      await this.callbacks.reconcileByOperation(record);
+    } catch (error) {
+      if (!this.isStopping()) {
+        this.host.log('warn', 'pier.matters.operation_reconcile_failed', {
+          supervisorSessionId: record.sessionId,
+          requestId: record.requestId,
+          code: error instanceof PierError ? error.code : 'reconcile_failed',
+        });
+      }
+    }
   }
 
   private bumpSessionEventSeq(sessionId: string) {
@@ -196,17 +287,39 @@ export class RecursiveDelegationEngine {
 
   close() {
     this.closed = true;
+    this.draining = true;
     this.closeAbort.abort();
+    this.unsubscribeShutdownBegin?.();
+    this.unsubscribeOperationReconciled?.();
     this.store.callbackReleases.off('released', this.onCallbackReleased);
     this.flushScheduler.clear();
+    this.reconcileScheduler.clear();
     this.watchdog.close();
     this.memberAnomalyNotifier.close();
+    this.parentEscalationNotifier.close();
     this.supervisorRecovery.close();
     this.humanSendPendingSince.clear();
     this.humanDispatchMeta.clear();
     this.sessionEventSeq.clear();
     this.activityBySession.clear();
     this.failureBySession.clear();
+  }
+
+  observeParentEscalation(delegation: MatterDelegation) {
+    if (this.isStopping()) return;
+    this.parentEscalationNotifier.observe(delegation);
+  }
+
+  hasUnconfirmedReconcileTimers() {
+    return this.reconcileScheduler.size() > 0;
+  }
+
+  hasParentEscalationTimers() {
+    return this.parentEscalationNotifier.hasPendingTimers();
+  }
+
+  parentEscalationDeferredCount() {
+    return this.parentEscalationNotifier.deferredCount();
   }
 
   armStallWatchdog() {
@@ -771,6 +884,7 @@ export class RecursiveDelegationEngine {
     this.activityBySession.set(sessionId, activity);
     if (isSupervisorBusy(activity)) {
       this.memberAnomalyNotifier.onSupervisorBusy(sessionId);
+      this.parentEscalationNotifier.onSupervisorBusy(sessionId);
     }
     this.bumpSessionEventSeq(sessionId);
     if (nextState === 'running' || isWaitingActivityState(nextState)) {
@@ -830,6 +944,7 @@ export class RecursiveDelegationEngine {
         await this.supervisorRecovery.tryRecoverSupervisor(sessionId);
         if (!isSupervisorBusy(activity)) {
           await this.memberAnomalyNotifier.onSupervisorIdle(sessionId);
+          await this.parentEscalationNotifier.onSupervisorIdle(sessionId);
         }
         const queued = await this.store.listDelegations({
           supervisorSessionId: sessionId,
@@ -888,6 +1003,9 @@ export class RecursiveDelegationEngine {
     if (canWakeSupervisor) emitFollowup(this.host, updated);
     this.scheduleCallbackFlush(updated.supervisorSessionId, { urgent: true });
     await emitTransition(this.host, this.store, 'delegation.escalated', updated);
+    if (updated.status === 'needs-human') {
+      this.parentEscalationNotifier.observe(updated);
+    }
     this.host.notifyWorkspaceChange();
     return updated;
   }
@@ -896,7 +1014,7 @@ export class RecursiveDelegationEngine {
     supervisorSessionId: string,
     opts?: { urgent?: boolean; batchWindowMs?: number; pending?: readonly MatterDelegation[] },
   ) {
-    if (this.closed) return;
+    if (this.isStopping()) return;
     if (opts?.urgent) return this.scheduleFlush(supervisorSessionId, 0);
     if (opts?.batchWindowMs !== undefined && opts.batchWindowMs <= this.coalesceMs) {
       return this.scheduleFlush(supervisorSessionId, this.coalesceMs);
@@ -906,14 +1024,16 @@ export class RecursiveDelegationEngine {
       supervisorSessionId,
       this.activityBySession,
       this.coalesceMs,
-      () => this.closed,
+      () => this.isStopping(),
       opts?.pending,
     )
       .then((delayMs) => {
-        if (delayMs !== undefined && !this.closed) this.scheduleFlush(supervisorSessionId, delayMs);
+        if (delayMs !== undefined && !this.isStopping()) {
+          this.scheduleFlush(supervisorSessionId, delayMs);
+        }
       })
       .catch((error) => {
-        if (this.closed) return;
+        if (this.isStopping()) return;
         this.host.log('warn', 'pier.matters.batch_delay_resolve_failed', {
           supervisorSessionId,
           code: error instanceof PierError ? error.code : 'batch_delay_failed',
@@ -923,12 +1043,12 @@ export class RecursiveDelegationEngine {
   }
 
   reevaluateBatchWait(supervisorSessionId: string) {
-    if (this.closed || !this.flushScheduler.has(supervisorSessionId)) return;
+    if (this.isStopping() || !this.flushScheduler.has(supervisorSessionId)) return;
     this.scheduleCallbackFlush(supervisorSessionId);
   }
 
   scheduleFlush(supervisorSessionId: string, delayMs = this.coalesceMs) {
-    if (this.closed) return;
+    if (this.isStopping()) return;
     this.flushScheduler.schedule(supervisorSessionId, delayMs);
   }
 
@@ -1017,26 +1137,44 @@ export class RecursiveDelegationEngine {
         );
       }
     }
+    if (this.isStopping()) return;
     const work = await this.store.listDelegations({ onlyCallbacks: true });
     await this.callbacks.reconcile(work);
-    for (const [supervisor, pending] of groupPendingBySupervisor(work)) {
+    if (this.isStopping()) return;
+    const refreshed = await this.store.listDelegations({ onlyCallbacks: true });
+    for (const [supervisor, pending] of groupPendingBySupervisor(refreshed)) {
       this.scheduleCallbackFlush(supervisor, { pending });
     }
+    for (const d of refreshed) {
+      const delivery = callback(d).delivery;
+      if (delivery?.phase === 'unconfirmed' && !this.reconcileScheduler.has(d.id)) {
+        this.reconcileScheduler.schedule(
+          d.id,
+          resolveUnconfirmedBackoffMs(delivery.unconfirmedAttempts ?? 0, this.unconfirmedBackoffMs),
+        );
+      }
+    }
     await this.supervisorRecovery.recoverAll();
+    await this.parentEscalationNotifier.recoverPending();
     this.watchdog.arm();
   }
 
   async flushSupervisor(supervisorSessionId: string): Promise<void> {
-    if (this.closed || this.flushing.has(supervisorSessionId)) return;
+    if (this.isStopping() || this.flushing.has(supervisorSessionId)) return;
     this.flushing.set(supervisorSessionId, false);
     try {
       const work = await this.store.listDelegations({ supervisorSessionId, onlyCallbacks: true });
       await this.callbacks.reconcile(work);
-      if (this.closed || !work.some((d) => d.pendingCallback)) return;
+      if (this.isStopping()) return;
+      const pendingAfterReconcile = await this.store.listDelegations({
+        supervisorSessionId,
+        onlyPendingCallbacks: true,
+      });
+      if (this.isStopping() || !pendingAfterReconcile.length) return;
 
       const seqBeforeList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
       const childSeqBeforeList = new Map<string, number>();
-      for (const d of work) {
+      for (const d of pendingAfterReconcile) {
         childSeqBeforeList.set(d.childSessionId, this.sessionEventSequence(d.childSessionId));
       }
       let sessionsById: Map<string, Session>;
@@ -1050,7 +1188,7 @@ export class RecursiveDelegationEngine {
         });
         return;
       }
-      if (this.closed) return;
+      if (this.isStopping()) return;
 
       const liveSupervisor = sessionsById.get(supervisorSessionId);
       const seqAfterList = this.sessionEventSeq.get(supervisorSessionId) ?? 0;
@@ -1142,10 +1280,11 @@ export class RecursiveDelegationEngine {
         {
           concurrency: DEFAULT_DIGEST_READ_CONCURRENCY,
           signal: this.closeAbort.signal,
-          shouldAbort: () => isSupervisorBusy(this.activityBySession.get(supervisorSessionId)),
+          shouldAbort: () =>
+            this.isStopping() || isSupervisorBusy(this.activityBySession.get(supervisorSessionId)),
         },
       );
-      if (this.closed) return;
+      if (this.isStopping()) return;
       // Re-check supervisor activity after async digest reads in case a user sent a message during the reads.
       if (isSupervisorBusy(this.activityBySession.get(supervisorSessionId))) {
         return;
@@ -1217,15 +1356,20 @@ export class RecursiveDelegationEngine {
       }
       const sequence = this.sessionEventSequence(supervisorSessionId);
       const sent = await this.callbacks.send(supervisorSessionId, candidates, sessionsById, titles);
-      if (sent && !this.closed && sequence === this.sessionEventSequence(supervisorSessionId)) {
+      if (
+        sent &&
+        !this.isStopping() &&
+        sequence === this.sessionEventSequence(supervisorSessionId)
+      ) {
         this.activityBySession.set(supervisorSessionId, { state: 'running' });
         this.memberAnomalyNotifier.onSupervisorBusy(supervisorSessionId);
+        this.parentEscalationNotifier.onSupervisorBusy(supervisorSessionId);
         this.bumpSessionEventSeq(supervisorSessionId);
       }
     } finally {
       const requested = this.flushing.get(supervisorSessionId);
       this.flushing.delete(supervisorSessionId);
-      if (requested && !this.flushScheduler.has(supervisorSessionId))
+      if (requested && !this.isStopping() && !this.flushScheduler.has(supervisorSessionId))
         this.scheduleFlush(supervisorSessionId, 0);
     }
   }

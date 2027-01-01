@@ -57,9 +57,14 @@ export function shouldAttemptDelegationAutoRearm(input: {
   text: string;
   isHumanSend: boolean;
 }): boolean {
-  // Only skip genuine top-level Matters callback envelopes; plain references to
+  // Only skip genuine top-level Matters callback/escalation envelopes; plain references to
   // `<pier-matter-events>` inside rework instructions must still auto-rearm.
-  if (input.text.trimStart().startsWith('<pier-matter-events')) return false;
+  const trimmed = input.text.trimStart();
+  if (
+    trimmed.startsWith('<pier-matter-events') ||
+    trimmed.startsWith('<pier-matter-escalation-alert')
+  )
+    return false;
   const peer = parsePeerMessageEnvelope(input.text).meta;
   if (peer?.replyMode === 'send-back') return false;
   if (peer?.fromSessionId && peer.fromSessionId === input.sessionId) return false;

@@ -39,6 +39,13 @@ import {
   getBootstrapOperationSqlite,
   upsertBootstrapOperationSqlite,
 } from './store-bootstrap-ops.ts';
+import {
+  claimDelegationEscalationAlertSqlite,
+  ensureEscalationAlertColumnSqlite,
+  listUnalertedSystemEscalationsSqlite,
+  releaseDelegationEscalationAlertSqlite,
+  type EscalationAlertClaimResult,
+} from './store-escalation-alerts.ts';
 import type {
   AtomicAssignSessionResult,
   DelegationRow,
@@ -744,6 +751,7 @@ export class MattersStore {
     if (!delegationCols.has('escalation_claim_request_id')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN escalation_claim_request_id TEXT');
     }
+    ensureEscalationAlertColumnSqlite(this.db);
     if (!delegationCols.has('receipt_json')) {
       this.db.exec('ALTER TABLE matter_delegations ADD COLUMN receipt_json TEXT');
     }
@@ -2975,6 +2983,25 @@ export class MattersStore {
     }
     this.touch();
     return { delegation: this.requireDelegation(id), settled: true };
+  }
+
+  claimDelegationEscalationAlert(
+    id: string,
+    escalationRevision: number,
+  ): EscalationAlertClaimResult {
+    return claimDelegationEscalationAlertSqlite(this.db, id, escalationRevision);
+  }
+
+  releaseDelegationEscalationAlert(
+    id: string,
+    escalationRevision: number,
+    previousRevision: number | null,
+  ): void {
+    releaseDelegationEscalationAlertSqlite(this.db, id, escalationRevision, previousRevision);
+  }
+
+  listUnalertedSystemEscalations(): MatterDelegation[] {
+    return listUnalertedSystemEscalationsSqlite(this.db);
   }
 
   deleteDelegation(id: string): boolean {

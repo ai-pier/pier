@@ -1,7 +1,12 @@
 import { EventEmitter } from 'node:events';
 import { z } from 'zod';
-import { PierError, type Receipt, type SessionTurnFailure } from '@ai-pier/core';
+import { PierError, type SessionTurnFailure } from '@ai-pier/core';
 import { isTransientCallbackFailure } from './callback-errors.ts';
+import {
+  observeCallbackDelivery,
+  type CallbackSignal,
+  type ObserveChange,
+} from './callback-observe.ts';
 import { childRound, type ChildRound } from './child-round.ts';
 import { advanceStallProgress } from './stall-watchdog.ts';
 import {
@@ -11,6 +16,7 @@ import {
   type DelegationCloseReason,
   type DelegationRearmMeta,
 } from './rearm-meta.ts';
+export { type CallbackSignal } from './callback-observe.ts';
 export {
   delegationCloseReasons,
   encodeRearmMeta,
@@ -48,8 +54,11 @@ const deliverySchema = z.object({
   early: terminal.optional(),
   recoverableCode: z.string().min(1).optional(),
   resumeStatus: resumeStatusSchema.optional(),
+  unconfirmedSince: z.iso.datetime().optional(),
+  unconfirmedAttempts: z.int().nonnegative().optional(),
+  unconfirmedCode: z.string().min(1).optional(),
 });
-type Delivery = z.infer<typeof deliverySchema>;
+export type Delivery = z.infer<typeof deliverySchema>;
 
 // Store metadata is intentionally absent from the wire representation of a delegation.
 const metadata = Symbol('callback');
@@ -60,6 +69,7 @@ type Callback = {
   child?: ChildRound;
   closeReason?: DelegationCloseReason;
   rearmMeta?: DelegationRearmMeta;
+  escalationAlertedRevision?: number;
 };
 // Both stores write the child checkpoint and the callback in one locked update.
 // Existing delivery records predate child checkpoints and remain readable.
@@ -83,6 +93,10 @@ export function delegationRearmMeta(d: MatterDelegation): DelegationRearmMeta | 
   return callback(d).rearmMeta;
 }
 
+export function delegationEscalationAlertedRevision(d: MatterDelegation): number | undefined {
+  return callback(d).escalationAlertedRevision;
+}
+
 export function storedDelegation(row: DelegationRow, delegation: MatterDelegation) {
   const revision = z.int().nonnegative().parse(Number(row.callback_revision));
   const record =
@@ -91,12 +105,19 @@ export function storedDelegation(row: DelegationRow, delegation: MatterDelegatio
     row.close_reason != null ? closeReasonSchema.safeParse(row.close_reason) : undefined;
   const closeReason = parsedCloseReason?.success ? parsedCloseReason.data : undefined;
   const rearmMeta = parseRearmMeta(row.rearm_meta_json);
+  const rawAlerted =
+    row.escalation_alerted_revision !== null && row.escalation_alerted_revision !== undefined
+      ? Number(row.escalation_alerted_revision)
+      : Number.NaN;
+  const escalationAlertedRevision =
+    Number.isInteger(rawAlerted) && rawAlerted >= 0 ? rawAlerted : undefined;
   return Object.defineProperty(delegation, metadata, {
     value: {
       revision,
       ...record,
       ...(closeReason && { closeReason }),
       ...(rearmMeta && { rearmMeta }),
+      ...(escalationAlertedRevision !== undefined && { escalationAlertedRevision }),
     },
   });
 }
@@ -278,152 +299,6 @@ export function claimable(batch: CallbackBatch, current: MatterDelegation[]) {
   return claims;
 }
 
-export type CallbackSignal =
-  | { kind: 'ack'; receipt: Receipt }
-  | { kind: 'terminal'; event: ReviewTerminal }
-  | { kind: 'unconfirmed'; code: string }
-  | { kind: 'failure'; code: string; busyLimit?: number }
-  | { kind: 'abort_ineligible'; requestId: string; attempt: number };
-
-function matches(delivery: Delivery, event: ReviewTerminal) {
-  if (event.requestId && event.requestId !== delivery.requestId) return false;
-  if (event.turnId && delivery.turnId && event.turnId !== delivery.turnId) return false;
-  return (
-    event.requestId === delivery.requestId ||
-    Boolean(event.turnId && event.turnId === delivery.turnId)
-  );
-}
-
-type Change = { patch: DelegationTransitionPatch; delivery?: Delivery };
-function finish(d: MatterDelegation, delivery: Delivery, event: ReviewTerminal): Change {
-  // Keep the correlated terminal until the child is known to be quiescent.
-  // A genuine new child round replaces this generation and its evidence.
-  if (event.type === 'turn.completed' && childBusy(d)) {
-    return { delivery: { ...delivery, early: event }, patch: {} };
-  }
-  const review = { ...delivery, early: undefined, turnId: delivery.turnId ?? event.turnId };
-  if (event.type === 'turn.completed') {
-    return {
-      delivery: review,
-      patch: { status: 'completed', pendingCallback: false, closeReason: 'auto_idle' },
-    };
-  }
-  return {
-    delivery: { ...review, phase: 'stopped' },
-    patch: {
-      lastSummary: `主控验收轮次未成功结束（${event.type}），请人工核对。请求 ${delivery.requestId}`,
-    },
-  };
-}
-
-function observe(d: MatterDelegation, signal: CallbackSignal): Change | undefined {
-  const { delivery } = callback(d);
-  if (
-    !delivery ||
-    d.pendingCallback ||
-    (d.status !== 'reviewing' && d.status !== 'waiting-approval') ||
-    delivery.phase === 'busy' ||
-    delivery.phase === 'retry_wait' ||
-    delivery.phase === 'stopped' ||
-    delivery.phase === 'supervisor_unavailable'
-  )
-    return;
-  const { requestId, attempt } = delivery;
-  if (signal.kind === 'terminal') {
-    const { event } = signal;
-    if (
-      d.status !== 'reviewing' ||
-      (!event.requestId && !event.turnId) ||
-      (event.requestId && event.requestId !== requestId)
-    )
-      return;
-    if (delivery.phase === 'delivered') {
-      return matches(delivery, event) ? finish(d, delivery, event) : undefined;
-    }
-    // Native completion can precede the journal acknowledgement. Never infer
-    // acceptance from the event alone or replace a request-scoped observation.
-    if (
-      delivery.early &&
-      (delivery.early.requestId || (!event.requestId && delivery.early.turnId === event.turnId))
-    )
-      return;
-    return { delivery: { ...delivery, early: event }, patch: {} };
-  }
-  if (signal.kind === 'abort_ineligible') {
-    if (
-      delivery.requestId !== signal.requestId ||
-      delivery.attempt !== signal.attempt ||
-      (delivery.phase !== 'sending' && delivery.phase !== 'unconfirmed')
-    ) {
-      return;
-    }
-    return { delivery: undefined, patch: { pendingCallback: true } };
-  }
-  if (delivery.phase === 'delivered') return;
-  if (
-    signal.kind === 'ack' &&
-    (!signal.receipt.sessionId || signal.receipt.sessionId === d.supervisorSessionId)
-  ) {
-    const { turnStatus } = signal.receipt;
-    const turnId = signal.receipt.queuedId ? undefined : signal.receipt.turnId;
-    const ack: Delivery = { requestId, attempt, phase: 'delivered', ...(turnId && { turnId }) };
-    if (turnStatus === 'failed') return finish(d, ack, { type: 'turn.failed', requestId });
-    if (delivery.early && matches(ack, delivery.early)) return finish(d, ack, delivery.early);
-    return {
-      delivery: ack,
-      patch:
-        !turnId && d.status === 'reviewing'
-          ? { lastSummary: `主控已接收验收消息，尚无关联轮次，请核对请求 ${requestId}。` }
-          : delivery.phase === 'unconfirmed'
-            ? { lastSummary: `主控已接收消息，等待关联轮次结束。请求 ${requestId}` }
-            : {},
-    };
-  }
-  if (signal.kind !== 'failure') {
-    const code = signal.kind === 'ack' ? 'session_mismatch' : signal.code;
-    const lastSummary = `主控验收消息送达待核（${code}），请核对请求 ${requestId}，系统不会自动重发。`;
-    if (delivery.phase === 'unconfirmed' && d.lastSummary === lastSummary) return;
-    return { delivery: { ...delivery, phase: 'unconfirmed' }, patch: { lastSummary } };
-  }
-  const { code, busyLimit } = signal;
-  const isTransient = isTransientCallbackFailure(code);
-  if (isTransient && busyLimit !== undefined && attempt < busyLimit) {
-    return {
-      delivery: {
-        phase: code === 'send_in_progress' ? 'busy' : 'retry_wait',
-        requestId,
-        attempt: attempt + 1,
-        ...(code !== 'send_in_progress' && { recoverableCode: code }),
-      },
-      patch: { pendingCallback: true },
-    };
-  }
-  const reason =
-    code === 'delivery_unknown'
-      ? `主控验收消息送达状态未知（${code}），请先核对主控会话，再人工查看子会话结果。`
-      : `无法自动唤醒主控会话进行验收（${code}），请人工查看子会话结果。`;
-  return {
-    delivery: isTransient
-      ? {
-          ...delivery,
-          phase: 'supervisor_unavailable',
-          recoverableCode: code,
-          resumeStatus: d.status,
-        }
-      : { ...delivery, phase: 'stopped' },
-    patch: {
-      status: 'needs-human',
-      pendingCallback: false,
-      escalation: {
-        reason: reason + ' 请求 ' + requestId,
-        raisedBy: 'system',
-        raisedAt: new Date().toISOString(),
-      },
-      bumpEscalationRevision: true,
-    },
-  };
-}
-
 // Called under the delegation write lock. A normal state transition starts a new
 // generation. An observation belongs only to the exact claimed generation.
 export function transition(current: MatterDelegation, input: DelegationTransitionPatch) {
@@ -466,8 +341,13 @@ export function transition(current: MatterDelegation, input: DelegationTransitio
     )
       return;
   }
-  const change: Change | undefined = input.observation
-    ? observe(current, input.observation)
+  const change: ObserveChange | undefined = input.observation
+    ? observeCallbackDelivery(
+        current,
+        callback(current).delivery,
+        input.observation,
+        childBusy(current),
+      )
     : { patch: input };
   if (!change) return;
   const { patch } = change;
