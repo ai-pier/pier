@@ -1131,12 +1131,22 @@ test(
     );
 
     // Move viewport to bottom so m-1 is NOT mounted initially (jump must pin m-1).
+    // Because rAF is mocked in this harness and native `scroll` events fire
+    // asynchronously, dispatch `scroll` and flush mocked rAF until startIndex > 0.
     await harnessPage.evaluate(() => {
       const vp = document.getElementById('vp')!;
       vp.scrollTop = vp.scrollHeight;
+      vp.dispatchEvent(new Event('scroll'));
       (window as unknown as { __flushOneRaf: () => number }).__flushOneRaf();
     });
-    await harnessPage.waitForTimeout(30);
+    await harnessPage.waitForFunction(() => {
+      const w = window as unknown as {
+        __flushOneRaf: () => number;
+        __harness: { getState(): { startIndex: number } };
+      };
+      w.__flushOneRaf();
+      return w.__harness.getState().startIndex > 0;
+    });
 
     // Trigger jump to m-1 -> mounts m-1 with pinnedMessageId === 'm-1' and queues outer rAF.
     await harnessPage.evaluate(() => {

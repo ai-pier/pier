@@ -8,7 +8,7 @@ export const TEXT_MATCH_BEFORE_MS = 5_000;
 export const TEXT_MATCH_AFTER_MS = 120_000;
 
 const AUTOMATED_USER_ENVELOPE =
-  /^\s*<pier-(?:[a-z0-9-]+-events|peer-message|(?:system|cron|automation|callback|notification)(?:-[a-z0-9-]+)?)(?:\s[^>]*)?>\r?\n/i;
+  /^\s*<pier-(?:[a-z0-9-]+-(?:events|alert)|peer-message|(?:system|cron|automation|callback|notification)(?:-[a-z0-9-]+)?)(?:\s[^>]*)?>\r?\n/i;
 
 const LEADING_STRUCTURED_ENVELOPE =
   /^\s*<pier-([a-z0-9-]+)(?:\s[^>]*)?>\r?\n([\s\S]*?)\r?\n<\/pier-\1>\s*/i;

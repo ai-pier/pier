@@ -517,12 +517,10 @@ test('handover: in-flight reviewing callback rebinds to new lead and ignores sta
     });
 
     // Engine flushes reviewing callback to lead-new (never to lead-old).
-    await waitFor(() =>
-      sent.some((m) => m.sessionId === 'lead-new' && m.text.includes('<pier-matter-events>')),
-    );
-    const cbMsg = sent.find(
-      (m) => m.sessionId === 'lead-new' && m.text.includes('<pier-matter-events>'),
-    )!;
+    const isCallbackMsg = (m: { sessionId: string; text: string }) =>
+      m.sessionId === 'lead-new' && /<pier-matter-events(?:\s+requestId="[^"]+")?>/.test(m.text);
+    await waitFor(() => sent.some(isCallbackMsg));
+    const cbMsg = sent.find(isCallbackMsg)!;
     assert.match(cbMsg.text, /Implement cache layer/);
     assert.equal(
       sent.filter((m) => m.sessionId === 'lead-old').length,
