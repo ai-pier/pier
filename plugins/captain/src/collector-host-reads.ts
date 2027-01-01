@@ -7,6 +7,7 @@ import type {
 import { isDefinitiveAccessDeniedError, isTransientCollectorError } from './escalation-card.ts';
 import type { MattersRoutingEvidenceResponse } from './matters-client.ts';
 import { CAPTAIN_DEFAULT_OWNER_ID, type CaptainInstance } from './model.ts';
+import { sanitizeProjectionText } from './redaction.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { isEscalationEventType } from './triage-pipeline.ts';
 
@@ -141,31 +142,77 @@ export interface ActiveMatterCoordinatorEvidence {
   activeCoordinatorSessionId?: string;
 }
 
+const INLINE_THINK_BLOCK_RE =
+  /<(?:think|thinking|thought)\b[^>]*>[\s\S]*?<\/(?:think|thinking|thought)>/gi;
+const UNCLOSED_THINK_BLOCK_RE = /<(?:think|thinking|thought)\b[^>]*>[\s\S]*$/i;
+
+function stripInlineThinkingMarkup(raw: string): string {
+  return raw.replace(INLINE_THINK_BLOCK_RE, '').replace(UNCLOSED_THINK_BLOCK_RE, '').trim();
+}
+
+export function isVisibleAssistantReplyMessage(msg: {
+  id?: string;
+  role: string;
+  text?: string;
+  provisional?: boolean;
+  phase?: string;
+  presentation?: { kind?: string };
+}): boolean {
+  if (msg.role !== 'assistant' || msg.provisional) return false;
+  // Exclude internal reasoning, tool cards, plans, notices, and intermediate commentary.
+  if (msg.presentation || msg.phase === 'commentary') return false;
+  if (typeof msg.id === 'string' && msg.id.endsWith('/reasoning')) return false;
+  return typeof msg.text === 'string' && msg.text.trim().length > 0;
+}
+
 export function extractAssistantTextForTurn(
-  messages: readonly { role: string; text?: string; turnId?: string }[],
+  messages: readonly {
+    id?: string;
+    role: string;
+    text?: string;
+    turnId?: string;
+    provisional?: boolean;
+    phase?: string;
+    presentation?: { kind?: string };
+  }[],
   turnId?: string,
+  options?: { strictTurn?: boolean },
 ): string {
   if (turnId) {
     for (let i = messages.length - 1; i >= 0; i--) {
       const msg = messages[i];
-      if (
-        msg &&
-        msg.role === 'assistant' &&
-        msg.turnId === turnId &&
-        typeof msg.text === 'string' &&
-        msg.text.trim()
-      ) {
-        return msg.text.trim();
+      if (msg && msg.turnId === turnId && isVisibleAssistantReplyMessage(msg)) {
+        const cleaned = stripInlineThinkingMarkup(msg.text!);
+        if (cleaned) return cleaned;
       }
     }
+    if (options?.strictTurn) return '';
   }
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (msg && msg.role === 'assistant' && typeof msg.text === 'string' && msg.text.trim()) {
-      return msg.text.trim();
+    if (!msg) continue;
+    if (options?.strictTurn && msg.role === 'user') break;
+    if (isVisibleAssistantReplyMessage(msg)) {
+      const cleaned = stripInlineThinkingMarkup(msg.text!);
+      if (cleaned) return cleaned;
     }
   }
   return '';
+}
+
+export function resolveDeferredChildSummary(params: {
+  assistantText: string;
+  isFailure: boolean;
+  parentMatterTitle: string;
+  failureDetail?: string;
+}): string {
+  const trimmed = params.assistantText.trim();
+  if (trimmed) return trimmed;
+  if (!params.isFailure) return '';
+  const cleanFailure = sanitizeProjectionText(params.failureDetail, 160, '');
+  return cleanFailure
+    ? `子事项执行异常中断（${cleanFailure}），已交由活跃父事项「${params.parentMatterTitle}」统筹恢复。`
+    : `子事项执行异常中断，已交由活跃父事项「${params.parentMatterTitle}」统筹恢复。`;
 }
 
 function findGroupTopologyMetadata(

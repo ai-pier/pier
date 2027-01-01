@@ -16,11 +16,7 @@ export const PARENT_DECISION_CAUSAL_WINDOW_MS = 10 * 60_000;
 export const SUPERSEDED_BY_PARENT_CLOSE_REASON = 'superseded_by_parent_decision';
 export const CHILD_DEFERRED_TO_ACTIVE_PARENT_REASON = 'child_deferred_to_active_parent';
 
-/**
- * Leading `<pier-...>` envelopes synthesized by the Pier runtime or plugins as
- * `role: 'user'` transcript entries (never genuine human replies).
- * Trailing role/matter/intake/mention pointers appended to human messages remain untouched.
- */
+/** Leading `<pier-...>` envelopes synthesized by runtime/plugins as `role: 'user'` (never human). */
 const SYNTHETIC_USER_ENVELOPE_PREFIX_RE =
   /^\s*<pier-(?:peer-message|[a-z0-9-]+-events|[a-z0-9-]+-escalation-alert|intake-wakeup|matter-context|matter-handover)(?=[\s/>])/i;
 
@@ -351,6 +347,7 @@ async function persistLineageDigest(
     summaryText: string;
     fallbackSummary: string;
     triageReason: string;
+    needsLook?: boolean;
     eventExtra?: Record<string, unknown>;
     onBeforeArchive?: () => Promise<void>;
   },
@@ -372,7 +369,7 @@ async function persistLineageDigest(
     title: sanitizeProjectionText(params.matterTitle, 80, '事项进展'),
     summary,
     kind: 'progress',
-    needsLook: false,
+    needsLook: params.needsLook ?? false,
   });
   if (created) {
     await params.events.emit({
@@ -404,6 +401,7 @@ export async function archiveDeferredChildDigest(
     parentMatterId: string;
     parentMatterTitle: string;
     parentLeadSessionId?: string;
+    needsLook?: boolean;
     onBeforeArchive?: () => Promise<void>;
   },
 ): Promise<boolean> {

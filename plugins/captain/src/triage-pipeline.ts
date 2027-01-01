@@ -165,6 +165,7 @@ function extractL0Question(
   matterTitle: string,
   analysis: TurnDiscourseAnalysis,
   detail?: Detail,
+  failureDetail?: string,
 ): string {
   if (sourceKind === 'approval') {
     const approval = detail?.approvals?.find((a) => !a.outcome) ?? detail?.approvals?.[0];
@@ -179,14 +180,14 @@ function extractL0Question(
     if (qText)
       return sanitizeProjectionText(qText, 180, `「${matterTitle}」需要你的输入才能继续。`);
   }
-  if (analysis.extractedQuestion) return analysis.extractedQuestion;
   if (sourceKind === 'failed') {
-    return sanitizeProjectionText(
-      `「${matterTitle}」执行异常中断，需要确认下一步处理方式。`,
-      180,
-      '任务执行异常中断，需要确认下一步处理方式。',
-    );
+    const shortFailure = sanitizeProjectionText(failureDetail, 90, '');
+    const prompt = shortFailure
+      ? `「${matterTitle}」执行异常中断（${shortFailure}），需要确认下一步处理方式。`
+      : `「${matterTitle}」执行异常中断，需要确认下一步处理方式。`;
+    return sanitizeProjectionText(prompt, 180, '任务执行异常中断，需要确认下一步处理方式。');
   }
+  if (analysis.extractedQuestion) return analysis.extractedQuestion;
   return sanitizeProjectionText(
     `「${matterTitle}」已上报待拍板事项，请确认处理方向。`,
     180,
@@ -217,7 +218,33 @@ function buildWhyNeedsUser(
   }
 }
 
-function extractEvidence(text: string, event: PierEvent, detail?: Detail): string[] {
+function extractFailedTriggerTaskContext(event: PierEvent, detail?: Detail): string | undefined {
+  const messages = detail?.messages;
+  if (!messages?.length) return undefined;
+  const turnId = event.turnId ?? detail?.turns?.at(-1)?.id;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (!msg || msg.provisional || msg.role !== 'user') continue;
+    if (turnId && msg.turnId && msg.turnId !== turnId) continue;
+    const trimmed = typeof msg.text === 'string' ? msg.text.trim() : '';
+    if (!trimmed || /^\s*<pier-/i.test(trimmed)) continue;
+    const firstLine =
+      trimmed
+        .split(/\r?\n/)
+        .find((l) => l.trim())
+        ?.trim() ?? '';
+    const clean = sanitizeProjectionText(firstLine, 140, '');
+    if (clean) return clean;
+  }
+  return undefined;
+}
+
+function extractEvidence(
+  text: string,
+  event: PierEvent,
+  detail?: Detail,
+  sourceKind?: CaptainDecisionSourceKind,
+): string[] {
   const out: string[] = [];
   const pushUnique = (raw: string | undefined) => {
     const clean = sanitizeProjectionText(raw, 200, '');
@@ -225,6 +252,10 @@ function extractEvidence(text: string, event: PierEvent, detail?: Detail): strin
   };
   const failureDetail = event.lastFailure?.detail ?? detail?.lastFailure?.detail;
   if (failureDetail) pushUnique(`异常信息：${failureDetail}`);
+  if (sourceKind === 'failed' && !text.trim()) {
+    const taskCtx = extractFailedTriggerTaskContext(event, detail);
+    if (taskCtx) pushUnique(`触发任务：${taskCtx}`);
+  }
   for (const app of (detail?.approvals ?? []).filter((a) => !a.outcome).slice(0, 2)) {
     pushUnique(app.description || app.title || '待审批操作');
   }
@@ -329,9 +360,23 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
   const l0 = evaluateL0HardGate(event, detail);
   if (l0) {
     const category = inferTurnCategoryFromAnalysis(analysis);
-    const question = extractL0Question(l0.sourceKind, matterTitle, analysis, detail);
-    const summary =
-      assistantText.length > 2000 ? assistantText.slice(0, 1999) + '…' : assistantText || question;
+    const failureDetail = sanitizeProjectionText(
+      event.lastFailure?.detail ?? detail?.lastFailure?.detail,
+      240,
+      '',
+    );
+    const question = extractL0Question(l0.sourceKind, matterTitle, analysis, detail, failureDetail);
+    const rawSummary =
+      l0.sourceKind === 'failed'
+        ? assistantText
+          ? failureDetail
+            ? `异常信息：${failureDetail}\n${assistantText}`
+            : assistantText
+          : failureDetail
+            ? `「${matterTitle}」本轮执行异常中断：${failureDetail}`
+            : question
+        : assistantText || question;
+    const summary = rawSummary.length > 2000 ? rawSummary.slice(0, 1999) + '…' : rawSummary;
     return {
       verdict: 'decision',
       bucket: 'action_needed',
@@ -340,7 +385,7 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
       sourceKind: l0.sourceKind,
       question,
       whyNeedsUser: buildWhyNeedsUser(l0.sourceKind, category),
-      evidence: extractEvidence(assistantText, event, detail),
+      evidence: extractEvidence(assistantText, event, detail, l0.sourceKind),
       options: resolveDecisionOptions(l0.sourceKind, analysis, detail),
       triageReason: l0.triageReason,
       summary,

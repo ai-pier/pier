@@ -2450,3 +2450,375 @@ test('CR-01 authoritative parentAlertHandled=false/true + out-of-scope degradati
 test('CR-01 authoritative parentAlertHandled=false/true + out-of-scope degradation (PostgreSQL / PGlite)', async () => {
   await runCr01AuthoritativeParentAlertContractSuite('postgres');
 });
+
+async function runChildTurnFailedHierarchyAndReasoningSuite(
+  backend: 'sqlite' | 'postgres',
+): Promise<void> {
+  const dir = await mkdtemp(join(tmpdir(), `pier-cap-failed-hierarchy-${backend}-`));
+  let pglite: PGlite | undefined;
+  let store: CaptainStore;
+  if (backend === 'sqlite') {
+    store = new SqliteCaptainStore(join(dir, 'captain.sqlite'));
+  } else {
+    pglite = new PGlite();
+    const pg = new PostgresCaptainStore(createPgliteContext(pglite, 'public'));
+    await pg.init();
+    store = pg;
+  }
+
+  const workspaceId = 'ws-failed-hierarchy';
+  const parentMatter = 'matter-parent-ops';
+  const childMatter = 'matter-child-svc';
+  const parentLead = 'agy.src.parent-lead';
+  const childLead = 'agy.src.child-lead';
+  const reasoningLeak =
+    'Initial observation suggests a timeout or interruption occurred immediately following the previous delegation action.';
+
+  let topology = new Map<string, SessionTopologyInfo>([
+    [
+      parentLead,
+      { groupId: parentMatter, groupTitle: '顶层统筹事项', role: 'lead', isManagedChild: false },
+    ],
+    [
+      childLead,
+      {
+        groupId: childMatter,
+        groupTitle: '子服务事项',
+        ancestorGroupIds: [parentMatter],
+        role: 'lead',
+        isManagedChild: false,
+      },
+    ],
+  ]);
+  let activeMatterCandidates: Array<{
+    matterId: string;
+    title: string;
+    activeCoordinatorSessionId: string | null;
+    coordinatorCount: number;
+    status: string;
+  }> = [
+    {
+      matterId: parentMatter,
+      title: '顶层统筹事项',
+      activeCoordinatorSessionId: parentLead,
+      coordinatorCount: 1,
+      status: 'idle',
+    },
+    {
+      matterId: childMatter,
+      title: '子服务事项',
+      activeCoordinatorSessionId: childLead,
+      coordinatorCount: 1,
+      status: 'idle',
+    },
+  ];
+  let currentChildDetail: Detail = {
+    session: {
+      id: childLead,
+      agent: 'agy',
+      nativeId: 'child-lead',
+      title: '子服务主控',
+      cwd: dir,
+      updatedAt: new Date().toISOString(),
+      activity: { state: 'failed' },
+    },
+    access: { mode: 'reply' },
+    acceptsImages: false,
+    turns: [{ id: 'turn-fail-1', status: 'failed' }],
+    messages: [
+      {
+        id: 'turn-fail-1/step-1',
+        role: 'user',
+        turnId: 'turn-fail-1',
+        text: '推进灰度验证并输出检查结果',
+      },
+      {
+        id: 'turn-fail-1/step-2/reasoning',
+        role: 'assistant',
+        turnId: 'turn-fail-1',
+        text: reasoningLeak,
+        presentation: { kind: 'reasoning' },
+      },
+    ],
+    lastFailure: {
+      kind: 'unknown',
+      detail: 'Agent execution terminated due to error.',
+      retryable: true,
+    },
+    approvals: [],
+    pendingQuestions: [],
+  };
+
+  const emitted: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+  const host: PierPluginServerHost = {
+    stateDir: dir,
+    options: {},
+    workspace: () => ({ id: workspaceId, role: 'hub', sessionGroupingPluginId: 'matters' }),
+    onWorkspaceChange: () => () => {},
+    captureSubject: () => undefined,
+    requestAs: async <T>(_subject: unknown, input: { method: string; url: string }): Promise<T> => {
+      if (input.url.startsWith('/api/matters/routing-evidence')) {
+        const query = new URL(input.url, 'http://localhost').searchParams.get('matterIds') ?? '';
+        const ids = query
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const candidates = ids.length
+          ? activeMatterCandidates.filter((c) => ids.includes(c.matterId))
+          : activeMatterCandidates;
+        return { candidates } as T;
+      }
+      if (input.url.startsWith('/api/sessions/')) {
+        return currentChildDetail as T;
+      }
+      throw new PierError('not_found', `Unexpected url ${input.url}`, 404);
+    },
+    watchEvents: () => () => {},
+    readSessionTopology: async () => topology,
+    registerAgentTool: () => {},
+    registerRoutes: () => {},
+    registerWebSocket: () => ({ revoke: () => 0, close: () => {}, activeCount: () => 0 }),
+    issueStreamTicket: () => ({ ticket: 't', expiresAt: new Date().toISOString(), ttlMs: 30_000 }),
+    consumeStreamTicket: () => undefined,
+    listDevices: async () => [],
+    getWorkspaceRole: async () => ({ role: 'hub' }),
+    callDevicePlugin: async () => {
+      throw new Error('unsupported');
+    },
+    openDeviceStream: async () => {
+      throw new Error('unsupported');
+    },
+    getRequestPrincipal: () => undefined,
+    getTrustedCallerSession: () => undefined,
+    authorizeResource: async () => true,
+    authorizeSession: async () => true,
+    listSessionsForRequest: async () => ({ sessions: [], issues: [] }),
+    listProviders: () => [],
+    listRuntimeRoots: () => [],
+    registerAttentionProvider: () => {},
+    emitPluginEvent: (ev) => {
+      emitted.push({ type: ev.type, payload: ev.payload });
+    },
+    onEvent: () => () => {},
+    onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
+    readOperation: async () => undefined,
+    onSessionCreated: () => () => {},
+    registerCreatePromptContributor: () => {},
+    registerSendPromptContributor: () => {},
+    notifyWorkspaceChange: () => {},
+    listSessions: async () => ({ sessions: [], issues: [] }),
+    readSession: async () => {
+      throw new Error('unsupported');
+    },
+    readSessionConfiguration: async () => {
+      throw new Error('unsupported');
+    },
+    creationCapabilities: () => ({ pierMcp: true }),
+    permissionModes: () => [],
+    sendSystemMessage: async () => ({ nativeId: 'n1' }),
+    createSession: async () => ({ nativeId: 'n1', sessionId: 'agy.s1', turnId: 't1' }),
+    log: () => {},
+  };
+
+  const events = new CaptainEventPublisher(host, store);
+  const exclusions = new CaptainCaptureExclusions(host, store);
+  const collector = new CaptainUpstreamCollector({
+    host,
+    store,
+    exclusions,
+    events,
+    retryPolicy: { maxRetries: 0, initialDelayMs: 5, bootReadyDelayMs: 0 },
+  });
+
+  try {
+    await store.createCaptain({
+      workspaceId,
+      ownerId: 'admin',
+      id: 'cap-main',
+      name: '总船长',
+      agent: 'codex',
+      cwd: dir,
+      sessionId: 'codex.src.cap-main',
+    });
+
+    // 1. Child matter `turn.failed` with ACTIVE co-managed parent lead -> MUST defer to digest (open = 0)
+    await collector.handleEvent({
+      cursor: 1,
+      type: 'turn.failed',
+      source: 'native',
+      agent: 'agy',
+      sessionId: childLead,
+      turnId: 'turn-fail-1',
+      observedAt: new Date().toISOString(),
+      lastFailure: currentChildDetail.lastFailure,
+    });
+
+    const openWithActiveParent = await store.listInboxItems({
+      captainId: 'cap-main',
+      states: ['open'],
+    });
+    assert.equal(
+      openWithActiveParent.length,
+      0,
+      `${backend}: child turn.failed with active parent lead must NOT bypass into urgent inbox`,
+    );
+    const digestsAfterFail = await store.listDigestEntries({
+      ownerId: 'admin',
+      captainId: 'cap-main',
+    });
+    assert.equal(digestsAfterFail.length, 1);
+    assert.equal(digestsAfterFail[0]!.needsLook, true);
+    assert.ok(digestsAfterFail[0]!.summary.includes('Agent execution terminated due to error.'));
+    assert.ok(digestsAfterFail[0]!.summary.includes('顶层统筹事项'));
+    assert.equal(
+      digestsAfterFail[0]!.summary.includes('Initial observation'),
+      false,
+      `${backend}: deferred failure digest must NEVER leak English reasoning draft`,
+    );
+    assert.ok(
+      emitted.some(
+        (ev) =>
+          ev.type === 'digest.ready' &&
+          ev.payload?.triageReason === CHILD_DEFERRED_TO_ACTIVE_PARENT_REASON &&
+          ev.payload?.deferredToParentMatterId === parentMatter,
+      ),
+    );
+
+    // 2. Physical human gate (`waiting-approval`) on child WITH active parent STILL stays exempt
+    currentChildDetail = {
+      ...currentChildDetail,
+      session: { ...currentChildDetail.session, activity: { state: 'waiting-approval' } },
+      approvals: [
+        {
+          key: 'appr-child-1',
+          title: '确认执行数据库迁移脚本',
+          description: '运行只读校验后执行迁移',
+          choices: ['accept', 'decline'],
+        },
+      ],
+    };
+    await collector.handleEvent({
+      cursor: 2,
+      type: 'approval.requested',
+      source: 'native',
+      agent: 'agy',
+      sessionId: childLead,
+      turnId: 'turn-appr-1',
+      observedAt: new Date().toISOString(),
+    });
+    const openAfterApproval = await store.listInboxItems({
+      captainId: 'cap-main',
+      states: ['open'],
+    });
+    assert.equal(openAfterApproval.length, 1);
+    assert.equal(openAfterApproval[0]!.sourceKind, 'approval');
+    await store.updateInboxState(
+      openAfterApproval[0]!.id,
+      'cap-main',
+      openAfterApproval[0]!.version,
+      { state: 'dismissed' },
+    );
+
+    // 3. Explicit degradation: when parent has NO active coordinator, child `turn.failed` MUST surface
+    //    to Captain urgent inbox with clean Chinese failure card & ZERO reasoning leakage!
+    topology = new Map<string, SessionTopologyInfo>([
+      [
+        childLead,
+        {
+          groupId: childMatter,
+          groupTitle: '子服务事项',
+          ancestorGroupIds: [parentMatter],
+          role: 'lead',
+          isManagedChild: false,
+        },
+      ],
+    ]);
+    activeMatterCandidates = [
+      {
+        matterId: parentMatter,
+        title: '顶层统筹事项',
+        activeCoordinatorSessionId: null,
+        coordinatorCount: 0,
+        status: 'unavailable',
+      },
+      {
+        matterId: childMatter,
+        title: '子服务事项',
+        activeCoordinatorSessionId: childLead,
+        coordinatorCount: 1,
+        status: 'idle',
+      },
+    ];
+    currentChildDetail = {
+      ...currentChildDetail,
+      session: { ...currentChildDetail.session, activity: { state: 'failed' } },
+      approvals: [],
+      turns: [{ id: 'turn-fail-2', status: 'failed' }],
+      messages: [
+        {
+          id: 'turn-fail-2/step-1',
+          role: 'user',
+          turnId: 'turn-fail-2',
+          text: '推进灰度验证并输出检查结果',
+        },
+        {
+          id: 'turn-fail-2/step-2/reasoning',
+          role: 'assistant',
+          turnId: 'turn-fail-2',
+          text: reasoningLeak,
+          presentation: { kind: 'reasoning' },
+        },
+      ],
+    };
+    await collector.handleEvent({
+      cursor: 3,
+      type: 'turn.failed',
+      source: 'native',
+      agent: 'agy',
+      sessionId: childLead,
+      turnId: 'turn-fail-2',
+      observedAt: new Date().toISOString(),
+      lastFailure: currentChildDetail.lastFailure,
+    });
+    const openAfterDegrade = await store.listInboxItems({
+      captainId: 'cap-main',
+      states: ['open'],
+    });
+    assert.equal(
+      openAfterDegrade.length,
+      1,
+      `${backend}: child turn.failed without active parent must degrade cleanly into urgent inbox`,
+    );
+    const failedCard = openAfterDegrade[0]!;
+    assert.equal(failedCard.sourceKind, 'failed');
+    assert.equal(failedCard.triageReason, 'l0_turn_failed');
+    assert.ok(failedCard.question?.includes('子服务事项'));
+    assert.ok(failedCard.question?.includes('Agent execution terminated due to error.'));
+    assert.equal(failedCard.question?.includes('Initial observation'), false);
+    assert.equal(failedCard.summary.includes('Initial observation'), false);
+    assert.ok(
+      failedCard.evidence?.some((e) =>
+        e.includes('异常信息：Agent execution terminated due to error.'),
+      ),
+    );
+    assert.ok(failedCard.evidence?.some((e) => e.includes('触发任务：推进灰度验证并输出检查结果')));
+    assert.equal(
+      failedCard.evidence?.some((e) => e.includes('Initial observation')),
+      false,
+    );
+  } finally {
+    collector.close();
+    await store.close();
+    if (pglite) await pglite.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('Child turn.failed defers to active parent & strips reasoning drafts on degradation (SQLite)', async () => {
+  await runChildTurnFailedHierarchyAndReasoningSuite('sqlite');
+});
+
+test('Child turn.failed defers to active parent & strips reasoning drafts on degradation (PostgreSQL / PGlite)', async () => {
+  await runChildTurnFailedHierarchyAndReasoningSuite('postgres');
+});

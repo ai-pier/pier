@@ -7,6 +7,7 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { PGlite } from '@electric-sql/pglite';
 import type { PierEvent } from '../../../packages/core/src/index.ts';
+import { extractAssistantTextForTurn } from '../src/collector-host-reads.ts';
 import {
   PostgresCaptainStore,
   SqliteCaptainStore,
@@ -788,4 +789,170 @@ test('SQLite + PGlite/PostgreSQL v3 -> v4 migration, partial indexes, close_reas
     pgStore.close();
     await pglite.close();
   }
+});
+
+test('extractAssistantTextForTurn excludes reasoning/presentation/commentary/provisional and inline think tags without cross-turn fallback on strict failure turns', () => {
+  const reasoningDraft =
+    'Initial observation suggests a timeout or interruption occurred immediately following the previous delegation action.';
+  const messages = [
+    {
+      id: 'turn-2120/step-2120',
+      role: 'user',
+      turnId: 'turn-2120',
+      text: '完成日常巡检',
+    },
+    {
+      id: 'turn-2120/step-2121',
+      role: 'assistant',
+      turnId: 'turn-2120',
+      text: '上轮已完成巡检，是否需要继续？',
+    },
+    {
+      id: 'turn-2131/step-2131',
+      role: 'user',
+      turnId: 'turn-2131',
+      text: '重试并排查根因',
+    },
+    {
+      id: 'turn-2131/step-2132/reasoning',
+      role: 'assistant',
+      turnId: 'turn-2131',
+      text: reasoningDraft,
+      presentation: { kind: 'reasoning' as const },
+    },
+    {
+      id: 'turn-2131/step-2132-commentary',
+      role: 'assistant',
+      turnId: 'turn-2131',
+      text: 'Checking active delegations before continuing...',
+      phase: 'commentary',
+    },
+    {
+      id: 'turn-2131/step-2132-provisional',
+      role: 'assistant',
+      turnId: 'turn-2131',
+      text: 'Draft streaming partial text',
+      provisional: true,
+    },
+  ];
+
+  // Strict failure-turn read MUST return empty string (zero reasoning leak, zero stale-turn leak)
+  assert.equal(extractAssistantTextForTurn(messages, 'turn-2131', { strictTurn: true }), '');
+  // Even without turnId, strictTurn stops at the latest user boundary and skips reasoning
+  assert.equal(extractAssistantTextForTurn(messages, undefined, { strictTurn: true }), '');
+
+  // Legacy message without `presentation` but `/reasoning` id suffix is also filtered out
+  assert.equal(
+    extractAssistantTextForTurn(
+      [
+        {
+          id: 'turn-9/step-2/reasoning',
+          role: 'assistant',
+          turnId: 'turn-9',
+          text: reasoningDraft,
+        },
+      ],
+      'turn-9',
+    ),
+    '',
+  );
+
+  // Inline `<think>...</think>` tags inside visible text are stripped cleanly
+  assert.equal(
+    extractAssistantTextForTurn(
+      [
+        {
+          id: 'turn-10/step-2',
+          role: 'assistant',
+          turnId: 'turn-10',
+          text: '<think>Internal chain of thought</think>\n已完成灰度核验，请确认是否切流？',
+        },
+      ],
+      'turn-10',
+    ),
+    '已完成灰度核验，请确认是否切流？',
+  );
+});
+
+test('l0_turn_failed renders human-readable Chinese error reason & trigger task context without leaking reasoning drafts', () => {
+  const reasoningDraft =
+    'Target verification state confirms zero errors or broken paths, validating the previous interruption hypothesis.';
+  const detail = {
+    session: {
+      id: 'agy.dev.service-alpha',
+      agent: 'agy',
+      nativeId: 'service-alpha',
+      title: 'Service Alpha 主控',
+      cwd: '/tmp/service-alpha',
+      updatedAt: '2027-01-01T03:54:58.000Z',
+      activity: { state: 'failed' as const },
+    },
+    access: { mode: 'reply' as const },
+    acceptsImages: false,
+    turns: [{ id: 'turn-2131', status: 'failed' as const }],
+    messages: [
+      {
+        id: 'turn-2131/step-2130',
+        role: 'user' as const,
+        turnId: 'turn-2131',
+        text: '<pier-peer-message replyMode="none">synthetic</pier-peer-message>',
+      },
+      {
+        id: 'turn-2131/step-2131',
+        role: 'user' as const,
+        turnId: 'turn-2131',
+        text: '请继续完成生产低峰切换与回执核对',
+      },
+      {
+        id: 'turn-2131/step-2132/reasoning',
+        role: 'assistant' as const,
+        turnId: 'turn-2131',
+        text: reasoningDraft,
+        presentation: { kind: 'reasoning' as const },
+      },
+    ],
+    lastFailure: {
+      kind: 'unknown' as const,
+      detail: 'Agent execution terminated due to error.',
+      retryable: true,
+    },
+  };
+
+  const assistantText = extractAssistantTextForTurn(detail.messages, 'turn-2131', {
+    strictTurn: true,
+  });
+  assert.equal(assistantText, '');
+
+  const out = runCaptainTriagePipeline({
+    event: makeTurnEvent({
+      type: 'turn.failed',
+      turnId: 'turn-2131',
+      lastFailure: detail.lastFailure,
+    }),
+    captainId: 'cap-1',
+    matterId: 'm-alpha',
+    matterTitle: 'Service Alpha',
+    sessionId: 'agy.dev.service-alpha',
+    assistantText,
+    detail,
+    policies: [],
+  });
+
+  assert.equal(out.verdict, 'decision');
+  assert.equal(out.sourceKind, 'failed');
+  assert.equal(out.triageReason, 'l0_turn_failed');
+  assert.ok(out.question.includes('Service Alpha'));
+  assert.ok(out.question.includes('Agent execution terminated due to error.'));
+  assert.equal(out.question.includes('Initial observation'), false);
+  assert.equal(out.question.includes('Target verification'), false);
+  assert.equal(out.summary.includes('Target verification'), false);
+  assert.ok(out.summary.includes('Agent execution terminated due to error.'));
+  assert.ok(
+    out.evidence.some((e) => e.includes('异常信息：Agent execution terminated due to error.')),
+  );
+  assert.ok(out.evidence.some((e) => e.includes('触发任务：请继续完成生产低峰切换与回执核对')));
+  assert.equal(
+    out.evidence.some((e) => e.includes('Target verification') || e.includes('<pier-peer-message')),
+    false,
+  );
 });

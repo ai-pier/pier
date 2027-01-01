@@ -14,6 +14,7 @@ import {
   isOriginProgressSignalEvent,
   isRelevantCollectorEvent,
   isTurnOutcomeEvent,
+  resolveDeferredChildSummary,
   resolveNonEscalationSourceTurnId,
   resolveTargetSessionId,
 } from './collector-host-reads.ts';
@@ -426,7 +427,12 @@ export class CaptainUpstreamCollector {
       if (detailRes.status !== 'ok') continue;
       const detail = detailRes.detail;
 
-      const assistantText = extractAssistantTextForTurn(detail.messages, eventTurnId);
+      const isFailureEvent = event.type === 'turn.failed' || event.type === 'session.failed';
+      const assistantText = extractAssistantTextForTurn(
+        detail.messages,
+        eventTurnId || detail.turns?.at(-1)?.id,
+        isFailureEvent ? { strictTurn: true } : undefined,
+      );
       const policies = await this.store.listTriagePolicies({
         ownerSubject: ownerId,
         captainId: winner.id,
@@ -455,13 +461,20 @@ export class CaptainUpstreamCollector {
       const sourceTurnId = resolveNonEscalationSourceTurnId(event, detail);
       const isTurnEvent = isTurnOutcomeEvent(event);
 
-      // Entry-layer hierarchy gate for ordinary L1 turns: child matters may defer multi-hop along
-      // `ancestorGroupIds` to the nearest active co-managed ancestor lead (distinct from L0
-      // `delegation.escalated` in `collector-escalation.ts`, which strictly honors Matters'
-      // authoritative single-hop `parentAlertHandled` fact and never skips a lead-less direct parent).
-      // L0 native physical gates (approval / input / fatal turn failure) remain explicitly exempt.
-      if (lineage.activeParent.deferred && !evaluateL0HardGate(event, detail)) {
-        if (assistantText.trim()) {
+      // Entry-layer hierarchy gate: child matters defer ordinary turns and turn failures
+      // to the nearest active co-managed parent lead; only physical human gates remain exempt.
+      const l0Match = evaluateL0HardGate(event, detail);
+      const isPhysicalHumanGate =
+        l0Match?.sourceKind === 'approval' || l0Match?.sourceKind === 'input';
+      if (lineage.activeParent.deferred && !isPhysicalHumanGate) {
+        const isFailure = l0Match?.sourceKind === 'failed';
+        const deferredSummary = resolveDeferredChildSummary({
+          assistantText,
+          isFailure,
+          parentMatterTitle: lineage.activeParent.parentMatterTitle,
+          failureDetail: event.lastFailure?.detail ?? detail.lastFailure?.detail,
+        });
+        if (deferredSummary) {
           await archiveDeferredChildDigest({
             store: this.store,
             events: this.events,
@@ -471,10 +484,11 @@ export class CaptainUpstreamCollector {
             matterTitle,
             sessionId,
             sourceTurnId,
-            summaryText: assistantText,
+            summaryText: deferredSummary,
             parentMatterId: lineage.activeParent.parentMatterId,
             parentMatterTitle: lineage.activeParent.parentMatterTitle,
             parentLeadSessionId: lineage.activeParent.parentLeadSessionId,
+            ...(isFailure && { needsLook: true }),
             onBeforeArchive: isTurnEvent
               ? async () => {
                   await this.reconciler?.supersedeOlderForSession({
