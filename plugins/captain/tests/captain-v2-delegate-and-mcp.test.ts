@@ -6,6 +6,11 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Command } from 'commander';
 import { PGlite } from '@electric-sql/pglite';
+import { PierError } from '../../../packages/core/src/index.ts';
+import type {
+  PierPluginServerHost,
+  PluginOperationRecord,
+} from '../../../packages/core/src/plugin.ts';
 import type { HubAuthPolicy } from '../../../apps/daemon/src/hub-policy.ts';
 import type { SessionMcpCredentials } from '../../../apps/daemon/src/storage/session-mcp-credentials.ts';
 import { registerCaptainCli } from '../src/cli.ts';
@@ -13,6 +18,7 @@ import {
   buildDelegateToCaptainPrompt,
   type CaptainMcpInboxItemView,
 } from '../src/delegate-prompt.ts';
+import { CaptainEventPublisher } from '../src/events.ts';
 import {
   PostgresCaptainStore,
   SqliteCaptainStore,
@@ -22,6 +28,7 @@ import {
   type CaptainStore,
   type CaptainTriagePolicy,
 } from '../src/index.ts';
+import { CaptainInboxService } from '../src/service-inbox.ts';
 import {
   TriageTestAdapter,
   V2_TEST_SOURCE,
@@ -50,7 +57,7 @@ test('buildDelegateToCaptainPrompt builds complete redacted two-branch triage SO
     whyNeedsUser: '存在未决方案取舍，需要你选定执行方向。',
     evidence: [
       '方案 A：18:02 自动免审灰度',
-      '方案 B：提前走审批流，路径 /data00/home/xubaifu/secret/file.ts',
+      '方案 B：提前走审批流，路径 /home/demo-user/projects/app/.env',
     ],
     options: [
       { id: 'opt-a', label: '方案 A', effect: '18:02 自动无审批灰度', recommended: true },
@@ -104,7 +111,9 @@ test('buildDelegateToCaptainPrompt builds complete redacted two-branch triage SO
   // Secrets & absolute paths redacted
   assert.equal(prompt.includes('sk-supersecret1234567890abcd'), false);
   assert.equal(prompt.includes('mysecrettokenvalue123456'), false);
-  assert.equal(prompt.includes('/data00/home/xubaifu'), false);
+  assert.equal(prompt.includes('/home/demo-user/projects/app/.env'), false);
+  assert.equal(prompt.includes('/home/demo-user'), false);
+  assert.ok(prompt.includes('[path]'));
 });
 
 async function runDelegateAndMcpLifecycleSuite(backend: 'sqlite' | 'postgres') {
@@ -971,6 +980,507 @@ test('E3 CLI subcommands: pier captain inbox dismiss / snooze / learn-progress &
     );
   } finally {
     await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * CR-04 + Codex Extra Finding #3 regression (SQLite + PostgreSQL/PGlite):
+ * - (a) `captain_inbox_resolve(reply)` reusing a completed UUID against a DIFFERENT target session
+ *   MUST fail closed with `409 request_conflict`, keep item in `delegated`/`open` (NEVER `replied`),
+ *   release the un-dispatched claim, and return NO unrelated receipt.
+ * - (b) `captain_inbox_resolve(reply)` reusing a completed UUID against the SAME target session
+ *   with DIFFERENT text MUST fail closed with `409 request_conflict`, keep item in `open`/`delegated`
+ *   (NEVER `replied`), and return NO unrelated receipt.
+ * - (c) Routing evidence `ambiguous` (multiple active coordinators, `activeCoordinatorSessionId: null`)
+ *   and `unavailable` (lead marked `workState: 'archived'` while topology still retains `role: 'lead'`,
+ *   `activeCoordinatorSessionId: null`) MUST explicitly fail closed with `409 lead_session_changed`.
+ */
+async function runCr04McpReplyConflictAndRoutingEvidenceSuite(backend: 'sqlite' | 'postgres') {
+  const dir = await mkdtemp(join(tmpdir(), `pier-captain-cr04-${backend}-`));
+  const pglite = backend === 'postgres' ? new PGlite() : undefined;
+  if (pglite) await pglite.waitReady;
+
+  const adapter = new TriageTestAdapter();
+  const lead1 = adapter.addSession('事项1主控', dir);
+  const lead1Backup = adapter.addSession('事项1双主控候选', dir);
+  const lead2 = adapter.addSession('事项2主控', dir);
+  const hub = await startCaptainV2Hub({ dir, adapter, pglite });
+
+  try {
+    const catalog = (
+      await hub.app.inject({ method: 'GET', url: '/api/sessions', headers: hub.adminHeaders })
+    ).json<{ sessions: Array<{ id: string; nativeId: string }> }>().sessions;
+    const idOf = (nativeId: string) => catalog.find((s) => s.nativeId === nativeId)!.id;
+    const pubLead1 = idOf(lead1.id);
+    const pubLead1Backup = idOf(lead1Backup.id);
+    const pubLead2 = idOf(lead2.id);
+
+    const matter1Res = await hub.app.inject({
+      method: 'POST',
+      url: '/api/matters/bootstrap',
+      headers: hub.adminHeaders,
+      payload: { title: 'CR04事项1', summary: '主控1发布治理', coordinatorSessionId: pubLead1 },
+    });
+    assert.equal(matter1Res.statusCode, 200, matter1Res.body);
+    const matter1Id = (matter1Res.json() as { matter: { id: string } }).matter.id;
+
+    const matter2Res = await hub.app.inject({
+      method: 'POST',
+      url: '/api/matters/bootstrap',
+      headers: hub.adminHeaders,
+      payload: { title: 'CR04事项2', summary: '主控2灰度治理', coordinatorSessionId: pubLead2 },
+    });
+    assert.equal(matter2Res.statusCode, 200, matter2Res.body);
+
+    const startReqId = randomUUID();
+    const startRes = await hub.app.inject({
+      method: 'POST',
+      url: '/api/plugins/captain/captains/start',
+      headers: hub.adminHeaders,
+      payload: {
+        id: 'cap-cr04',
+        name: 'CR04防串回执船长',
+        agent: 'codex',
+        cwd: dir,
+        requestId: startReqId,
+      },
+    });
+    assert.equal(startRes.statusCode, 200, startRes.body);
+
+    const creds = hub.journal.sessionCredentials as SessionMcpCredentials;
+    const wrapped = creds.wrap(V2_TEST_SOURCE, {
+      access: () => 'read-write',
+      servers: () => ({ pier_sessions: { command: 'node', args: [], env: {} } }),
+      remember: () => {},
+    });
+    const capRwCred = wrapped.servers('read-write', { requestId: startReqId }).pier_sessions?.env
+      ?.PIER_MCP_SESSION_CREDENTIAL;
+    assert.ok(capRwCred);
+    const rwHeaders = { 'x-pier-mcp-session-credential': capRwCred };
+
+    const callResolve = (payload: Record<string, unknown>) =>
+      hub.app.inject({
+        method: 'POST',
+        url: '/api/agent/tools/captain_inbox_resolve',
+        headers: rwHeaders,
+        payload,
+      });
+
+    const createCard = async (
+      nativeLeadId: string,
+      pubLeadId: string,
+      turnKey: string,
+      prompt: string,
+    ) => {
+      const turnId = adapter.completeTurn(nativeLeadId, prompt, turnKey);
+      await hub.events.queueNative(pubLeadId, { type: 'turn.completed', turnId });
+      await hub.events.publishNative();
+      return waitForCondition(async () => {
+        const res = await hub.app.inject({
+          method: 'GET',
+          url: '/api/plugins/captain/inbox?captainId=cap-cr04&state=open',
+          headers: hub.adminHeaders,
+        });
+        return res
+          .json<{ items: CaptainInboxItem[] }>()
+          .items.find((i) => i.sessionId === pubLeadId && i.sourceTurnId === turnKey);
+      });
+    };
+
+    const delegateCard = async (itemId: string): Promise<CaptainInboxItem> => {
+      const res = await hub.app.inject({
+        method: 'POST',
+        url: `/api/plugins/captain/inbox/${itemId}/decide`,
+        headers: hub.adminHeaders,
+        payload: { delegateToCaptain: true },
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      return res.json<{ item: CaptainInboxItem }>().item;
+    };
+
+    const getInboxItemByState = async (state: string, itemId: string) => {
+      const res = await hub.app.inject({
+        method: 'GET',
+        url: `/api/plugins/captain/inbox?captainId=cap-cr04&state=${state}`,
+        headers: hub.adminHeaders,
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      return res.json<{ items: CaptainInboxItem[] }>().items.find((i) => i.id === itemId);
+    };
+
+    // Establish a genuine completed Journal operation for `completedUuid` on `pubLead1`
+    const seedCard = await createCard(
+      lead1.id,
+      pubLead1,
+      'cr04-seed',
+      '请确认选择发布方案：\n- 方案 A：18:02 灰度\n- 方案 B：延后发布\n选方案 A 还是方案 B？',
+    );
+    const seedDelegated = await delegateCard(seedCard.id);
+    const completedUuid = randomUUID();
+    const seedReply = await callResolve({
+      action: 'reply',
+      itemId: seedDelegated.id,
+      expectedVersion: seedDelegated.version,
+      replyText: '已获用户授权：按方案 A 执行',
+      authorizationBasis: '用户明确授权方案 A',
+      requestId: completedUuid,
+    });
+    assert.equal(seedReply.statusCode, 200, seedReply.body);
+    assert.equal(seedReply.json<{ item: CaptainMcpInboxItemView }>().item.state, 'replied');
+
+    // (a) Reuse `completedUuid` on a DIFFERENT target session (`pubLead2`, state = delegated) -> 409 request_conflict
+    const cardDiffSession = await createCard(
+      lead2.id,
+      pubLead2,
+      'cr04-diff-session',
+      '事项2需要拍板：\n- 方案 A：切换新索引\n- 方案 B：回滚索引\n选方案 A 还是方案 B？',
+    );
+    const delDiffSession = await delegateCard(cardDiffSession.id);
+    const lead2SentBefore = adapter.sentFor(lead2.id).length;
+
+    const conflictDiffRes = await callResolve({
+      action: 'reply',
+      itemId: delDiffSession.id,
+      expectedVersion: delDiffSession.version,
+      replyText: '已获用户授权：按方案 A 执行',
+      authorizationBasis: '用户明确授权事项2',
+      requestId: completedUuid,
+    });
+    assert.equal(conflictDiffRes.statusCode, 409, conflictDiffRes.body);
+    const conflictDiffBody = conflictDiffRes.json<{
+      error: { code: string };
+      receipt?: unknown;
+    }>();
+    assert.equal(conflictDiffBody.error.code, 'request_conflict');
+    assert.equal(conflictDiffBody.receipt, undefined, 'must NEVER leak unrelated receipt');
+    assert.equal(adapter.sentFor(lead2.id).length, lead2SentBefore, '0 messages sent to lead2');
+
+    const diffAfterConflict = await getInboxItemByState('delegated', delDiffSession.id);
+    assert.ok(
+      diffAfterConflict,
+      `${backend}: card must stay delegated after cross-session request_conflict`,
+    );
+    assert.equal(
+      diffAfterConflict.replyRequestId,
+      undefined,
+      'un-dispatched claim must be released after request_conflict',
+    );
+    assert.equal(
+      await getInboxItemByState('replied', delDiffSession.id),
+      undefined,
+      'card must NEVER become replied on request_conflict',
+    );
+
+    // Confirm recovery with a brand-new UUID works cleanly (no deadlocked claim)
+    const freshReqId = randomUUID();
+    const retryDiffOk = await callResolve({
+      action: 'reply',
+      itemId: diffAfterConflict.id,
+      expectedVersion: diffAfterConflict.version,
+      replyText: '已获用户授权：事项2切换新索引',
+      authorizationBasis: '用户明确授权事项2',
+      requestId: freshReqId,
+    });
+    assert.equal(retryDiffOk.statusCode, 200, retryDiffOk.body);
+    assert.equal(adapter.sentFor(lead2.id).length, lead2SentBefore + 1);
+
+    // (b) Reuse `completedUuid` on the SAME target session (`pubLead1`) with DIFFERENT text -> 409 request_conflict
+    // Verify BOTH `open` and `delegated` states stay untouched and never turn `replied`!
+    const assertSameSessionTextConflict = async (
+      item: CaptainInboxItem,
+      expectedState: 'open' | 'delegated',
+    ) => {
+      const lead1SentBefore = adapter.sentFor(lead1.id).length;
+      const conflictSameRes = await callResolve({
+        action: 'reply',
+        itemId: item.id,
+        expectedVersion: item.version,
+        replyText: '与原始已完成请求完全不同的新回复正文',
+        authorizationBasis: '用户明确授权不同正文',
+        requestId: completedUuid,
+      });
+      assert.equal(conflictSameRes.statusCode, 409, conflictSameRes.body);
+      const body = conflictSameRes.json<{ error: { code: string }; receipt?: unknown }>();
+      assert.equal(body.error.code, 'request_conflict');
+      assert.equal(body.receipt, undefined, 'must NEVER return other operation receipt');
+      assert.equal(adapter.sentFor(lead1.id).length, lead1SentBefore, '0 messages sent to lead1');
+
+      const retained = await getInboxItemByState(expectedState, item.id);
+      assert.ok(
+        retained,
+        `${backend}: ${expectedState} card must remain ${expectedState} after same-session text conflict`,
+      );
+      assert.equal(retained.replyRequestId, undefined);
+      assert.equal(await getInboxItemByState('replied', item.id), undefined);
+    };
+
+    const cardSameOpen = await createCard(
+      lead1.id,
+      pubLead1,
+      'cr04-same-open',
+      '请确认是否扩大灰度至 30%？\n- 方案 A：扩至 30%\n- 方案 B：维持 10%\n选方案 A 还是方案 B？',
+    );
+    await assertSameSessionTextConflict(cardSameOpen, 'open');
+
+    const cardSameDelegatedRaw = await createCard(
+      lead1.id,
+      pubLead1,
+      'cr04-same-del',
+      '请确认是否清理历史归档日志？\n- 方案 A：立即清理\n- 方案 B：延后一周\n选方案 A 还是方案 B？',
+    );
+    const cardSameDelegated = await delegateCard(cardSameDelegatedRaw.id);
+    await assertSameSessionTextConflict(cardSameDelegated, 'delegated');
+
+    // (c1) Routing evidence `ambiguous` (`activeCoordinatorSessionId: null`, 2 active coordinators) -> fail-closed 409!
+    const bindSecondCoord = await hub.app.inject({
+      method: 'POST',
+      url: `/api/matters/${encodeURIComponent(matter1Id)}/sessions`,
+      headers: hub.adminHeaders,
+      payload: { sessionId: pubLead1Backup, role: 'coordinator' },
+    });
+    assert.equal(bindSecondCoord.statusCode, 200, bindSecondCoord.body);
+
+    const refreshedDelegatedForAmb = (await getInboxItemByState(
+      'delegated',
+      cardSameDelegated.id,
+    ))!;
+    const lead1BeforeAmb = adapter.sentFor(lead1.id).length;
+    const backupBeforeAmb = adapter.sentFor(lead1Backup.id).length;
+    const ambRes = await callResolve({
+      action: 'reply',
+      itemId: refreshedDelegatedForAmb.id,
+      expectedVersion: refreshedDelegatedForAmb.version,
+      replyText: '批准方案 A',
+      authorizationBasis: '用户授权',
+      requestId: randomUUID(),
+    });
+    assert.equal(ambRes.statusCode, 409, ambRes.body);
+    assert.equal(
+      ambRes.json<{ error: { code: string } }>().error.code,
+      'lead_session_changed',
+      `${backend}: ambiguous routing evidence MUST fail closed`,
+    );
+    assert.equal(adapter.sentFor(lead1.id).length, lead1BeforeAmb);
+    assert.equal(adapter.sentFor(lead1Backup.id).length, backupBeforeAmb);
+    assert.ok(await getInboxItemByState('delegated', cardSameDelegated.id));
+
+    // Demote backup coordinator so only `pubLead1` remains lead in topology, then mark `pubLead1`
+    // as `workState: 'archived'` so topology still keeps `role: 'lead'` while `/api/matters/routing-evidence`
+    // returns `status: 'unavailable', activeCoordinatorSessionId: null`!
+    const demoteBackup = await hub.app.inject({
+      method: 'POST',
+      url: `/api/matters/${encodeURIComponent(matter1Id)}/sessions`,
+      headers: hub.adminHeaders,
+      payload: { sessionId: pubLead1Backup, role: 'member' },
+    });
+    assert.equal(demoteBackup.statusCode, 200, demoteBackup.body);
+
+    const markLeadArchived = await hub.app.inject({
+      method: 'PATCH',
+      url: `/api/matters/sessions/${encodeURIComponent(pubLead1)}/index`,
+      headers: hub.adminHeaders,
+      payload: { matterId: matter1Id, workState: 'archived' },
+    });
+    assert.equal(markLeadArchived.statusCode, 200, markLeadArchived.body);
+    const evidenceWhileHidden = (
+      await hub.app.inject({
+        method: 'GET',
+        url: `/api/matters/routing-evidence?matterIds=${encodeURIComponent(matter1Id)}&limit=1`,
+        headers: hub.adminHeaders,
+      })
+    ).json<{
+      candidates: Array<{
+        matterId: string;
+        status: string;
+        activeCoordinatorSessionId: string | null;
+      }>;
+    }>();
+    assert.equal(evidenceWhileHidden.candidates[0]?.status, 'unavailable');
+    assert.equal(evidenceWhileHidden.candidates[0]?.activeCoordinatorSessionId, null);
+
+    // (c2) Routing evidence `unavailable` (`activeCoordinatorSessionId: null`) -> fail-closed 409!
+    const refreshedDelegatedForUnavail = (await getInboxItemByState(
+      'delegated',
+      cardSameDelegated.id,
+    ))!;
+    const unavailRes = await callResolve({
+      action: 'reply',
+      itemId: refreshedDelegatedForUnavail.id,
+      expectedVersion: refreshedDelegatedForUnavail.version,
+      replyText: '批准方案 A',
+      authorizationBasis: '用户授权',
+      requestId: randomUUID(),
+    });
+    assert.equal(unavailRes.statusCode, 409, unavailRes.body);
+    assert.equal(
+      unavailRes.json<{ error: { code: string } }>().error.code,
+      'lead_session_changed',
+      `${backend}: unavailable routing evidence MUST fail closed`,
+    );
+    assert.equal(adapter.sentFor(lead1.id).length, lead1BeforeAmb);
+    assert.ok(await getInboxItemByState('delegated', cardSameDelegated.id));
+  } finally {
+    await hub.close();
+    if (pglite) await pglite.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('CR-04 MCP reply UUID conflict (diff session & same session diff text) + unavailable/ambiguous routing fail-closed (SQLite)', async () => {
+  await runCr04McpReplyConflictAndRoutingEvidenceSuite('sqlite');
+});
+
+test('CR-04 MCP reply UUID conflict (diff session & same session diff text) + unavailable/ambiguous routing fail-closed (PGlite / PostgreSQL)', async () => {
+  await runCr04McpReplyConflictAndRoutingEvidenceSuite('postgres');
+});
+
+test('CR-04 non-4xx reconciliation strictly fails closed when Journal operation sessionId, kind, or requestId mismatches', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-captain-cr04-op-mismatch-'));
+  const store = new SqliteCaptainStore(dir);
+  const wsId = 'ws-cr04-op';
+  const targetSession = 'codex.src.lead-target';
+  const otherSession = 'codex.src.lead-other';
+  let recordedOp: PluginOperationRecord | undefined;
+
+  const host: PierPluginServerHost = {
+    stateDir: dir,
+    options: {},
+    workspace: () => ({ id: wsId, role: 'hub' }),
+    onWorkspaceChange: () => () => {},
+    captureSubject: () => ({ id: 'admin', role: 'admin' }),
+    requestAs: async () => {
+      throw new PierError('response_lost', 'network reset after send', 502);
+    },
+    watchEvents: () => () => {},
+    registerAgentTool: () => {},
+    registerRoutes: () => {},
+    registerWebSocket: () => ({ revoke: () => 0, close: () => {}, activeCount: () => 0 }),
+    issueStreamTicket: () => ({ ticket: 't', expiresAt: new Date().toISOString(), ttlMs: 30_000 }),
+    consumeStreamTicket: () => undefined,
+    listDevices: async () => [],
+    getWorkspaceRole: async () => ({ role: 'hub' }),
+    callDevicePlugin: async () => {
+      throw new Error('unsupported');
+    },
+    openDeviceStream: async () => {
+      throw new Error('unsupported');
+    },
+    getRequestPrincipal: () => ({ id: 'admin', role: 'admin' }),
+    getTrustedCallerSession: () => undefined,
+    authorizeResource: async () => true,
+    authorizeSession: async () => true,
+    listSessionsForRequest: async () => ({ sessions: [], issues: [] }),
+    listProviders: () => [],
+    listRuntimeRoots: () => [],
+    registerAttentionProvider: () => {},
+    emitPluginEvent: () => {},
+    onEvent: () => () => {},
+    onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
+    readOperation: async () => recordedOp,
+    onSessionCreated: () => () => {},
+    registerCreatePromptContributor: () => {},
+    registerSendPromptContributor: () => {},
+    notifyWorkspaceChange: () => {},
+    listSessions: async () => ({ sessions: [], issues: [] }),
+    readSession: async () => {
+      throw new Error('unsupported');
+    },
+    readSessionConfiguration: async () => {
+      throw new Error('unsupported');
+    },
+    creationCapabilities: () => ({ pierMcp: true }),
+    permissionModes: () => [],
+    sendSystemMessage: async () => ({ nativeId: 'n1' }),
+    createSession: async () => ({ nativeId: 'n1', sessionId: 'codex.s1', turnId: 't1' }),
+    log: () => {},
+  };
+
+  try {
+    const captain = store.createCaptain({
+      workspaceId: wsId,
+      ownerId: 'admin',
+      id: 'cap-op-check',
+      name: '对账校验船长',
+      agent: 'codex',
+      cwd: dir,
+      sessionId: 'codex.src.cap-op-check',
+    });
+    const events = new CaptainEventPublisher(host, store);
+    const inboxSvc = new CaptainInboxService({ host, store, events });
+
+    const cases: Array<{ label: string; buildOp: (reqId: string) => PluginOperationRecord }> = [
+      {
+        label: 'mismatched sessionId',
+        buildOp: (reqId) => ({
+          requestId: reqId,
+          sessionId: otherSession,
+          kind: 'message',
+          state: 'completed',
+          receipt: { nativeId: 'other', sessionId: otherSession },
+        }),
+      },
+      {
+        label: 'mismatched operation kind',
+        buildOp: (reqId) => ({
+          requestId: reqId,
+          sessionId: targetSession,
+          kind: 'fork',
+          state: 'completed',
+          receipt: { nativeId: 'target', sessionId: targetSession },
+        }),
+      },
+      {
+        label: 'mismatched operation requestId',
+        buildOp: () => ({
+          requestId: randomUUID(),
+          sessionId: targetSession,
+          kind: 'message',
+          state: 'completed',
+          receipt: { nativeId: 'target', sessionId: targetSession },
+        }),
+      },
+    ];
+
+    for (const c of cases) {
+      const { item } = store.createInboxItem({
+        id: randomUUID(),
+        captainId: captain.id,
+        ownerId: 'admin',
+        matterId: 'm-op',
+        matterTitle: '对账测试事项',
+        sessionId: targetSession,
+        sourceTurnId: `turn-${randomUUID()}`,
+        bucket: 'action_needed',
+        priority: 'high',
+        summary: `Check ${c.label}`,
+      });
+      const claimReqId = randomUUID();
+      recordedOp = c.buildOp(claimReqId);
+      await assert.rejects(
+        () =>
+          inboxSvc.deliverSubjectInboxMessage({
+            subject: { id: 'admin', role: 'admin' },
+            ownerId: 'admin',
+            captain,
+            item,
+            expectedVersion: item.version,
+            requestId: claimReqId,
+            targetSessionId: targetSession,
+            origin: 'automation',
+            targetState: 'replied',
+            text: '批准执行',
+          }),
+        (err: unknown) => err instanceof PierError && err.code === 'request_conflict',
+        `Expected 409 request_conflict on ${c.label}`,
+      );
+      const after = store.getInboxItem(item.id);
+      assert.equal(after?.state, 'open', `card must stay open on ${c.label}`);
+      assert.equal(after?.replyRequestId, undefined, `claim must release on ${c.label}`);
+    }
+  } finally {
+    store.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

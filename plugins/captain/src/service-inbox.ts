@@ -10,6 +10,11 @@ import {
 } from './delegate-prompt.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
+import {
+  inspectDeliveryOperation,
+  isDefinitiveClientRejection,
+  resolvePriorDeliveryTarget,
+} from './inbox-delivery-reconcile.ts';
 import type { CaptainInboxItem, CaptainInstance, CaptainTriagePolicy } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 import { evaluateCaptainScope } from './scope.ts';
@@ -54,13 +59,6 @@ export interface ArchiveInboxDigestInput {
   note?: string;
   extraEvent?: Record<string, unknown>;
 }
-
-const PRE_REGISTRATION_ERRORS = new Set([
-  'invalid_request',
-  'forbidden',
-  'session_access_denied',
-  'share_scope_denied',
-]);
 
 export class CaptainInboxService {
   private readonly host: PierPluginServerHost;
@@ -187,31 +185,6 @@ export class CaptainInboxService {
     return item.sessionId;
   }
 
-  private async inspectDeliveryOperation(
-    requestId: string,
-  ): Promise<
-    | { kind: 'completed'; receipt?: Receipt; sessionId?: string }
-    | { kind: 'failed' }
-    | { kind: 'missing' }
-    | { kind: 'uncertain' }
-  > {
-    try {
-      const op = await this.host.readOperation(requestId);
-      if (!op) return { kind: 'missing' };
-      if (op.state === 'failed') return { kind: 'failed' };
-      if (op.state === 'completed') {
-        return { kind: 'completed', receipt: op.receipt, sessionId: op.sessionId };
-      }
-      return { kind: 'uncertain' };
-    } catch (error) {
-      console.warn(
-        '[pier.captain] Failed to inspect inbox reply operation; keeping claim locked:',
-        error instanceof Error ? error.message : String(error),
-      );
-      return { kind: 'uncertain' };
-    }
-  }
-
   private releaseClaim(captainId: string, target: CaptainInboxItem, requestId: string) {
     if (target.state === 'open') {
       return this.store.releaseInboxReplyClaim(target.id, captainId, target.version, requestId);
@@ -284,24 +257,38 @@ export class CaptainInboxService {
       (current.state === 'open' || current.state === 'delegated' || current.state === 'snoozed') &&
       current.replyRequestId
     ) {
-      const prior = await this.inspectDeliveryOperation(current.replyRequestId);
-      if (prior.kind === 'completed') {
-        const wasDelegation = Boolean(
-          captain.sessionId &&
-          prior.sessionId === captain.sessionId &&
-          captain.sessionId !== current.sessionId,
+      const prior = await inspectDeliveryOperation(this.host, current.replyRequestId);
+      if (prior.kind === 'mismatch') {
+        throw new PierError(
+          'request_conflict',
+          '历史回复操作身份与当前待拍板条目不匹配，已拒绝自动结案。',
+          409,
         );
+      }
+      if (prior.kind === 'completed') {
+        const priorTarget = resolvePriorDeliveryTarget({
+          captain,
+          item: current,
+          completedSessionId: prior.sessionId,
+          receipt: prior.receipt,
+        });
         const reconciled = await this.finalizeDeliveredItem(
           ownerId,
           captain,
           current,
           current.replyRequestId,
-          wasDelegation && captain.sessionId ? captain.sessionId : current.sessionId,
-          wasDelegation ? 'delegated' : 'replied',
+          priorTarget.targetSessionId,
+          priorTarget.targetState,
           closeReason,
-          wasDelegation ? { delegated: true } : eventExtra,
+          priorTarget.wasDelegation ? { delegated: true } : eventExtra,
         );
         if (current.replyRequestId === requestId) {
+          if (
+            targetSessionId !== priorTarget.targetSessionId ||
+            targetState !== priorTarget.targetState
+          ) {
+            throw new PierError('request_conflict', '该请求标识已用于其他回复目标。', 409);
+          }
           return {
             item: reconciled,
             receipt: prior.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId },
@@ -339,15 +326,24 @@ export class CaptainInboxService {
         payload: { text: outboundText, requestId },
       });
     } catch (error) {
-      const outcome = await this.inspectDeliveryOperation(requestId);
+      // Never recover deterministic 4xx rejections (notably 409 request_conflict) from
+      // another completed Journal operation: release our un-dispatched claim and fail closed.
+      if (isDefinitiveClientRejection(error)) {
+        await this.releaseClaim(captain.id, claimed, requestId);
+        throw error;
+      }
+      const outcome = await inspectDeliveryOperation(this.host, requestId, targetSessionId);
       if (outcome.kind === 'completed') {
         receipt = outcome.receipt ?? { nativeId: targetSessionId, sessionId: targetSessionId };
+      } else if (outcome.kind === 'mismatch') {
+        await this.releaseClaim(captain.id, claimed, requestId);
+        throw new PierError(
+          'request_conflict',
+          '操作回执与当前回复目标或身份不匹配，已拒绝结案。',
+          409,
+        );
       } else {
-        const rejectedEarly =
-          outcome.kind === 'missing' &&
-          error instanceof PierError &&
-          PRE_REGISTRATION_ERRORS.has(error.code);
-        if (outcome.kind === 'failed' || rejectedEarly) {
+        if (outcome.kind === 'failed') {
           await this.releaseClaim(captain.id, claimed, requestId);
         }
         throw error;

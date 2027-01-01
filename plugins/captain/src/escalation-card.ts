@@ -14,6 +14,23 @@ export interface EscalationContext {
   goal?: string;
   reason?: string;
   options: string[];
+  /**
+   * Authoritative single-hop parent escalation handling fact from Matters
+   * (`delegation.escalated` payload and `/api/attention` item metadata):
+   * - `true`: Matters confirmed single-hop parent alert handling on `parentAlertMatterId`.
+   * - `false`: Matters explicitly confirmed NO parent coordinator handled this escalation.
+   * - `undefined`: legacy payload/attention lacking the authoritative fact (falls back
+   *   strictly to direct single-hop parent `ancestorGroupIds[0]`, never grandparent).
+   */
+  parentAlertHandled?: boolean;
+  parentAlertMatterId?: string;
+  parentAlertSessionId?: string;
+}
+
+interface ParentAlertHandlingFact {
+  parentAlertHandled?: boolean;
+  parentAlertMatterId?: string;
+  parentAlertSessionId?: string;
 }
 
 const TRANSIENT_ERROR_CODES = new Set([
@@ -80,6 +97,43 @@ function readStringArray(value: unknown): string[] {
   return out;
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readOptionalBoolean(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function readParentAlertFactFromRecord(
+  record: Record<string, unknown> | undefined,
+): ParentAlertHandlingFact {
+  if (!record) return {};
+  const candidates: Record<string, unknown>[] = [record];
+  if (isPlainRecord(record.meta)) candidates.push(record.meta);
+  if (isPlainRecord(record.data)) candidates.push(record.data);
+
+  let parentAlertHandled: boolean | undefined;
+  let parentAlertMatterId: string | undefined;
+  let parentAlertSessionId: string | undefined;
+  for (const candidate of candidates) {
+    if (parentAlertHandled === undefined) {
+      parentAlertHandled = readOptionalBoolean(candidate.parentAlertHandled);
+    }
+    if (parentAlertMatterId === undefined) {
+      parentAlertMatterId = readNonEmptyString(candidate.parentAlertMatterId);
+    }
+    if (parentAlertSessionId === undefined) {
+      parentAlertSessionId = readNonEmptyString(candidate.parentAlertSessionId);
+    }
+  }
+  return {
+    ...(parentAlertHandled !== undefined && { parentAlertHandled }),
+    ...(parentAlertMatterId && { parentAlertMatterId }),
+    ...(parentAlertSessionId && { parentAlertSessionId }),
+  };
+}
+
 export function extractAttentionDelegationId(item: AttentionItem): string | undefined {
   return readNonEmptyString(item.metadata?.delegationId) ?? readNonEmptyString(item.resourceId);
 }
@@ -136,6 +190,7 @@ export function extractEscalationContextFromAttentionItem(
     readNonEmptyString(meta.goal) ?? extractGoalFromAttentionTitle(item.title, matterTitle);
   const reason = readNonEmptyString(meta.reason) ?? readNonEmptyString(item.summary);
   const options = readStringArray(meta.options);
+  const parentAlert = readParentAlertFactFromRecord(item.metadata);
   return {
     delegationId,
     matterId,
@@ -146,6 +201,15 @@ export function extractEscalationContextFromAttentionItem(
     ...(goal && { goal }),
     ...(reason && { reason }),
     options,
+    ...(parentAlert.parentAlertHandled !== undefined && {
+      parentAlertHandled: parentAlert.parentAlertHandled,
+    }),
+    ...(parentAlert.parentAlertMatterId && {
+      parentAlertMatterId: parentAlert.parentAlertMatterId,
+    }),
+    ...(parentAlert.parentAlertSessionId && {
+      parentAlertSessionId: parentAlert.parentAlertSessionId,
+    }),
   };
 }
 
@@ -196,6 +260,29 @@ export function extractEscalationContextFromEvent(params: {
   const reason = fromAttention?.reason ?? readNonEmptyString(payload.reason);
   const payloadOptions = readStringArray(payload.options);
   const options = fromAttention?.options.length ? fromAttention.options : payloadOptions;
+  const payloadParentAlert = readParentAlertFactFromRecord(payload);
+  const parentAlertHandled =
+    fromAttention?.parentAlertHandled !== undefined
+      ? fromAttention.parentAlertHandled
+      : payloadParentAlert.parentAlertHandled;
+  const parentAlertMatterId =
+    parentAlertHandled === false
+      ? undefined
+      : fromAttention?.parentAlertHandled !== undefined
+        ? (fromAttention.parentAlertMatterId ??
+          (payloadParentAlert.parentAlertHandled !== false
+            ? payloadParentAlert.parentAlertMatterId
+            : undefined))
+        : (payloadParentAlert.parentAlertMatterId ?? fromAttention?.parentAlertMatterId);
+  const parentAlertSessionId =
+    parentAlertHandled === false
+      ? undefined
+      : fromAttention?.parentAlertHandled !== undefined
+        ? (fromAttention.parentAlertSessionId ??
+          (payloadParentAlert.parentAlertHandled !== false
+            ? payloadParentAlert.parentAlertSessionId
+            : undefined))
+        : (payloadParentAlert.parentAlertSessionId ?? fromAttention?.parentAlertSessionId);
 
   return {
     delegationId,
@@ -207,6 +294,9 @@ export function extractEscalationContextFromEvent(params: {
     ...(goal && { goal }),
     ...(reason && { reason }),
     options,
+    ...(parentAlertHandled !== undefined && { parentAlertHandled }),
+    ...(parentAlertMatterId && { parentAlertMatterId }),
+    ...(parentAlertSessionId && { parentAlertSessionId }),
   };
 }
 

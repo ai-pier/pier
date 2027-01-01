@@ -6,13 +6,22 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import {
+  PierError,
   formatPeerMessageEnvelope,
+  type AttentionSnapshot,
   type Detail,
   type Message,
+  type PierEvent,
   type ReplyImage,
   type ReplySettings,
 } from '../../../packages/core/src/index.ts';
-import type { SessionTopologyInfo } from '../../../packages/core/src/plugin.ts';
+import type {
+  PierPluginServerHost,
+  PluginRequestAsInput,
+  PluginSubject,
+  SessionTopologyInfo,
+} from '../../../packages/core/src/plugin.ts';
+import { CaptainCaptureExclusions } from '../src/capture-exclusions.ts';
 import {
   CHILD_DEFERRED_TO_ACTIVE_PARENT_REASON,
   SUPERSEDED_BY_PARENT_CLOSE_REASON,
@@ -21,14 +30,25 @@ import {
   isSyntheticUserEnvelopeMessage,
   resolveActiveManagedParentLead,
 } from '../src/collector-lineage.ts';
+import { CaptainEventPublisher } from '../src/events.ts';
 import {
+  CaptainUpstreamCollector,
   DEFAULT_CAPTAIN_SCOPE,
+  PostgresCaptainStore,
+  SqliteCaptainStore,
+  buildEscalationSourceTurnId,
   evaluateOpenItemExternalResolution,
   type CaptainBootstrapResponse,
   type CaptainInboxItem,
   type CaptainInstance,
+  type CaptainStore,
 } from '../src/index.ts';
-import { TriageTestAdapter, startCaptainV2Hub, waitForCondition } from './helpers.ts';
+import {
+  TriageTestAdapter,
+  createPgliteContext,
+  startCaptainV2Hub,
+  waitForCondition,
+} from './helpers.ts';
 
 interface LineageMessageMeta {
   operationId?: string;
@@ -1677,4 +1697,615 @@ test('Captain v2 inbox-reconciliation ignores synthetic envelopes and writes clo
 
 test('Captain v2 inbox-reconciliation ignores synthetic envelopes and writes closeReason without overwriting triageReason (PostgreSQL / PGlite)', async () => {
   await runReconciliationEnvelopeAndCloseReasonSuite('postgres');
+});
+
+/**
+ * CR-01 regression (real Hub, SQLite + PostgreSQL/PGlite):
+ * 3-level hierarchy `A (active lead) -> B (NO active lead) -> C (delegation.escalated)`:
+ * Without authoritative `parentAlertHandled` (legacy payload/attention), Captain MUST
+ * strictly check ONLY direct parent B (`ancestorGroupIds[0]`) and NEVER skip to
+ * grandparent A — both on live `delegation.escalated` and after restart `/api/attention`
+ * catch-up — so no silent black hole occurs.
+ */
+async function runCr01ThreeLevelLegacyEscalationSuite(backend: 'sqlite' | 'postgres') {
+  const dir = await mkdtemp(join(tmpdir(), `pier-captain-cr01-3level-${backend}-`));
+  const pglite = backend === 'postgres' ? new PGlite() : undefined;
+  if (pglite) await pglite.waitReady;
+
+  const adapter = new LineageTestAdapter();
+  const grandParentLead = adapter.addSession('祖父事项A主控', dir);
+  const directParentLead = adapter.addSession('直属父B临时主控', dir);
+  const childLead = adapter.addSession('孙事项C主控', dir);
+  const childWorker = adapter.addSession('孙事项C子会话', dir);
+
+  const captainId = 'cap-cr01-3level';
+  let childMatterId = '';
+  let delegationId = '';
+  let workspaceId = '';
+  let eventEpoch = '';
+
+  const hub1 = await startCaptainV2Hub({ dir, adapter, pglite });
+  try {
+    eventEpoch = hub1.events.epoch;
+    const catalog = (
+      await hub1.app.inject({ method: 'GET', url: '/api/sessions', headers: hub1.adminHeaders })
+    ).json<{ sessions: Array<{ id: string; nativeId: string }> }>().sessions;
+    const idOf = (nativeId: string) => catalog.find((s) => s.nativeId === nativeId)!.id;
+    const pubA = idOf(grandParentLead.id);
+    const pubB = idOf(directParentLead.id);
+    const pubC = idOf(childLead.id);
+    const pubWorker = idOf(childWorker.id);
+
+    const createMatter = async (payload: Record<string, unknown>) => {
+      const res = await hub1.app.inject({
+        method: 'POST',
+        url: '/api/matters/bootstrap',
+        headers: hub1.adminHeaders,
+        payload,
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      return (res.json() as { matter: { id: string } }).matter.id;
+    };
+
+    const matterA = await createMatter({
+      title: '祖父事项 A',
+      summary: '顶层有活跃主控',
+      coordinatorSessionId: pubA,
+    });
+    const matterB = await createMatter({
+      title: '直属父事项 B',
+      summary: '中间层稍后失去活跃主控',
+      parentId: matterA,
+      coordinatorSessionId: pubB,
+    });
+    childMatterId = await createMatter({
+      title: '孙事项 C',
+      summary: '三级子事项升级不可落入黑洞',
+      parentId: matterB,
+      coordinatorSessionId: pubC,
+    });
+
+    // Demote direct parent B's lead so B has NO active coordinator while grandparent A remains active
+    const demoteB = await hub1.app.inject({
+      method: 'POST',
+      url: `/api/matters/${matterB}/sessions`,
+      headers: hub1.adminHeaders,
+      payload: { sessionId: pubB, role: 'member' },
+    });
+    assert.equal(demoteB.statusCode, 200, demoteB.body);
+
+    const startCap = await hub1.app.inject({
+      method: 'POST',
+      url: '/api/plugins/captain/captains/start',
+      headers: hub1.adminHeaders,
+      payload: {
+        id: captainId,
+        name: 'CR01三级防黑洞船长',
+        agent: 'codex',
+        cwd: dir,
+        requestId: randomUUID(),
+      },
+    });
+    assert.equal(startCap.statusCode, 200, startCap.body);
+    workspaceId = (startCap.json() as { captain: { workspaceId: string } }).captain.workspaceId;
+
+    // Live delegation.escalated on C -> MUST create open decision card (never skip B to suppress via A)
+    const delRes = await hub1.app.inject({
+      method: 'POST',
+      url: '/api/matters/delegations',
+      headers: hub1.adminHeaders,
+      payload: {
+        matterId: childMatterId,
+        supervisorSessionId: pubC,
+        childSessionId: pubWorker,
+        goal: '三级子事项发布核验',
+      },
+    });
+    assert.equal(delRes.statusCode, 200, delRes.body);
+    delegationId = (delRes.json() as { id: string }).id;
+
+    const escRes = await hub1.app.inject({
+      method: 'POST',
+      url: `/api/matters/delegations/${delegationId}/escalate`,
+      headers: hub1.adminHeaders,
+      payload: { reason: '直属父B无主控，孙事项升级必须入箱', toHuman: true },
+    });
+    assert.equal(escRes.statusCode, 200, escRes.body);
+
+    const liveBoot = await waitForCondition(async () => {
+      const body = (
+        await hub1.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=${captainId}`,
+          headers: hub1.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      return body.decisions.find((d) => d.matterId === childMatterId) ? body : undefined;
+    }, 5_000);
+    const liveCard = liveBoot.decisions.find((d) => d.matterId === childMatterId)!;
+    assert.equal(liveCard.sourceKind, 'escalation');
+    assert.equal(liveCard.severity, 'urgent');
+  } finally {
+    await hub1.close();
+  }
+
+  // Wipe captain_inbox and advance cursor past event tail so restart ONLY tests `/api/attention` catch-up
+  if (backend === 'sqlite') {
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(join(dir, 'plugins', 'captain', 'captain.sqlite'));
+    db.exec('DELETE FROM captain_inbox; DELETE FROM captain_digest_archive;');
+    db.close();
+    const s = new SqliteCaptainStore(dir);
+    s.saveCursor(workspaceId, 'upstream-collector', eventEpoch, 999_999);
+    s.close();
+  } else {
+    await pglite!.exec(
+      'DELETE FROM public.pier_captain_inbox; DELETE FROM public.pier_captain_digest_archive;',
+    );
+    const pgStore = new PostgresCaptainStore(createPgliteContext(pglite!));
+    await pgStore.init();
+    await pgStore.saveCursor(workspaceId, 'upstream-collector', eventEpoch, 999_999);
+    pgStore.close();
+  }
+
+  const hub2 = await startCaptainV2Hub({ dir, adapter, pglite });
+  try {
+    const restartBoot = await waitForCondition(async () => {
+      const body = (
+        await hub2.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=${captainId}`,
+          headers: hub2.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      return body.decisions.find((d) => d.matterId === childMatterId) ? body : undefined;
+    }, 5_000);
+    const backfilled = restartBoot.decisions.find((d) => d.matterId === childMatterId)!;
+    assert.equal(backfilled.sourceKind, 'escalation');
+    assert.ok(
+      backfilled.evidence.some((line) => line.includes(delegationId)),
+      `${backend}: startup /api/attention catch-up must create open card for 3-level escalation`,
+    );
+  } finally {
+    await hub2.close();
+    if (pglite) await pglite.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('CR-01 3-level ancestor black-hole regression (legacy payload, live + restart /api/attention catch-up, SQLite)', async () => {
+  await runCr01ThreeLevelLegacyEscalationSuite('sqlite');
+});
+
+test('CR-01 3-level ancestor black-hole regression (legacy payload, live + restart /api/attention catch-up, PostgreSQL / PGlite)', async () => {
+  await runCr01ThreeLevelLegacyEscalationSuite('postgres');
+});
+
+/**
+ * CR-01 authoritative `parentAlertHandled` contract regression (SQLite + PostgreSQL/PGlite):
+ * - (a) `parentAlertHandled: false` on live event and `/api/attention` catch-up -> NEVER
+ *   suppressed even when grandparent A (or parent B) has an active coordinator -> creates open card.
+ * - (b) `parentAlertHandled: true` + `parentAlertMatterId: B` when B is active and within this
+ *   Captain's scope -> suppressed to `digest` with `deferredToParentMatterId = B` and
+ *   `deferredToParentSessionId = leadB`, `open = 0`.
+ * - (c) `parentAlertHandled: true` + `parentAlertMatterId: B` when B is OUTSIDE this Captain's
+ *   scope -> explicitly degrades into Captain open inbox (never silently dropped).
+ */
+async function runCr01AuthoritativeParentAlertContractSuite(backend: 'sqlite' | 'postgres') {
+  const dir = await mkdtemp(join(tmpdir(), `pier-captain-cr01-auth-${backend}-`));
+  const pglite = backend === 'postgres' ? new PGlite() : undefined;
+  if (pglite) await pglite.waitReady;
+
+  const store: CaptainStore = pglite
+    ? new PostgresCaptainStore(createPgliteContext(pglite))
+    : new SqliteCaptainStore(dir);
+  await store.init?.();
+
+  const workspaceId = `ws-cr01-${backend}`;
+  const matterA = 'matter-grandparent-a';
+  const matterB = 'matter-parent-b';
+  const matterC = 'matter-child-c';
+  const leadA = 'codex.src.lead-a';
+  const leadB = 'codex.src.lead-b';
+  const leadC = 'codex.src.lead-c';
+  const workerC = 'codex.src.worker-c';
+
+  let topology = new Map<string, SessionTopologyInfo>();
+  let attentionItems: AttentionSnapshot['items'] = [];
+  let activeMatterCandidates: Array<{
+    matterId: string;
+    title: string;
+    activeCoordinatorSessionId: string | null;
+    coordinatorCount: number;
+    status: 'idle' | 'unavailable';
+  }> = [];
+  const emitted: Array<{ type: string; payload?: Record<string, unknown> }> = [];
+
+  const host: PierPluginServerHost = {
+    stateDir: dir,
+    options: {},
+    workspace: () => ({ id: workspaceId, role: 'hub', sessionGroupingPluginId: 'matters' }),
+    onWorkspaceChange: () => () => {},
+    captureSubject: () => undefined,
+    requestAs: async <T = unknown>(_subject: PluginSubject, input: PluginRequestAsInput) => {
+      if (input.url.startsWith('/api/matters/routing-evidence')) {
+        const parsed = new URL(`http://local${input.url}`);
+        const requested = (parsed.searchParams.get('matterIds') ?? '')
+          .split(',')
+          .map((id) => id.trim())
+          .filter(Boolean);
+        const candidates = requested.length
+          ? activeMatterCandidates.filter((c) => requested.includes(c.matterId))
+          : activeMatterCandidates;
+        return { candidates } as T;
+      }
+      if (input.url === '/api/attention') {
+        return {
+          generatedAt: new Date().toISOString(),
+          total: attentionItems.length,
+          dismissals: {},
+          items: attentionItems,
+        } satisfies AttentionSnapshot as T;
+      }
+      if (input.url.startsWith('/api/sessions/')) {
+        return {
+          session: {
+            id: leadC,
+            agent: 'codex',
+            nativeId: 'lead-c',
+            title: '孙事项C主控',
+            cwd: dir,
+            updatedAt: new Date().toISOString(),
+            activity: { state: 'idle' },
+          },
+          access: { mode: 'reply' },
+          acceptsImages: false,
+          messages: [],
+          turns: [],
+          approvals: [],
+          pendingQuestions: [],
+        } satisfies Detail as T;
+      }
+      throw new PierError('not_found', `Unexpected url ${input.url}`, 404);
+    },
+    watchEvents: () => () => {},
+    readSessionTopology: async () => topology,
+    registerAgentTool: () => {},
+    registerRoutes: () => {},
+    registerWebSocket: () => ({ revoke: () => 0, close: () => {}, activeCount: () => 0 }),
+    issueStreamTicket: () => ({ ticket: 't', expiresAt: new Date().toISOString(), ttlMs: 30_000 }),
+    consumeStreamTicket: () => undefined,
+    listDevices: async () => [],
+    getWorkspaceRole: async () => ({ role: 'hub' }),
+    callDevicePlugin: async () => {
+      throw new Error('unsupported');
+    },
+    openDeviceStream: async () => {
+      throw new Error('unsupported');
+    },
+    getRequestPrincipal: () => undefined,
+    getTrustedCallerSession: () => undefined,
+    authorizeResource: async () => true,
+    authorizeSession: async () => true,
+    listSessionsForRequest: async () => ({ sessions: [], issues: [] }),
+    listProviders: () => [],
+    listRuntimeRoots: () => [],
+    registerAttentionProvider: () => {},
+    emitPluginEvent: (ev) => {
+      emitted.push({ type: ev.type, payload: ev.payload });
+    },
+    onEvent: () => () => {},
+    onHumanSend: () => () => {},
+    onHumanSendLifecycle: () => () => {},
+    readOperation: async () => undefined,
+    onSessionCreated: () => () => {},
+    registerCreatePromptContributor: () => {},
+    registerSendPromptContributor: () => {},
+    notifyWorkspaceChange: () => {},
+    listSessions: async () => ({ sessions: [], issues: [] }),
+    readSession: async () => {
+      throw new Error('unsupported');
+    },
+    readSessionConfiguration: async () => {
+      throw new Error('unsupported');
+    },
+    creationCapabilities: () => ({ pierMcp: true }),
+    permissionModes: () => [],
+    sendSystemMessage: async () => ({ nativeId: 'n1' }),
+    createSession: async () => ({ nativeId: 'n1', sessionId: 'codex.s1', turnId: 't1' }),
+    log: () => {},
+  };
+
+  const events = new CaptainEventPublisher(host, store);
+  const exclusions = new CaptainCaptureExclusions(host, store);
+  const collector = new CaptainUpstreamCollector({
+    host,
+    store,
+    exclusions,
+    events,
+    retryPolicy: { maxRetries: 0, initialDelayMs: 5, bootReadyDelayMs: 0 },
+  });
+
+  try {
+    await store.createCaptain({
+      workspaceId,
+      ownerId: 'admin',
+      id: 'cap-all',
+      name: '全量船长',
+      agent: 'codex',
+      cwd: dir,
+      sessionId: 'codex.src.cap-all',
+    });
+
+    // Scenario A: A(active lead) -> B(NO active lead) -> C, with authoritative `parentAlertHandled: false`
+    topology = new Map<string, SessionTopologyInfo>([
+      [leadA, { groupId: matterA, groupTitle: '祖父A', role: 'lead', isManagedChild: false }],
+      [
+        leadC,
+        {
+          groupId: matterC,
+          groupTitle: '孙事项C',
+          ancestorGroupIds: [matterB, matterA],
+          role: 'lead',
+          isManagedChild: false,
+        },
+      ],
+    ]);
+    activeMatterCandidates = [
+      {
+        matterId: matterA,
+        title: '祖父A',
+        activeCoordinatorSessionId: leadA,
+        coordinatorCount: 1,
+        status: 'idle',
+      },
+      {
+        matterId: matterB,
+        title: '直属父B',
+        activeCoordinatorSessionId: null,
+        coordinatorCount: 0,
+        status: 'unavailable',
+      },
+      {
+        matterId: matterC,
+        title: '孙事项C',
+        activeCoordinatorSessionId: leadC,
+        coordinatorCount: 1,
+        status: 'idle',
+      },
+    ];
+
+    // (a1) Live event carrying `parentAlertHandled: false` -> MUST open card (never suppressed)
+    attentionItems = [];
+    await collector.handleEvent({
+      cursor: 101,
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      agent: 'codex',
+      pluginId: 'matters',
+      resourceId: 'del-live-unhandled',
+      sessionId: workerC,
+      observedAt: new Date().toISOString(),
+      payload: {
+        matterId: matterC,
+        matterTitle: '孙事项C',
+        delegationId: 'del-live-unhandled',
+        supervisorSessionId: leadC,
+        childSessionId: workerC,
+        escalationRevision: 1,
+        goal: '实时升级未获父承接',
+        reason: '直属父B无活跃主控',
+        parentAlertHandled: false,
+      },
+    });
+    const afterLiveUnhandled = await store.listInboxItems({
+      captainId: 'cap-all',
+      states: ['open'],
+    });
+    assert.equal(
+      afterLiveUnhandled.length,
+      1,
+      `${backend}: live parentAlertHandled=false must open`,
+    );
+    assert.equal(
+      afterLiveUnhandled[0]!.sourceTurnId,
+      buildEscalationSourceTurnId('del-live-unhandled', 1),
+    );
+
+    // (a2) Restart `/api/attention` catch-up carrying `parentAlertHandled: false` -> MUST open card
+    attentionItems = [
+      {
+        id: 'plugin:matters:delegation:del-attn-unhandled',
+        source: 'matters',
+        reason: 'needs-human',
+        severity: 'urgent',
+        title: '孙事项C: 重启补录未获父承接',
+        summary: '直属父B无活跃主控',
+        sessionId: workerC,
+        resourceId: 'del-attn-unhandled',
+        parentResourceId: matterC,
+        at: new Date().toISOString(),
+        dismissible: false,
+        metadata: {
+          matterId: matterC,
+          matterTitle: '孙事项C',
+          delegationId: 'del-attn-unhandled',
+          supervisorSessionId: leadC,
+          childSessionId: workerC,
+          escalationRevision: 1,
+          parentAlertHandled: false,
+        },
+      },
+    ];
+    const catchupUnhandled = await collector.reconcilePendingEscalationsFromAttention();
+    assert.equal(catchupUnhandled.created, 1);
+    const openAfterAttnUnhandled = await store.listInboxItems({
+      captainId: 'cap-all',
+      states: ['open'],
+    });
+    assert.equal(openAfterAttnUnhandled.length, 2);
+
+    // Dismiss the 2 open cards so open = 0 before testing `parentAlertHandled: true`
+    for (const item of openAfterAttnUnhandled) {
+      await store.updateInboxState(item.id, 'cap-all', item.version, { state: 'dismissed' });
+    }
+
+    // Scenario B: B has active lead AND is managed by `cap-all`, with `parentAlertHandled: true`
+    topology.set(leadB, {
+      groupId: matterB,
+      groupTitle: '直属父B',
+      ancestorGroupIds: [matterA],
+      role: 'lead',
+      isManagedChild: false,
+    });
+    activeMatterCandidates = [
+      ...activeMatterCandidates.filter((c) => c.matterId !== matterB),
+      {
+        matterId: matterB,
+        title: '直属父B',
+        activeCoordinatorSessionId: leadB,
+        coordinatorCount: 1,
+        status: 'idle',
+      },
+    ];
+
+    const digestBeforeHandled = (
+      await store.listDigestEntries({ ownerId: 'admin', captainId: 'cap-all' })
+    ).length;
+    attentionItems = [
+      {
+        id: 'plugin:matters:delegation:del-handled-attn',
+        source: 'matters',
+        reason: 'needs-human',
+        severity: 'urgent',
+        title: '孙事项C: 已由直属父B承接',
+        summary: '父主控B已接管',
+        sessionId: workerC,
+        resourceId: 'del-handled-attn',
+        parentResourceId: matterC,
+        at: new Date().toISOString(),
+        dismissible: false,
+        metadata: {
+          matterId: matterC,
+          matterTitle: '孙事项C',
+          delegationId: 'del-handled-attn',
+          supervisorSessionId: leadC,
+          childSessionId: workerC,
+          escalationRevision: 1,
+          parentAlertHandled: true,
+          parentAlertMatterId: matterB,
+          parentAlertSessionId: leadB,
+        },
+      },
+    ];
+    await collector.handleEvent({
+      cursor: 102,
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      agent: 'codex',
+      pluginId: 'matters',
+      resourceId: 'del-handled-live',
+      sessionId: workerC,
+      observedAt: new Date().toISOString(),
+      payload: {
+        matterId: matterC,
+        matterTitle: '孙事项C',
+        delegationId: 'del-handled-live',
+        supervisorSessionId: leadC,
+        childSessionId: workerC,
+        escalationRevision: 1,
+        goal: '实时升级已由父B承接',
+        reason: '已通知父B主控',
+        parentAlertHandled: true,
+        parentAlertMatterId: matterB,
+        parentAlertSessionId: leadB,
+      },
+    });
+    const catchupHandled = await collector.reconcilePendingEscalationsFromAttention();
+    assert.equal(catchupHandled.created, 0);
+    assert.equal(catchupHandled.skipped, 1);
+
+    const openAfterHandled = await store.listInboxItems({ captainId: 'cap-all', states: ['open'] });
+    assert.equal(openAfterHandled.length, 0, `${backend}: handled escalation must keep open = 0`);
+    const digestsAfterHandled = await store.listDigestEntries({
+      ownerId: 'admin',
+      captainId: 'cap-all',
+    });
+    assert.equal(digestsAfterHandled.length, digestBeforeHandled + 2);
+    const deferredEvents = emitted.filter(
+      (ev) =>
+        ev.type === 'digest.ready' &&
+        ev.payload?.triageReason === CHILD_DEFERRED_TO_ACTIVE_PARENT_REASON,
+    );
+    assert.equal(deferredEvents.length, 2);
+    for (const ev of deferredEvents) {
+      assert.equal(ev.payload?.deferredToParentMatterId, matterB);
+      assert.equal(ev.payload?.deferredToParentSessionId, leadB);
+    }
+
+    // Scenario C: `parentAlertHandled: true, parentAlertMatterId: B`, but a dedicated Captain ONLY
+    // manages C (parent B is outside its scope) -> MUST explicitly degrade into open inbox!
+    await store.createCaptain({
+      workspaceId,
+      ownerId: 'admin',
+      id: 'cap-only-c',
+      name: 'C专职船长',
+      agent: 'codex',
+      cwd: dir,
+      sessionId: 'codex.src.cap-only-c',
+      scope: {
+        kind: 'groups',
+        groupIds: [matterC],
+        includeDescendants: true,
+        excludeGroupIds: [],
+        isolatedGroupIds: [],
+      },
+    });
+    await collector.handleEvent({
+      cursor: 103,
+      type: 'plugin.matters.delegation.escalated',
+      source: 'plugin',
+      agent: 'codex',
+      pluginId: 'matters',
+      resourceId: 'del-parent-out-of-scope',
+      sessionId: workerC,
+      observedAt: new Date().toISOString(),
+      payload: {
+        matterId: matterC,
+        matterTitle: '孙事项C',
+        delegationId: 'del-parent-out-of-scope',
+        supervisorSessionId: leadC,
+        childSessionId: workerC,
+        escalationRevision: 1,
+        goal: '父B不在专职船长纳管范围',
+        reason: '需降级进入C专职船长收件箱',
+        parentAlertHandled: true,
+        parentAlertMatterId: matterB,
+        parentAlertSessionId: leadB,
+      },
+    });
+    const openForOnlyC = await store.listInboxItems({ captainId: 'cap-only-c', states: ['open'] });
+    assert.equal(
+      openForOnlyC.length,
+      1,
+      `${backend}: parent outside captain scope must degrade into open inbox`,
+    );
+    assert.equal(
+      openForOnlyC[0]!.sourceTurnId,
+      buildEscalationSourceTurnId('del-parent-out-of-scope', 1),
+    );
+  } finally {
+    collector.close();
+    await store.close();
+    if (pglite) await pglite.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test('CR-01 authoritative parentAlertHandled=false/true + out-of-scope degradation (SQLite)', async () => {
+  await runCr01AuthoritativeParentAlertContractSuite('sqlite');
+});
+
+test('CR-01 authoritative parentAlertHandled=false/true + out-of-scope degradation (PostgreSQL / PGlite)', async () => {
+  await runCr01AuthoritativeParentAlertContractSuite('postgres');
 });
