@@ -1,3 +1,4 @@
+import { isBlockingSessionActivity, isLiveRunningActivity, type Activity } from '@ai-pier/core';
 import { cleanMarkdownText } from './markdown-text.ts';
 import {
   CAPTAIN_PROJECTION_SCHEMA_VERSION,
@@ -42,12 +43,27 @@ export function sanitizeProjectionText(
   return withoutPaths.length > maxChars ? withoutPaths.slice(0, maxChars - 1) + '…' : withoutPaths;
 }
 
+function resolveProjectedCaptainState(
+  captain: CaptainInstance,
+  activeRoutingCaptainIds: ReadonlySet<string>,
+  captainActivityBySessionId?: ReadonlyMap<string, Activity>,
+): CaptainProjectionCaptain['state'] {
+  if (activeRoutingCaptainIds.has(captain.id)) return 'routing';
+  const activity = captain.sessionId
+    ? captainActivityBySessionId?.get(captain.sessionId)
+    : undefined;
+  if (isBlockingSessionActivity(activity)) return 'waiting';
+  if (isLiveRunningActivity(activity)) return 'running';
+  return 'idle';
+}
+
 export function buildCaptainProjection(params: {
   revision: number;
   captains: readonly CaptainInstance[];
   pendingItems: readonly CaptainInboxItem[];
   recentRoutes: readonly CaptainRouteRecord[];
   activeRoutingCaptainIds: ReadonlySet<string>;
+  captainActivityBySessionId?: ReadonlyMap<string, Activity>;
   ancestorIdsByMatter: ReadonlyMap<string, readonly string[]>;
   limit: number;
 }): CaptainProjectionResponse {
@@ -57,6 +73,7 @@ export function buildCaptainProjection(params: {
     pendingItems,
     recentRoutes,
     activeRoutingCaptainIds,
+    captainActivityBySessionId,
     ancestorIdsByMatter,
     limit,
   } = params;
@@ -67,7 +84,7 @@ export function buildCaptainProjection(params: {
     .map((c) => ({
       id: c.id,
       name: sanitizeProjectionText(c.name, 64, 'Captain'),
-      state: activeRoutingCaptainIds.has(c.id) ? 'routing' : 'idle',
+      state: resolveProjectedCaptainState(c, activeRoutingCaptainIds, captainActivityBySessionId),
       sessionId: c.sessionId ?? null,
       agent: c.agent,
       scope: {

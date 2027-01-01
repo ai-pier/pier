@@ -45,6 +45,7 @@ export interface CaptainComposerDockProps {
   onClearRouteTarget: () => void;
   onResolveChoice: (choice: CaptainChoiceRecord, optionId: string) => Promise<void>;
   onDismissReceiptNote: (id: string) => void;
+  onLoadMoreDigest?: () => void;
 }
 
 export function CaptainComposerDock({
@@ -71,6 +72,7 @@ export function CaptainComposerDock({
   onClearRouteTarget,
   onResolveChoice,
   onDismissReceiptNote,
+  onLoadMoreDigest,
 }: CaptainComposerDockProps) {
   const decisionIndex = resolveDecisionIndex(decisions, selectedDecisionId);
   const currentDecision = decisionIndex >= 0 ? decisions[decisionIndex] : undefined;
@@ -78,6 +80,7 @@ export function CaptainComposerDock({
   const hasUrgent = decisions.some((d) => d.severity === 'urgent');
   const activeRunningCount = runningMatters.filter((m) => m.state === 'running').length;
   const runningBadgeCount = activeRunningCount;
+  const digestCount = digest.todayCount ?? digest.entries.length;
   const showDigestBlueDot = digest.needsLook && !digestVisited;
 
   const handleStepDecision = (delta: -1 | 1) => {
@@ -155,6 +158,7 @@ export function CaptainComposerDock({
           copy={copy}
           onCollapse={onClosePanels}
           onPreviewSession={onPreviewSession}
+          onLoadMore={onLoadMoreDigest}
         />
       ) : null}
 
@@ -212,10 +216,10 @@ export function CaptainComposerDock({
           <button
             type="button"
             className={`pier-cap-capsule ${activePanel === 'digest' ? 'is-open' : ''} ${
-              digest.entries.length === 0 ? 'is-quiet' : ''
+              digestCount === 0 ? 'is-quiet' : ''
             }`}
             data-testid="captain-capsule-digest"
-            data-count={digest.entries.length}
+            data-count={digestCount}
             data-needs-look={showDigestBlueDot ? 'true' : 'false'}
             aria-expanded={activePanel === 'digest'}
             onClick={() => onTogglePanel('digest')}
@@ -226,7 +230,7 @@ export function CaptainComposerDock({
             />
             <span>{copy.capsuleDigest}</span>
             <span className="pier-cap-capsule-count" data-testid="captain-capsule-digest-count">
-              {digest.entries.length}
+              {digestCount}
             </span>
           </button>
         </div>

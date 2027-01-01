@@ -246,6 +246,7 @@ export function createPluginBindings({
         agent: input.agent,
         cwd: input.cwd,
         text,
+        ...(input.title && { title: input.title }),
         requestId: input.requestId,
         ...(restrictedAccess && { pierMcp: restrictedAccess }),
         ...(restricted && { restrictedPluginId: pluginId }),

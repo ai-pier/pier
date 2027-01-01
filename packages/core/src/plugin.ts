@@ -456,6 +456,8 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
     agent: Agent;
     cwd: string;
     text: string;
+    /** Optional initial custom title persisted on the created session. */
+    title?: string;
     requestId: string;
     pierMcp?: PierMcpAccess;
     /** Request a new, independent credential for this plugin's tools only. Local sessions only. */

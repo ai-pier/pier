@@ -18,7 +18,7 @@ import { EventStore } from '../apps/daemon/src/event-store.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
 import type { SessionMcpCredentials } from '../apps/daemon/src/storage/session-mcp-credentials.ts';
-import { createCaptainPlugin } from '../plugins/captain/src/index.ts';
+import { createCaptainPlugin, SqliteCaptainStore } from '../plugins/captain/src/index.ts';
 import type { CaptainRuntimeOverviewResponse } from '../plugins/captain/src/schemas-overview.ts';
 import { createMattersPlugin } from '../plugins/matters/src/index.ts';
 
@@ -247,6 +247,37 @@ test(
     });
     assert.equal(startRes.statusCode, 200, startRes.body);
 
+    // Seed 60 yesterday digest entries + 3 today digest entries to verify Defect A in UI
+    const seedStore = new SqliteCaptainStore(dir);
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    try {
+      for (let i = 0; i < 60; i++) {
+        seedStore.createDigestEntry({
+          id: `web-yday-${i}`,
+          captainId: 'cap-web-ssot',
+          ownerId: 'admin',
+          title: `昨日任务 ${i}`,
+          summary: `昨日完成同步 ${i}`,
+          kind: 'progress',
+          createdAt: new Date(todayStart.getTime() - (i + 1) * 60_000).toISOString(),
+        });
+      }
+      for (let i = 0; i < 3; i++) {
+        seedStore.createDigestEntry({
+          id: `web-today-${i}`,
+          captainId: 'cap-web-ssot',
+          ownerId: 'admin',
+          title: `今日任务 ${i + 1}`,
+          summary: `今日自动收纳进展 ${i + 1}`,
+          kind: 'completed',
+          createdAt: new Date(todayStart.getTime() + (i + 1) * 60_000).toISOString(),
+        });
+      }
+    } finally {
+      seedStore.close();
+    }
+
     const creds = journal.sessionCredentials as SessionMcpCredentials;
     const wrappedMcp = creds.wrap(TEST_SOURCE, {
       access: () => 'read-write',
@@ -327,6 +358,16 @@ test(
       '0',
       'Captain capsule must show 0 when no matter is running',
     );
+    assert.equal(
+      await dPortal.getByTestId('captain-capsule-digest').getAttribute('data-count'),
+      '3',
+      'Daily Log capsule must show true todayCount (3), excluding 60 yesterday rows',
+    );
+    assert.equal(
+      await dPortal.getByTestId('composer-cwd').count(),
+      0,
+      'Captain hosted composer must hide internal synthetic workspace directory footer',
+    );
     assert.equal(await dPortal.getByTestId('captain-capsule-running-count').innerText(), '0');
     assert.ok(
       (await dPortal.getByTestId('captain-running-dot').getAttribute('class'))?.includes(
@@ -370,6 +411,16 @@ test(
     assert.equal(
       await mPortal.getByTestId('captain-capsule-running').getAttribute('data-count'),
       '0',
+    );
+    assert.equal(
+      await mPortal.getByTestId('captain-capsule-digest').getAttribute('data-count'),
+      '3',
+      'Mobile Daily Log capsule must show true todayCount (3), never 50',
+    );
+    assert.equal(
+      await mPortal.getByTestId('composer-cwd').count(),
+      0,
+      'Mobile Captain hosted composer must hide internal workspace directory footer',
     );
     await mPortal.getByTestId('captain-capsule-running').click();
     await mPortal.getByTestId('captain-running-empty').waitFor({ state: 'visible' });
@@ -508,6 +559,83 @@ test(
         path: join(screenshotDir, 'running-ssot-active-mobile-dark.png'),
       });
     }
+
+    // 3b. Verify Defect A >50 todayCount + Load More in Digest panel, and Defect B live SSE decrease (3 -> 2)
+    const extraStore = new SqliteCaptainStore(dir);
+    try {
+      for (let i = 0; i < 52; i++) {
+        extraStore.createDigestEntry({
+          id: `web-today-more-${i}`,
+          captainId: 'cap-web-ssot',
+          ownerId: 'admin',
+          title: `今日新增进展 ${i + 1}`,
+          summary: `第 ${i + 1} 条自动收纳汇报`,
+          kind: 'progress',
+          createdAt: new Date(todayStart.getTime() + (i + 10) * 60_000).toISOString(),
+        });
+      }
+    } finally {
+      extraStore.close();
+    }
+    await events.publishPluginEvent('captain', {
+      type: 'digest.ready',
+      resourceId: 'web-today-more-51',
+      ownerId: 'admin',
+      payload: { captainId: 'cap-web-ssot' },
+    });
+    await desktop.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="captain-capsule-digest"]')
+          ?.getAttribute('data-count') === '55',
+      undefined,
+      { timeout: 10_000 },
+    );
+    await dPortal.getByTestId('captain-capsule-digest').click();
+    await dPortal.getByTestId('captain-digest-panel').waitFor({ state: 'visible' });
+    const moreNote = await dPortal.getByTestId('captain-digest-more-note').innerText();
+    assert.ok(
+      moreNote.includes('50') && moreNote.includes('55'),
+      `Digest footer must explain 50/55 truncation clearly, got: ${moreNote}`,
+    );
+    await dPortal.getByTestId('captain-digest-load-more').click();
+    await desktop.waitForFunction(
+      () => document.querySelectorAll('[data-testid="captain-digest-entry"]').length === 55,
+      undefined,
+      { timeout: 10_000 },
+    );
+    assert.equal(await dPortal.getByTestId('captain-digest-more-note').count(), 0);
+    await dPortal.getByTestId('captain-digest-collapse').click();
+
+    // Verify Defect B: live SSE transition from 3 -> 2 without any manual refresh
+    adapter.setActivity(leadActive.id, { state: 'idle' });
+    const refreshAfterIdle = await server.inject({
+      method: 'POST',
+      url: '/api/sessions/refresh',
+      headers,
+    });
+    assert.equal(refreshAfterIdle.statusCode, 200, refreshAfterIdle.body);
+    await events.detail(await adapter.read(leadActive.id));
+    await desktop.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="captain-capsule-running"]')
+          ?.getAttribute('data-count') === '2',
+      undefined,
+      { timeout: 10_000 },
+    );
+    // Restore leadActive to running for the 3-way Sessions Tab reconciliation below
+    adapter.setActivity(leadActive.id, { state: 'running', activeTool: 'edit_file' });
+    await server.inject({ method: 'POST', url: '/api/sessions/refresh', headers });
+    await events.detail(await adapter.read(leadActive.id));
+    await desktop.waitForFunction(
+      () =>
+        document
+          .querySelector('[data-testid="captain-capsule-running"]')
+          ?.getAttribute('data-count') === '3',
+      undefined,
+      { timeout: 10_000 },
+    );
 
     // 4. Switch Desktop & Mobile back to Sessions Tab and reconcile count === 3 (100% match!)
     await desktop.locator('button[role="tab"][aria-label="会话工作台"]').first().click();

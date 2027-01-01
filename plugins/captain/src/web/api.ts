@@ -65,8 +65,18 @@ export class CaptainWebApi {
   /**
    * Single aggregated bootstrap endpoint backed by ETag / 304 caching in PierTransport.
    */
-  getBootstrap(captainId?: string): Promise<CaptainBootstrapResponse> {
-    const qs = captainId ? `?captainId=${encodeURIComponent(captainId)}` : '';
+  getBootstrap(options?: {
+    captainId?: string;
+    digestSince?: string;
+    digestLimit?: number;
+  }): Promise<CaptainBootstrapResponse> {
+    const params = new URLSearchParams();
+    if (options?.captainId) params.set('captainId', options.captainId);
+    params.set('digestSince', options?.digestSince ?? getLocalStartOfDayIso());
+    if (options?.digestLimit !== undefined) {
+      params.set('digestLimit', String(options.digestLimit));
+    }
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return this.client.request<CaptainBootstrapResponse>(`/api/plugins/captain/bootstrap${qs}`);
   }
 
@@ -190,6 +200,10 @@ export class CaptainWebApi {
       },
     );
   }
+}
+
+export function getLocalStartOfDayIso(now = new Date()): string {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).toISOString();
 }
 
 export function generateClientUuid(): string {

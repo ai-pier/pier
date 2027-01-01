@@ -40,6 +40,8 @@ export interface ComposerProps {
   aboveComposerContainer?: HTMLElement | null;
   /** Optional placeholder override for hosted session portals (e.g., plugin-intercepted reply mode). */
   composerPlaceholder?: string;
+  /** Optional flag to hide the composer working-directory footer bar in hosted session portals. */
+  hideComposerCwd?: boolean;
   /** Optional send intercept hook for hosted session portals. */
   onBeforeSend?: HostSessionBeforeSendHandler;
   /** Registers an imperative focus callback for hosted session portal handles. */

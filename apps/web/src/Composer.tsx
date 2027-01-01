@@ -379,7 +379,10 @@ export function Composer(props: ComposerProps) {
               connectionStatusText={connectionStatusText}
             />
           )}
-          <ComposerContextBar cwd={detail.session.cwd} resumesOnSend={detail.resumesOnSend} />
+          <ComposerContextBar
+            cwd={props.hideComposerCwd ? undefined : detail.session.cwd}
+            resumesOnSend={detail.resumesOnSend}
+          />
         </div>
       </div>
       {forkTarget && (

@@ -358,6 +358,7 @@ export function SessionThreadPane({
                     onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
                     aboveComposerContainer={hostBridge?.aboveComposerContainer}
                     composerPlaceholder={hostBridge?.composerPlaceholder}
+                    hideComposerCwd={hostBridge?.hideComposerCwd}
                     onBeforeSend={hostBridge?.onBeforeSend}
                     registerFocusComposer={hostBridge?.registerFocusComposer}
                     example={

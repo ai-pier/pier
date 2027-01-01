@@ -22,6 +22,18 @@
   text-align: center;
 }
 
+.pier-cap-tray-more {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 13px;
+  font-size: 12px;
+  color: var(--cap-text-muted);
+  background: var(--cap-surface-subtle);
+  border-top: 1px solid var(--cap-border-subtle);
+}
+
 .pier-cap-tray-row {
   display: flex;
   align-items: center;

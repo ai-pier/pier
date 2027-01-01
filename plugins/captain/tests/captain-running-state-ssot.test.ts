@@ -8,12 +8,23 @@ import { PGlite } from '@electric-sql/pglite';
 import type { Activity, Detail, NativeSession } from '../../../packages/core/src/index.ts';
 import type { SessionMcpCredentials } from '../../../apps/daemon/src/storage/session-mcp-credentials.ts';
 import type { MattersRoutingEvidenceResponse } from '../src/matters-client.ts';
-import type { CaptainBootstrapResponse } from '../src/index.ts';
+import {
+  PostgresCaptainStore,
+  SqliteCaptainStore,
+  type CaptainBootstrapResponse,
+  type CaptainProjectionResponse,
+  type CaptainStore,
+} from '../src/index.ts';
 import type {
   CaptainMattersOverviewResponse,
   CaptainRuntimeOverviewResponse,
 } from '../src/schemas-overview.ts';
-import { TriageTestAdapter, V2_TEST_SOURCE, startCaptainV2Hub } from './helpers.ts';
+import {
+  TriageTestAdapter,
+  V2_TEST_SOURCE,
+  createPgliteContext,
+  startCaptainV2Hub,
+} from './helpers.ts';
 
 class RunningStateSsotAdapter extends TriageTestAdapter {
   private readonly customActivities = new Map<string, Activity>();
@@ -121,6 +132,24 @@ async function runRunningStateSsotSuite(backend: 'sqlite' | 'postgres'): Promise
       },
     });
     assert.equal(startRes.statusCode, 200, startRes.body);
+    const capSessionId = (startRes.json() as { sessionId: string }).sessionId;
+    const capNativeId = [...adapter.sessions.keys()].find((id) => capSessionId.endsWith(`.${id}`))!;
+
+    // Verify Defect C.2: newly started Captain session persists customTitle cleanly
+    const refreshAfterStart = await hub.app.inject({
+      method: 'POST',
+      url: '/api/sessions/refresh',
+      headers: hub.adminHeaders,
+    });
+    assert.equal(refreshAfterStart.statusCode, 200, refreshAfterStart.body);
+    const sessionsAfterStart = (
+      await hub.app.inject({ method: 'GET', url: '/api/sessions', headers: hub.adminHeaders })
+    ).json<{ sessions: Array<{ id: string; title: string; customTitle?: string }> }>().sessions;
+    const capCatalogEntry = sessionsAfterStart.find((s) => s.id === capSessionId);
+    assert.ok(capCatalogEntry, 'Captain session must appear in catalog');
+    assert.equal(capCatalogEntry.title, '态势船长');
+    assert.equal(capCatalogEntry.customTitle, '态势船长');
+
     const creds = hub.journal.sessionCredentials as SessionMcpCredentials;
     const wrappedMcp = creds.wrap(V2_TEST_SOURCE, {
       access: () => 'read-write',
@@ -385,6 +414,130 @@ async function runRunningStateSsotSuite(backend: 'sqlite' | 'postgres'): Promise
     );
     assert.equal(runtimeIdleAgain.summary.byState.running, 0);
     assert.deepEqual(runtimeIdleAgain.sessions, []);
+
+    // --- 5. Defect A: Today's Digest SSOT (60 yesterday + 3 today -> todayCount=3; +55 today -> todayCount=58, hasMore=true; tomorrow -> 0) ---
+    const digestStore: CaptainStore = pglite
+      ? new PostgresCaptainStore(createPgliteContext(pglite))
+      : new SqliteCaptainStore(dir);
+    await digestStore.init?.();
+    try {
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const todayStartIso = todayStart.toISOString();
+      const tomorrowStartIso = new Date(todayStart.getTime() + 86_400_000).toISOString();
+
+      for (let i = 0; i < 60; i++) {
+        await digestStore.createDigestEntry({
+          id: `yday-${i}`,
+          captainId: 'cap-ssot',
+          ownerId: 'admin',
+          title: `昨日事项 ${i}`,
+          summary: `昨日归档进展 ${i}`,
+          kind: 'progress',
+          createdAt: new Date(todayStart.getTime() - (i + 1) * 60_000).toISOString(),
+        });
+      }
+      for (let i = 0; i < 3; i++) {
+        await digestStore.createDigestEntry({
+          id: `today-init-${i}`,
+          captainId: 'cap-ssot',
+          ownerId: 'admin',
+          title: `今日事项 ${i}`,
+          summary: `今日归档进展 ${i}`,
+          kind: 'completed',
+          createdAt: new Date(todayStart.getTime() + (i + 1) * 60_000).toISOString(),
+        });
+      }
+
+      const bootDigest3 = (
+        await hub.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=cap-ssot&digestSince=${encodeURIComponent(todayStartIso)}`,
+          headers: hub.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      assert.equal(
+        bootDigest3.digest.todayCount,
+        3,
+        'yesterday digest rows must NOT inflate todayCount',
+      );
+      assert.equal(bootDigest3.digest.entries.length, 3);
+      assert.equal(bootDigest3.digest.hasMore, false);
+
+      // Add 55 more entries today -> total 58 (> 50 default page size)
+      for (let i = 0; i < 55; i++) {
+        await digestStore.createDigestEntry({
+          id: `today-extra-${i}`,
+          captainId: 'cap-ssot',
+          ownerId: 'admin',
+          title: `今日批量事项 ${i}`,
+          summary: `今日批量进展 ${i}`,
+          kind: 'progress',
+          createdAt: new Date(todayStart.getTime() + (i + 10) * 60_000).toISOString(),
+        });
+      }
+
+      const bootDigest58 = (
+        await hub.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=cap-ssot&digestSince=${encodeURIComponent(todayStartIso)}`,
+          headers: hub.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      assert.equal(
+        bootDigest58.digest.todayCount,
+        58,
+        'todayCount must reflect true total (58), never clamped at 50',
+      );
+      assert.equal(bootDigest58.digest.entries.length, 50);
+      assert.equal(bootDigest58.digest.hasMore, true);
+
+      // Crossing midnight resets todayCount cleanly to 0
+      const bootDigestTomorrow = (
+        await hub.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=cap-ssot&digestSince=${encodeURIComponent(tomorrowStartIso)}`,
+          headers: hub.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      assert.equal(bootDigestTomorrow.digest.todayCount, 0);
+      assert.equal(bootDigestTomorrow.digest.entries.length, 0);
+      assert.equal(bootDigestTomorrow.digest.hasMore, false);
+    } finally {
+      await digestStore.close();
+    }
+
+    // --- 6. Defect C.1: /projection dynamically maps Captain live activity (idle / running / waiting) ---
+    const getProjectionState = async () => {
+      const res = await hub.app.inject({
+        method: 'GET',
+        url: '/api/plugins/captain/projection?captainId=cap-ssot',
+        headers: hub.adminHeaders,
+      });
+      assert.equal(res.statusCode, 200, res.body);
+      return res.json<CaptainProjectionResponse>().captains[0]?.state;
+    };
+
+    assert.equal(await getProjectionState(), 'idle');
+
+    adapter.setActivity(capNativeId, { state: 'running', activeTool: 'captain_route' });
+    await syncCatalog();
+    assert.equal(await getProjectionState(), 'running');
+
+    adapter.setActivity(capNativeId, {
+      state: 'idle',
+      waiting: [{ kind: 'subagent', label: 'triage' }],
+    });
+    await syncCatalog();
+    assert.equal(await getProjectionState(), 'running');
+
+    adapter.setActivity(capNativeId, { state: 'waiting-approval' });
+    await syncCatalog();
+    assert.equal(await getProjectionState(), 'waiting');
+
+    adapter.setActivity(capNativeId, { state: 'idle' });
+    await syncCatalog();
+    assert.equal(await getProjectionState(), 'idle');
   } finally {
     await hub.close();
     if (pglite) await pglite.close();

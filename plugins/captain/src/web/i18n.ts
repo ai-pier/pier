@@ -64,6 +64,8 @@ export interface CaptainCopy {
   stateIdle: string;
   digestHeading: (count: number) => string;
   digestEmpty: string;
+  digestTruncatedHint: (shown: number, total: number) => string;
+  digestLoadMore: string;
   digestKindProgress: string;
   digestKindCompleted: string;
   digestKindFiltered: string;
@@ -210,6 +212,8 @@ const ZH: CaptainCopy = {
   stateIdle: '空闲',
   digestHeading: (n) => `今日航志 · 已自动收纳 ${n} 条进展`,
   digestEmpty: '今日暂无已归档进展，常规汇报会在分诊后自动收敛于此。',
+  digestTruncatedHint: (shown, total) => `已展示最新 ${shown} 条，今日共 ${total} 条进展`,
+  digestLoadMore: '加载更多',
   digestKindProgress: '进展',
   digestKindCompleted: '已完成',
   digestKindFiltered: '已归入进展',
@@ -358,6 +362,8 @@ const EN: CaptainCopy = {
   stateIdle: 'Idle',
   digestHeading: (n) => `Daily Log · ${n} updates archived`,
   digestEmpty: 'No archived updates today. Routine reports are triaged here automatically.',
+  digestTruncatedHint: (shown, total) => `Showing latest ${shown} of ${total} updates today`,
+  digestLoadMore: 'Load more',
   digestKindProgress: 'Progress',
   digestKindCompleted: 'Completed',
   digestKindFiltered: 'Archived',

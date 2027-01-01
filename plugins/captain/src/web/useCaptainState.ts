@@ -52,7 +52,8 @@ export interface CaptainStateResult {
   pushReceiptNote: (icon: CaptainReceiptNote['icon'], text: string) => void;
   dismissReceiptNote: (id: string) => void;
   setActiveCaptainId: (id: string) => void;
-  refreshBootstrap: (opts?: { includeChoices?: boolean }) => Promise<void>;
+  refreshBootstrap: (opts?: { includeChoices?: boolean; digestLimit?: number }) => Promise<void>;
+  loadMoreDigest: () => void;
   startCaptain: (input: StartCaptainRequest) => Promise<CaptainInstance>;
   handoverCaptain: (input?: HandoverCaptainRequest) => Promise<HandoverCaptainApiResponse>;
   deleteCaptain: (id: string) => Promise<void>;
@@ -68,6 +69,8 @@ export interface CaptainStateResult {
 }
 
 const EMPTY_DIGEST: CaptainBootstrapDigest = {
+  todayCount: 0,
+  hasMore: false,
   needsLook: false,
   unseenCount: 0,
   entries: [],
@@ -88,15 +91,28 @@ const CAPTAIN_CHOICE_EVENTS = new Set([
   'plugin.captain.choice.resolved',
 ]);
 
-const ACTIVITY_BOOTSTRAP_EVENTS = new Set([
+const HOST_RUNTIME_BOOTSTRAP_EVENTS = new Set([
   'session.activity',
+  'session.discovered',
+  'session.updated',
+  'session.failed',
+  'session.removed',
   'session.created',
   'session.deleted',
+  'attention.changed',
   'turn.started',
+  'turn.preparing',
+  'turn.waiting',
   'turn.completed',
   'turn.failed',
   'turn.interrupted',
+  'approval.requested',
+  'approval.resolved',
+  'workspace.changed',
 ]);
+
+const CAPTAIN_EVENT_DEBOUNCE_MS = 120;
+const HOST_EVENT_DEBOUNCE_MS = 260;
 
 export function useCaptainState({
   client,
@@ -133,6 +149,8 @@ export function useCaptainState({
   const dirtyWhileHiddenRef = useRef(false);
   const choicesDirtyRef = useRef(false);
   const seqRef = useRef(0);
+  const digestLimitRef = useRef(50);
+  const debounceDueAtRef = useRef(0);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const noteTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -182,11 +200,17 @@ export function useCaptainState({
   }, [api]);
 
   const refreshBootstrap = useCallback(
-    async (opts?: { includeChoices?: boolean; captainId?: string }) => {
+    async (opts?: { includeChoices?: boolean; captainId?: string; digestLimit?: number }) => {
       const seq = ++seqRef.current;
       const targetId = opts && 'captainId' in opts ? opts.captainId : selectedIdRef.current;
+      if (opts?.digestLimit !== undefined) {
+        digestLimitRef.current = opts.digestLimit;
+      }
       try {
-        const snap = await api.getBootstrap(targetId);
+        const snap = await api.getBootstrap({
+          ...(targetId && { captainId: targetId }),
+          digestLimit: digestLimitRef.current,
+        });
         if (seq !== seqRef.current) return;
         hasLoadedRef.current = true;
         dirtyWhileHiddenRef.current = false;
@@ -247,20 +271,32 @@ export function useCaptainState({
   );
 
   const scheduleBootstrapRefresh = useCallback(
-    (includeChoices = false) => {
+    (includeChoices = false, delayMs = CAPTAIN_EVENT_DEBOUNCE_MS) => {
       if (includeChoices) choicesDirtyRef.current = true;
       if (!visibleRef.current) {
         dirtyWhileHiddenRef.current = true;
         return;
       }
-      if (debounceTimerRef.current !== undefined) clearTimeout(debounceTimerRef.current);
+      const nextDueAt = Date.now() + delayMs;
+      if (debounceTimerRef.current !== undefined) {
+        if (debounceDueAtRef.current <= nextDueAt) return;
+        clearTimeout(debounceTimerRef.current);
+      }
+      debounceDueAtRef.current = nextDueAt;
       debounceTimerRef.current = setTimeout(() => {
         debounceTimerRef.current = undefined;
+        debounceDueAtRef.current = 0;
         void refreshBootstrap({ includeChoices: choicesDirtyRef.current });
-      }, 120);
+      }, delayMs);
     },
     [refreshBootstrap],
   );
+
+  const loadMoreDigest = useCallback(() => {
+    const nextLimit = Math.min(200, digestLimitRef.current + 50);
+    if (nextLimit === digestLimitRef.current) return;
+    void refreshBootstrap({ digestLimit: nextLimit });
+  }, [refreshBootstrap]);
 
   // Pause background refreshes while hidden; resume immediately on return if dirty or first mount.
   useEffect(() => {
@@ -292,30 +328,35 @@ export function useCaptainState({
   }, []);
 
   // Real-time SSE delta subscription (zero setInterval polling).
+  // Subscribe to BOTH plugin events and host runtime/workspace events so Captain UI
+  // stays live-synced whenever any session or delegation changes state.
   useEffect(() => {
     const handlePluginEvent = (event: PierEvent) => {
       if (CAPTAIN_BOOTSTRAP_EVENTS.has(event.type)) {
-        scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type));
+        scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type), CAPTAIN_EVENT_DEBOUNCE_MS);
         return;
       }
       if (event.type.startsWith('plugin.matters.')) {
-        scheduleBootstrapRefresh(false);
+        scheduleBootstrapRefresh(false, HOST_EVENT_DEBOUNCE_MS);
       }
     };
     const unsubPlugin = onPluginEvent?.('*', handlePluginEvent);
     const handleHostEvent = (event: PierEvent) => {
       if (!unsubPlugin) {
         if (CAPTAIN_BOOTSTRAP_EVENTS.has(event.type)) {
-          scheduleBootstrapRefresh(CAPTAIN_CHOICE_EVENTS.has(event.type));
+          scheduleBootstrapRefresh(
+            CAPTAIN_CHOICE_EVENTS.has(event.type),
+            CAPTAIN_EVENT_DEBOUNCE_MS,
+          );
           return;
         }
         if (event.type.startsWith('plugin.matters.')) {
-          scheduleBootstrapRefresh(false);
+          scheduleBootstrapRefresh(false, HOST_EVENT_DEBOUNCE_MS);
           return;
         }
       }
-      if (ACTIVITY_BOOTSTRAP_EVENTS.has(event.type)) {
-        scheduleBootstrapRefresh(false);
+      if (HOST_RUNTIME_BOOTSTRAP_EVENTS.has(event.type)) {
+        scheduleBootstrapRefresh(false, HOST_EVENT_DEBOUNCE_MS);
       }
     };
     const unsubHost = onEvent?.(handleHostEvent);
@@ -482,6 +523,7 @@ export function useCaptainState({
     dismissReceiptNote,
     setActiveCaptainId,
     refreshBootstrap,
+    loadMoreDigest,
     startCaptain,
     handoverCaptain,
     deleteCaptain,

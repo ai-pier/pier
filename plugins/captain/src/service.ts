@@ -1,3 +1,4 @@
+import type { Activity } from '@ai-pier/core';
 import type { PierPluginServerHost, SessionAutomationProtection } from '@ai-pier/core/plugin';
 import {
   filterAuthorizedInboxItems,
@@ -198,7 +199,7 @@ export class CaptainService {
     const captainIds = new Set(filteredCaptains.map((c) => c.id));
 
     const filteredCaptainIds = filteredCaptains.map((c) => c.id);
-    const [revision, pendingAll, routesAll] = await Promise.all([
+    const [revision, pendingAll, routesAll, liveSessionsList] = await Promise.all([
       this.store.getRevision(),
       this.store.listInboxItems({
         ownerId,
@@ -215,7 +216,25 @@ export class CaptainService {
             limit: 100,
           })
         : Promise.resolve([]),
+      filteredCaptains.some((c) => Boolean(c.sessionId))
+        ? this.host.listSessionsForRequest(req).catch((error) => {
+            console.warn(
+              '[pier.captain] Projection live session activity lookup degraded:',
+              error instanceof Error ? error.message : String(error),
+            );
+            return { sessions: [] };
+          })
+        : Promise.resolve({ sessions: [] }),
     ]);
+
+    const captainSessionIds = new Set(
+      filteredCaptains.map((c) => c.sessionId).filter((id): id is string => Boolean(id)),
+    );
+    const captainActivityBySessionId = new Map<string, Activity>();
+    for (const s of liveSessionsList.sessions) {
+      if (!captainSessionIds.has(s.id) || s.device?.online === false) continue;
+      captainActivityBySessionId.set(s.id, s.activity);
+    }
 
     const captainById = new Map(filteredCaptains.map((c) => [c.id, c]));
     const acl = await loadRequestAclContext(this.host, req);
@@ -244,6 +263,7 @@ export class CaptainService {
       pendingItems,
       recentRoutes,
       activeRoutingCaptainIds,
+      captainActivityBySessionId,
       ancestorIdsByMatter: acl.ancestorIdsByMatter,
       limit,
     });

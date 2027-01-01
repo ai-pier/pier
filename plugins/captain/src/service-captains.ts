@@ -157,6 +157,7 @@ export class CaptainInstanceService {
       }
     };
 
+    const captainName = input.name?.trim() || existing?.name?.trim() || '船长';
     const firstTurnText = formatCaptainFirstTurnText(input.prompt);
     let receipt: Receipt;
     try {
@@ -164,6 +165,7 @@ export class CaptainInstanceService {
         agent,
         cwd,
         text: firstTurnText,
+        title: captainName,
         requestId,
         restrictedMcp: true,
         pierMcp: 'read-write',

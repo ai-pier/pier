@@ -198,6 +198,7 @@ export function CaptainView({
         ? copyRef.current.routeComposerPlaceholder(getDecisionSourceLabel(activeTarget))
         : copyRef.current.composerPlaceholder,
       titleOverride: captainHeaderTitleRef.current,
+      hideComposerCwd: true,
       onBeforeSend: activeTarget ? handleRouteBeforeSend : undefined,
     });
     hostHandleRef.current = handle;
@@ -252,6 +253,7 @@ export function CaptainView({
         ? copy.routeComposerPlaceholder(getDecisionSourceLabel(routeTarget))
         : copy.composerPlaceholder,
       titleOverride: captainHeaderTitle,
+      hideComposerCwd: true,
       onBeforeSend: routeTarget ? handleRouteBeforeSend : undefined,
     });
   }, [captainHeaderTitle, copy, handleRouteBeforeSend, routeTarget]);
@@ -499,6 +501,7 @@ export function CaptainView({
               onClearRouteTarget={handleClearRouteTarget}
               onResolveChoice={handleResolveChoice}
               onDismissReceiptNote={state.dismissReceiptNote}
+              onLoadMoreDigest={state.loadMoreDigest}
             />,
             aboveComposerEl,
           )

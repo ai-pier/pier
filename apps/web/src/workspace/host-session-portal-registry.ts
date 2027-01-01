@@ -15,6 +15,7 @@ export interface HostSessionPortalEntry {
   headerExtraContainer: HTMLElement | null;
   composerPlaceholder?: string;
   titleOverride?: string;
+  hideComposerCwd?: boolean;
   onBeforeSend?: HostSessionBeforeSendHandler;
   readonly scrollListeners: Set<(metrics: HostSessionTranscriptScrollMetrics) => void>;
   scrollToBottomImpl: ((behavior?: 'auto' | 'smooth') => void) | null;
@@ -69,6 +70,7 @@ export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
       headerExtraContainer: options.headerExtraContainer ?? null,
       composerPlaceholder: options.composerPlaceholder,
       titleOverride: options.titleOverride,
+      hideComposerCwd: options.hideComposerCwd,
       onBeforeSend: options.onBeforeSend,
       scrollListeners: new Set(),
       scrollToBottomImpl: null,
@@ -114,6 +116,10 @@ export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
         }
         if ('titleOverride' in next && next.titleOverride !== entry.titleOverride) {
           entry.titleOverride = next.titleOverride;
+          changed = true;
+        }
+        if ('hideComposerCwd' in next && next.hideComposerCwd !== entry.hideComposerCwd) {
+          entry.hideComposerCwd = next.hideComposerCwd;
           changed = true;
         }
         if ('onBeforeSend' in next && next.onBeforeSend !== entry.onBeforeSend) {

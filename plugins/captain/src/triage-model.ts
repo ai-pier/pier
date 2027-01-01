@@ -97,6 +97,8 @@ export interface CaptainBootstrapDigestEntry {
 }
 
 export interface CaptainBootstrapDigest {
+  todayCount: number;
+  hasMore: boolean;
   needsLook: boolean;
   unseenCount: number;
   latestSummary?: string;

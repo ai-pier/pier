@@ -138,6 +138,7 @@ export interface DigestTrayPanelProps {
   copy: CaptainCopy;
   onCollapse: () => void;
   onPreviewSession: (sessionId: string) => void;
+  onLoadMore?: () => void;
 }
 
 export function DigestTrayPanel({
@@ -145,7 +146,10 @@ export function DigestTrayPanel({
   copy,
   onCollapse,
   onPreviewSession,
+  onLoadMore,
 }: DigestTrayPanelProps) {
+  const totalToday = digest.todayCount ?? digest.entries.length;
+  const remaining = Math.max(0, totalToday - digest.entries.length);
   const kindLabel = (kind: CaptainBootstrapDigest['entries'][number]['kind']): string => {
     switch (kind) {
       case 'completed':
@@ -168,7 +172,7 @@ export function DigestTrayPanel({
       <div className="pier-cap-panel-head">
         <div className="pier-cap-panel-head-left">
           <span className="pier-cap-dot is-blue" />
-          <span className="pier-cap-panel-source">{copy.digestHeading(digest.entries.length)}</span>
+          <span className="pier-cap-panel-source">{copy.digestHeading(totalToday)}</span>
         </div>
         <div className="pier-cap-panel-head-right">
           <button
@@ -218,6 +222,21 @@ export function DigestTrayPanel({
             </div>
           ))
         )}
+        {digest.hasMore && remaining > 0 ? (
+          <div className="pier-cap-tray-more" data-testid="captain-digest-more-note">
+            <span>{copy.digestTruncatedHint(digest.entries.length, totalToday)}</span>
+            {onLoadMore && digest.entries.length < 200 ? (
+              <button
+                type="button"
+                className="pier-cap-link-quiet"
+                data-testid="captain-digest-load-more"
+                onClick={onLoadMore}
+              >
+                {copy.digestLoadMore}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </section>
   );

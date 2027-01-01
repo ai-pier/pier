@@ -292,10 +292,12 @@ export interface CaptainDigestSummary {
   generatedAt: string;
 }
 
+export type CaptainProjectionState = 'idle' | 'routing' | 'briefing' | 'running' | 'waiting';
+
 export interface CaptainProjectionCaptain {
   id: string;
   name: string;
-  state: 'idle' | 'routing' | 'briefing';
+  state: CaptainProjectionState;
   sessionId: string | null;
   agent: Agent;
   scope: {

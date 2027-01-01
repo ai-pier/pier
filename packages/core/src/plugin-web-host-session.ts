@@ -33,6 +33,8 @@ export interface HostSessionMountOptions {
   composerPlaceholder?: string;
   /** Optional display title override for the hosted session header (falls back to session title). */
   titleOverride?: string;
+  /** Optional flag to hide the composer working-directory footer bar when a host-mounted view uses an internal workspace directory. */
+  hideComposerCwd?: boolean;
   /** Optional intercept hook for hosted session replies. Return `{ handled: true }` to intercept normal session send. */
   onBeforeSend?: HostSessionBeforeSendHandler;
 }

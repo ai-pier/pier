@@ -40,6 +40,7 @@ import type {
   CreateTriagePolicyInput,
   CreateTurnInput,
   FindRecentParentDecisionInput,
+  ListDigestEntriesFilter,
   ListInboxItemsFilter,
   OpenActionableInboxCountRow,
   LegacyInboxBackfillOptions,
@@ -534,8 +535,11 @@ export class PostgresCaptainStore implements CaptainStore {
   createDigestEntry(input: CreateDigestEntryInput) {
     return this.triage.createDigestEntry(input);
   }
-  listDigestEntries(filter: { ownerId: string; captainId?: string; limit?: number }) {
+  listDigestEntries(filter: ListDigestEntriesFilter) {
     return this.triage.listDigestEntries(filter);
+  }
+  countDigestEntries(filter: Omit<ListDigestEntriesFilter, 'limit'>) {
+    return this.triage.countDigestEntries(filter);
   }
   markDigestEntriesSeen(ownerId: string, captainId?: string) {
     return this.triage.markDigestEntriesSeen(ownerId, captainId);
