@@ -54,7 +54,8 @@ export const matterDispatchInputSchema = z.strictObject({
 export const matterDispatchTool: PluginAgentToolDefinition = {
   name: 'matter_dispatch',
   title: '派发事项子会话',
-  description: '非阻塞派发事项子会话并建托管回调；按 mode 选分工。',
+  description:
+    '非阻塞派发子会话(matter_dispatch)；续聊健康会话改用 session_send，失败改派传 contextRefs.sessionIds。',
   access: 'read-write',
   exposure: 'eager',
   annotations: {
