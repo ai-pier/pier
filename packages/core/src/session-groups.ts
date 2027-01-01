@@ -166,6 +166,14 @@ export interface SessionGroupCreateOrJoinInput {
   readonly requestId?: string;
   readonly authRequest?: unknown;
   readonly internalSystem?: boolean;
+  /** Optional server-enforced optimistic precondition: fail 409 if an existing group is hit. */
+  readonly expectNewGroup?: boolean;
+  /** Optional server-enforced optimistic precondition: bind write to authorized groupId. */
+  readonly expectedGroupId?: string;
+  /** Optional server-enforced optimistic precondition: bind write to authorized group revision. */
+  readonly expectedRevision?: number;
+  /** Optional server-enforced optimistic precondition: bind write to authorized activeSessionId. */
+  readonly expectedActiveSessionId?: string;
 }
 
 export interface SessionGroupSwitchInput {

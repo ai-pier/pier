@@ -469,6 +469,7 @@ export class SessionGroupService implements SessionGroupHostService {
       }
     }
     for (const grp of discoveredGroups) {
+      await this.reconcilePendingSyncIntents(grp.groupId);
       gateKeys.add(groupGateKey(grp.groupId));
       for (const memberSid of grp.memberSessionIds) {
         gateKeys.add(sessionGateKey(memberSid));
@@ -503,6 +504,7 @@ export class SessionGroupService implements SessionGroupHostService {
     options?: SessionGroupSwitchInput,
   ): Promise<SessionGroup> {
     const cleanGroupId = groupId.trim();
+    await this.reconcilePendingSyncIntents(cleanGroupId);
     const existing = await this.storage.getByGroupId(cleanGroupId);
     const gateKeys = [
       groupGateKey(cleanGroupId),
@@ -539,6 +541,7 @@ export class SessionGroupService implements SessionGroupHostService {
     options?: SessionGroupDetachInput,
   ): Promise<SessionGroupDetachResult> {
     const cleanGroupId = groupId.trim();
+    await this.reconcilePendingSyncIntents(cleanGroupId);
     const existing = await this.storage.getByGroupId(cleanGroupId);
     const gateKeys = [
       groupGateKey(cleanGroupId),

@@ -123,8 +123,12 @@ export async function dispatchSessionGroupSyncIntent(
     else hooksByPlugin.set(entry.pluginId, [entry]);
   }
 
-  const expectedSet = new Set(intent.expectedPluginIds ?? []);
-  const targetPluginIds = new Set<string>([...expectedSet, ...hooksByPlugin.keys()]);
+  // Strictly dispatch to the persisted expected consumer set when recorded (P0-1) so plugins
+  // that were disabled during `beforeSwitch` are never pulled into replaying an un-prechecked intent.
+  const targetPluginIds =
+    intent.expectedPluginIds !== undefined
+      ? new Set<string>(intent.expectedPluginIds)
+      : new Set<string>(hooksByPlugin.keys());
 
   const dissolvedCtx: SessionGroupDissolvedContext | undefined =
     intent.eventKind === 'dissolved'

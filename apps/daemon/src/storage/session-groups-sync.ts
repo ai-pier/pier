@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { SessionGroup } from '@ai-pier/core';
+import { PierError, type SessionGroup, type SessionGroupCreateOrJoinInput } from '@ai-pier/core';
 import type { PostgresMigration, PostgresTableNames } from './postgres-schema.ts';
 import type { NormalizedCreateOrJoin } from './session-groups-logic.ts';
 import type {
@@ -501,4 +501,48 @@ export function buildDissolveSyncIntents(input: {
     }),
   );
   return records;
+}
+
+export function assertCreateOrJoinAuthPreconditions(
+  existingGroup: SessionGroup | undefined,
+  input: Pick<
+    SessionGroupCreateOrJoinInput,
+    'expectNewGroup' | 'expectedGroupId' | 'expectedRevision' | 'expectedActiveSessionId'
+  >,
+): void {
+  if (input.expectNewGroup && existingGroup) {
+    throw new PierError(
+      'session_group_conflict',
+      '目标会话已归属逻辑会话组，请刷新后重试。',
+      409,
+      undefined,
+      {
+        groupId: existingGroup.groupId,
+        activeSessionId: existingGroup.activeSessionId,
+        revision: existingGroup.revision,
+      },
+    );
+  }
+  if (
+    (input.expectedGroupId !== undefined && existingGroup?.groupId !== input.expectedGroupId) ||
+    (input.expectedRevision !== undefined && existingGroup?.revision !== input.expectedRevision) ||
+    (input.expectedActiveSessionId !== undefined &&
+      existingGroup?.activeSessionId !== input.expectedActiveSessionId)
+  ) {
+    throw new PierError(
+      'session_group_conflict',
+      '逻辑会话组在鉴权后已被并发修改，请刷新后重试。',
+      409,
+      undefined,
+      existingGroup
+        ? {
+            groupId: existingGroup.groupId,
+            activeSessionId: existingGroup.activeSessionId,
+            revision: existingGroup.revision,
+          }
+        : input.expectedGroupId
+          ? { groupId: input.expectedGroupId }
+          : undefined,
+    );
+  }
 }

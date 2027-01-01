@@ -386,17 +386,24 @@ export function registerMatterSessionGroupBridge(
         if (inFlight.has(key)) return;
 
         const rawWhitelist = ctx.authorizedScope?.restrictedToMatterIds;
-        const restrictedIds = Array.isArray(rawWhitelist)
-          ? new Set(
-              rawWhitelist.filter((id): id is string => typeof id === 'string' && id.length > 0),
-            )
-          : undefined;
-        if (restrictedIds && restrictedIds.size === 0) return;
+        if (!Array.isArray(rawWhitelist)) {
+          // Fail closed (P0-1): never expand missing/legacy authorizedScope into handing over
+          // all active coordinator matters.
+          host.log('warn', 'pier.matters.session_group_missing_authorized_scope', {
+            groupId: ctx.groupId,
+            operationId: ctx.operationId,
+            fromSessionId: ctx.fromSessionId,
+            toSessionId: ctx.toSessionId,
+          });
+          return;
+        }
+        const restrictedIds = new Set(
+          rawWhitelist.filter((id): id is string => typeof id === 'string' && id.length > 0),
+        );
+        if (restrictedIds.size === 0) return;
 
         const currentMatters = await listActiveCoordinatorMatters(store, ctx.fromSessionId);
-        const affectedMatters = restrictedIds
-          ? currentMatters.filter((m) => restrictedIds.has(m.id))
-          : currentMatters;
+        const affectedMatters = currentMatters.filter((m) => restrictedIds.has(m.id));
         if (affectedMatters.length === 0) return;
 
         await assertSessionGroupable(host, ctx.toSessionId);

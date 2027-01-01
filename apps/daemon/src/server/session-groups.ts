@@ -347,7 +347,14 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       }
 
       const group = await sessionGroups.createOrJoin({
-        ...(sourceGroup ? { groupId: sourceGroup.groupId } : {}),
+        ...(sourceGroup
+          ? {
+              groupId: sourceGroup.groupId,
+              expectedGroupId: sourceGroup.groupId,
+              expectedRevision: sourceGroup.revision,
+              expectedActiveSessionId: sourceGroup.activeSessionId,
+            }
+          : { expectNewGroup: true }),
         activeSessionId: sourceGroup ? sourceGroup.activeSessionId : sourceId,
         memberSessionIds: [sourceId, secondSessionId],
         ...(title !== undefined && { title }),
@@ -416,6 +423,9 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
 
       const group = await sessionGroups.createOrJoin({
         groupId: existing.groupId,
+        expectedGroupId: existing.groupId,
+        expectedRevision: existing.revision,
+        expectedActiveSessionId: existing.activeSessionId,
         activeSessionId: existing.activeSessionId,
         memberSessionIds: [existing.activeSessionId, addedSessionId],
         ...(activate ? { activateSessionId: addedSessionId } : {}),
@@ -459,14 +469,29 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       await authorizeSessionForAction(req, 'reply', existing.activeSessionId);
       await authorizeSessionForAction(req, 'reply', req.body.toSessionId);
 
+      if (
+        (req.body.expectedRevision !== undefined &&
+          req.body.expectedRevision !== existing.revision) ||
+        (req.body.expectedActiveSessionId !== undefined &&
+          req.body.expectedActiveSessionId !== existing.activeSessionId)
+      ) {
+        throw new PierError(
+          'session_group_conflict',
+          '逻辑会话组状态已变更，请刷新后重试。',
+          409,
+          undefined,
+          {
+            groupId: existing.groupId,
+            activeSessionId: existing.activeSessionId,
+            revision: existing.revision,
+          },
+        );
+      }
+
       const previousActiveId = existing.activeSessionId;
       const group = await sessionGroups.switchActive(req.params.groupId, req.body.toSessionId, {
-        ...(req.body.expectedActiveSessionId !== undefined && {
-          expectedActiveSessionId: req.body.expectedActiveSessionId,
-        }),
-        ...(req.body.expectedRevision !== undefined && {
-          expectedRevision: req.body.expectedRevision,
-        }),
+        expectedActiveSessionId: existing.activeSessionId,
+        expectedRevision: existing.revision,
         ...(req.body.reason !== undefined && { reason: req.body.reason }),
         ...(req.body.requestId !== undefined && { requestId: req.body.requestId }),
         authRequest: req,

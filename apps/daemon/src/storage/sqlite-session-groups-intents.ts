@@ -167,6 +167,24 @@ export function markSqliteSyncIntentCompleted(db: DatabaseSync, operationId: str
   ).run(SESSION_GROUP_MAX_COMPLETED_SYNC_INTENTS);
 }
 
+export function assertNoSqlitePendingSyncIntents(db: DatabaseSync, groupId: string): void {
+  const row = db
+    .prepare(
+      `SELECT operation_id FROM session_group_sync_intents
+       WHERE group_id = ? AND sync_status = 'pending' LIMIT 1`,
+    )
+    .get(groupId) as { operation_id: string } | undefined;
+  if (row) {
+    throw new PierError(
+      'session_group_sync_pending',
+      '该逻辑会话组存在尚未完成的跨模块同步交接，请等待前序同步收敛后再切换。',
+      409,
+      undefined,
+      { groupId, pendingOperationId: row.operation_id },
+    );
+  }
+}
+
 export function executeSqliteCreateOrJoinTx(
   tx: DatabaseSync,
   deps: {
@@ -239,6 +257,9 @@ export function executeSqliteCreateOrJoinTx(
     }
     const nextActive = norm.activateSessionId ?? current.activeSessionId;
     const activeChanged = nextActive !== current.activeSessionId;
+    if (activeChanged || newlyAddedMembers.some((sid) => sid !== nextActive)) {
+      assertNoSqlitePendingSyncIntents(tx, targetGroupId);
+    }
     const titleChanged = norm.title !== undefined && norm.title !== current.title;
     let primaryHandoffId: string | undefined;
     if (mutated || activeChanged || titleChanged) {

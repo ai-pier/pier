@@ -31,6 +31,7 @@ import {
   type StoredMemberRow,
 } from './session-groups-logic.ts';
 import {
+  assertCreateOrJoinAuthPreconditions,
   buildDissolveSyncIntents,
   collectCreateOrJoinTransitions,
   makeSwitchedIntentRecord,
@@ -38,6 +39,7 @@ import {
 } from './session-groups-sync.ts';
 import {
   SQLITE_SESSION_GROUPS_SCHEMA,
+  assertNoSqlitePendingSyncIntents,
   ensureSqliteSyncIntentsColumns,
   executeSqliteCreateOrJoinTx,
   insertSqliteSyncIntents,
@@ -191,6 +193,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
       }
       const targetGroupId = resolveCreateOrJoinTargetGroup(existingGroupIds, norm.requestedGroupId);
       const existingGroup = targetGroupId ? this.readGroupSync(db, targetGroupId) : undefined;
+      assertCreateOrJoinAuthPreconditions(existingGroup, input);
       const prospectiveGroupId = targetGroupId ?? normalizeSessionGroupId();
       const plannedTransitions = collectCreateOrJoinTransitions(
         existingGroup,
@@ -198,6 +201,9 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
         prospectiveGroupId,
         new Date().toISOString(),
       );
+      if (existingGroup && plannedTransitions.length > 0) {
+        assertNoSqlitePendingSyncIntents(db, existingGroup.groupId);
+      }
       const authorizedScopesByTransition = new Map<string, SessionGroupAuthorizedScopesByPlugin>();
       if (input.beforeCommit) {
         for (const transition of plannedTransitions) {
@@ -273,6 +279,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
       }
 
       const fromSessionId = current.activeSessionId;
+      assertNoSqlitePendingSyncIntents(db, cleanGroupId);
       const beforeResult = options?.beforeCommit
         ? await options.beforeCommit({ group: current, fromSessionId, toSessionId })
         : undefined;
@@ -293,6 +300,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
             },
           );
         }
+        assertNoSqlitePendingSyncIntents(tx, cleanGroupId);
         const now = new Date().toISOString();
         const handoffId = randomUUID();
         tx.prepare(
@@ -353,6 +361,9 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
         sessionId,
         options,
       );
+      if (plan.isDetachingActive && plan.promotedSessionId) {
+        assertNoSqlitePendingSyncIntents(db, cleanGroupId);
+      }
       const beforeResult =
         plan.isDetachingActive && plan.promotedSessionId && options?.beforeCommit
           ? await options.beforeCommit({
@@ -377,6 +388,9 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
               revision: locked.revision,
             },
           );
+        }
+        if (plan.isDetachingActive && plan.promotedSessionId) {
+          assertNoSqlitePendingSyncIntents(tx, cleanGroupId);
         }
         const now = new Date().toISOString();
         const remainingAfter = locked.members.filter((m) => m.sessionId !== sessionId);

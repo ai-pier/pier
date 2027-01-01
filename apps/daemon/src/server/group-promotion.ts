@@ -12,7 +12,20 @@ export async function detachGroupMember(
 ) {
   const principal = ctx.principals.get(req);
   const scope = ctx.archiveScopeForPrincipal(principal);
-  const expectedRevision = options.expectedRevision ?? group.revision;
+  if (options.expectedRevision !== undefined && options.expectedRevision !== group.revision) {
+    throw new PierError(
+      'session_group_conflict',
+      '逻辑会话组状态已变更，请刷新后重试。',
+      409,
+      undefined,
+      {
+        groupId: group.groupId,
+        activeSessionId: group.activeSessionId,
+        revision: group.revision,
+      },
+    );
+  }
+  const expectedRevision = group.revision;
   const detach = (promoteSessionId?: string) =>
     ctx.sessionGroups.detachMember(group.groupId, sessionId, {
       ...options,

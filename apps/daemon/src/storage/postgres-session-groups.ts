@@ -30,6 +30,7 @@ import {
   type StoredMemberRow,
 } from './session-groups-logic.ts';
 import {
+  assertCreateOrJoinAuthPreconditions,
   buildDissolveSyncIntents,
   collectCreateOrJoinTransitions,
   makeSwitchedIntentRecord,
@@ -37,6 +38,7 @@ import {
 } from './session-groups-sync.ts';
 import {
   LockDiscoveryRetryError,
+  assertNoPostgresPendingSyncIntents,
   buildSessionGroupsMigration,
   executePostgresCreateOrJoinTx,
   insertPostgresSyncIntents,
@@ -191,6 +193,7 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
       const preExistingGroup = preTargetGroupId
         ? await this.readGroup(this.runner, preTargetGroupId)
         : undefined;
+      assertCreateOrJoinAuthPreconditions(preExistingGroup, input);
       const prospectiveGroupId = preTargetGroupId ?? normalizeSessionGroupId();
       const plannedTransitions = collectCreateOrJoinTransitions(
         preExistingGroup,
@@ -198,6 +201,13 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
         prospectiveGroupId,
         new Date().toISOString(),
       );
+      if (preExistingGroup && plannedTransitions.length > 0) {
+        await assertNoPostgresPendingSyncIntents(
+          this.runner,
+          this.tables.sessionGroupSyncIntents,
+          preExistingGroup.groupId,
+        );
+      }
       const authorizedScopesByTransition = new Map<string, SessionGroupAuthorizedScopesByPlugin>();
       if (input.beforeCommit) {
         for (const transition of plannedTransitions) {
@@ -293,6 +303,11 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
         return { group: current, changed: false, fromSessionId: toSessionId };
       }
       const fromSessionId = current.activeSessionId;
+      await assertNoPostgresPendingSyncIntents(
+        this.runner,
+        this.tables.sessionGroupSyncIntents,
+        cleanGroupId,
+      );
       const beforeResult = options?.beforeCommit
         ? await options.beforeCommit({ group: current, fromSessionId, toSessionId })
         : undefined;
@@ -313,6 +328,11 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
             },
           );
         }
+        await assertNoPostgresPendingSyncIntents(
+          tx,
+          this.tables.sessionGroupSyncIntents,
+          cleanGroupId,
+        );
         const now = new Date().toISOString();
         const handoffId = randomUUID();
         await tx.query(
@@ -374,6 +394,13 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
         sessionId,
         options,
       );
+      if (plan.isDetachingActive && plan.promotedSessionId) {
+        await assertNoPostgresPendingSyncIntents(
+          this.runner,
+          this.tables.sessionGroupSyncIntents,
+          cleanGroupId,
+        );
+      }
       const beforeResult =
         plan.isDetachingActive && plan.promotedSessionId && options?.beforeCommit
           ? await options.beforeCommit({
@@ -398,6 +425,13 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
               activeSessionId: locked.activeSessionId,
               revision: locked.revision,
             },
+          );
+        }
+        if (plan.isDetachingActive && plan.promotedSessionId) {
+          await assertNoPostgresPendingSyncIntents(
+            tx,
+            this.tables.sessionGroupSyncIntents,
+            cleanGroupId,
           );
         }
         const now = new Date().toISOString();

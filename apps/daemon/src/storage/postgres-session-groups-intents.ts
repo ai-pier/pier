@@ -184,6 +184,27 @@ export async function markPostgresSyncIntentCompleted(
  *   2. Lock `session_groups` FIRST (`ORDER BY group_id ASC FOR UPDATE`).
  *   3. Lock `session_group_members` SECOND (`ORDER BY session_id ASC FOR UPDATE`).
  */
+export async function assertNoPostgresPendingSyncIntents(
+  exec: SqlExecutor,
+  table: string,
+  groupId: string,
+): Promise<void> {
+  const res = await exec.query<{ operation_id: string }>(
+    `SELECT operation_id FROM ${table}
+     WHERE group_id = $1 AND sync_status = 'pending' LIMIT 1`,
+    [groupId],
+  );
+  if (res.rows[0]) {
+    throw new PierError(
+      'session_group_sync_pending',
+      '该逻辑会话组存在尚未完成的跨模块同步交接，请等待前序同步收敛后再切换。',
+      409,
+      undefined,
+      { groupId, pendingOperationId: res.rows[0].operation_id },
+    );
+  }
+}
+
 export async function executePostgresCreateOrJoinTx(
   tx: SqlExecutor,
   tables: PgSessionGroupTables,
@@ -313,6 +334,9 @@ export async function executePostgresCreateOrJoinTx(
     }
     const nextActive = norm.activateSessionId ?? existingGroup.activeSessionId;
     const activeChanged = nextActive !== existingGroup.activeSessionId;
+    if (activeChanged || newlyAddedMembers.some((sid) => sid !== nextActive)) {
+      await assertNoPostgresPendingSyncIntents(tx, tables.sessionGroupSyncIntents, targetGroupId);
+    }
     const titleChanged = norm.title !== undefined && norm.title !== existingGroup.title;
     let primaryHandoffId: string | undefined;
     if (mutated || activeChanged || titleChanged) {
