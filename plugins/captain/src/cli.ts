@@ -7,6 +7,7 @@ import { registerCaptainContextCli } from './cli-context.ts';
 import { attachInboxGovernanceCommands } from './cli-inbox-governance.ts';
 import { registerCaptainOpsCli } from './cli-ops.ts';
 import { registerCaptainOverviewCli } from './cli-overview.ts';
+import { registerCaptainSelfHandoverCli } from './cli-self-handover.ts';
 import type { CaptainInboxItem, CaptainInboxState } from './model.ts';
 
 function getSdkClient(ctx: PierPluginCliContext): Pick<PierClient, 'requestJson'> {
@@ -329,6 +330,7 @@ export function registerCaptainCli(ctx: PierPluginCliContext): void {
   registerCaptainOverviewCli(cmd, ctx);
   registerCaptainOpsCli(cmd, ctx);
   registerCaptainContextCli(cmd, ctx);
+  registerCaptainSelfHandoverCli(cmd, ctx);
 
   cmd
     .command('reply <itemId> <text>')

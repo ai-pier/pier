@@ -14,6 +14,7 @@ Captain Mode provides a top-level conversational dispatcher and global governanc
 pier captain status
 pier captain list
 pier captain start [--name <name>] [--agent <agent>] [--model <model>] [--prompt <text>]
+pier captain handover [--captain <id>] [--summary <text>] [--note <text>] [--reason <text>] [--agent <agent>] [--provider <id>] [--model <id>] [--effort <level>] [--permission-mode <mode>] [--cwd <path>] [--force] [--request-id <uuid>] [--json]
 pier captain send <text> [--captain <id>]
 
 # Inbox full-lifecycle governance (0-echo silent operations unless replying)
@@ -52,12 +53,13 @@ pier captain mute <matterId> [--json]
 pier captain unmute <matterId> [--json]
 ```
 
-## MCP Tools (17 Official Tools)
+## MCP Tools (18 Official Tools)
 
-### 1. Routing & Candidate Discovery
+### 1. Routing, Lifecycle & Candidate Discovery
 
 - `captain_candidates({ query? })`: Fast ultra-thin active Matters lookup (max 8 items).
 - `captain_route({ action, ... })`: Atomic server-side dispatch (`dispatch_existing`, `create_matter`, or `ask_user`).
+- `captain_handover({ summary?, note?, reason?, agent?, provider?, model?, effort?, permissionMode?, cwd?, force?, requestId? })`: Losslessly hand over and slim the current Captain instance to generation `N+1` with a compact bounded brief (pending inbox, recent routes, policies, scope), 1-hop redirect from the retired generation, and self-initiated quiet-window awareness (still blocks on active `dispatching` routes or waiting gates unless `force: true`).
 
 ### 2. Inbox Full-Lifecycle Governance
 

@@ -273,7 +273,8 @@ export type CaptainEventType =
   | 'choice.pending'
   | 'choice.resolved'
   | 'inbox.updated'
-  | 'digest.ready';
+  | 'digest.ready'
+  | 'handover.completed';
 
 export interface CaptainCandidate {
   matterId: string;

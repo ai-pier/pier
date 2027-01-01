@@ -7,6 +7,7 @@ import {
   updateCaptainBodySchema,
   upsertPolicyBodySchema,
 } from '../schemas.ts';
+import { captainSelfHandoverBodySchema } from '../schemas-self-handover.ts';
 import type { CaptainService } from '../service.ts';
 
 export function registerCaptainInstanceRoutes(api: FastifyInstance, service: CaptainService): void {
@@ -24,6 +25,33 @@ export function registerCaptainInstanceRoutes(api: FastifyInstance, service: Cap
       ...(parsed.data.agent && { agent: parsed.data.agent as Agent }),
     });
   });
+
+  api.post<{ Body: unknown }>('/plugins/captain/handover', async (req) => {
+    const parsed = captainSelfHandoverBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new PierError(
+        'invalid_request',
+        `船长换代参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+        400,
+      );
+    }
+    return service.selfHandover.handoverFromHttp(req, undefined, parsed.data);
+  });
+
+  api.post<{ Params: { id: string }; Body: unknown }>(
+    '/plugins/captain/captains/:id/handover',
+    async (req) => {
+      const parsed = captainSelfHandoverBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new PierError(
+          'invalid_request',
+          `船长换代参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+          400,
+        );
+      }
+      return service.selfHandover.handoverFromHttp(req, req.params.id, parsed.data);
+    },
+  );
 
   api.post<{ Params: { id: string }; Body: unknown }>(
     '/plugins/captain/captains/:id/messages',

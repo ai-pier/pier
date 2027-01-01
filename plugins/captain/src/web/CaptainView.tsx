@@ -8,7 +8,7 @@ import type {
   PierSidePaneClient,
 } from '@ai-pier/core/plugin';
 import type { CaptainDecisionCard, CaptainDecisionOption } from '../model.ts';
-import type { StartCaptainRequest } from './api.ts';
+import type { HandoverCaptainRequest, StartCaptainRequest } from './api.ts';
 import { CaptainComposerDock } from './CaptainComposerDock.tsx';
 import { CaptainOnboarding } from './CaptainOnboarding.tsx';
 import {
@@ -340,6 +340,16 @@ export function CaptainView({
     [copy.toastCaptainStarted, onRefreshCatalog, state],
   );
 
+  const handleHandoverCaptain = useCallback(
+    async (input: HandoverCaptainRequest) => {
+      const result = await state.handoverCaptain(input);
+      onRefreshCatalog?.();
+      state.showToast(copy.toastCaptainHandedOver(result.toGeneration));
+      return result;
+    },
+    [copy, onRefreshCatalog, state],
+  );
+
   const handleResolveChoice = useCallback(
     async (choice: Parameters<typeof state.resolveChoice>[0], optionId: string) => {
       await state.resolveChoice(choice, optionId);
@@ -511,6 +521,7 @@ export function CaptainView({
         onDeletePolicy={handleDeletePolicy}
         onUpdateExclusion={handleUpdateExclusion}
         onCreateCaptain={handleStartCaptain}
+        onHandoverCaptain={handleHandoverCaptain}
         onDeleteCaptain={async (id) => {
           await state.deleteCaptain(id);
           state.showToast(copy.toastCaptainDeleted);

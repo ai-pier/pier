@@ -7,7 +7,12 @@ import type {
   CaptainRunningMatterSummary,
   CaptainTriagePolicy,
 } from '../model.ts';
-import type { StartCaptainRequest } from './api.ts';
+import type {
+  HandoverCaptainApiResponse,
+  HandoverCaptainRequest,
+  StartCaptainRequest,
+} from './api.ts';
+import { HandoverSection } from './HandoverSection.tsx';
 import type { CaptainCopy, CaptainLocale } from './i18n.ts';
 import { PierSelect } from './pier-react.ts';
 
@@ -32,6 +37,7 @@ export interface PolicyDrawerProps {
     mode: 'mute' | 'unmute' | 'isolate' | 'unisolate',
   ) => Promise<void>;
   onCreateCaptain: (input: StartCaptainRequest) => Promise<void>;
+  onHandoverCaptain?: (input: HandoverCaptainRequest) => Promise<HandoverCaptainApiResponse>;
   onDeleteCaptain: (id: string) => Promise<void>;
 }
 
@@ -53,6 +59,7 @@ export function PolicyDrawer({
   onDeletePolicy,
   onUpdateExclusion,
   onCreateCaptain,
+  onHandoverCaptain,
   onDeleteCaptain,
 }: PolicyDrawerProps) {
   const [manualMatterId, setManualMatterId] = useState('');
@@ -200,6 +207,17 @@ export function PolicyDrawer({
             <h4>{copy.drawerL0Title}</h4>
             <p className="pier-cap-drawer-desc">{copy.drawerL0Desc}</p>
           </section>
+
+          {captain && onHandoverCaptain ? (
+            <HandoverSection
+              copy={copy}
+              captain={captain}
+              busy={busy}
+              onHandoverCaptain={onHandoverCaptain}
+              onError={setError}
+              onBusyChange={setBusy}
+            />
+          ) : null}
 
           <section
             className="pier-cap-drawer-section"

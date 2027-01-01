@@ -11,6 +11,14 @@ import type {
   CaptainTriagePolicy,
 } from '../model.ts';
 
+import type {
+  CaptainSelfHandoverInput,
+  CaptainSelfHandoverResult,
+} from '../schemas-self-handover.ts';
+
+export type HandoverCaptainRequest = CaptainSelfHandoverInput;
+export type HandoverCaptainApiResponse = CaptainSelfHandoverResult;
+
 export interface StartCaptainRequest {
   name?: string;
   agent?: Agent;
@@ -78,6 +86,20 @@ export class CaptainWebApi {
     return this.client.request<{ deleted: boolean }>(
       `/api/plugins/captain/captains/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
+    );
+  }
+
+  handoverCaptain(
+    captainId: string,
+    body: HandoverCaptainRequest = {},
+  ): Promise<HandoverCaptainApiResponse> {
+    return this.client.request<HandoverCaptainApiResponse>(
+      `/api/plugins/captain/captains/${encodeURIComponent(captainId)}/handover`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
     );
   }
 

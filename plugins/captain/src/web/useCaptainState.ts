@@ -14,6 +14,8 @@ import {
   CaptainWebApi,
   generateClientUuid,
   type DecideInboxRequest,
+  type HandoverCaptainApiResponse,
+  type HandoverCaptainRequest,
   type StartCaptainRequest,
 } from './api.ts';
 import type { CaptainReceiptNote } from './CaptainComposerDock.tsx';
@@ -52,6 +54,7 @@ export interface CaptainStateResult {
   setActiveCaptainId: (id: string) => void;
   refreshBootstrap: (opts?: { includeChoices?: boolean }) => Promise<void>;
   startCaptain: (input: StartCaptainRequest) => Promise<CaptainInstance>;
+  handoverCaptain: (input?: HandoverCaptainRequest) => Promise<HandoverCaptainApiResponse>;
   deleteCaptain: (id: string) => Promise<void>;
   decideDecision: (card: CaptainDecisionCard, input: DecideInboxRequest) => Promise<string>;
   learnProgress: (card: CaptainDecisionCard, scope?: 'matter' | 'global') => Promise<void>;
@@ -77,6 +80,7 @@ const CAPTAIN_BOOTSTRAP_EVENTS = new Set([
   'plugin.captain.inbox.updated',
   'plugin.captain.digest.ready',
   'plugin.captain.digest.generated',
+  'plugin.captain.handover.completed',
 ]);
 
 const CAPTAIN_CHOICE_EVENTS = new Set([
@@ -314,6 +318,22 @@ export function useCaptainState({
     [api, refreshBootstrap],
   );
 
+  const handoverCaptain = useCallback(
+    async (input: HandoverCaptainRequest = {}): Promise<HandoverCaptainApiResponse> => {
+      if (!captain) {
+        throw new Error('No active captain instance available for handover.');
+      }
+      const res = await api.handoverCaptain(captain.id, {
+        ...input,
+        requestId: input.requestId ?? generateClientUuid(),
+      });
+      setCaptain(res.captain);
+      await refreshBootstrap({ captainId: res.captain.id, includeChoices: true });
+      return res;
+    },
+    [api, captain, refreshBootstrap],
+  );
+
   const deleteCaptain = useCallback(
     async (id: string) => {
       await api.deleteCaptain(id);
@@ -433,6 +453,7 @@ export function useCaptainState({
     setActiveCaptainId,
     refreshBootstrap,
     startCaptain,
+    handoverCaptain,
     deleteCaptain,
     decideDecision,
     learnProgress,

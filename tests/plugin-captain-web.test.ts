@@ -708,7 +708,7 @@ test(
     await portalRoot.getByTestId('captain-digest-entry').first().waitFor({ state: 'visible' });
     await portalRoot.getByTestId('captain-digest-collapse').click();
 
-    // --- 7. Policy Drawer: Two-tier matter exclusions (muted + isolated) & reload persistence ---
+    // --- 7. Policy Drawer: Two-tier matter exclusions (muted + isolated), self-handover & reload persistence ---
     await portalRoot.getByTestId('captain-policy-btn').click();
     const policyDrawer = desktop.getByTestId('captain-policy-drawer');
     await policyDrawer.waitFor({ state: 'visible' });
@@ -729,6 +729,35 @@ test(
           ?.getAttribute('data-tier') === 'isolated',
       mBilling,
       { timeout: 8_000 },
+    );
+
+    // Trigger Captain self-handover (Gen 1 -> Gen 2) from PolicyDrawer with two-step confirm
+    const sessionBeforeHandover = await desktop
+      .getByTestId('captain-session-stage')
+      .getAttribute('data-captain-session-id');
+    await policyDrawer.getByTestId('captain-handover-section').waitFor({ state: 'visible' });
+    assert.match(
+      (await policyDrawer.getByTestId('captain-handover-gen-badge').textContent()) ?? '',
+      /Gen 1/,
+    );
+    await policyDrawer.getByTestId('captain-handover-trigger-btn').click();
+    await policyDrawer.getByTestId('captain-handover-confirm-box').waitFor({ state: 'visible' });
+    await policyDrawer.getByTestId('captain-handover-summary-input').fill('Web 端一键换代瘦身');
+    await policyDrawer.getByTestId('captain-handover-confirm-btn').click();
+    await desktop.waitForFunction(
+      (prevId) => {
+        const cur = document
+          .querySelector('[data-testid="captain-session-stage"]')
+          ?.getAttribute('data-captain-session-id');
+        return Boolean(cur && cur !== prevId);
+      },
+      sessionBeforeHandover,
+      { timeout: 10_000 },
+    );
+    assert.match(
+      (await policyDrawer.getByTestId('captain-handover-gen-badge').textContent()) ?? '',
+      /Gen 2/,
+      'Handover badge must reflect Gen 2 immediately after self-handover',
     );
     await policyDrawer.getByTestId('captain-policy-drawer-close').click();
 

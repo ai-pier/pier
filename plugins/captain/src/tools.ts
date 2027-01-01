@@ -7,6 +7,7 @@ import { createCaptainContextTools } from './tools-context.ts';
 import { createCaptainInboxTools } from './tools-inbox.ts';
 import { createCaptainOpsTools } from './tools-ops.ts';
 import { createCaptainOverviewTools } from './tools-overview.ts';
+import { createCaptainSelfHandoverTools } from './tools-self-handover.ts';
 
 export function createCaptainTools(service: CaptainService): PluginAgentToolDefinition[] {
   const candidatesTool: PluginAgentToolDefinition = {
@@ -117,5 +118,6 @@ export function createCaptainTools(service: CaptainService): PluginAgentToolDefi
     ...createCaptainOverviewTools(service),
     ...createCaptainOpsTools(service),
     ...createCaptainContextTools(service),
+    ...createCaptainSelfHandoverTools(service),
   ];
 }

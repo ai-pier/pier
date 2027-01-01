@@ -15,6 +15,7 @@ import { buildCaptainProjection } from './redaction.ts';
 import { CaptainInstanceService } from './service-captains.ts';
 import { CaptainInboxService } from './service-inbox.ts';
 import { CaptainRoutingService } from './service-routing.ts';
+import { CaptainSelfHandoverService } from './service-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { isActionableOpenDecision } from './triage-pipeline.ts';
 
@@ -29,6 +30,7 @@ export class CaptainService {
   readonly captains: CaptainInstanceService;
   readonly routing: CaptainRoutingService;
   readonly inbox: CaptainInboxService;
+  readonly selfHandover: CaptainSelfHandoverService;
   private startupReconcileTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
 
@@ -58,6 +60,11 @@ export class CaptainService {
       events: this.events,
     });
     this.inbox = new CaptainInboxService({
+      host,
+      store,
+      events: this.events,
+    });
+    this.selfHandover = new CaptainSelfHandoverService({
       host,
       store,
       events: this.events,

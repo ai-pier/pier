@@ -16,6 +16,10 @@ import type {
 } from './model.ts';
 import type { SendCaptainMessageInput } from './schemas.ts';
 import type {
+  CaptainSelfHandoverInput,
+  CaptainSelfHandoverResult,
+} from './schemas-self-handover.ts';
+import type {
   CaptainDelegationDetailResponse,
   CaptainMatterMemoriesListResponse,
   CaptainMatterMemoryDetail,
@@ -103,6 +107,21 @@ export class CaptainClient {
       `/api/plugins/captain/captains/${encodeURIComponent(captainId)}`,
       { method: 'DELETE' },
     );
+  }
+
+  handoverCaptain(
+    captainId?: string,
+    input: CaptainSelfHandoverInput = {},
+  ): Promise<CaptainSelfHandoverResult> {
+    const trimmed = captainId?.trim();
+    const path = trimmed
+      ? `/api/plugins/captain/captains/${encodeURIComponent(trimmed)}/handover`
+      : '/api/plugins/captain/handover';
+    return this.transport.request(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
   }
 
   updateExclusion(

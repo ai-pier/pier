@@ -35,7 +35,7 @@ function readSkillBody(): string {
 export const captainSkillSummary = [
   '## Captain Mode (`@ai-pier/plugin-captain`)',
   '',
-  'Single-entry conversational dispatcher & global governance operator backed by Matters isolation (`pier captain status|list|start|send|inbox|reply|matters|overview|memories|memory|delegation|session-tail|diagnose|ops|policy|routes|projection`, 17 official `captain_*` MCP tools).',
+  'Single-entry conversational dispatcher & global governance operator backed by Matters isolation (`pier captain status|list|start|handover|send|inbox|reply|matters|overview|memories|memory|delegation|session-tail|diagnose|ops|policy|routes|projection`, 18 official `captain_*` MCP tools).',
 ].join('\n');
 
 export const captainSkillBundles: readonly PierPluginSkillBundle[] = [
@@ -90,7 +90,7 @@ export function createCaptainPlugin(): PierPlugin {
         host.registerAgentTool(tool);
       }
 
-      registerCaptainSuccessionAdapter(host, store);
+      registerCaptainSuccessionAdapter(host, store, service.events);
 
       host.registerRoutes(
         (rawApi) => {
@@ -117,6 +117,7 @@ export function createCaptainPlugin(): PierPlugin {
 export * from './model.ts';
 export * from './schemas.ts';
 export * from './schemas-context.ts';
+export * from './schemas-self-handover.ts';
 export * from './role-pointer.ts';
 export * from './scope.ts';
 export * from './redaction.ts';

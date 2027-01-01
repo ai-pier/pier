@@ -99,6 +99,18 @@ export interface CaptainCopy {
   drawerCreateCaptain: string;
   drawerDeleteCaptain: string;
   drawerDefaultTag: string;
+  drawerHandoverTitle: string;
+  drawerHandoverDesc: string;
+  drawerHandoverGenMeta: (generation: number, agent: string, model?: string) => string;
+  drawerHandoverSummaryPlaceholder: string;
+  drawerHandoverBtn: string;
+  drawerHandoverConfirmTitle: string;
+  drawerHandoverConfirmDesc: string;
+  drawerHandoverConfirmBtn: string;
+  drawerHandoverCancelBtn: string;
+  drawerHandoverRunning: string;
+  drawerHandoverForceLabel: string;
+  toastCaptainHandedOver: (generation: number) => string;
 
   // Matters Degraded Banner
   mattersNotInstalled: string;
@@ -224,6 +236,21 @@ const ZH: CaptainCopy = {
   drawerCreateCaptain: '新增',
   drawerDeleteCaptain: '移除',
   drawerDefaultTag: '默认',
+  drawerHandoverTitle: '一键换代瘦身',
+  drawerHandoverDesc:
+    '为当前船长无缝创建新一代精简会话，自动继承待拍板收件箱、近期路由与策略记忆，旧会话自动 1 跳重定向且不丢上下文。',
+  drawerHandoverGenMeta: (gen, agent, model) =>
+    model ? `当前 Gen ${gen} · ${agent} (${model})` : `当前 Gen ${gen} · ${agent}`,
+  drawerHandoverSummaryPlaceholder: '可选：补充一句交接备忘…',
+  drawerHandoverBtn: '一键换代瘦身',
+  drawerHandoverConfirmTitle: '确认将当前船长换代至下一代？',
+  drawerHandoverConfirmDesc:
+    '新代次会自动携带精简交接摘要并切到前台，所有待拍板卡片与策略记忆 100% 保留。',
+  drawerHandoverConfirmBtn: '确认换代',
+  drawerHandoverCancelBtn: '取消',
+  drawerHandoverRunning: '正在换代…',
+  drawerHandoverForceLabel: '强制换代（跳过安静窗口检查）',
+  toastCaptainHandedOver: (gen) => `船长已无损换代至 Gen ${gen}`,
 
   mattersNotInstalled: '尚未安装 Matters 事项底座，船长路由与隔离功能暂不可用。',
   mattersDisabled: 'Matters 事项底座已安装但未启用，请先启用以解锁完整路由隔离。',
@@ -351,6 +378,21 @@ const EN: CaptainCopy = {
   drawerCreateCaptain: 'Add',
   drawerDeleteCaptain: 'Remove',
   drawerDefaultTag: 'Default',
+  drawerHandoverTitle: 'Handover & Slim',
+  drawerHandoverDesc:
+    'Seamlessly roll the current Captain to a fresh, slim next-generation session while preserving pending inbox items, routes, policies, and 1-hop redirects.',
+  drawerHandoverGenMeta: (gen, agent, model) =>
+    model ? `Current Gen ${gen} · ${agent} (${model})` : `Current Gen ${gen} · ${agent}`,
+  drawerHandoverSummaryPlaceholder: 'Optional handover note…',
+  drawerHandoverBtn: 'Handover & Slim',
+  drawerHandoverConfirmTitle: 'Hand over Captain to the next generation?',
+  drawerHandoverConfirmDesc:
+    'The new generation receives a compact handover brief and switches into view; all pending decisions and policies stay intact.',
+  drawerHandoverConfirmBtn: 'Confirm Handover',
+  drawerHandoverCancelBtn: 'Cancel',
+  drawerHandoverRunning: 'Handing over…',
+  drawerHandoverForceLabel: 'Force handover (bypass quiet-window check)',
+  toastCaptainHandedOver: (gen) => `Captain handed over to Gen ${gen}`,
 
   mattersNotInstalled: 'Matters plugin is not installed. Routing and isolation are unavailable.',
   mattersDisabled: 'Matters plugin is disabled. Enable it to unlock routing and isolation.',
