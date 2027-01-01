@@ -177,6 +177,7 @@ export type DelegationRow = {
   receipt_json?: string | null;
   escalation_json: string | null;
   escalation_revision?: number | string;
+  escalation_alerted_revision?: number | string | null;
   escalation_claim_request_id?: string | null;
   pending_callback: number | boolean;
   input_rev: number | string;
@@ -546,6 +547,16 @@ export interface MattersStoreLike {
       childInput?: DelegationInput;
     },
   ): MaybePromise<{ delegation: MatterDelegation; settled: boolean }>;
+  claimDelegationEscalationAlert(
+    id: string,
+    escalationRevision: number,
+  ): MaybePromise<import('./store-escalation-alerts.ts').EscalationAlertClaimResult>;
+  releaseDelegationEscalationAlert(
+    id: string,
+    escalationRevision: number,
+    previousRevision: number | null,
+  ): MaybePromise<void>;
+  listUnalertedSystemEscalations(): MaybePromise<MatterDelegation[]>;
   deleteDelegation(id: string): MaybePromise<boolean>;
   listExternalCoordinators(
     filter?: ListExternalCoordinatorsFilter,

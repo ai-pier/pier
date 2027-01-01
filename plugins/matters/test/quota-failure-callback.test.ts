@@ -207,7 +207,7 @@ test('child quota_exhausted failure persists structured lastSummary and delivers
 
   assert.equal(f.callbacks.length, 1);
   const envelope = f.callbacks[0]!;
-  assert.match(envelope, /<pier-matter-events>/);
+  assert.match(envelope, /<pier-matter-events(?:\s+requestId="[^"]+")?>/);
   assert.match(envelope, /failureKind=quota_exhausted/);
   assert.match(envelope, /code=usage_limit_exceeded/);
   assert.match(envelope, /resetsAt=2026-12-27T11:47:00\.000Z/);

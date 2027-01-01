@@ -52,6 +52,12 @@ import {
   verifyMatterGrantSignature,
 } from './store-logic.ts';
 import { postgresMattersTables, type PostgresMattersTables } from './store-postgres-schema.ts';
+import {
+  claimDelegationEscalationAlertPostgres,
+  listUnalertedSystemEscalationsPostgres,
+  releaseDelegationEscalationAlertPostgres,
+  type EscalationAlertClaimResult,
+} from './store-escalation-alerts.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
 import { mergeDoneWhenOnUpdate, normalizeDoneWhenInput } from './done-when.ts';
 import {
@@ -1197,6 +1203,34 @@ export abstract class PostgresMattersDelegationsBase {
     });
     if (outcome.settled) this.touch();
     return outcome;
+  }
+
+  async claimDelegationEscalationAlert(
+    id: string,
+    escalationRevision: number,
+  ): Promise<EscalationAlertClaimResult> {
+    this.ensureOpen();
+    return claimDelegationEscalationAlertPostgres(this.db, this.tables, id, escalationRevision);
+  }
+
+  async releaseDelegationEscalationAlert(
+    id: string,
+    escalationRevision: number,
+    previousRevision: number | null,
+  ): Promise<void> {
+    this.ensureOpen();
+    await releaseDelegationEscalationAlertPostgres(
+      this.db,
+      this.tables,
+      id,
+      escalationRevision,
+      previousRevision,
+    );
+  }
+
+  async listUnalertedSystemEscalations(): Promise<MatterDelegation[]> {
+    this.ensureOpen();
+    return listUnalertedSystemEscalationsPostgres(this.db, this.tables);
   }
 
   async deleteDelegation(id: string): Promise<boolean> {

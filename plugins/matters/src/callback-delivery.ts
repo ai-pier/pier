@@ -1,17 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { selectExchanges } from '@ai-pier/core/timeline';
+import { PierError, type Detail, type Receipt, type Session } from '@ai-pier/core';
+import type { PierPluginServerHost, PluginOperationRecord } from '@ai-pier/core/plugin';
 import {
-  extractMentionDigest,
-  PierError,
-  type Detail,
-  type Receipt,
-  type Session,
-} from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+  findCommittedCallbackMessage,
+  reconcileUnconfirmedDelivery,
+  resolveUnconfirmedBackoffMs,
+  type OperationLookupResult,
+} from './callback-reconcile.ts';
 import {
   callback,
   childBusy,
-  delegationRearmMeta,
   isRecoverableSupervisorUnavailable,
   type CallbackCandidate,
   type CallbackSignal,
@@ -21,158 +19,21 @@ import { emitTransition } from './events.ts';
 import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
-export function fullReply(detail: Detail, anchoredReplyId?: string, afterReplyId?: string) {
-  const isFinalAssistant = (m: Detail['messages'][number]) =>
-    m.role === 'assistant' &&
-    !m.provisional &&
-    !m.presentation &&
-    m.phase !== 'commentary' &&
-    Boolean(m.text.trim());
-  if (anchoredReplyId) {
-    const idx = detail.messages.findIndex((m) => m.id === anchoredReplyId && isFinalAssistant(m));
-    if (idx < 0) return undefined;
-    const anchored = detail.messages[idx]!;
-    // Strictly bound to messages strictly AFTER both `afterReplyId` (previous round's reply)
-    // and the latest `user` message before `anchoredReplyId`, and AT OR BEFORE `anchoredReplyId`
-    // so neither earlier rounds nor later appends leak into this round's reply.
-    const afterIdx =
-      afterReplyId && afterReplyId !== anchoredReplyId
-        ? detail.messages.findIndex((m) => m.id === afterReplyId)
-        : -1;
-    let lastUserIdx = -1;
-    for (let i = idx - 1; i >= 0; i--) {
-      if (detail.messages[i]!.role === 'user') {
-        lastUserIdx = i;
-        break;
-      }
-    }
-    const startExclusive = Math.max(afterIdx >= 0 && afterIdx < idx ? afterIdx : -1, lastUserIdx);
-    const startIdx = startExclusive + 1;
-    const bounded = detail.messages.slice(startIdx, idx + 1);
-    if (anchored.turnId) {
-      const sameTurn = bounded.filter((m) => m.turnId === anchored.turnId && isFinalAssistant(m));
-      if (sameTurn.length) return sameTurn.map((m) => m.text).join('\n\n');
-    }
-    // Without native `turnId`, collect all non-commentary final assistant bubbles in
-    // `(startExclusive, idx]` directly rather than letting `selectExchanges()` split
-    // consecutive `phase: 'final_answer'` bubbles into separate exchanges.
-    const answers = bounded.filter(isFinalAssistant);
-    if (answers.length) return answers.map((m) => m.text).join('\n\n');
-    return anchored.text;
-  }
-  const turn = detail.turns?.at(-1);
-  if (turn && turn.status !== 'completed') return;
-  const turnMessages = turn && detail.messages.filter((m) => m.turnId === turn.id);
-  const latest = turnMessages?.length
-    ? turnMessages
-    : selectExchanges(detail.messages).at(-1)?.answer;
-  if (!latest || (turn && !turnMessages?.length && latest.some((m) => m.turnId))) return;
-  return latest
-    .filter(isFinalAssistant)
-    .map((m) => m.text)
-    .join('\n\n');
-}
-
-export function resolveAnchoredReviewReply(
-  detail: Detail | undefined,
-  delegation: MatterDelegation,
-): { finalReply?: string; digest?: string; anchored: boolean } {
-  const childLast = callback(delegation).child?.last;
-  const isFailedOrInterrupted =
-    delegation.lastChildActivity === 'failed' ||
-    delegation.lastChildActivity === 'interrupted' ||
-    childLast?.state === 'failed' ||
-    childLast?.state === 'interrupted';
-  const anchoredId = childLast?.reply;
-
-  if (delegation.status !== 'reviewing') {
-    return { finalReply: undefined, anchored: false };
-  }
-
-  // A failed/interrupted round without its own fresh reply MUST NOT inherit or replay
-  // a previous round's completed answer (`FIRST_ANSWER`) in either `finalReply` or `digest`.
-  if (isFailedOrInterrupted && !anchoredId) {
-    const safeFailureDigest =
-      delegation.lastSummary &&
-      (delegation.lastSummary.startsWith('[执行失败]') ||
-        delegation.lastSummary.startsWith('[已中断]'))
-        ? delegation.lastSummary
-        : delegation.lastChildActivity === 'failed' || childLast?.state === 'failed'
-          ? '[执行失败] 本轮执行失败'
-          : '[已中断] 本轮执行已中断';
-    return {
-      finalReply: undefined,
-      digest: safeFailureDigest,
-      anchored: true,
-    };
-  }
-
-  if (!anchoredId) {
-    // When `childLast` explicitly recorded an `idle` round with no final assistant reply
-    // (e.g. a tool-only / commentary-only turn), use the persisted round summary directly
-    // and never scrape older turns from `detail`.
-    if (childLast?.state === 'idle' && delegation.lastSummary) {
-      return {
-        finalReply: undefined,
-        digest: delegation.lastSummary,
-        anchored: true,
-      };
-    }
-    return {
-      finalReply: detail ? fullReply(detail) : undefined,
-      anchored: false,
-    };
-  }
-
-  const persisted = delegationRearmMeta(delegation)?.anchoredReply;
-  const afterReplyId = persisted?.id === anchoredId ? persisted.afterReplyId : undefined;
-  const fromDetail = detail ? fullReply(detail, anchoredId, afterReplyId) : undefined;
-  const text = fromDetail ?? (persisted?.id === anchoredId ? persisted.text : undefined);
-  if (text) {
-    let digest: string;
-    if (fromDetail && detail) {
-      const idx = detail.messages.findIndex((m) => m.id === anchoredId);
-      const afterIdx =
-        afterReplyId && afterReplyId !== anchoredId
-          ? detail.messages.findIndex((m) => m.id === afterReplyId)
-          : -1;
-      let lastUserIdx = -1;
-      for (let i = idx - 1; i >= 0; i--) {
-        if (detail.messages[i]!.role === 'user') {
-          lastUserIdx = i;
-          break;
-        }
-      }
-      const startExclusive = Math.max(afterIdx >= 0 && afterIdx < idx ? afterIdx : -1, lastUserIdx);
-      const startIdx = startExclusive + 1;
-      const slicedDetail: Detail =
-        idx >= 0 ? { ...detail, messages: detail.messages.slice(startIdx, idx + 1) } : detail;
-      digest = extractMentionDigest(slicedDetail) ?? text.trim().slice(0, 600);
-    } else {
-      digest = text.trim().slice(0, 600);
-    }
-    return {
-      finalReply: text,
-      digest,
-      anchored: true,
-    };
-  }
-  // Legacy row whose anchored reply slid out of the history window and has no persisted
-  // `anchoredReply`: fall back ONLY to the persisted delegation summary (never extract a
-  // newer generation's answer from `detail`).
-  return {
-    finalReply: undefined,
-    digest: delegation.lastSummary,
-    anchored: true,
-  };
-}
+export { fullReply, resolveAnchoredReviewReply } from './callback-reply.ts';
 
 interface Options {
   stopped(): boolean;
+  isShuttingDown?(): boolean;
   blocked(child: string): boolean;
   schedule(supervisor: string, attempt: number): void;
   scheduleImmediate?(supervisor: string): void;
+  scheduleUnconfirmed?(delegationId: string, delayMs: number): void;
+  cancelUnconfirmed?(delegationId: string): void;
   onSupervisorUnavailable?(supervisor: string): void;
+  onSystemEscalated?(delegation: MatterDelegation): void;
+  unconfirmedBackoffMs?: readonly number[];
+  unconfirmedMaxWindowMs?: number;
+  now?: () => number;
   retryLimit: number;
 }
 
@@ -187,10 +48,17 @@ export class CallbackDelivery {
     this.options = options;
   }
 
+  private isShuttingDown(): boolean {
+    return Boolean(this.options.isShuttingDown?.()) || Boolean(this.host.isShuttingDown?.());
+  }
+
   private async record(d: MatterDelegation, observation: CallbackSignal) {
     if (this.options.stopped()) return;
     const updated = await this.store.transitionDelegation(d.id, { expected: d, observation });
     if (!updated) return;
+    if (callback(updated).delivery?.phase !== 'unconfirmed') {
+      this.options.cancelUnconfirmed?.(updated.id);
+    }
     if (updated.status === 'completed') {
       await emitTransition(
         this.host,
@@ -204,29 +72,12 @@ export class CallbackDelivery {
       if (isRecoverableSupervisorUnavailable(updated)) {
         this.options.onSupervisorUnavailable?.(updated.supervisorSessionId);
       }
+      if (updated.escalation?.raisedBy === 'system') {
+        this.options.onSystemEscalated?.(updated);
+      }
     }
     this.host.notifyWorkspaceChange();
     return updated;
-  }
-
-  private async lookup(supervisor: string, requestId: string): Promise<CallbackSignal> {
-    try {
-      const op = await this.host.readOperation(requestId);
-      if (!op) return { kind: 'unconfirmed', code: 'operation_not_found' };
-      if (op.requestId !== requestId || op.sessionId !== supervisor)
-        return { kind: 'unconfirmed', code: 'operation_mismatch' };
-      if (op.state === 'completed' && op.receipt) return { kind: 'ack', receipt: op.receipt };
-      if (op.state === 'failed') return { kind: 'failure', code: op.error?.code ?? 'send_failed' };
-      return { kind: 'unconfirmed', code: op.state === 'completed' ? 'receipt_missing' : op.state };
-    } catch (error) {
-      const code = error instanceof PierError ? error.code : 'operation_lookup_failed';
-      this.host.log('warn', 'pier.matters.callback_lookup_failed', {
-        supervisorSessionId: supervisor,
-        requestId,
-        code,
-      });
-      return { kind: 'unconfirmed', code };
-    }
   }
 
   private async resolveAuthoritativeTerminal(
@@ -276,15 +127,14 @@ export class CallbackDelivery {
     if (!detail) return undefined;
 
     if (!turnId) {
-      const committedUser = detail.messages.find(
-        (m) =>
-          m.role === 'user' &&
-          !m.provisional &&
-          m.sourceMessageId === requestId &&
-          typeof m.turnId === 'string' &&
-          m.turnId.length > 0,
-      );
-      turnId = committedUser?.turnId;
+      const committedUser = findCommittedCallbackMessage(detail, requestId);
+      if (
+        committedUser &&
+        typeof committedUser.turnId === 'string' &&
+        committedUser.turnId.length > 0
+      ) {
+        turnId = committedUser.turnId;
+      }
     }
     if (!turnId) return undefined;
 
@@ -302,12 +152,21 @@ export class CallbackDelivery {
     return undefined;
   }
 
-  // Reconcile one native operation per batch. Absence is never proof of non-delivery.
-  async reconcile(delegations: MatterDelegation[]) {
-    const operations = new Map<string, CallbackSignal>();
+  // Reconcile one native operation per batch using the 4-tier single-source-of-truth tree.
+  async reconcile(
+    delegations: MatterDelegation[],
+    prefetchedOperation?: PluginOperationRecord,
+  ): Promise<void> {
+    const operationCache = new Map<string, OperationLookupResult>();
+    if (prefetchedOperation) {
+      operationCache.set(`${prefetchedOperation.sessionId}:${prefetchedOperation.requestId}`, {
+        ok: true,
+        operation: prefetchedOperation,
+      });
+    }
     const supervisorDetails = new Map<string, Detail | null>();
     for (const d of delegations) {
-      if (this.options.stopped()) return;
+      if (this.options.stopped() || this.isShuttingDown()) return;
       const state = callback(d).delivery;
       if (
         state?.phase === 'delivered' &&
@@ -332,12 +191,77 @@ export class CallbackDelivery {
         continue;
       }
       if (!state || (state.phase !== 'sending' && state.phase !== 'unconfirmed')) continue;
-      const key = d.supervisorSessionId + ':' + state.requestId;
-      const signal =
-        operations.get(key) ?? (await this.lookup(d.supervisorSessionId, state.requestId));
-      operations.set(key, signal);
-      await this.record(d, signal);
+      const decision = await reconcileUnconfirmedDelivery(
+        {
+          host: this.host,
+          retryLimit: this.options.retryLimit,
+          unconfirmedBackoffMs: this.options.unconfirmedBackoffMs,
+          unconfirmedMaxWindowMs: this.options.unconfirmedMaxWindowMs,
+          now: this.options.now,
+          detailCache: supervisorDetails,
+          operationCache,
+        },
+        d,
+        state,
+      );
+      if (this.options.stopped()) return;
+      const updated = await this.record(d, decision.signal);
+      if (!updated) continue;
+      if (
+        decision.checkAuthoritativeTerminal &&
+        updated.status === 'reviewing' &&
+        callback(updated).delivery?.phase === 'delivered' &&
+        !childBusy(updated) &&
+        !this.options.blocked(updated.childSessionId) &&
+        !this.isShuttingDown()
+      ) {
+        const authoritative = await this.resolveAuthoritativeTerminal(
+          updated,
+          state.requestId,
+          callback(updated).delivery?.turnId,
+          supervisorDetails,
+        );
+        if (authoritative) {
+          await this.record(updated, { kind: 'terminal', event: authoritative });
+        }
+      } else if (decision.scheduleRetryFlush && updated.pendingCallback && !this.isShuttingDown()) {
+        const nextAttempt = Math.max(1, callback(updated).delivery?.attempt ?? 1);
+        this.options.schedule(updated.supervisorSessionId, nextAttempt);
+      } else if (
+        decision.scheduleReconcileAfterMs !== undefined &&
+        callback(updated).delivery?.phase === 'unconfirmed' &&
+        !this.isShuttingDown()
+      ) {
+        this.options.scheduleUnconfirmed?.(updated.id, decision.scheduleReconcileAfterMs);
+      }
     }
+  }
+
+  async reconcileDelegation(delegationId: string): Promise<void> {
+    if (this.options.stopped() || this.isShuttingDown()) return;
+    const delegation = await this.store.getDelegation(delegationId);
+    if (!delegation) return;
+    const phase = callback(delegation).delivery?.phase;
+    if (phase !== 'unconfirmed' && phase !== 'sending') return;
+    await this.reconcile([delegation]);
+  }
+
+  async reconcileByOperation(record: PluginOperationRecord): Promise<void> {
+    if (this.options.stopped() || this.isShuttingDown()) return;
+    const list = await this.store.listDelegations({
+      supervisorSessionId: record.sessionId,
+      onlyCallbacks: true,
+    });
+    const matched = list.filter((d) => {
+      const delivery = callback(d).delivery;
+      return (
+        delivery !== undefined &&
+        (delivery.phase === 'unconfirmed' || delivery.phase === 'sending') &&
+        delivery.requestId === record.requestId
+      );
+    });
+    if (!matched.length) return;
+    await this.reconcile(matched, record);
   }
 
   async terminal(supervisor: string, event: ReviewTerminal) {
@@ -383,7 +307,7 @@ export class CallbackDelivery {
             return phase === undefined || phase === 'retry_wait';
           })
     ).slice(0, 32);
-    if (!selected.length || this.options.stopped()) return false;
+    if (!selected.length || this.options.stopped() || this.isShuttingDown()) return false;
     const supervisorBinding = await this.store.getBinding(supervisor);
     if (supervisorBinding?.handedOverTo) {
       let liveTarget = supervisorBinding.handedOverTo;
@@ -436,6 +360,23 @@ export class CallbackDelivery {
       if (target && target !== supervisor) this.options.scheduleImmediate?.(target);
     }
     if (!claimed.length || this.options.stopped()) return false;
+    if (this.isShuttingDown()) {
+      for (const d of claimed) {
+        const claimedDelivery = callback(d).delivery;
+        if (!claimedDelivery) continue;
+        await this.record(d, {
+          kind: 'abort_ineligible',
+          requestId: claimedDelivery.requestId,
+          attempt: claimedDelivery.attempt,
+        });
+      }
+      this.host.log('info', 'pier.matters.callback_aborted_shutting_down', {
+        supervisorSessionId: supervisor,
+        requestId,
+        delegationCount: claimed.length,
+      });
+      return false;
+    }
     // Final boundary re-check immediately before invoking sendSystemMessage: if the
     // supervisor was demoted, archived, or handed over between claim and send, release
     // the sending claim cleanly without dispatching to an ineligible session.
@@ -501,12 +442,34 @@ export class CallbackDelivery {
         escalationOptions: d.escalation?.options,
         doneWhen: d.doneWhen,
       })),
+      { requestId },
     );
     let receipt: Receipt;
     try {
       receipt = await this.host.sendSystemMessage(supervisor, text, requestId);
     } catch (error) {
       const code = error instanceof PierError ? error.code : 'send_failed';
+      if (code === 'delivery_unknown') {
+        const delayMs = resolveUnconfirmedBackoffMs(0, this.options.unconfirmedBackoffMs);
+        for (const d of claimed) {
+          const updated = await this.record(d, { kind: 'unconfirmed', code: 'delivery_unknown' });
+          if (
+            updated &&
+            callback(updated).delivery?.phase === 'unconfirmed' &&
+            !this.isShuttingDown()
+          ) {
+            this.options.scheduleUnconfirmed?.(updated.id, delayMs);
+          }
+        }
+        this.host.log('warn', 'pier.matters.supervisor_wake_unconfirmed', {
+          supervisorSessionId: supervisor,
+          requestId,
+          code,
+          delegationCount: claimed.length,
+        });
+        return false;
+      }
+      let deferredRetry = false;
       let attempt = 0;
       for (const d of claimed) {
         const updated = await this.record(d, {
@@ -514,9 +477,12 @@ export class CallbackDelivery {
           code,
           busyLimit: this.options.retryLimit,
         });
-        if (updated?.pendingCallback) attempt = callback(updated).delivery!.attempt;
+        if (updated?.pendingCallback) {
+          deferredRetry = true;
+          attempt = Math.max(attempt, callback(updated).delivery?.attempt ?? 0);
+        }
       }
-      if (attempt) {
+      if (deferredRetry) {
         this.host.log('warn', 'pier.matters.supervisor_wake_deferred', {
           supervisorSessionId: supervisor,
           requestId,
@@ -524,7 +490,9 @@ export class CallbackDelivery {
           attempt,
           delegationCount: claimed.length,
         });
-        this.options.schedule(supervisor, attempt);
+        if (!this.isShuttingDown()) {
+          this.options.schedule(supervisor, Math.max(1, attempt));
+        }
       } else {
         this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
           supervisorSessionId: supervisor,

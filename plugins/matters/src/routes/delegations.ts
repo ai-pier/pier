@@ -315,6 +315,7 @@ export function registerDelegationRoutes(
     if (delegation.status !== previous.status || escalationRevisionChanged) {
       if (delegation.status === 'needs-human') {
         await emitTransition(host, store, 'delegation.escalated', delegation);
+        engine.observeParentEscalation(delegation);
       } else if (delegation.status === 'completed') {
         await emitTransition(host, store, 'delegation.completed', delegation);
       } else if (delegation.status === 'cancelled') {

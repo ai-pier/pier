@@ -26,6 +26,7 @@ export interface StallWatchdogOptions {
   readSession(sessionId: string, recentTurns?: number): Promise<Detail | undefined>;
   getActivity(sessionId: string): Activity | undefined;
   scheduleSupervisorFlush(supervisorSessionId: string, opts?: { urgent?: boolean }): void;
+  onSystemEscalated?(delegation: MatterDelegation): void;
   stopped(): boolean;
   defaultEscalationAlerts?: number;
   now?: () => number;
@@ -326,6 +327,7 @@ export class StallWatchdog {
             this.emitStallEvent(escalated, matter, stalledMs, nextAlertCount, true);
             await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
             this.options.scheduleSupervisorFlush(escalated.supervisorSessionId, { urgent: true });
+            this.options.onSystemEscalated?.(escalated);
             this.host.notifyWorkspaceChange();
           }
           continue;
@@ -404,6 +406,7 @@ export class StallWatchdog {
             },
           ]);
           const requestId = randomUUID();
+          if (this.options.stopped() || this.host.isShuttingDown?.()) continue;
           try {
             await this.host.sendSystemMessage(targetSupervisor, text, requestId);
             this.host.log('info', 'pier.matters.stall_alert_sent', {

@@ -24,6 +24,7 @@ interface Options {
   latest(sessionId: string): Activity | undefined;
   read(sessionId: string, recentTurns?: number): Promise<Detail | undefined>;
   schedule(supervisor: string, opts?: { urgent?: boolean; batchWindowMs?: number }): void;
+  onSystemEscalated?(delegation: MatterDelegation): void;
   stopped(): boolean;
 }
 
@@ -475,6 +476,7 @@ export class ChildReviews {
     if (escalated) {
       await emitTransition(this.host, this.store, 'delegation.escalated', escalated);
       this.options.schedule(escalated.supervisorSessionId, { urgent: true });
+      this.options.onSystemEscalated?.(escalated);
     }
     return escalated;
   }

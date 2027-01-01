@@ -831,9 +831,12 @@ const MATTER_OPEN = '<pier-matter>';
 const MATTER_CLOSE = '</pier-matter>';
 const MATTER_REGEX = /\n*<pier-matter>\n([\s\S]*?)\n<\/pier-matter>\s*$/;
 
+const CALLBACK_OPEN_PREFIX = '<pier-matter-events';
 const CALLBACK_OPEN = '<pier-matter-events>';
 const CALLBACK_CLOSE = '</pier-matter-events>';
-const CALLBACK_REGEX = /^<pier-matter-events>\n([\s\S]*?)\n<\/pier-matter-events>/;
+const CALLBACK_REGEX =
+  /^<pier-matter-events(?:\s+requestId="([^"\r\n<>]+)")?>\r?\n([\s\S]*?)\r?\n<\/pier-matter-events>/;
+const REDIRECT_NOTICE_PREFIX = /^\[自动转投：[^\r\n]+\]\r?\n+/;
 
 function cleanInline(value: string, maxChars: number): string {
   const cleaned = value
@@ -975,7 +978,10 @@ export function parseMatterEnvelope(rawText: string): {
 }
 
 /** Format coalesced child completion/escalation events for waking a supervisor session. */
-export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEventItem[]): string {
+export function formatMatterCallbackEnvelope(
+  items: readonly MatterCallbackEventItem[],
+  options?: { requestId?: string },
+): string {
   const lines = items.map((item) => {
     const parts = [
       `- child=${cleanInline(item.childTitle, 80)}`,
@@ -1071,8 +1077,12 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
   const actionLine = formatCallbackActionLine(items, allCleanReceipts);
 
   const metadata = lines.join('\n');
+  const safeRequestId = options?.requestId?.replace(/["<>\r\n\t]/g, '').trim();
+  const openTag = safeRequestId
+    ? `<pier-matter-events requestId="${safeRequestId}">`
+    : CALLBACK_OPEN;
   const header = [
-    CALLBACK_OPEN,
+    openTag,
     ...(metadata.length < 56_000
       ? lines
       : items.map((item) => {
@@ -1111,6 +1121,7 @@ export function formatMatterCallbackEnvelope(items: readonly MatterCallbackEvent
 
 export function parseMatterCallbackEnvelope(rawText: string): {
   isCallback: boolean;
+  requestId?: string;
   items: Array<{
     childTitle: string;
     childSessionId: string;
@@ -1121,11 +1132,12 @@ export function parseMatterCallbackEnvelope(rawText: string): {
   }>;
   body: string;
 } {
-  if (!rawText || !rawText.startsWith(CALLBACK_OPEN)) {
+  if (!rawText || !rawText.startsWith(CALLBACK_OPEN_PREFIX)) {
     return { isCallback: false, items: [], body: rawText };
   }
   const match = CALLBACK_REGEX.exec(rawText);
   if (!match) return { isCallback: false, items: [], body: rawText };
+  const requestId = match[1]?.trim() || undefined;
   const items: Array<{
     childTitle: string;
     childSessionId: string;
@@ -1134,7 +1146,7 @@ export function parseMatterCallbackEnvelope(rawText: string): {
     status: string;
     rounds?: string;
   }> = [];
-  for (const rawLine of match[1].split('\n')) {
+  for (const rawLine of match[2]!.split('\n')) {
     const line = rawLine.trim();
     if (!line.startsWith('- ')) continue;
     let childTitle = '';
@@ -1157,9 +1169,22 @@ export function parseMatterCallbackEnvelope(rawText: string): {
   }
   return {
     isCallback: items.length > 0,
+    ...(requestId && { requestId }),
     items,
     body: rawText.slice(match[0].length).trim(),
   };
+}
+
+/**
+ * Extract the deterministic `requestId` embedded in a leading `<pier-matter-events requestId="...">`
+ * envelope (also tolerating an optional leading automatic-redirect notice line).
+ */
+export function extractCallbackEnvelopeRequestId(rawText: string): string | undefined {
+  if (!rawText) return undefined;
+  const normalized = rawText.replace(REDIRECT_NOTICE_PREFIX, '');
+  if (!normalized.startsWith(CALLBACK_OPEN_PREFIX)) return undefined;
+  const match = CALLBACK_REGEX.exec(normalized);
+  return match?.[1]?.trim() || undefined;
 }
 
 const matterContextSchema = z
