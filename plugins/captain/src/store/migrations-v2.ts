@@ -14,6 +14,12 @@ const INBOX_V2_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
   { name: 'verdict', sqlType: 'TEXT' },
 ];
 
+const INBOX_V4_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'peer_source_session_id', sqlType: 'TEXT' },
+  { name: 'superseded_by_item_id', sqlType: 'TEXT' },
+  { name: 'close_reason', sqlType: 'TEXT' },
+];
+
 export function migrateCaptainSqliteV2(db: DatabaseSync): void {
   const existingCols = new Set(
     (db.prepare('PRAGMA table_info(captain_inbox)').all() as Array<{ name: string }>).map(
@@ -21,7 +27,7 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
     ),
   );
 
-  for (const col of INBOX_V2_COLUMNS) {
+  for (const col of [...INBOX_V2_COLUMNS, ...INBOX_V4_COLUMNS]) {
     if (!existingCols.has(col.name)) {
       db.exec(`ALTER TABLE captain_inbox ADD COLUMN ${col.name} ${col.sqlType};`);
     }
@@ -66,6 +72,15 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
       ON captain_digest_archive(owner_id, captain_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_captain_inbox_session_state
       ON captain_inbox(session_id, state, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_captain_inbox_reply_request
+      ON captain_inbox(captain_id, reply_request_id, session_id)
+      WHERE reply_request_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_captain_inbox_peer_source
+      ON captain_inbox(captain_id, peer_source_session_id, created_at DESC)
+      WHERE peer_source_session_id IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS idx_captain_inbox_captain_session_state
+      ON captain_inbox(captain_id, session_id, state, created_at DESC)
+      WHERE state = 'open';
   `);
 }
 
@@ -150,6 +165,41 @@ export async function migrateCaptainPostgresV2(
     await tx.query(
       `INSERT INTO ${tables.migrations} (plugin_id, version, name)
        VALUES ('captain', 3, '003_captain_v2_inbox_session_state_idx')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+
+  await db.transaction(async (tx) => {
+    const appliedV4 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 4`,
+    );
+    if (appliedV4.rows.length > 0) return;
+
+    for (const col of INBOX_V4_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.inbox} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_inbox_reply_request
+       ON ${tables.inbox}(captain_id, reply_request_id, session_id)
+       WHERE reply_request_id IS NOT NULL`,
+    );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_inbox_peer_source
+       ON ${tables.inbox}(captain_id, peer_source_session_id, created_at DESC)
+       WHERE peer_source_session_id IS NOT NULL`,
+    );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_inbox_captain_session_state
+       ON ${tables.inbox}(captain_id, session_id, state, created_at DESC)
+       WHERE state = 'open'`,
+    );
+
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 4, '004_captain_v4_lineage_and_close_reason')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });

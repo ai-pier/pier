@@ -179,6 +179,7 @@ export type CaptainInboxBucket = 'action_needed' | 'review' | 'info' | 'filtered
 export type CaptainInboxPriority = 'urgent' | 'high' | 'normal' | 'low';
 export type CaptainInboxState =
   | 'open'
+  | 'delegated'
   | 'replied'
   | 'snoozed'
   | 'dismissed'
@@ -211,6 +212,9 @@ export interface CaptainInboxItem {
   state: CaptainInboxState;
   snoozeUntil?: string;
   replyRequestId?: string;
+  peerSourceSessionId?: string;
+  supersededByItemId?: string;
+  closeReason?: string;
   version: number;
   createdAt: string;
   updatedAt: string;

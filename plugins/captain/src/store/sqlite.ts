@@ -37,9 +37,13 @@ import type {
   CreateRouteInput,
   CreateTriagePolicyInput,
   CreateTurnInput,
+  FindRecentParentDecisionInput,
   LegacyInboxBackfillOptions,
   LegacyInboxBackfillResult,
+  ResolveInboxExternallyPatch,
+  SupersedeOpenL1InboxInput,
   UpdateCaptainInput,
+  UpdateInboxStatePatch,
   UpdateRouteInput,
 } from './contract.ts';
 import { backfillSqliteLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
@@ -385,7 +389,9 @@ export class SqliteCaptainStore implements CaptainStore {
     captainId?: string;
     ownerId?: string;
     sessionId?: string;
+    peerSourceSessionId?: string;
     state?: CaptainInboxState;
+    states?: readonly CaptainInboxState[];
     verdict?: CaptainTriageVerdict;
     limit?: number;
   }): CaptainInboxItem[] {
@@ -397,14 +403,26 @@ export class SqliteCaptainStore implements CaptainStore {
   listOpenInboxByDelegation(delegationId: string): CaptainInboxItem[] {
     return this.inbox.listOpenInboxByDelegation(delegationId);
   }
+  findInboxByReplyRequestId(
+    captainId: string,
+    replyRequestId: string,
+    sessionId?: string,
+  ): CaptainInboxItem | undefined {
+    return this.inbox.findInboxByReplyRequestId(captainId, replyRequestId, sessionId);
+  }
+  findRecentParentDecisionByPeerSource(
+    input: FindRecentParentDecisionInput,
+  ): CaptainInboxItem | undefined {
+    return this.inbox.findRecentParentDecisionByPeerSource(input);
+  }
+  supersedeOpenL1InboxBySessions(input: SupersedeOpenL1InboxInput): CaptainInboxItem[] {
+    return this.inbox.supersedeOpenL1InboxBySessions(input);
+  }
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
-      triageReason: string;
-    },
+    patch: ResolveInboxExternallyPatch,
   ): CaptainInboxItem | undefined {
     return this.inbox.resolveInboxExternally(id, captainId, expectedVersion, patch);
   }
@@ -426,7 +444,7 @@ export class SqliteCaptainStore implements CaptainStore {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: { state: CaptainInboxState; snoozeUntil?: string | null; replyRequestId?: string },
+    patch: UpdateInboxStatePatch,
   ) {
     return this.inbox.updateInboxState(id, captainId, expectedVersion, patch);
   }

@@ -152,6 +152,47 @@ export interface CreateInboxItemInput {
   verdict?: CaptainTriageVerdict;
   summary: string;
   detailRef?: string;
+  peerSourceSessionId?: string;
+}
+
+export type ResolveInboxExternallyPatch =
+  | {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      closeReason: string;
+      triageReason?: string;
+      supersededByItemId?: string;
+    }
+  | {
+      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      closeReason?: string;
+      /** @deprecated Legacy alias preserved for caller compatibility; persisted into `close_reason` without overwriting `triage_reason`. */
+      triageReason: string;
+      supersededByItemId?: string;
+    };
+
+export interface UpdateInboxStatePatch {
+  state: CaptainInboxState;
+  snoozeUntil?: string | null;
+  replyRequestId?: string | null;
+  closeReason?: string | null;
+  supersededByItemId?: string | null;
+  question?: string;
+}
+
+export interface FindRecentParentDecisionInput {
+  captainId: string;
+  peerSourceSessionId: string;
+  parentMatterIds?: readonly string[];
+  sinceIso: string;
+}
+
+export interface SupersedeOpenL1InboxInput {
+  captainId: string;
+  sessionIds: readonly string[];
+  sinceIso: string;
+  supersededByItemId: string;
+  closeReason: string;
+  excludeItemId?: string;
 }
 
 export interface CreateTriagePolicyInput {
@@ -310,20 +351,30 @@ export interface CaptainStore {
     captainId?: string;
     ownerId?: string;
     sessionId?: string;
+    peerSourceSessionId?: string;
     state?: CaptainInboxState;
+    states?: readonly CaptainInboxState[];
     verdict?: CaptainTriageVerdict;
     limit?: number;
   }): MaybePromise<CaptainInboxItem[]>;
   listOpenInboxBySession(sessionId: string): MaybePromise<CaptainInboxItem[]>;
   listOpenInboxByDelegation(delegationId: string): MaybePromise<CaptainInboxItem[]>;
+  findInboxByReplyRequestId(
+    captainId: string,
+    replyRequestId: string,
+    sessionId?: string,
+  ): MaybePromise<CaptainInboxItem | undefined>;
+  findRecentParentDecisionByPeerSource(
+    input: FindRecentParentDecisionInput,
+  ): MaybePromise<CaptainInboxItem | undefined>;
+  supersedeOpenL1InboxBySessions(
+    input: SupersedeOpenL1InboxInput,
+  ): MaybePromise<CaptainInboxItem[]>;
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
-      triageReason: string;
-    },
+    patch: ResolveInboxExternallyPatch,
   ): MaybePromise<CaptainInboxItem | undefined>;
   backfillLegacyUntriagedInbox(
     options?: LegacyInboxBackfillOptions,
@@ -344,11 +395,7 @@ export interface CaptainStore {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: CaptainInboxState;
-      snoozeUntil?: string | null;
-      replyRequestId?: string;
-    },
+    patch: UpdateInboxStatePatch,
   ): MaybePromise<CaptainInboxItem | undefined>;
 
   // Triage queue

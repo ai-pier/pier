@@ -7,7 +7,13 @@ import type {
   CaptainTriageState,
   CaptainTriageVerdict,
 } from '../model.ts';
-import type { CreateInboxItemInput } from './contract.ts';
+import type {
+  CreateInboxItemInput,
+  FindRecentParentDecisionInput,
+  ResolveInboxExternallyPatch,
+  SupersedeOpenL1InboxInput,
+  UpdateInboxStatePatch,
+} from './contract.ts';
 import { mapInboxRow, mapTriageRow, type RawInboxRow, type RawTriageRow } from './mappers.ts';
 
 function escapeLikeLiteral(raw: string): string {
@@ -41,8 +47,9 @@ export class SqliteCaptainInboxRepo {
            id, captain_id, owner_id, matter_id, matter_title, session_id, session_title,
            source_turn_id, event_cursor, bucket, priority, severity, source_kind,
            question, why_needs_user, evidence_json, options_json, triage_reason, verdict,
-           summary, detail_ref, state, snooze_until, reply_request_id, version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, 1, ?, ?)`,
+           summary, detail_ref, peer_source_session_id, state, snooze_until, reply_request_id,
+           version, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', NULL, NULL, 1, ?, ?)`,
       )
       .run(
         input.id,
@@ -66,6 +73,7 @@ export class SqliteCaptainInboxRepo {
         input.verdict ?? null,
         input.summary,
         input.detailRef ?? null,
+        input.peerSourceSessionId ?? null,
         now,
         now,
       );
@@ -93,10 +101,13 @@ export class SqliteCaptainInboxRepo {
     captainId?: string;
     ownerId?: string;
     sessionId?: string;
+    peerSourceSessionId?: string;
     state?: CaptainInboxState;
+    states?: readonly CaptainInboxState[];
     verdict?: CaptainTriageVerdict;
     limit?: number;
   }): CaptainInboxItem[] {
+    if (filter?.states !== undefined && filter.states.length === 0) return [];
     const clauses: string[] = [];
     const params: Array<string | number> = [];
     if (filter?.captainId) {
@@ -111,9 +122,18 @@ export class SqliteCaptainInboxRepo {
       clauses.push('session_id = ?');
       params.push(filter.sessionId);
     }
+    if (filter?.peerSourceSessionId) {
+      clauses.push('peer_source_session_id = ?');
+      params.push(filter.peerSourceSessionId);
+    }
     if (filter?.state) {
       clauses.push('state = ?');
       params.push(filter.state);
+    }
+    if (filter?.states && filter.states.length > 0) {
+      const placeholders = filter.states.map(() => '?').join(', ');
+      clauses.push(`state IN (${placeholders})`);
+      params.push(...filter.states);
     }
     if (filter?.verdict) {
       clauses.push('verdict = ?');
@@ -151,27 +171,139 @@ export class SqliteCaptainInboxRepo {
     return rows.map(mapInboxRow);
   }
 
+  findInboxByReplyRequestId(
+    captainId: string,
+    replyRequestId: string,
+    sessionId?: string,
+  ): CaptainInboxItem | undefined {
+    const cid = captainId.trim();
+    const reqId = replyRequestId.trim();
+    if (!cid || !reqId) return undefined;
+    const sid = sessionId?.trim();
+    const row = sid
+      ? (this.db
+          .prepare(
+            `SELECT * FROM captain_inbox
+             WHERE captain_id = ? AND reply_request_id = ? AND session_id = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(cid, reqId, sid) as RawInboxRow | undefined)
+      : (this.db
+          .prepare(
+            `SELECT * FROM captain_inbox
+             WHERE captain_id = ? AND reply_request_id = ?
+             ORDER BY updated_at DESC LIMIT 1`,
+          )
+          .get(cid, reqId) as RawInboxRow | undefined);
+    return row ? mapInboxRow(row) : undefined;
+  }
+
+  findRecentParentDecisionByPeerSource(
+    input: FindRecentParentDecisionInput,
+  ): CaptainInboxItem | undefined {
+    const cid = input.captainId.trim();
+    const peerSid = input.peerSourceSessionId.trim();
+    if (!cid || !peerSid) return undefined;
+    if (input.parentMatterIds !== undefined && input.parentMatterIds.length === 0) {
+      return undefined;
+    }
+
+    const params: string[] = [cid, peerSid, input.sinceIso];
+    let matterClause = '';
+    if (input.parentMatterIds && input.parentMatterIds.length > 0) {
+      const uniqueMatters = [
+        ...new Set(input.parentMatterIds.map((m) => m.trim()).filter(Boolean)),
+      ];
+      if (uniqueMatters.length === 0) return undefined;
+      matterClause = ` AND matter_id IN (${uniqueMatters.map(() => '?').join(', ')})`;
+      params.push(...uniqueMatters);
+    }
+
+    const row = this.db
+      .prepare(
+        `SELECT * FROM captain_inbox
+         WHERE captain_id = ?
+           AND peer_source_session_id = ?
+           AND verdict = 'decision'
+           AND state IN ('open', 'delegated', 'replied')
+           AND created_at >= ?${matterClause}
+         ORDER BY created_at DESC
+         LIMIT 1`,
+      )
+      .get(...params) as RawInboxRow | undefined;
+    return row ? mapInboxRow(row) : undefined;
+  }
+
+  supersedeOpenL1InboxBySessions(input: SupersedeOpenL1InboxInput): CaptainInboxItem[] {
+    const cid = input.captainId.trim();
+    const sessions = [...new Set(input.sessionIds.map((s) => s.trim()).filter(Boolean))];
+    if (!cid || sessions.length === 0) return [];
+
+    const now = new Date().toISOString();
+    const placeholders = sessions.map(() => '?').join(', ');
+    const params: string[] = [
+      input.supersededByItemId,
+      input.closeReason,
+      now,
+      cid,
+      ...sessions,
+      input.sinceIso,
+      input.supersededByItemId,
+    ];
+    let excludeClause = '';
+    if (input.excludeItemId) {
+      excludeClause = ' AND id != ?';
+      params.push(input.excludeItemId);
+    }
+
+    const rows = this.db
+      .prepare(
+        `UPDATE captain_inbox
+         SET state = 'superseded',
+             superseded_by_item_id = ?,
+             close_reason = ?,
+             version = version + 1,
+             updated_at = ?
+         WHERE captain_id = ?
+           AND session_id IN (${placeholders})
+           AND state = 'open'
+           AND reply_request_id IS NULL
+           AND created_at >= ?
+           AND source_kind = 'triage'
+           AND source_turn_id NOT LIKE 'approval:%'
+           AND source_turn_id NOT LIKE 'input:%'
+           AND source_turn_id NOT LIKE 'escalation:%'
+           AND id != ?${excludeClause}
+         RETURNING *`,
+      )
+      .all(...params) as unknown as RawInboxRow[];
+    if (rows.length > 0) {
+      this.bumpRevision();
+    }
+    return rows.map(mapInboxRow);
+  }
+
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
-      triageReason: string;
-    },
+    patch: ResolveInboxExternallyPatch,
   ): CaptainInboxItem | undefined {
     const now = new Date().toISOString();
+    const closeReason = patch.closeReason ?? patch.triageReason ?? null;
+    const supersededBy = patch.supersededByItemId ?? null;
     const res = this.db
       .prepare(
         `UPDATE captain_inbox
          SET state = ?,
-             triage_reason = ?,
+             close_reason = ?,
+             superseded_by_item_id = COALESCE(?, superseded_by_item_id),
              version = version + 1,
              updated_at = ?
          WHERE id = ? AND captain_id = ? AND state = 'open'
            AND version = ? AND reply_request_id IS NULL`,
       )
-      .run(patch.state, patch.triageReason, now, id, captainId, expectedVersion);
+      .run(patch.state, closeReason, supersededBy, now, id, captainId, expectedVersion);
     if (Number(res.changes) !== 1) return undefined;
     this.bumpRevision();
     return this.getInboxItem(id);
@@ -225,11 +357,7 @@ export class SqliteCaptainInboxRepo {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: CaptainInboxState;
-      snoozeUntil?: string | null;
-      replyRequestId?: string;
-    },
+    patch: UpdateInboxStatePatch,
   ): CaptainInboxItem | undefined {
     const current = this.getInboxItem(id);
     if (!current || current.captainId !== captainId || current.version !== expectedVersion) {
@@ -238,18 +366,40 @@ export class SqliteCaptainInboxRepo {
     const now = new Date().toISOString();
     const nextSnooze =
       patch.snoozeUntil === undefined ? (current.snoozeUntil ?? null) : patch.snoozeUntil;
-    const nextReplyReq = patch.replyRequestId ?? current.replyRequestId ?? null;
+    const nextReplyReq =
+      patch.replyRequestId === undefined ? (current.replyRequestId ?? null) : patch.replyRequestId;
+    const nextCloseReason =
+      patch.closeReason === undefined ? (current.closeReason ?? null) : patch.closeReason;
+    const nextSupersededBy =
+      patch.supersededByItemId === undefined
+        ? (current.supersededByItemId ?? null)
+        : patch.supersededByItemId;
+    const nextQuestion = patch.question === undefined ? (current.question ?? null) : patch.question;
     const res = this.db
       .prepare(
         `UPDATE captain_inbox
          SET state = ?,
              snooze_until = ?,
              reply_request_id = ?,
+             close_reason = ?,
+             superseded_by_item_id = ?,
+             question = ?,
              version = version + 1,
              updated_at = ?
          WHERE id = ? AND captain_id = ? AND version = ?`,
       )
-      .run(patch.state, nextSnooze, nextReplyReq, now, id, captainId, expectedVersion);
+      .run(
+        patch.state,
+        nextSnooze,
+        nextReplyReq,
+        nextCloseReason,
+        nextSupersededBy,
+        nextQuestion,
+        now,
+        id,
+        captainId,
+        expectedVersion,
+      );
     if (Number(res.changes) !== 1) return undefined;
     this.bumpRevision();
     return this.getInboxItem(id);

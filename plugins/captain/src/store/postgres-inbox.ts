@@ -7,7 +7,13 @@ import type {
   CaptainTriageState,
   CaptainTriageVerdict,
 } from '../model.ts';
-import type { CreateInboxItemInput } from './contract.ts';
+import type {
+  CreateInboxItemInput,
+  FindRecentParentDecisionInput,
+  ResolveInboxExternallyPatch,
+  SupersedeOpenL1InboxInput,
+  UpdateInboxStatePatch,
+} from './contract.ts';
 import { mapInboxRow, mapTriageRow, type RawInboxRow, type RawTriageRow } from './mappers.ts';
 import type { CaptainPgTables } from './migrations.ts';
 
@@ -48,8 +54,9 @@ export class PostgresCaptainInboxRepo {
          id, captain_id, owner_id, matter_id, matter_title, session_id, session_title,
          source_turn_id, event_cursor, bucket, priority, severity, source_kind,
          question, why_needs_user, evidence_json, options_json, triage_reason, verdict,
-         summary, detail_ref, state, snooze_until, reply_request_id, version, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, 'open', NULL, NULL, 1, $22, $23)
+         summary, detail_ref, peer_source_session_id, state, snooze_until, reply_request_id,
+         version, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, 'open', NULL, NULL, 1, $23, $24)
        ON CONFLICT (captain_id, session_id, source_turn_id) DO NOTHING
        RETURNING *`,
       [
@@ -74,6 +81,7 @@ export class PostgresCaptainInboxRepo {
         input.verdict ?? null,
         input.summary,
         input.detailRef ?? null,
+        input.peerSourceSessionId ?? null,
         now,
         now,
       ],
@@ -102,10 +110,13 @@ export class PostgresCaptainInboxRepo {
     captainId?: string;
     ownerId?: string;
     sessionId?: string;
+    peerSourceSessionId?: string;
     state?: CaptainInboxState;
+    states?: readonly CaptainInboxState[];
     verdict?: CaptainTriageVerdict;
     limit?: number;
   }): Promise<CaptainInboxItem[]> {
+    if (filter?.states !== undefined && filter.states.length === 0) return [];
     const clauses: string[] = [];
     const params: unknown[] = [];
     if (filter?.captainId) {
@@ -120,9 +131,17 @@ export class PostgresCaptainInboxRepo {
       params.push(filter.sessionId);
       clauses.push(`session_id = $${params.length}`);
     }
+    if (filter?.peerSourceSessionId) {
+      params.push(filter.peerSourceSessionId);
+      clauses.push(`peer_source_session_id = $${params.length}`);
+    }
     if (filter?.state) {
       params.push(filter.state);
       clauses.push(`state = $${params.length}`);
+    }
+    if (filter?.states && filter.states.length > 0) {
+      params.push([...filter.states]);
+      clauses.push(`state = ANY($${params.length}::text[])`);
     }
     if (filter?.verdict) {
       params.push(filter.verdict);
@@ -159,26 +178,135 @@ export class PostgresCaptainInboxRepo {
     return res.rows.map(mapInboxRow);
   }
 
+  async findInboxByReplyRequestId(
+    captainId: string,
+    replyRequestId: string,
+    sessionId?: string,
+  ): Promise<CaptainInboxItem | undefined> {
+    const cid = captainId.trim();
+    const reqId = replyRequestId.trim();
+    if (!cid || !reqId) return undefined;
+    const sid = sessionId?.trim();
+    const res = sid
+      ? await this.db.query<RawInboxRow>(
+          `SELECT * FROM ${this.tables.inbox}
+           WHERE captain_id = $1 AND reply_request_id = $2 AND session_id = $3
+           ORDER BY updated_at DESC LIMIT 1`,
+          [cid, reqId, sid],
+        )
+      : await this.db.query<RawInboxRow>(
+          `SELECT * FROM ${this.tables.inbox}
+           WHERE captain_id = $1 AND reply_request_id = $2
+           ORDER BY updated_at DESC LIMIT 1`,
+          [cid, reqId],
+        );
+    return res.rows[0] ? mapInboxRow(res.rows[0]) : undefined;
+  }
+
+  async findRecentParentDecisionByPeerSource(
+    input: FindRecentParentDecisionInput,
+  ): Promise<CaptainInboxItem | undefined> {
+    const cid = input.captainId.trim();
+    const peerSid = input.peerSourceSessionId.trim();
+    if (!cid || !peerSid) return undefined;
+    if (input.parentMatterIds !== undefined && input.parentMatterIds.length === 0) {
+      return undefined;
+    }
+
+    const params: unknown[] = [cid, peerSid, input.sinceIso];
+    let matterClause = '';
+    if (input.parentMatterIds && input.parentMatterIds.length > 0) {
+      const uniqueMatters = [
+        ...new Set(input.parentMatterIds.map((m) => m.trim()).filter(Boolean)),
+      ];
+      if (uniqueMatters.length === 0) return undefined;
+      params.push(uniqueMatters);
+      matterClause = ` AND matter_id = ANY($${params.length}::text[])`;
+    }
+
+    const res = await this.db.query<RawInboxRow>(
+      `SELECT * FROM ${this.tables.inbox}
+       WHERE captain_id = $1
+         AND peer_source_session_id = $2
+         AND verdict = 'decision'
+         AND state IN ('open', 'delegated', 'replied')
+         AND created_at >= $3${matterClause}
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      params,
+    );
+    return res.rows[0] ? mapInboxRow(res.rows[0]) : undefined;
+  }
+
+  async supersedeOpenL1InboxBySessions(
+    input: SupersedeOpenL1InboxInput,
+  ): Promise<CaptainInboxItem[]> {
+    const cid = input.captainId.trim();
+    const sessions = [...new Set(input.sessionIds.map((s) => s.trim()).filter(Boolean))];
+    if (!cid || sessions.length === 0) return [];
+
+    const now = new Date().toISOString();
+    const params: unknown[] = [
+      input.supersededByItemId,
+      input.closeReason,
+      now,
+      cid,
+      sessions,
+      input.sinceIso,
+      input.supersededByItemId,
+    ];
+    let excludeClause = '';
+    if (input.excludeItemId) {
+      params.push(input.excludeItemId);
+      excludeClause = ` AND id != $${params.length}`;
+    }
+
+    const res = await this.db.query<RawInboxRow>(
+      `UPDATE ${this.tables.inbox}
+       SET state = 'superseded',
+           superseded_by_item_id = $1,
+           close_reason = $2,
+           version = version + 1,
+           updated_at = $3
+       WHERE captain_id = $4
+         AND session_id = ANY($5::text[])
+         AND state = 'open'
+         AND reply_request_id IS NULL
+         AND created_at >= $6
+         AND source_kind = 'triage'
+         AND source_turn_id NOT LIKE 'approval:%'
+         AND source_turn_id NOT LIKE 'input:%'
+         AND source_turn_id NOT LIKE 'escalation:%'
+         AND id != $7${excludeClause}
+       RETURNING *`,
+      params,
+    );
+    if (res.rows.length > 0) {
+      await this.bumpRevision();
+    }
+    return res.rows.map(mapInboxRow);
+  }
+
   async resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
-      triageReason: string;
-    },
+    patch: ResolveInboxExternallyPatch,
   ): Promise<CaptainInboxItem | undefined> {
     const now = new Date().toISOString();
+    const closeReason = patch.closeReason ?? patch.triageReason ?? null;
+    const supersededBy = patch.supersededByItemId ?? null;
     const res = await this.db.query<RawInboxRow>(
       `UPDATE ${this.tables.inbox}
        SET state = $1,
-           triage_reason = $2,
+           close_reason = $2,
+           superseded_by_item_id = COALESCE($3, superseded_by_item_id),
            version = version + 1,
-           updated_at = $3
-       WHERE id = $4 AND captain_id = $5 AND state = 'open'
-         AND version = $6 AND reply_request_id IS NULL
+           updated_at = $4
+       WHERE id = $5 AND captain_id = $6 AND state = 'open'
+         AND version = $7 AND reply_request_id IS NULL
        RETURNING *`,
-      [patch.state, patch.triageReason, now, id, captainId, expectedVersion],
+      [patch.state, closeReason, supersededBy, now, id, captainId, expectedVersion],
     );
     if (!res.rows[0]) return undefined;
     await this.bumpRevision();
@@ -233,11 +361,7 @@ export class PostgresCaptainInboxRepo {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: CaptainInboxState;
-      snoozeUntil?: string | null;
-      replyRequestId?: string;
-    },
+    patch: UpdateInboxStatePatch,
   ): Promise<CaptainInboxItem | undefined> {
     const current = await this.getInboxItem(id);
     if (!current || current.captainId !== captainId || current.version !== expectedVersion) {
@@ -246,17 +370,39 @@ export class PostgresCaptainInboxRepo {
     const now = new Date().toISOString();
     const nextSnooze =
       patch.snoozeUntil === undefined ? (current.snoozeUntil ?? null) : patch.snoozeUntil;
-    const nextReplyReq = patch.replyRequestId ?? current.replyRequestId ?? null;
+    const nextReplyReq =
+      patch.replyRequestId === undefined ? (current.replyRequestId ?? null) : patch.replyRequestId;
+    const nextCloseReason =
+      patch.closeReason === undefined ? (current.closeReason ?? null) : patch.closeReason;
+    const nextSupersededBy =
+      patch.supersededByItemId === undefined
+        ? (current.supersededByItemId ?? null)
+        : patch.supersededByItemId;
+    const nextQuestion = patch.question === undefined ? (current.question ?? null) : patch.question;
     const res = await this.db.query<RawInboxRow>(
       `UPDATE ${this.tables.inbox}
        SET state = $1,
            snooze_until = $2,
            reply_request_id = $3,
+           close_reason = $4,
+           superseded_by_item_id = $5,
+           question = $6,
            version = version + 1,
-           updated_at = $4
-       WHERE id = $5 AND captain_id = $6 AND version = $7
+           updated_at = $7
+       WHERE id = $8 AND captain_id = $9 AND version = $10
        RETURNING *`,
-      [patch.state, nextSnooze, nextReplyReq, now, id, captainId, expectedVersion],
+      [
+        patch.state,
+        nextSnooze,
+        nextReplyReq,
+        nextCloseReason,
+        nextSupersededBy,
+        nextQuestion,
+        now,
+        id,
+        captainId,
+        expectedVersion,
+      ],
     );
     if (!res.rows[0]) return undefined;
     await this.bumpRevision();

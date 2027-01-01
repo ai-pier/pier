@@ -1,10 +1,12 @@
 import type { Detail, PierEvent } from '@ai-pier/core';
 import {
-  classifyUpstreamTurn,
+  classifyDiscourseAnalysis,
   inferTurnCategory,
+  inferTurnCategoryFromAnalysis,
   stripPoliteClosingQuestions,
   type CaptainTurnCategory,
 } from './inbox-rules.ts';
+import { cleanMarkdownText } from './markdown-text.ts';
 import type {
   CaptainDecisionCard,
   CaptainDecisionOption,
@@ -15,10 +17,9 @@ import type {
   CaptainInboxItem,
   CaptainInboxPriority,
   CaptainTriagePolicy,
-  CaptainTriageVerdict,
 } from './model.ts';
-import { cleanMarkdownText } from './markdown-text.ts';
 import { sanitizeProjectionText } from './redaction.ts';
+import { analyzeTurnDiscourse, type TurnDiscourseAnalysis } from './triage-analyzer.ts';
 
 export interface TriagePipelineInput {
   event: PierEvent;
@@ -30,6 +31,12 @@ export interface TriagePipelineInput {
   assistantText: string;
   detail?: Detail;
   policies: readonly CaptainTriagePolicy[];
+  /** Optional lineage hint: this turn directly acknowledges a Captain reply (`operationId === replyRequestId`). */
+  isReplyEcho?: boolean;
+  /** Optional lineage hint: normalized question fingerprint of the inbox item that was just replied to. */
+  repliedQuestionFingerprint?: string;
+  /** Optional lineage hint: an ancestor matter has an active lead managed by the same captain. */
+  hasManagedParentLead?: boolean;
 }
 
 export interface TriageDecisionOutcome {
@@ -76,6 +83,13 @@ interface L0Match {
   triageReason: string;
 }
 
+function l0Urgent(
+  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage'>,
+  triageReason: string,
+): L0Match {
+  return { sourceKind, severity: 'urgent', priority: 'urgent', triageReason };
+}
+
 export function evaluateL0HardGate(event: PierEvent, detail?: Detail): L0Match | undefined {
   const activityState = event.activity?.state ?? detail?.session?.activity?.state;
   const unresolvedApprovals = detail?.approvals?.filter((a) => !a.outcome) ?? [];
@@ -85,44 +99,17 @@ export function evaluateL0HardGate(event: PierEvent, detail?: Detail): L0Match |
     activityState === 'waiting-approval' ||
     unresolvedApprovals.length > 0
   ) {
-    return {
-      sourceKind: 'approval',
-      severity: 'urgent',
-      priority: 'urgent',
-      triageReason: 'l0_waiting_approval',
-    };
+    return l0Urgent('approval', 'l0_waiting_approval');
   }
-
-  if (
-    activityState === 'waiting-input' ||
-    (detail?.pendingQuestions && detail.pendingQuestions.length > 0)
-  ) {
-    return {
-      sourceKind: 'input',
-      severity: 'urgent',
-      priority: 'urgent',
-      triageReason: 'l0_waiting_input',
-    };
+  if (activityState === 'waiting-input' || (detail?.pendingQuestions?.length ?? 0) > 0) {
+    return l0Urgent('input', 'l0_waiting_input');
   }
-
   if (isEscalationEventType(event.type)) {
-    return {
-      sourceKind: 'escalation',
-      severity: 'urgent',
-      priority: 'urgent',
-      triageReason: 'l0_matter_escalated',
-    };
+    return l0Urgent('escalation', 'l0_matter_escalated');
   }
-
   if (event.type === 'turn.failed' || event.type === 'session.failed') {
-    return {
-      sourceKind: 'failed',
-      severity: 'urgent',
-      priority: 'urgent',
-      triageReason: 'l0_turn_failed',
-    };
+    return l0Urgent('failed', 'l0_turn_failed');
   }
-
   return undefined;
 }
 
@@ -138,7 +125,6 @@ function policyMatches(
 ): boolean {
   if (policy.captainId && policy.captainId !== ctx.captainId) return false;
   if (policy.matterId && policy.matterId !== ctx.matterId) return false;
-
   switch (policy.patternKind) {
     case 'matter':
       return policy.patternValue === ctx.matterId;
@@ -166,83 +152,34 @@ export function matchTriagePolicy(
   },
 ): CaptainTriagePolicy | undefined {
   const textLower = ctx.text.toLowerCase();
-  const matched = policies.filter((p) =>
-    policyMatches(p, {
-      captainId: ctx.captainId,
-      matterId: ctx.matterId,
-      textLower,
-      category: ctx.category,
-      sourceKind: ctx.sourceKind,
-    }),
-  );
+  const matched = policies.filter((p) => policyMatches(p, { ...ctx, textLower }));
   if (!matched.length) return undefined;
-
-  const rank = (p: CaptainTriagePolicy): number => {
-    if (p.patternKind === 'matter') return 3;
-    if (p.matterId) return 2;
-    return 1;
-  };
-  matched.sort((a, b) => {
-    const diff = rank(b) - rank(a);
-    if (diff !== 0) return diff;
-    return b.createdAt.localeCompare(a.createdAt);
-  });
+  const rank = (p: CaptainTriagePolicy): number =>
+    p.patternKind === 'matter' ? 3 : p.matterId ? 2 : 1;
+  matched.sort((a, b) => rank(b) - rank(a) || b.createdAt.localeCompare(a.createdAt));
   return matched[0];
 }
 
-function extractQuestion(
-  sourceKind: CaptainDecisionSourceKind,
+function extractL0Question(
+  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage'>,
   matterTitle: string,
-  text: string,
+  analysis: TurnDiscourseAnalysis,
   detail?: Detail,
 ): string {
   if (sourceKind === 'approval') {
     const approval = detail?.approvals?.find((a) => !a.outcome) ?? detail?.approvals?.[0];
-    const approvalDesc =
-      approval && approval.title.trim()
-        ? approval.title.trim()
-        : approval && approval.description.trim()
-          ? approval.description.trim()
-          : '';
-    if (approvalDesc) {
-      return sanitizeProjectionText(
-        `是否批准「${matterTitle}」执行：${approvalDesc}`,
-        180,
-        `「${matterTitle}」等待你的审批确认。`,
-      );
-    }
-    return sanitizeProjectionText(
-      `「${matterTitle}」正在等待你的审批确认。`,
-      180,
-      '任务正在等待审批确认。',
-    );
+    const desc = approval?.title.trim() || approval?.description.trim() || '';
+    const prompt = desc
+      ? `是否批准「${matterTitle}」执行：${desc}`
+      : `「${matterTitle}」正在等待你的审批确认。`;
+    return sanitizeProjectionText(prompt, 180, '任务正在等待审批确认。');
   }
-
   if (sourceKind === 'input') {
-    const q = detail?.pendingQuestions?.[0]?.questions?.[0];
-    const qText = q && q.title.trim() ? q.title.trim() : '';
-    if (qText) {
+    const qText = detail?.pendingQuestions?.[0]?.questions?.[0]?.title.trim() ?? '';
+    if (qText)
       return sanitizeProjectionText(qText, 180, `「${matterTitle}」需要你的输入才能继续。`);
-    }
   }
-
-  const core = stripPoliteClosingQuestions(text);
-  const lines = core
-    .split(/\r?\n/)
-    .map((l) => l.replace(/^[-*•\d.)\s]+/, '').trim())
-    .filter(Boolean);
-
-  const decisionLine =
-    lines.find((line) => /[？?]$/.test(line)) ??
-    lines.find((line) =>
-      /请确认|请拍板|请决定|是否|方案|选项|confirm|approve|choose|option|blocked/i.test(line),
-    ) ??
-    lines[0];
-
-  if (decisionLine) {
-    return sanitizeProjectionText(decisionLine, 180, `「${matterTitle}」需要你的确认。`);
-  }
-
+  if (analysis.extractedQuestion) return analysis.extractedQuestion;
   if (sourceKind === 'failed') {
     return sanitizeProjectionText(
       `「${matterTitle}」执行异常中断，需要确认下一步处理方式。`,
@@ -250,14 +187,11 @@ function extractQuestion(
       '任务执行异常中断，需要确认下一步处理方式。',
     );
   }
-  if (sourceKind === 'escalation') {
-    return sanitizeProjectionText(
-      `「${matterTitle}」已上报待拍板事项，请确认处理方向。`,
-      180,
-      '事项已上报，需要你的确认。',
-    );
-  }
-  return sanitizeProjectionText(`「${matterTitle}」需要你的确认。`, 180, '需要你的确认。');
+  return sanitizeProjectionText(
+    `「${matterTitle}」已上报待拍板事项，请确认处理方向。`,
+    180,
+    '事项已上报，需要你的确认。',
+  );
 }
 
 function buildWhyNeedsUser(
@@ -277,12 +211,8 @@ function buildWhyNeedsUser(
       if (category === 'high_risk_confirmation') {
         return '涉及高风险或不可逆操作，需经你明确确认后才能继续。';
       }
-      if (category === 'option_choice') {
-        return '存在未决方案取舍，需要你选定执行方向。';
-      }
-      if (category === 'blocker') {
-        return '当前推进存在阻塞或歧义，需要你提供决策或关键信息。';
-      }
+      if (category === 'option_choice') return '存在未决方案取舍，需要你选定执行方向。';
+      if (category === 'blocker') return '当前推进存在阻塞或歧义，需要你提供决策或关键信息。';
       return '事项主控发起了明确确认请求，需要你拍板。';
   }
 }
@@ -291,42 +221,26 @@ function extractEvidence(text: string, event: PierEvent, detail?: Detail): strin
   const out: string[] = [];
   const pushUnique = (raw: string | undefined) => {
     const clean = sanitizeProjectionText(raw, 200, '');
-    if (clean && !out.includes(clean) && out.length < 4) {
-      out.push(clean);
-    }
+    if (clean && !out.includes(clean) && out.length < 4) out.push(clean);
   };
-
   const failureDetail = event.lastFailure?.detail ?? detail?.lastFailure?.detail;
-  if (failureDetail) {
-    pushUnique(`异常信息：${failureDetail}`);
+  if (failureDetail) pushUnique(`异常信息：${failureDetail}`);
+  for (const app of (detail?.approvals ?? []).filter((a) => !a.outcome).slice(0, 2)) {
+    pushUnique(app.description || app.title || '待审批操作');
   }
-  if (detail?.approvals?.length) {
-    for (const app of detail.approvals.filter((a) => !a.outcome).slice(0, 2)) {
-      pushUnique(app.description || app.title || '待审批操作');
-    }
+  for (const pq of (detail?.pendingQuestions ?? []).slice(0, 2)) {
+    for (const q of pq.questions.slice(0, 2)) pushUnique(q.title);
   }
-  if (detail?.pendingQuestions?.length) {
-    for (const pq of detail.pendingQuestions.slice(0, 2)) {
-      for (const q of pq.questions.slice(0, 2)) {
-        pushUnique(q.title);
-      }
-    }
-  }
-
-  const lines = stripPoliteClosingQuestions(text)
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  for (const line of lines) {
+  for (const line of stripPoliteClosingQuestions(text).split(/\r?\n/)) {
     if (out.length >= 4) break;
-    pushUnique(line);
+    if (line.trim()) pushUnique(line.trim());
   }
   return out;
 }
 
-function extractDecisionOptions(
+function resolveDecisionOptions(
   sourceKind: CaptainDecisionSourceKind,
-  text: string,
+  analysis: TurnDiscourseAnalysis,
   detail?: Detail,
 ): CaptainDecisionOption[] {
   if (sourceKind === 'approval') {
@@ -342,7 +256,7 @@ function extractDecisionOptions(
   }
   if (sourceKind === 'input') {
     const qOpts = detail?.pendingQuestions?.[0]?.questions?.[0]?.options;
-    if (qOpts && qOpts.length > 0) {
+    if (qOpts?.length) {
       return qOpts.slice(0, 4).map((opt, idx) => ({
         id: opt.value || `option-${idx + 1}`,
         label: sanitizeProjectionText(opt.label, 80, `选项 ${idx + 1}`),
@@ -362,32 +276,7 @@ function extractDecisionOptions(
       { id: 'pause', label: '先暂停，稍后人工介入', effect: '停止自动重试，等待人工查看' },
     ];
   }
-
-  const extracted: CaptainDecisionOption[] = [];
-  const seenLabels = new Set<string>();
-  const optionLineRe =
-    /^\s*(?:[-*•]\s*)?(?:(方案|选项)\s*([A-Z1-9])|(?:Option)\s*([A-Z1-9]))\s*[:：\-—]?\s*(.*)$/i;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const match = optionLineRe.exec(rawLine);
-    if (!match) continue;
-    const key = (match[2] ?? match[3] ?? '').toUpperCase();
-    const desc = sanitizeProjectionText(match[4], 64, '');
-    const prefix = match[1] ? `${match[1]} ${key}` : `Option ${key}`;
-    const label = desc ? `${prefix}：${desc}` : prefix;
-    if (seenLabels.has(prefix)) continue;
-    seenLabels.add(prefix);
-    extracted.push({
-      id: `option-${key.toLowerCase()}`,
-      label,
-      ...(extracted.length === 0 && { recommended: true }),
-    });
-    if (extracted.length >= 4) break;
-  }
-
-  if (extracted.length >= 2) {
-    return extracted;
-  }
-
+  if (analysis.options.length >= 2) return analysis.options;
   return [
     {
       id: 'confirm',
@@ -400,16 +289,47 @@ function extractDecisionOptions(
 }
 
 export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipelineOutcome {
-  const { event, captainId, matterId, matterTitle, assistantText, detail, policies } = input;
+  const {
+    event,
+    captainId,
+    matterId,
+    matterTitle,
+    assistantText,
+    detail,
+    policies,
+    isReplyEcho,
+    repliedQuestionFingerprint,
+    hasManagedParentLead,
+  } = input;
+
+  const analysis = analyzeTurnDiscourse(assistantText);
+  const digest = (
+    verdict: 'digest' | 'ignore',
+    kind: CaptainDigestEntryKind,
+    triageReason: string,
+    fallbackSummary: string,
+    needsLook = false,
+    matchedPolicyId?: string,
+  ): TriageDigestOutcome => ({
+    verdict,
+    title: sanitizeProjectionText(matterTitle, 80, '事项进展'),
+    summary: sanitizeProjectionText(
+      stripPoliteClosingQuestions(assistantText),
+      280,
+      fallbackSummary,
+    ),
+    kind,
+    needsLook,
+    triageReason,
+    ...(matchedPolicyId && { matchedPolicyId }),
+  });
 
   // 1. L0 Hard Gate (0-Token, synchronous): approval / input / escalation / fatal failure.
+  //    Never suppressed by L1 echo, parent-handoff, or no-actionable-question downgrade gates.
   const l0 = evaluateL0HardGate(event, detail);
   if (l0) {
-    const category = inferTurnCategory(assistantText);
-    const question = extractQuestion(l0.sourceKind, matterTitle, assistantText, detail);
-    const whyNeedsUser = buildWhyNeedsUser(l0.sourceKind, category);
-    const evidence = extractEvidence(assistantText, event, detail);
-    const options = extractDecisionOptions(l0.sourceKind, assistantText, detail);
+    const category = inferTurnCategoryFromAnalysis(analysis);
+    const question = extractL0Question(l0.sourceKind, matterTitle, analysis, detail);
     const summary =
       assistantText.length > 2000 ? assistantText.slice(0, 1999) + '…' : assistantText || question;
     return {
@@ -419,15 +339,15 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
       severity: l0.severity,
       sourceKind: l0.sourceKind,
       question,
-      whyNeedsUser,
-      evidence,
-      options,
+      whyNeedsUser: buildWhyNeedsUser(l0.sourceKind, category),
+      evidence: extractEvidence(assistantText, event, detail),
+      options: resolveDecisionOptions(l0.sourceKind, analysis, detail),
       triageReason: l0.triageReason,
       summary,
     };
   }
 
-  const rule = classifyUpstreamTurn({ eventType: event.type, text: assistantText });
+  const rule = classifyDiscourseAnalysis({ eventType: event.type, analysis });
 
   // 2. L1 Step 1: Match persisted triage policies first (0 tokens, zero interruption).
   const matchedPolicy = matchTriagePolicy(policies, {
@@ -437,48 +357,85 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
     category: rule.category,
     sourceKind: 'triage',
   });
-
   if (matchedPolicy && (matchedPolicy.action === 'digest' || matchedPolicy.action === 'ignore')) {
-    const cleanSummary = sanitizeProjectionText(
-      stripPoliteClosingQuestions(assistantText),
-      280,
+    return digest(
+      matchedPolicy.action,
+      'filtered',
+      `policy:${matchedPolicy.id}`,
       `${matterTitle} 有一条进展更新。`,
+      false,
+      matchedPolicy.id,
     );
-    return {
-      verdict: matchedPolicy.action,
-      title: sanitizeProjectionText(matterTitle, 80, '事项进展'),
-      summary: cleanSummary,
-      kind: 'filtered',
-      needsLook: false,
-      triageReason: `policy:${matchedPolicy.id}`,
-      matchedPolicyId: matchedPolicy.id,
-    };
   }
 
-  // 3. L1 Step 2: Deterministic progress/completion/polite replies -> digest_archive.
+  // 3. L1 Step 2: Reply-echo strict gate (breaks confirmation -> acknowledgment echo loops).
+  if (isReplyEcho && matchedPolicy?.action !== 'decision') {
+    const sameQuestionEcho =
+      Boolean(repliedQuestionFingerprint) &&
+      Boolean(analysis.questionFingerprint) &&
+      analysis.questionFingerprint === repliedQuestionFingerprint;
+    const pureEchoReceipt =
+      analysis.speechAct.isAcknowledgmentOrReceipt &&
+      !analysis.speechAct.hasUserChoicePrompt &&
+      !analysis.speechAct.hasUserConfirmPrompt;
+    if (sameQuestionEcho || pureEchoReceipt) {
+      return digest(
+        'digest',
+        'progress',
+        'echo_receipt_after_reply',
+        `${matterTitle} 已确认回执并继续推进。`,
+      );
+    }
+  }
+
+  // 4. L1 Step 3: Child unilateral handoff to a co-managed parent lead -> silent digest.
+  if (
+    hasManagedParentLead &&
+    matchedPolicy?.action !== 'decision' &&
+    analysis.speechAct.isUnilateralParentHandoff &&
+    !analysis.speechAct.hasUserChoicePrompt &&
+    !analysis.speechAct.hasUserConfirmPrompt
+  ) {
+    return digest(
+      'digest',
+      'progress',
+      'child_handoff_to_parent',
+      `${matterTitle} 已单向汇报父主控。`,
+    );
+  }
+
+  // 5. L1 Step 4: Deterministic progress/completion/receipt/polite replies -> digest_archive.
   if (rule.verdict !== 'decision' && matchedPolicy?.action !== 'decision') {
-    const cleanSummary = sanitizeProjectionText(
-      stripPoliteClosingQuestions(assistantText),
-      280,
+    return digest(
+      rule.verdict,
+      rule.digestKind ?? 'progress',
+      rule.reason,
+      `${matterTitle} 进展已归档。`,
+      Boolean(rule.notableMilestone),
+    );
+  }
+
+  // 6. L1 Hard Invariant: never surface an L1 decision card without a substantive question
+  //    (no `lines[0]` or colon lead-in fallback). Force downgrade to digest instead.
+  if (!analysis.extractedQuestion && matchedPolicy?.action !== 'decision') {
+    return digest(
+      'digest',
+      'progress',
+      'no_actionable_question_downgraded',
       `${matterTitle} 进展已归档。`,
     );
-    return {
-      verdict: rule.verdict,
-      title: sanitizeProjectionText(matterTitle, 80, '事项进展'),
-      summary: cleanSummary,
-      kind: rule.digestKind ?? 'progress',
-      needsLook: Boolean(rule.notableMilestone),
-      triageReason: rule.reason,
-    };
   }
 
-  // 4. L1 Step 3: Genuine decision candidate -> structured CaptainDecisionCard.
+  // 7. L1 Step 5: Genuine decision candidate -> structured CaptainDecisionCard.
   const severity: CaptainDecisionSeverity =
     rule.category === 'high_risk_confirmation' ? 'urgent' : 'decision';
-  const question = extractQuestion('triage', matterTitle, assistantText, detail);
-  const whyNeedsUser = buildWhyNeedsUser('triage', rule.category);
-  const evidence = extractEvidence(assistantText, event, detail);
-  const options = extractDecisionOptions('triage', assistantText);
+  const question =
+    analysis.extractedQuestion ??
+    sanitizeProjectionText(
+      `「${matterTitle}」触发了自定义决策策略，请查看原会话确认。`,
+      180,
+      '请查看原会话确认。',
+    );
   const summary =
     assistantText.length > 2000 ? assistantText.slice(0, 1999) + '…' : assistantText || question;
 
@@ -489,9 +446,9 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
     severity,
     sourceKind: 'triage',
     question,
-    whyNeedsUser,
-    evidence,
-    options,
+    whyNeedsUser: buildWhyNeedsUser('triage', rule.category),
+    evidence: extractEvidence(assistantText, event, detail),
+    options: resolveDecisionOptions('triage', analysis),
     triageReason: matchedPolicy ? `policy:${matchedPolicy.id}` : rule.reason,
     summary,
   };
@@ -521,22 +478,15 @@ export function inboxItemToDecisionCard(item: CaptainInboxItem): CaptainDecision
     180,
     `「${item.matterTitle}」需要你的确认。`,
   );
-  const whyNeedsUser = sanitizeProjectionText(
-    item.whyNeedsUser ?? buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary)),
-    180,
-    buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary)),
-  );
-  const rawEvidence =
-    item.evidence && item.evidence.length > 0
-      ? item.evidence
-      : [sanitizeProjectionText(item.summary, 200, '详见原会话上下文。')];
-  const evidence = rawEvidence
-    .map((line) => cleanMarkdownText(line))
-    .filter((line) => line.length > 0);
-  const rawOptions =
-    item.options && item.options.length > 0
-      ? item.options
-      : extractDecisionOptions(sourceKind, item.summary);
+  const fallbackWhy = buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary));
+  const whyNeedsUser = sanitizeProjectionText(item.whyNeedsUser ?? fallbackWhy, 180, fallbackWhy);
+  const rawEvidence = item.evidence?.length
+    ? item.evidence
+    : [sanitizeProjectionText(item.summary, 200, '详见原会话上下文。')];
+  const evidence = rawEvidence.map((line) => cleanMarkdownText(line)).filter(Boolean);
+  const rawOptions = item.options?.length
+    ? item.options
+    : resolveDecisionOptions(sourceKind, analyzeTurnDiscourse(item.summary));
   const options = rawOptions.map((opt) => ({
     ...opt,
     label: cleanMarkdownText(opt.label) || opt.label,

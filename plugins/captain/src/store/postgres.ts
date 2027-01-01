@@ -34,9 +34,13 @@ import type {
   CreateRouteInput,
   CreateTriagePolicyInput,
   CreateTurnInput,
+  FindRecentParentDecisionInput,
   LegacyInboxBackfillOptions,
   LegacyInboxBackfillResult,
+  ResolveInboxExternallyPatch,
+  SupersedeOpenL1InboxInput,
   UpdateCaptainInput,
+  UpdateInboxStatePatch,
   UpdateRouteInput,
 } from './contract.ts';
 import { backfillPostgresLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
@@ -401,7 +405,9 @@ export class PostgresCaptainStore implements CaptainStore {
     captainId?: string;
     ownerId?: string;
     sessionId?: string;
+    peerSourceSessionId?: string;
     state?: CaptainInboxState;
+    states?: readonly CaptainInboxState[];
     verdict?: CaptainTriageVerdict;
     limit?: number;
   }): Promise<CaptainInboxItem[]> {
@@ -413,14 +419,26 @@ export class PostgresCaptainStore implements CaptainStore {
   listOpenInboxByDelegation(delegationId: string): Promise<CaptainInboxItem[]> {
     return this.inbox.listOpenInboxByDelegation(delegationId);
   }
+  findInboxByReplyRequestId(
+    captainId: string,
+    replyRequestId: string,
+    sessionId?: string,
+  ): Promise<CaptainInboxItem | undefined> {
+    return this.inbox.findInboxByReplyRequestId(captainId, replyRequestId, sessionId);
+  }
+  findRecentParentDecisionByPeerSource(
+    input: FindRecentParentDecisionInput,
+  ): Promise<CaptainInboxItem | undefined> {
+    return this.inbox.findRecentParentDecisionByPeerSource(input);
+  }
+  supersedeOpenL1InboxBySessions(input: SupersedeOpenL1InboxInput): Promise<CaptainInboxItem[]> {
+    return this.inbox.supersedeOpenL1InboxBySessions(input);
+  }
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
-      triageReason: string;
-    },
+    patch: ResolveInboxExternallyPatch,
   ): Promise<CaptainInboxItem | undefined> {
     return this.inbox.resolveInboxExternally(id, captainId, expectedVersion, patch);
   }
@@ -449,7 +467,7 @@ export class PostgresCaptainStore implements CaptainStore {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: { state: CaptainInboxState; snoozeUntil?: string | null; replyRequestId?: string },
+    patch: UpdateInboxStatePatch,
   ) {
     return this.inbox.updateInboxState(id, captainId, expectedVersion, patch);
   }

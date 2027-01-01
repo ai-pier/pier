@@ -120,6 +120,7 @@ export * from './role-pointer.ts';
 export * from './scope.ts';
 export * from './redaction.ts';
 export * from './markdown-text.ts';
+export * from './triage-analyzer.ts';
 export * from './inbox-rules.ts';
 export * from './inbox-reconciliation.ts';
 export * from './escalation-card.ts';
@@ -135,8 +136,12 @@ export { SqliteCaptainStore } from './store/sqlite.ts';
 export { PostgresCaptainStore } from './store/postgres.ts';
 export type {
   CaptainStore,
+  FindRecentParentDecisionInput,
   LegacyInboxBackfillOptions,
   LegacyInboxBackfillResult,
+  ResolveInboxExternallyPatch,
+  SupersedeOpenL1InboxInput,
+  UpdateInboxStatePatch,
 } from './store/contract.ts';
 
 export const captainPlugin = createCaptainPlugin();

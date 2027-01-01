@@ -286,6 +286,9 @@ export interface RawInboxRow extends Record<string, unknown> {
   state: string;
   snooze_until: string | null;
   reply_request_id: string | null;
+  peer_source_session_id?: string | null;
+  superseded_by_item_id?: string | null;
+  close_reason?: string | null;
   version: number | string;
   created_at: string;
   updated_at: string;
@@ -319,6 +322,9 @@ export function mapInboxRow(row: RawInboxRow): CaptainInboxItem {
     state: row.state as CaptainInboxState,
     ...(row.snooze_until && { snoozeUntil: row.snooze_until }),
     ...(row.reply_request_id && { replyRequestId: row.reply_request_id }),
+    ...(row.peer_source_session_id && { peerSourceSessionId: row.peer_source_session_id }),
+    ...(row.superseded_by_item_id && { supersededByItemId: row.superseded_by_item_id }),
+    ...(row.close_reason && { closeReason: row.close_reason }),
     version: Number(row.version),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
