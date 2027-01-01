@@ -3,6 +3,7 @@ import { open } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { brotliCompress, constants as zlibConstants, gzip } from 'node:zlib';
 import type { FastifyBaseLogger, FastifyReply, FastifyRequest } from 'fastify';
+import { PierError } from '@ai-pier/core';
 import type { PierPlugin, PierPluginSummary } from '@ai-pier/core/plugin';
 import { parseAcceptEncoding, type SupportedEncoding } from './compression.ts';
 
@@ -241,7 +242,18 @@ export async function sendCompressedPluginAsset(
     return reply.code(406).send();
   }
 
-  const handle = await open(file, 'r');
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(file, 'r');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      pluginMetaCache.delete(file);
+      reply.header('Cache-Control', 'no-store');
+      throw new PierError('not_found', 'Plugin asset not found', 404);
+    }
+    throw error;
+  }
   try {
     const fileStat = await handle.stat({ bigint: true });
     const fingerprint = fingerprintFromStat(fileStat);

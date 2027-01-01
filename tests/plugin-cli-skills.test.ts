@@ -1317,3 +1317,51 @@ test('upgrading or removing a server/web plugin preserves its install-* director
   assert.equal(dirsAfterSweep.length, 1);
   assert.notEqual(dirsAfterSweep[0], dirsAfterV1[0]);
 });
+
+test('sendCompressedPluginAsset maps missing asset ENOENT/ENOTDIR to 404 with no-store instead of 500', async () => {
+  const { readPluginAssetMeta, sendCompressedPluginAsset } =
+    await import('../apps/daemon/src/server/plugin-asset-cache.ts');
+  const { PierError } = await import('../packages/core/src/index.ts');
+
+  const dir = await mkdtemp(join(tmpdir(), 'pier-asset-enoent-'));
+  const filePath = join(dir, 'entry.js');
+  await writeFile(filePath, 'export const version = 1;\n', 'utf8');
+
+  const metaBefore = await readPluginAssetMeta(filePath);
+  assert.ok(metaBefore?.hash);
+
+  await rm(filePath, { force: true });
+
+  const headers = new Map<string, string>();
+  const fakeReq = {
+    headers: { 'accept-encoding': 'gzip, br' },
+    query: { v: metaBefore.hash },
+  } as unknown as Parameters<typeof sendCompressedPluginAsset>[0];
+  const fakeReply = {
+    getHeader(name: string) {
+      return headers.get(name.toLowerCase());
+    },
+    header(name: string, value: string) {
+      headers.set(name.toLowerCase(), value);
+      return fakeReply;
+    },
+    type() {
+      return fakeReply;
+    },
+    code() {
+      return fakeReply;
+    },
+    send() {
+      return fakeReply;
+    },
+  } as unknown as Parameters<typeof sendCompressedPluginAsset>[1];
+
+  await assert.rejects(
+    () => sendCompressedPluginAsset(fakeReq, fakeReply, filePath, 'text/javascript; charset=utf-8'),
+    (err: unknown) => err instanceof PierError && err.code === 'not_found' && err.status === 404,
+  );
+  assert.equal(headers.get('cache-control'), 'no-store');
+  assert.equal(await readPluginAssetMeta(filePath), undefined);
+
+  await rm(dir, { recursive: true, force: true });
+});
