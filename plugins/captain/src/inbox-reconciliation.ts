@@ -1,5 +1,11 @@
 import { PierError, type Detail } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
+import {
+  PARENT_DECISION_CAUSAL_WINDOW_MS,
+  SUPERSEDED_BY_PARENT_CLOSE_REASON,
+  isSyntheticUserEnvelopeMessage,
+  supersedeChildDecisionsByParent,
+} from './collector-lineage.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import {
   CAPTAIN_DEFAULT_OWNER_ID,
@@ -127,34 +133,35 @@ export function evaluateOpenItemExternalResolution(params: {
         break;
       }
     }
+    let sawNewerNonSyntheticTurn = false;
     if (lastSourceMsgIdx >= 0) {
       for (let i = lastSourceMsgIdx + 1; i < messages.length; i += 1) {
         const msg = messages[i];
         if (!msg || msg.provisional) continue;
         if (msg.role === 'user') {
+          if (isSyntheticUserEnvelopeMessage(msg)) continue;
           return {
             state: 'resolved_externally',
             reason: 'auto_close:user_replied_in_origin',
           };
         }
         if (msg.turnId && msg.turnId !== item.sourceTurnId) {
-          return {
-            state: 'superseded',
-            reason: 'auto_close:superseded_by_newer_turn',
-          };
+          sawNewerNonSyntheticTurn = true;
         }
       }
     }
 
     const sourceTurnIdx = turns.findIndex((t) => t.id === item.sourceTurnId);
-    if (sourceTurnIdx >= 0 && sourceTurnIdx < turns.length - 1) {
+    const hasCompletedNewerTurn =
+      sourceTurnIdx >= 0 && turns.slice(sourceTurnIdx + 1).some((t) => t.status !== 'running');
+    if (sawNewerNonSyntheticTurn || hasCompletedNewerTurn) {
       return {
         state: 'superseded',
         reason: 'auto_close:superseded_by_newer_turn',
       };
     }
     if (lastSourceMsgIdx >= 0 || sourceTurnIdx >= 0) {
-      // Source turn is still the latest turn in the session with no later user message.
+      // Source turn is still the latest turn in the session with no later human user message.
       return undefined;
     }
   }
@@ -164,6 +171,7 @@ export function evaluateOpenItemExternalResolution(params: {
   const itemCreatedMs = parseMs(item.createdAt);
   if (Number.isFinite(itemCreatedMs)) {
     let sawAnyMessageTimestamp = false;
+    let sawNewerNonSyntheticTurn = false;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
       const msg = messages[i];
       if (!msg || msg.provisional) continue;
@@ -172,17 +180,21 @@ export function evaluateOpenItemExternalResolution(params: {
       sawAnyMessageTimestamp = true;
       if (msgMs <= itemCreatedMs) continue;
       if (msg.role === 'user') {
+        if (isSyntheticUserEnvelopeMessage(msg)) continue;
         return {
           state: 'resolved_externally',
           reason: 'auto_close:user_replied_in_origin',
         };
       }
       if (!isSyntheticTurn && msg.turnId && msg.turnId !== item.sourceTurnId) {
-        return {
-          state: 'superseded',
-          reason: 'auto_close:superseded_by_newer_turn',
-        };
+        sawNewerNonSyntheticTurn = true;
       }
+    }
+    if (sawNewerNonSyntheticTurn) {
+      return {
+        state: 'superseded',
+        reason: 'auto_close:superseded_by_newer_turn',
+      };
     }
 
     // Some adapters omit per-message `at` timestamps. If the source turn is no longer
@@ -197,7 +209,11 @@ export function evaluateOpenItemExternalResolution(params: {
       sessionUpdatedMs > itemCreatedMs
     ) {
       const hasNewerUserMsg = messages.some(
-        (m) => !m.provisional && m.role === 'user' && m.turnId !== item.sourceTurnId,
+        (m) =>
+          !m.provisional &&
+          m.role === 'user' &&
+          !isSyntheticUserEnvelopeMessage(m) &&
+          m.turnId !== item.sourceTurnId,
       );
       return hasNewerUserMsg
         ? { state: 'resolved_externally', reason: 'auto_close:user_replied_in_origin' }
@@ -300,7 +316,7 @@ export class CaptainInboxReconciler {
   ): Promise<boolean> {
     const updated = await this.store.resolveInboxExternally(item.id, item.captainId, item.version, {
       state: decision.state,
-      triageReason: decision.reason,
+      closeReason: decision.reason,
     });
     if (!updated) return false;
     await this.events.emit({
@@ -313,10 +329,29 @@ export class CaptainInboxReconciler {
         itemId: updated.id,
         matterId: updated.matterId,
         state: updated.state,
-        triageReason: decision.reason,
+        closeReason: decision.reason,
+        ...(updated.triageReason && { triageReason: updated.triageReason }),
       },
     });
     return true;
+  }
+
+  async supersedeChildrenConsolidatedByParent(params: {
+    captainId: string;
+    parentItemId: string;
+    childSessionIds: readonly string[];
+    causalWindowMs?: number;
+    closeReason?: string;
+  }): Promise<CaptainInboxItem[]> {
+    return supersedeChildDecisionsByParent({
+      store: this.store,
+      events: this.events,
+      captainId: params.captainId,
+      parentItemId: params.parentItemId,
+      childSessionIds: params.childSessionIds,
+      causalWindowMs: params.causalWindowMs ?? PARENT_DECISION_CAUSAL_WINDOW_MS,
+      closeReason: params.closeReason ?? SUPERSEDED_BY_PARENT_CLOSE_REASON,
+    });
   }
 
   async resolveByDelegationTerminal(
