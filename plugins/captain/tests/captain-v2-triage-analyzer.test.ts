@@ -724,6 +724,21 @@ test('SQLite + PGlite/PostgreSQL v3 -> v4 migration, partial indexes, close_reas
       ('captain', 3, '003_captain_v2_inbox_session_state_idx');
     CREATE TABLE public.pier_captain_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO public.pier_captain_meta (key, value) VALUES ('revision', '10');
+    CREATE TABLE public.pier_captain_captains (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE public.pier_captain_generations (
+      captain_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (captain_id, generation)
+    );
     CREATE TABLE public.pier_captain_inbox (
       id TEXT PRIMARY KEY,
       captain_id TEXT NOT NULL,

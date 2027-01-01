@@ -126,6 +126,21 @@ test('v1 -> v2 auto-migration symmetry (SQLite + PGlite): legacy inbox upgrades 
     VALUES ('captain', 1, '001_captain_initial');
     CREATE TABLE public.pier_captain_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     INSERT INTO public.pier_captain_meta (key, value) VALUES ('revision', '5');
+    CREATE TABLE public.pier_captain_captains (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE public.pier_captain_generations (
+      captain_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (captain_id, generation)
+    );
     CREATE TABLE public.pier_captain_inbox (
       id TEXT PRIMARY KEY,
       captain_id TEXT NOT NULL,
