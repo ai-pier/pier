@@ -226,6 +226,7 @@ export class ParentEscalationNotifier {
   private loadBacklog(filter: {
     skipParentSessionIds?: ReadonlySet<string>;
     onlyParentSessionId?: string;
+    loadedPendingIds?: string[];
   }): Promise<{ loadedPendingIds: string[] }> {
     return loadParentEscalationBacklog({
       store: this.store,
@@ -267,10 +268,9 @@ export class ParentEscalationNotifier {
         const hadPending = this.pendingBacklog;
         const hadDeferred = this.deferredBacklog;
         this.pendingBacklog = this.deferredBacklog = false;
+        const loadedPendingIds: string[] = [];
         try {
-          const { loadedPendingIds } = await this.loadBacklog({
-            skipParentSessionIds: this.knownBusyParents,
-          });
+          await this.loadBacklog({ skipParentSessionIds: this.knownBusyParents, loadedPendingIds });
           if (this.isStopping()) {
             this.pendingBacklog ||= hadPending;
             this.deferredBacklog ||= hadDeferred;
@@ -278,8 +278,9 @@ export class ParentEscalationNotifier {
           }
           if (loadedPendingIds.length > 0) this.scheduleNextFlush();
         } catch (error) {
-          this.pendingBacklog ||= hadPending;
+          this.pendingBacklog = true;
           this.deferredBacklog ||= hadDeferred;
+          if (!this.isStopping() && loadedPendingIds.length > 0) this.scheduleNextFlush();
           this.logWarn('backlog_refill_failed', error);
           return;
         }
@@ -421,12 +422,13 @@ export class ParentEscalationNotifier {
       if (!entry.parentMatterId || activeMatters.has(entry.parentMatterId)) deferredMatches += 1;
     }
 
-    let recoveredIds: string[] = [];
+    const recoveredIds: string[] = [];
     if (deferredMatches < MAX_PARENT_ESCALATION_BATCH && hasBacklog()) {
+      const filter = { onlyParentSessionId: idleSessionId, loadedPendingIds: recoveredIds };
       try {
-        recoveredIds = (await this.loadBacklog({ onlyParentSessionId: idleSessionId }))
-          .loadedPendingIds;
+        await this.loadBacklog(filter);
       } catch (error) {
+        this.pendingBacklog = this.deferredBacklog = true;
         this.logWarn('backlog_refill_failed', error, { parentCoordinatorSessionId: idleSessionId });
       }
       if (this.isStopping()) return;

@@ -312,10 +312,11 @@ export async function loadParentEscalationBacklog(p: {
   debounceMs: number;
   skipParentSessionIds?: ReadonlySet<string>;
   onlyParentSessionId?: string;
+  loadedPendingIds?: string[];
   onPendingOverflow: () => void;
   onDeferredOverflow: () => void;
 }): Promise<{ loadedPendingIds: string[] }> {
-  const loadedPendingIds: string[] = [];
+  const loadedPendingIds = p.loadedPendingIds ?? [];
   if (p.isStopping()) return { loadedPendingIds };
 
   const cachedStore = createCachedParentTargetStore(p.store);

@@ -3342,3 +3342,274 @@ for (const backend of ['sqlite', 'postgres'] as const) {
     assert.equal(notifier.hasPendingTimers(), false);
   });
 }
+
+// ============================================================================
+// P1-02 (Partial-Failure Recovery & Auto-Refill) [SQLite + PGlite]:
+//       1) `onSupervisorIdle(B)` mid-recovery error in `listClaimedEscalationAlerts`
+//          still delivers `delB` already loaded into `pending` (0 stranded pending),
+//          and auto-refills after `delB` settles to also deliver `delBClaimed`.
+//       2) `recoverPending()` mid-recovery error still schedules & delivers
+//          already-loaded `pending` entries and auto-refills remaining claimed backlog.
+//       3) `onSupervisorIdle(B)` mid-recovery error while B turns busy again evicts
+//          loaded entries cleanly out of `pending` (0 premature send, 0 stranded entry)
+//          and delivers once B becomes idle again.
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`P1-02 partial-failure [${backend}]: mid-recovery listClaimedEscalationAlerts error preserves loaded pending entries, self-heals backlog, and respects mid-flight busy transition`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-p1-02-partial-fail');
+    const store = await openStore();
+    t.after(() => store.close());
+
+    const parentA = `codex.local.p102pf-parent-a-${backend}`;
+    const childSupA = `codex.local.p102pf-sup-a-${backend}`;
+    const parentB = `codex.local.p102pf-parent-b-${backend}`;
+    const childSupB = `codex.local.p102pf-sup-b-${backend}`;
+
+    const parentMatterA = await store.createMatter({ title: 'PF Parent A' });
+    const childMatterA = await store.createMatter({
+      title: 'PF Child A',
+      parentId: parentMatterA.id,
+    });
+    await store.assignSession(parentMatterA.id, {
+      sessionId: parentA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(childMatterA.id, {
+      sessionId: childSupA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const parentMatterB = await store.createMatter({ title: 'PF Parent B' });
+    const childMatterB = await store.createMatter({
+      title: 'PF Child B',
+      parentId: parentMatterB.id,
+    });
+    await store.assignSession(parentMatterB.id, {
+      sessionId: parentB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(childMatterB.id, {
+      sessionId: childSupB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    let activityA: Activity = { state: 'running' };
+    let activityB: Activity = { state: 'running' };
+    const h = createMockHost([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+
+    const deliveredB: string[] = [];
+    h.setSendHandler(async (sessionId, text) => {
+      const matches = [...text.matchAll(/^- delegationId=([^\s|]+)/gm)];
+      for (const m of matches) {
+        if (sessionId === parentB) deliveredB.push(m[1]!);
+      }
+      return { nativeId: sessionId, sessionId, turnId: `turn-pf-${h.sent.length}` };
+    });
+
+    let onListClaimedHook: (() => void) | undefined;
+    const wrappedStore = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === 'listClaimedEscalationAlerts') {
+          return async (...args: unknown[]) => {
+            if (onListClaimedHook) {
+              const hook = onListClaimedHook;
+              onListClaimedHook = undefined;
+              hook();
+            }
+            return (
+              target.listClaimedEscalationAlerts as (...a: unknown[]) => Promise<unknown>
+            ).apply(target, args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+
+    const notifier = new ParentEscalationNotifier(wrappedStore, h.host, {
+      debounceMs: 5,
+      getActivity: (id) =>
+        id === parentA ? activityA : id === parentB ? activityB : { state: 'idle' },
+      stopped: () => false,
+    });
+    t.after(() => notifier.close());
+
+    const raisedAt = new Date().toISOString();
+    const createSystemEscalation = async (
+      matterId: string,
+      sup: string,
+      worker: string,
+      goal: string,
+    ) => {
+      const del = await store.createDelegation({
+        matterId,
+        supervisorSessionId: sup,
+        childSessionId: worker,
+        goal,
+      });
+      return (await store.transitionDelegation(del.id, {
+        status: 'needs-human',
+        escalation: { reason: `Escalation ${goal}`, raisedBy: 'system', raisedAt },
+        bumpEscalationRevision: true,
+      }))!;
+    };
+
+    // 1. Fill all 256 `deferred` slots with busy A, then overflow B (unalerted + claimed).
+    for (let i = 0; i < MAX_DEFERRED_ENTRIES; i++) {
+      const escA = await createSystemEscalation(
+        childMatterA.id,
+        childSupA,
+        `worker-pf-a-${i}`,
+        `PF A #${i}`,
+      );
+      notifier.observe(escA);
+    }
+    await waitFor(
+      () =>
+        notifier.pendingCount() === 0 &&
+        notifier.queuedCount() === 0 &&
+        notifier.deferredCount() === MAX_DEFERRED_ENTRIES,
+      10_000,
+    );
+
+    const delB1 = await createSystemEscalation(childMatterB.id, childSupB, 'worker-pf-b-1', 'B1');
+    const delBClaimed = await createSystemEscalation(
+      childMatterB.id,
+      childSupB,
+      'worker-pf-b-claimed',
+      'B-Claimed',
+    );
+    await store.claimDelegationEscalationAlert(
+      delBClaimed.id,
+      delBClaimed.escalationRevision,
+      `req-pf-claimed-${randomUUID()}`,
+    );
+    notifier.observe(delB1);
+    await waitFor(() => notifier.pendingCount() === 0 && notifier.hasRecoveryBacklog(), 10_000);
+
+    // Part 1: B turns idle while `listClaimedEscalationAlerts` throws ONCE mid-recovery.
+    onListClaimedHook = () => {
+      throw new Error('transient DB timeout in listClaimedEscalationAlerts (idle)');
+    };
+    activityB = { state: 'idle' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+    await notifier.onSupervisorIdle(parentB);
+
+    // `delB1` must be delivered immediately AND its completion auto-refills `delBClaimed`!
+    await waitFor(() => deliveredB.length === 2, 10_000);
+    assert.deepEqual(new Set(deliveredB), new Set([delB1.id, delBClaimed.id]));
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.hasPendingTimers(), false);
+    assert.equal(
+      delegationEscalationAlertState(await store.requireDelegation(delB1.id)),
+      'delivered',
+    );
+    assert.equal(
+      delegationEscalationAlertState(await store.requireDelegation(delBClaimed.id)),
+      'delivered',
+    );
+
+    // Part 2: `recoverPending()` throws ONCE in `listClaimedEscalationAlerts` after loading `delB2`.
+    const delB2 = await createSystemEscalation(childMatterB.id, childSupB, 'worker-pf-b-2', 'B2');
+    const delB3Claimed = await createSystemEscalation(
+      childMatterB.id,
+      childSupB,
+      'worker-pf-b-3',
+      'B3-Claimed',
+    );
+    await store.claimDelegationEscalationAlert(
+      delB3Claimed.id,
+      delB3Claimed.escalationRevision,
+      `req-pf-claimed-${randomUUID()}`,
+    );
+    onListClaimedHook = () => {
+      throw new Error('transient DB timeout in listClaimedEscalationAlerts (recoverPending)');
+    };
+    await notifier.recoverPending();
+
+    await waitFor(() => deliveredB.length === 4, 10_000);
+    assert.deepEqual(
+      new Set(deliveredB),
+      new Set([delB1.id, delBClaimed.id, delB2.id, delB3Claimed.id]),
+    );
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.hasPendingTimers(), false);
+
+    // Part 3: `onSupervisorIdle(B)` mid-recovery error + B turns busy BEFORE loadBacklog rejects.
+    activityB = { state: 'running' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+    const delB4 = await createSystemEscalation(childMatterB.id, childSupB, 'worker-pf-b-4', 'B4');
+    notifier.observe(delB4);
+    await waitFor(() => notifier.pendingCount() === 0 && notifier.hasRecoveryBacklog(), 10_000);
+
+    let part3HookFired = false;
+    onListClaimedHook = () => {
+      part3HookFired = true;
+      activityB = { state: 'running' };
+      h.setSessions([
+        makeSession(parentA, { activity: activityA }),
+        makeSession(childSupA),
+        makeSession(parentB, { activity: activityB }),
+        makeSession(childSupB),
+      ]);
+      notifier.onSupervisorBusy(parentB);
+      throw new Error('transient DB timeout while B flipped busy');
+    };
+    activityB = { state: 'idle' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+    await notifier.onSupervisorIdle(parentB);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    assert.equal(part3HookFired, true, `[${backend}] Part 3 hook must have executed mid-recovery`);
+    assert.equal(
+      deliveredB.includes(delB4.id),
+      false,
+      `[${backend}] delB4 must NOT be delivered while B flipped back to running mid-recovery`,
+    );
+    assert.equal(notifier.pendingCount(), 0, `[${backend}] delB4 must be evicted from pending`);
+    assert.equal(notifier.hasPendingTimers(), false);
+    assert.equal(notifier.hasRecoveryBacklog(), true);
+
+    // Once B becomes idle again, delB4 delivers cleanly.
+    activityB = { state: 'idle' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+    await notifier.onSupervisorIdle(parentB);
+    await waitFor(() => deliveredB.includes(delB4.id), 10_000);
+    assert.equal(deliveredB.length, 5);
+    assert.equal(
+      delegationEscalationAlertState(await store.requireDelegation(delB4.id)),
+      'delivered',
+    );
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.hasPendingTimers(), false);
+  });
+}
