@@ -1194,3 +1194,118 @@ test('matters plugin exports standalone pier-matters skill, keeps composed ai-pi
     );
   }
 });
+
+test('upgrading or removing a server/web plugin preserves its install-* directory until daemon boot sweeps unused dirs', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'pier-hot-upgrade-preserve-'));
+  const stateDir = join(root, 'state');
+  const pkgV1Dir = join(root, 'web-v1');
+  const pkgV2Dir = join(root, 'web-v2');
+  const tgzV1 = join(root, 'example-web-1.0.0.tgz');
+  const tgzV2 = join(root, 'example-web-1.1.0.tgz');
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const writeWebPkg = async (dir: string, version: string, outTgz: string) => {
+    await mkdir(join(dir, 'web'), { recursive: true });
+    await writeFile(
+      join(dir, 'package.json'),
+      JSON.stringify({ name: 'example-hot-web', version, type: 'module', main: './index.js' }),
+    );
+    await writeFile(
+      join(dir, 'web', 'entry.js'),
+      `export function register() { return '${version}'; }\n`,
+    );
+    await writeFile(
+      join(dir, 'index.js'),
+      `import { fileURLToPath } from 'node:url';\nexport default { protocolVersion: 1, id: 'hot-web', name: 'Hot Web', version: '${version}', web: { entryFile: fileURLToPath(new URL('./web/entry.js', import.meta.url)) } };\n`,
+    );
+    await execFileAsync('tar', ['-czf', outTgz, '-C', dir, '--transform', 's|^\\./|package/|', '.']);
+  };
+  await writeWebPkg(pkgV1Dir, '1.0.0', tgzV1);
+  await writeWebPkg(pkgV2Dir, '1.1.0', tgzV2);
+
+  let publishV2 = false;
+  const { createServer } = await import('node:http');
+  const registry = createServer(async (req, res) => {
+    const port = (registry.address() as { port: number }).port;
+    const base = `http://127.0.0.1:${port}`;
+    if (req.url === '/example-hot-web') {
+      const versions: Record<string, unknown> = {
+        '1.0.0': {
+          name: 'example-hot-web',
+          version: '1.0.0',
+          dist: { tarball: `${base}/tarballs/1.0.0.tgz` },
+        },
+      };
+      if (publishV2) {
+        versions['1.1.0'] = {
+          name: 'example-hot-web',
+          version: '1.1.0',
+          dist: { tarball: `${base}/tarballs/1.1.0.tgz` },
+        };
+      }
+      res.setHeader('content-type', 'application/json');
+      res.end(
+        JSON.stringify({
+          name: 'example-hot-web',
+          'dist-tags': { latest: publishV2 ? '1.1.0' : '1.0.0' },
+          versions,
+        }),
+      );
+      return;
+    }
+    if (req.url === '/tarballs/1.0.0.tgz' || req.url === '/tarballs/1.1.0.tgz') {
+      res.setHeader('content-type', 'application/octet-stream');
+      res.end(await readFile(req.url.includes('1.1.0') ? tgzV2 : tgzV1));
+      return;
+    }
+    res.statusCode = 404;
+    res.end('not found');
+  });
+  await new Promise<void>((resolveReady) => registry.listen(0, '127.0.0.1', resolveReady));
+  t.after(() => new Promise<void>((resolveClose) => registry.close(() => resolveClose())));
+  const registryUrl = `http://127.0.0.1:${(registry.address() as { port: number }).port}/`;
+  const env = { ...process.env, PIER_STATE_DIR: stateDir };
+
+  const addV1 = await runCli(['plugin', 'add', 'example-hot-web', '--registry', registryUrl], env);
+  assert.equal(addV1.exitCode, 0, addV1.stderr);
+  const dirsAfterV1 = (await readdir(join(stateDir, 'plugin-packages'))).filter((n) =>
+    n.startsWith('install-'),
+  );
+  assert.equal(dirsAfterV1.length, 1);
+  const oldEntryPath = join(
+    stateDir,
+    'plugin-packages',
+    dirsAfterV1[0]!,
+    'node_modules',
+    'example-hot-web',
+    'web',
+    'entry.js',
+  );
+
+  // Upgrade web plugin (restartRequired: true): old install-* dir MUST stay readable on disk!
+  publishV2 = true;
+  const upgrade = await runCli(['plugin', 'add', 'example-hot-web', '--upgrade'], env);
+  assert.equal(upgrade.exitCode, 0, upgrade.stderr);
+  const upgradeJson = JSON.parse(upgrade.stdout) as {
+    restartRequired: boolean;
+    cleanedInstallDirs?: string[];
+  };
+  assert.equal(upgradeJson.restartRequired, true);
+  assert.equal(upgradeJson.cleanedInstallDirs, undefined);
+  assert.match(await readFile(oldEntryPath, 'utf8'), /1\.0\.0/);
+
+  const dirsAfterUpgrade = (await readdir(join(stateDir, 'plugin-packages'))).filter((n) =>
+    n.startsWith('install-'),
+  );
+  assert.equal(dirsAfterUpgrade.length, 2);
+
+  // Daemon boot sweeps stale install-* dirs cleanly after loading the active manifest.
+  const { cleanupUnusedPluginInstallDirs } = await import('../apps/daemon/src/plugins.ts');
+  const swept = await cleanupUnusedPluginInstallDirs(stateDir, env);
+  assert.equal(swept.length, 1);
+  const dirsAfterSweep = (await readdir(join(stateDir, 'plugin-packages'))).filter((n) =>
+    n.startsWith('install-'),
+  );
+  assert.equal(dirsAfterSweep.length, 1);
+  assert.notEqual(dirsAfterSweep[0], dirsAfterV1[0]);
+});

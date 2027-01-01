@@ -174,6 +174,15 @@ export async function loadPluginsIsolated(
   return { plugins, pluginCommands, failures, lazy, skippedCount };
 }
 
+export async function cleanupUnusedPluginInstallDirs(
+  state: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string[]> {
+  const { entries, failures } = await readEntriesIsolated(state, env);
+  if (failures.length > 0) return [];
+  return cleanupUnusedInstallDirs(state, entries);
+}
+
 export async function loadPluginHost(state: string, env: NodeJS.ProcessEnv = process.env) {
   const { plugins, failures, entries, origins, envModules, blocked } = await loadPluginsDetailed(
     state,
@@ -497,7 +506,10 @@ export async function addPluginEntries(
     });
   }
   await saveEntries(file, entries);
-  const cleanedInstallDirs = await cleanupUnusedInstallDirs(state, entries);
+  // Keep previous install-* dirs intact when a live daemon restart is required so
+  // in-memory plugin asset routes never 500 during the hot-upgrade window; daemon
+  // boot sweeps unused dirs after loading the active manifest.
+  const cleanedInstallDirs = restartRequired ? [] : await cleanupUnusedInstallDirs(state, entries);
   return {
     file,
     added,
@@ -511,12 +523,13 @@ async function unregister(
   file: string,
   entries: PluginManifestEntry[],
   entry: PluginManifestEntry,
+  opts: { cleanup?: boolean } = {},
 ) {
   const index = entries.indexOf(entry);
   if (index < 0) throw new Error('Plugin registration changed');
   entries.splice(index, 1);
   await saveEntries(file, entries);
-  return cleanupUnusedInstallDirs(state, entries);
+  return opts.cleanup === false ? [] : cleanupUnusedInstallDirs(state, entries);
 }
 
 export async function removePluginEntry(state: string, target: string, env = process.env) {
@@ -568,7 +581,9 @@ export async function removePluginEntry(state: string, target: string, env = pro
       if (error instanceof PluginLoadError) removedId = error.pluginId;
     }
   }
-  const cleanedInstallDirs = await unregister(state, file, entries, removedEntry);
+  const cleanedInstallDirs = await unregister(state, file, entries, removedEntry, {
+    cleanup: !restartRequired,
+  });
   return {
     file,
     removed: target,

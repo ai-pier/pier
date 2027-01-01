@@ -40,9 +40,16 @@ export function viewTargetsPlugin(viewKey: string | undefined, pluginId: string)
   return target === pluginId || target.startsWith(`${pluginId}:`);
 }
 
-function formatVersionQuery(hash: string | undefined, version: string | undefined): string {
+function formatVersionQuery(
+  hash: string | undefined,
+  version: string | undefined,
+  retryAttempt = 0,
+): string {
+  const params: string[] = [];
   const token = hash ?? version;
-  return token !== undefined ? '?v=' + encodeURIComponent(token) : '';
+  if (token !== undefined) params.push('v=' + encodeURIComponent(token));
+  if (retryAttempt > 0) params.push('r=' + String(retryAttempt));
+  return params.length > 0 ? '?' + params.join('&') : '';
 }
 
 function yieldToMain(idle = false): Promise<void> {
@@ -77,6 +84,8 @@ export interface RemoteWaveLoaderContext {
   invalidate(): void;
   onSettled(id: string): void;
   loadModule?: (entryUrl: string) => Promise<LoadableWebPluginModule>;
+  /** Non-zero only on explicit retry so browser ESM module map bypasses failed-specifier cache. */
+  retryAttempt?: number;
 }
 
 /**
@@ -137,7 +146,9 @@ export async function loadRemotePluginWave(
           const link = document.createElement('link');
           link.rel = 'stylesheet';
           link.href =
-            ctx.baseUrl + source.cssUrl + formatVersionQuery(source.cssHash, source.version);
+            ctx.baseUrl +
+            source.cssUrl +
+            formatVersionQuery(source.cssHash, source.version, ctx.retryAttempt);
           link.dataset.pierPlugin = id;
           link.onerror = () => scope.fail('style');
           scope.own(() => {
@@ -147,7 +158,9 @@ export async function loadRemotePluginWave(
           document.head.append(link);
         }
         const entryUrl =
-          ctx.baseUrl + source.entryUrl + formatVersionQuery(source.entryHash, source.version);
+          ctx.baseUrl +
+          source.entryUrl +
+          formatVersionQuery(source.entryHash, source.version, ctx.retryAttempt);
         const plugin = await loadModule(entryUrl);
         slots[idx].resolve({ ok: true, plugin });
       } catch {
@@ -196,6 +209,110 @@ export async function loadRemotePluginWave(
     ...Array.from({ length: workerCount }, () => importWorker()),
     registerInOrder(),
   ]);
+}
+
+export interface RetryFailedPluginsParams {
+  api: {
+    baseUrl: string;
+    plugins(opts?: {
+      signal?: AbortSignal;
+    }): Promise<readonly { id: string; web?: RemoteWebPluginSource; version?: string }[]>;
+  };
+  signal: AbortSignal;
+  isCurrentRun(): boolean;
+  allowed(id: string): boolean;
+  hasPlugin(id: string): boolean;
+  reportDuplicate(id: string): void;
+  createScope(id: string): { scope: PluginScope; host: PierWebPluginHost };
+  invalidate(): void;
+  clearFailures(pluginIds: ReadonlySet<string>): void;
+  loadModule?: (entryUrl: string) => Promise<LoadableWebPluginModule>;
+  retryAttempt: number;
+}
+
+export async function retryMissingRemotePlugins(params: RetryFailedPluginsParams): Promise<void> {
+  const plugins = await params.api.plugins({ signal: params.signal });
+  if (params.signal.aborted || !params.isCurrentRun()) return;
+  const missing: RemoteWebPluginEntry[] = [];
+  for (const { id, web, version } of plugins) {
+    if (!web || !params.allowed(id) || params.hasPlugin(id)) continue;
+    missing.push({ id, source: { ...web, version } });
+  }
+  params.clearFailures(new Set(missing.map((m) => m.id)));
+  if (missing.length === 0) {
+    params.invalidate();
+    return;
+  }
+  await loadRemotePluginWave(missing, MAX_CONCURRENT_PLUGIN_IMPORTS, {
+    baseUrl: params.api.baseUrl,
+    signal: params.signal,
+    allowed: params.allowed,
+    hasPlugin: params.hasPlugin,
+    reportDuplicate: params.reportDuplicate,
+    createScope: params.createScope,
+    invalidate: params.invalidate,
+    onSettled: () => {
+      if (!params.signal.aborted && params.isCurrentRun()) params.invalidate();
+    },
+    loadModule: params.loadModule,
+    retryAttempt: params.retryAttempt,
+  });
+}
+
+export interface RetryFailedPluginsController {
+  canRun(): boolean;
+  getSignal(): AbortSignal | undefined;
+  isCurrentRun(): boolean;
+  getFailures(): { pluginId: string; phase: string }[];
+  reportDiscoveryFailure(): void;
+  api: RetryFailedPluginsParams['api'];
+  allowed: RetryFailedPluginsParams['allowed'];
+  hasPlugin: RetryFailedPluginsParams['hasPlugin'];
+  reportDuplicate: RetryFailedPluginsParams['reportDuplicate'];
+  createScope: RetryFailedPluginsParams['createScope'];
+  invalidate: RetryFailedPluginsParams['invalidate'];
+  loadModule?: RetryFailedPluginsParams['loadModule'];
+}
+
+export function createRetryFailedPlugins(ctrl: RetryFailedPluginsController): () => Promise<void> {
+  let retryAttempt = 0;
+  let retryInFlight: Promise<void> | undefined;
+  return () => {
+    const signal = ctrl.getSignal();
+    const failures = ctrl.getFailures();
+    if (
+      !signal ||
+      !ctrl.canRun() ||
+      !failures.some((f) => f.phase === 'import' || f.phase === 'style' || f.phase === 'discovery')
+    ) {
+      return Promise.resolve();
+    }
+    if (retryInFlight) return retryInFlight;
+    const task = retryMissingRemotePlugins({
+      api: ctrl.api,
+      signal,
+      isCurrentRun: ctrl.isCurrentRun,
+      allowed: ctrl.allowed,
+      hasPlugin: ctrl.hasPlugin,
+      reportDuplicate: ctrl.reportDuplicate,
+      createScope: ctrl.createScope,
+      invalidate: ctrl.invalidate,
+      clearFailures: (ids) => {
+        for (let i = failures.length - 1; i >= 0; i--) {
+          if (failures[i].phase === 'discovery' || ids.has(failures[i].pluginId)) {
+            failures.splice(i, 1);
+          }
+        }
+      },
+      loadModule: ctrl.loadModule,
+      retryAttempt: ++retryAttempt,
+    }).catch(() => {
+      if (!signal.aborted && ctrl.isCurrentRun()) ctrl.reportDiscoveryFailure();
+    });
+    return (retryInFlight = task.finally(() => {
+      if (retryInFlight === task) retryInFlight = undefined;
+    }));
+  };
 }
 
 export { yieldToMain };

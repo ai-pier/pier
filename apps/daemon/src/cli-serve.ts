@@ -17,7 +17,11 @@ import { createHubPublicPinResolver } from './hub-origin-suggest.ts';
 import { createWebhookEventListener, createWebhookHubPolicy } from './hub-webhook-policy.ts';
 import { LanTlsManager, type LanTlsLogger } from './lan-tls.ts';
 import { platformBrowserApproval } from './local-browser-approval.ts';
-import type { PluginLoadFailure, PluginManagement } from './plugins.ts';
+import {
+  cleanupUnusedPluginInstallDirs,
+  type PluginLoadFailure,
+  type PluginManagement,
+} from './plugins.ts';
 import { loadProviderExtensions } from './provider-extensions.ts';
 import { ProviderStore } from './provider-store.ts';
 import { DeviceQuotaService, type QuotaDiagnosticFields } from './quota-service.ts';
@@ -470,6 +474,14 @@ export async function runServeCommand({
       isShuttingDown: () => shuttingDown,
       log: builtApp.log,
     });
+    if (!shuttingDown && pluginLoadFailures.length === 0) {
+      void cleanupUnusedPluginInstallDirs(config.state, process.env).catch((cleanupError) => {
+        builtApp.log.warn(
+          { error: cleanupError instanceof Error ? cleanupError.message : String(cleanupError) },
+          'pier.plugin.cleanup_unused_install_dirs_failed',
+        );
+      });
+    }
     builtApp.log.info(
       { storage: storage.driver },
       '用 open 命令打开会话列表，用 doctor 命令查看来源状态',

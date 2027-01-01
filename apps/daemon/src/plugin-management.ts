@@ -105,6 +105,7 @@ export interface PluginManagementDeps {
     file: string,
     entries: PluginManifestEntry[],
     entry: PluginManifestEntry,
+    opts?: { cleanup?: boolean },
   ) => Promise<string[]>;
   loadEntry: (entry: PluginManifestEntry) => Promise<PierPlugin>;
   probeCommands: (
@@ -281,7 +282,11 @@ export function createPluginManagement(deps: PluginManagementDeps): PluginManage
         if (!entry) throw new PierError('plugin_not_found', '未登记该插件。', 404);
         if (action.action === 'remove') {
           registered.delete(id);
-          await deps.unregister(state, file, entries, entry);
+          const stillLoadedInDaemon =
+            active.has(id) ||
+            Boolean(deps.blocked?.has(id)) ||
+            Boolean(entry.hasServer || entry.hasWeb || entry.hasNode);
+          await deps.unregister(state, file, entries, entry, { cleanup: !stillLoadedInDaemon });
           return;
         }
         if (action.action === 'enable') return enable(id, entry, action.replaceConflicts);

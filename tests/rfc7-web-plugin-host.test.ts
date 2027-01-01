@@ -706,3 +706,60 @@ test('web-plugin-host streams registration without blocking fast plugins on slow
     host.dispose();
   }
 });
+
+test('createPierWebPluginHost.retryFailedPlugins recovers transient remote import failures with ESM cache-busting', async () => {
+  const seenUrls: string[] = [];
+  let failCaptain = true;
+  let pluginListCalls = 0;
+
+  const client = Object.assign(new PierClient({ baseUrl: 'https://hub.example' }), {
+    plugins: async () => {
+      pluginListCalls += 1;
+      return [
+        {
+          id: 'healthy',
+          name: 'Healthy',
+          version: '1.0.0',
+          web: { entryUrl: '/api/plugins/healthy/web/entry.js', entryHash: 'h1' },
+        },
+        {
+          id: 'captain',
+          name: 'Captain',
+          version: '0.16.58',
+          web: { entryUrl: '/api/plugins/captain/web/entry.js', entryHash: 'c58' },
+        },
+      ];
+    },
+  });
+
+  const host = createPierWebPluginHost(client, {
+    loadRemoteModule: async (url) => {
+      seenUrls.push(url);
+      if (url.includes('/captain/') && failCaptain) {
+        throw new Error('HTTP 500 during hot upgrade window');
+      }
+      return { register() {} };
+    },
+  });
+
+  await host.ready;
+  assert.deepEqual(host.getSnapshot().pluginIds, ['healthy']);
+  assert.deepEqual(host.failures, [{ pluginId: 'captain', phase: 'import' }]);
+  assert.ok(seenUrls.includes('https://hub.example/api/plugins/captain/web/entry.js?v=c58'));
+
+  // Daemon restarts and captain entry.js is now healthy -> retryFailedPlugins recovers it cleanly.
+  failCaptain = false;
+  await host.retryFailedPlugins();
+  assert.deepEqual(host.getSnapshot().pluginIds, ['healthy', 'captain']);
+  assert.deepEqual(host.failures, []);
+  assert.ok(
+    seenUrls.includes('https://hub.example/api/plugins/captain/web/entry.js?v=c58&r=1'),
+    `expected cache-busted retry URL, got ${JSON.stringify(seenUrls)}`,
+  );
+
+  // Subsequent retry when no failures exist is a zero-traffic no-op.
+  const callsAfterRecovery = pluginListCalls;
+  await host.retryFailedPlugins();
+  assert.equal(pluginListCalls, callsAfterRecovery);
+  host.dispose();
+});

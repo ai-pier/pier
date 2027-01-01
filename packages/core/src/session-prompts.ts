@@ -254,7 +254,6 @@ export async function collectSessionPromptsFromAdapter(params: {
     adapter.read(nativeId, {
       recentTurns: historyLimits.maxTurns,
       toolBodies: 'on-demand',
-      proseOnly: true,
     }),
   );
   assertVisible(head.session);

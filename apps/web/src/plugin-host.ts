@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { createElement, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { createElement, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   BuiltinWebPlugin,
   PierClient,
@@ -89,12 +89,24 @@ export function getActivePluginHost(): PierWebPluginRuntime | undefined {
 function WorkspacePluginBindings({
   enableQueries,
   activeView,
+  disconnected,
 }: {
   enableQueries(active: boolean): void;
   activeView?: string;
+  disconnected?: boolean;
 }) {
   const host = usePierPluginHost();
+  const cache = useQueryClient();
   const { version, pluginIds } = host.getSnapshot();
+  const wasDisconnectedRef = useRef(Boolean(disconnected));
+  useEffect(() => {
+    const wasDisconnected = wasDisconnectedRef.current;
+    wasDisconnectedRef.current = Boolean(disconnected);
+    if (wasDisconnected && !disconnected && host.failures.length > 0) {
+      void cache.invalidateQueries({ queryKey: ['plugins'] });
+      void host.retryFailedPlugins();
+    }
+  }, [cache, disconnected, host]);
   useEffect(() => {
     activeWorkspacePluginHost = host;
     return () => {
@@ -236,7 +248,11 @@ export function PluginProvider({
         appendComposerContext: (payload) => appendComposerDraft(payload.sessionId!, payload),
       },
     },
-    createElement(WorkspacePluginBindings, { enableQueries, activeView }),
+    createElement(WorkspacePluginBindings, {
+      enableQueries,
+      activeView,
+      disconnected: state.disconnected,
+    }),
     children,
   );
 }

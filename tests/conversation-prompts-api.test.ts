@@ -482,3 +482,66 @@ test('500-turn long session reaches earliest turn via aroundTurn(turns=6 and tur
     `expected anchor-indexed jump in <=4 history calls, got ${historyCalls}`,
   );
 });
+
+test('GET /api/sessions/:id/prompts keeps adapter.read cursor compatible with adapter.readHistory when adapter differentiates proseOnly revisions', async () => {
+  const data = buildMultiPageConversation(30);
+  const nativeId = 'prose-cursor-strict-session';
+  const sessionMeta: NativeSession = {
+    nativeId,
+    title: '严格游标一致性大历史会话',
+    cwd: '/tmp/pier-strict-cursor',
+    updatedAt: '2027-01-01T10:00:00Z',
+    activity: { state: 'idle' },
+  };
+
+  function sliceWindow(endExclusive: number, count: number, proseOnly: boolean) {
+    const start = Math.max(0, endExclusive - count);
+    const turns = data.turns.slice(start, endExclusive);
+    const messages = turns.flatMap((turn) => data.messagesByTurn.get(turn.id) ?? []);
+    const prefix = proseOnly ? 'prose:' : 'full:';
+    return {
+      turns,
+      messages,
+      history: start > 0 ? { before: `${prefix}${start}` } : undefined,
+    };
+  }
+
+  const adapter: Adapter = {
+    agent: 'agy-app',
+    async list() {
+      return [sessionMeta];
+    },
+    async lookup() {
+      return sessionMeta;
+    },
+    async read(_id, options) {
+      const count = options?.recentTurns ?? historyLimits.recentTurns;
+      return {
+        session: sessionMeta,
+        access: { mode: 'reply' },
+        ...sliceWindow(data.turns.length, count, Boolean(options?.proseOnly)),
+      };
+    },
+    async readHistory(_id, options) {
+      if (options.before.startsWith('prose:')) {
+        throw new Error('历史游标不属于这段会话。');
+      }
+      const match = /^full:(\d+)$/.exec(options.before);
+      assert.ok(match, `unexpected cursor ${options.before}`);
+      return {
+        source: { nativeId, cwd: sessionMeta.cwd },
+        ...sliceWindow(Number(match[1]), options.turns, false),
+      };
+    },
+    async send() {
+      throw new Error('not used');
+    },
+  };
+
+  const service = new PierService([{ adapter, source: 'strict-cursor-src' }], () => true);
+  const sessionId = (await service.list()).sessions[0]!.id;
+  const prompts = await service.readPrompts(sessionId);
+  assert.equal(prompts.total, 30);
+  assert.equal(prompts.prompts[0]!.turnId, 'turn-1');
+  assert.equal(prompts.prompts[29]!.turnId, 'turn-30');
+});

@@ -25,6 +25,7 @@ import {
   type RegisteredWorkspaceView,
 } from './web-plugin-registry.ts';
 import {
+  createRetryFailedPlugins,
   DEFERRED_BUNDLE_BYTES_THRESHOLD,
   loadRemotePluginWave,
   MAX_CONCURRENT_PLUGIN_IMPORTS,
@@ -450,6 +451,23 @@ export function createPierWebPluginHost(
     }
   }
 
+  const retryFailedPlugins = createRetryFailedPlugins({
+    canRun: () => Boolean(activeRun?.settled),
+    getSignal: () => controller?.signal,
+    isCurrentRun: () => Boolean(activeRun),
+    getFailures: () => failures,
+    reportDiscoveryFailure: () => report('discovery', 'discovery'),
+    api,
+    allowed: (id) =>
+      (!options.allowPlugins || options.allowPlugins.includes(id)) &&
+      !options.denyPlugins?.includes(id),
+    hasPlugin: (id) => registry.pluginIds().includes(id),
+    reportDuplicate: (id) => report(id, 'duplicate'),
+    createScope: (id) => registry.create(id),
+    invalidate,
+    loadModule: options.loadRemoteModule,
+  });
+
   function start() {
     if (controller) return ready;
     controller = new AbortController();
@@ -523,6 +541,7 @@ export function createPierWebPluginHost(
     eventStream: options.eventStream,
     bindSidebar,
     start,
+    retryFailedPlugins,
     dispose,
     prioritizeView,
     isViewLoading,
