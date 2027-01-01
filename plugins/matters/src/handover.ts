@@ -258,10 +258,16 @@ export async function executeCoordinatorHandover(
                   storeResult.toSessionId,
                 ]
               : [...demotedIds, storeResult.toSessionId];
+            // A multi-coordinator consolidation has no unique outgoing active member.
+            const initialActive = existingGroup
+              ? existingGroup.activeSessionId
+              : demotedIds.length === 1
+                ? demotedIds[0]!
+                : storeResult.toSessionId;
             await host.sessionGroups.createOrJoin({
               ...(existingGroup ? { groupId: existingGroup.groupId } : {}),
               title: matter.title,
-              activeSessionId: storeResult.toSessionId,
+              activeSessionId: initialActive,
               memberSessionIds,
               activateSessionId: storeResult.toSessionId,
               reason: 'matter_handover',

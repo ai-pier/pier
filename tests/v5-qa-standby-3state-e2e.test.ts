@@ -1,9 +1,184 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { drivers, inputs, lab, rejects, until } from './helpers/v5-lab.ts';
-import { duty } from './helpers/v5-duty.ts';
+import { createStandbyPlugin } from '../plugins/standby/src/index.ts';
+import { createMattersPlugin } from '../plugins/matters/src/index.ts';
+import { configureChannel, duty } from './helpers/v5-duty.ts';
 
 for (const driver of drivers) {
+  for (const path of ['standby', 'matters'] as const) {
+    test('QA-5.9 first handoff history ' + driver + ' ' + path, async (t) => {
+      const l = await lab(t, driver);
+      const boot = () =>
+        l.boot(path === 'standby' ? [createStandbyPlugin()] : [createMattersPlugin()]);
+      const a = await l.seed('初始会话', 'lead-a', 'lead-model');
+      let h = await boot();
+      const A = (await h.ids())(a);
+      assert.deepEqual((await h.client.listSessionGroups()).groups, []);
+      let B: string;
+      let back: () => Promise<void>;
+      if (path === 'standby') {
+        await configureChannel(h, l, 'lead-a');
+        await configureChannel(h, l, 'lead-b');
+        const first = await h.standby.switchChannel({
+          sessionId: A,
+          agent: 'codex',
+          provider: 'lead-b',
+          model: 'lead-backup',
+        });
+        assert.equal(first.duty.originSessionId, A);
+        assert.equal(first.duty.targetKind, 'session');
+        B = first.newSessionId;
+        back = async () => {
+          const result = await h.standby.returnToOrigin({ dutyId: first.duty.id });
+          assert.equal(result.newSessionId, A);
+          assert.deepEqual((await h.standby.getStatus()).activeDuties, []);
+        };
+      } else {
+        const matter = await h.lead('交接历史', A);
+        const b = await l.seed('接任会话');
+        B = (await h.ids())(b);
+        const transfer = async (fromSessionId: string, toSessionId: string) => {
+          await h.matters.handoverCoordinator(matter, {
+            fromSessionId,
+            toSessionId,
+            notify: false,
+          });
+          assert.equal(
+            (await h.client.send('matter:' + matter, '核验主管', crypto.randomUUID()))
+              .resolvedSessionId,
+            toSessionId,
+          );
+        };
+        await transfer(A, B);
+        back = () => transfer(B, A);
+      }
+      assert.notEqual(A, B);
+      const { groups } = await h.client.listSessionGroups();
+      assert.equal(groups.length, 1);
+      const first = groups[0]!;
+      assert.equal(first.activeSessionId, B);
+      assert.equal(first.revision, 1);
+      const history = (g: typeof first) =>
+        g.handoffHistory.map(({ fromSessionId, toSessionId }) => [fromSessionId, toSessionId]);
+      assert.deepEqual(history(first), [[A, B]]);
+      assert.deepEqual(first.memberSessionIds, [A, B]);
+      h = await boot();
+      assert.deepEqual(await h.client.getSessionGroup(first.groupId), first);
+      await back();
+      const returned = await h.client.getSessionGroup(first.groupId);
+      assert.equal(returned.activeSessionId, A);
+      assert.equal(returned.revision, 2);
+      assert.deepEqual(history(returned), [
+        [A, B],
+        [B, A],
+      ]);
+      assert.equal(returned.handoffHistory[0]!.id, first.handoffHistory[0]!.id);
+      assert.deepEqual(returned.memberSessionIds, [A, B]);
+      h = await boot();
+      assert.deepEqual(await h.client.getSessionGroup(first.groupId), returned);
+      assert.equal(
+        (await h.client.send('group:' + first.groupId, '回切核验', crypto.randomUUID())).nativeId,
+        a,
+      );
+      assert.equal((await h.client.list()).sessions.length, 2);
+    });
+  }
+  test(
+    'QA-5.9 first handoff history on automatic succession and recipe return ' + driver,
+    async (t) => {
+      const l = await lab(t, driver);
+      const d = await duty(l);
+      const { h, A } = d;
+      await h.client.detachSessionGroupMember(d.group, d.B);
+      assert.deepEqual((await h.client.listSessionGroups()).groups, []);
+      d.exhaust('lead');
+      const active = async () => (await h.standby.getStatus()).activeDuties[0];
+      await until(async () => (await active())?.status === 'on_duty', 'automatic successor');
+      const current = await active();
+      assert.ok(current?.groupId);
+      assert.equal(current.originSessionId, A);
+      const B = current.standbySessionId;
+      assert.notEqual(B, d.B);
+      const g = await h.client.getSessionGroup(current.groupId);
+      assert.deepEqual(g.memberSessionIds, [A, B]);
+      assert.equal(g.activeSessionId, B);
+      const history = (group: typeof g) =>
+        group.handoffHistory.map((r) => [r.fromSessionId, r.toSessionId]);
+      assert.deepEqual(history(g), [[A, B]]);
+      d.advance(1800000);
+      d.recover('lead', { kind: 'amount', unit: 'currency', limit: '0.35', used: '0.28' });
+      await until(
+        async () => (await active())?.status === 'origin_recovered',
+        'fractional amount hits 20%',
+      );
+      assert.deepEqual((await h.standby.returnRecipe()).newSessionIds, [A]);
+      const next = await l.boot(d.plugins(), d.clock);
+      const restored = await next.client.getSessionGroup(g.groupId);
+      assert.deepEqual(history(restored), [
+        [A, B],
+        [B, A],
+      ]);
+      assert.equal(restored.activeSessionId, A);
+      assert.deepEqual((await next.standby.getStatus()).activeDuties, []);
+      for (const target of ['matter:' + d.matter, 'group:' + g.groupId]) {
+        const receipt = await next.client.send(target, '确认交接', crypto.randomUUID());
+        assert.equal(receipt.resolvedSessionId, A);
+        assert.equal(receipt.groupId, g.groupId);
+      }
+      await d.dispatch(next, A, d.primaryWorker);
+    },
+  );
+
+  for (const role of ['lead', 'work'] as const) {
+    test('QA-5.7/8 amount quota recovery ' + driver + ' ' + role, async (t) => {
+      const l = await lab(t, driver);
+      const d = await duty(l);
+      d.exhaust(role);
+      await d.scope(role === 'lead' ? 'lead_only' : 'worker_only');
+      d.advance(1800000);
+      const read = async () => {
+        const state = await d.h.standby.getStatus();
+        return role === 'lead' ? state.activeDuties[0] : state.activeWorkerStandby;
+      };
+      const threshold =
+        role === 'lead'
+          ? { limit: '250.00', remaining: '50.00' }
+          : { limit: '250.00', used: '200.00' };
+      for (const [index, amount] of [
+        { remaining: '250' },
+        { limit: '0', remaining: '250' },
+        { limit: '-1', used: '0' },
+        { limit: '250' },
+        role === 'lead'
+          ? { limit: '250.00', remaining: '47.50' }
+          : { limit: '250.00', used: '202.50' },
+        threshold,
+      ].entries()) {
+        d.advance(1);
+        if (index > 0) d.exhaust(role);
+        const count = d.source.reads();
+        d.recover(role, { kind: 'amount', unit: 'currency', currency: 'USD', ...amount });
+        await until(
+          async () =>
+            d.source.reads() > count &&
+            (await read())?.updatedAt === new Date(d.clock()).toISOString(),
+          'amount evaluation ' + index,
+        );
+        const current = await read();
+        assert.equal(
+          current?.status,
+          amount === threshold ? 'origin_recovered' : 'on_duty',
+          JSON.stringify(amount),
+        );
+      }
+      const returned = await d.h.standby.returnRecipe();
+      if (role === 'lead') assert.deepEqual(returned.newSessionIds, [d.A]);
+      else assert.equal(returned.returnedWorker, true);
+      assert.equal((await d.h.client.getSessionGroup(d.group)).activeSessionId, d.A);
+    });
+  }
+
   test(
     'QA-5.3/14 ' + driver + ' live switch recheck and explicit failed worker handover',
     async (t) => {

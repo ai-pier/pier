@@ -255,7 +255,7 @@ export async function ensureSessionsInSameGroup(
       : [fromSessionId, toSessionId];
     const group = await host.sessionGroups.createOrJoin({
       ...(existingGroup ? { groupId: existingGroup.groupId } : {}),
-      activeSessionId: toSessionId,
+      activeSessionId: existingGroup ? existingGroup.activeSessionId : fromSessionId,
       memberSessionIds: members,
       activateSessionId: toSessionId,
       reason,

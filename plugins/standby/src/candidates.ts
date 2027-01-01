@@ -3,6 +3,7 @@ import {
   providerAllowsAgent,
   type ChannelQuotaExhaustion,
   type ProviderProfile,
+  type QuotaMetric,
   type QuotaOverviewItem,
   type RuntimeSource,
   type TrustDomain,
@@ -264,6 +265,32 @@ export function discoverStandbyCandidates(
   });
 }
 
+function windowRemainingPercent(metric: QuotaMetric): number | undefined {
+  if (metric.kind === 'percent')
+    return Number.isFinite(metric.remainingPercent) ? metric.remainingPercent : undefined;
+  if (metric.kind !== 'amount') return undefined;
+  const { limit, remaining, used } = metric;
+  const value = remaining === undefined ? used : remaining;
+  // Quota amounts are bounded decimal strings. Align their units before subtraction so
+  // e.g. 0.35 spent down to 0.07 hits the exact 20% threshold without floating point drift.
+  const valid = (s: string | undefined): s is string =>
+    typeof s === 'string' && s.length <= 128 && /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(s);
+  if (!valid(limit) || !valid(value)) return undefined;
+  const [wholeLimit, fractionLimit = ''] = limit.split('.');
+  const [wholeValue, fractionValue = ''] = value.split('.');
+  const scale = Math.max(fractionLimit.length, fractionValue.length);
+  const total = BigInt(wholeLimit + fractionLimit.padEnd(scale, '0'));
+  if (total <= 0n) return undefined;
+  const amount = BigInt(wholeValue + fractionValue.padEnd(scale, '0'));
+  const balance = remaining === undefined ? total - amount : amount;
+  if (balance <= 0n) return 0;
+  if (balance >= total) return 100;
+  // Recovery thresholds are whole percentages. Truncate fractional digits before
+  // converting to Number so a value just below the threshold cannot round up to it.
+  const precision = 1_000_000_000_000n;
+  return Number((balance * 100n * precision) / total) / Number(precision);
+}
+
 export function extractRemainingPercent(
   items: readonly QuotaOverviewItem[],
   agent: string,
@@ -283,12 +310,8 @@ export function extractRemainingPercent(
         view.current.kind === 'available' ? view.current.snapshot : view.lastSnapshot;
       if (!snapshot) continue;
       for (const win of snapshot.windows) {
-        if (win.metric.kind === 'percent' && Number.isFinite(win.metric.remainingPercent)) {
-          lowest =
-            lowest === undefined
-              ? win.metric.remainingPercent
-              : Math.min(lowest, win.metric.remainingPercent);
-        }
+        const pct = windowRemainingPercent(win.metric);
+        if (pct !== undefined) lowest = lowest === undefined ? pct : Math.min(lowest, pct);
       }
     }
   }

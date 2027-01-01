@@ -50,6 +50,7 @@ import type { MattersStoreLike } from '../plugins/matters/src/store-types.ts';
 import {
   classifyTarget,
   createStandbyPlugin,
+  extractRemainingPercent,
   PostgresStandbyStore,
   registerCli,
   resolveChannelTrustDomain,
@@ -60,6 +61,37 @@ import {
   type StandbyScheduler,
   type StandbyStoreLike,
 } from '../plugins/standby/src/index.ts';
+import { quotaSource } from './helpers/v5-duty.ts';
+
+test('amount quota respects decimal boundaries, invalid evidence, owners and lowest window', () => {
+  const { metrics, overview } = quotaSource(Date.now);
+  const amount = (limit: string, values: { used?: string; remaining?: string }) => {
+    metrics.primary = { kind: 'amount', unit: 'credits', limit, ...values };
+    return extractRemainingPercent(overview(), 'codex', 'primary');
+  };
+  for (const bad of ['', '0', '-1', 'Infinity', 'NaN', '0x20', '1e2']) {
+    assert.equal(amount(bad, { remaining: '100' }), undefined);
+  }
+  for (const bad of ['', ' ', 'Infinity', 'NaN']) {
+    assert.equal(amount('100', { used: bad }), undefined);
+    assert.equal(amount('100', { remaining: bad, used: '0' }), undefined);
+  }
+  assert.equal(amount('0.35', { used: '0.28' }), 20);
+  assert.equal(amount('0.35', { remaining: '0.07' }), 20);
+  const below = amount('100', { remaining: '19.999999999999999999' });
+  assert.ok(below !== undefined && below > 19 && below < 20);
+  assert.equal(amount('100', { remaining: '0', used: '0' }), 0);
+  assert.equal(amount('100', { remaining: '-10' }), 0);
+  assert.equal(amount('100', { remaining: '110' }), 100);
+  assert.equal(amount('100', { used: '150' }), 0);
+  assert.equal(amount('100', { used: '-1' }), 100);
+  metrics.other = { kind: 'percent', remainingPercent: 1, usedPercent: 99 };
+  assert.equal(amount('80', { remaining: '10' }), 12.5);
+  const first = overview();
+  metrics.primary = { kind: 'percent', remainingPercent: 40, usedPercent: 60 };
+  assert.equal(extractRemainingPercent([...overview(), ...first], 'codex', 'primary'), 12.5);
+  assert.equal(extractRemainingPercent([...first, ...overview()], 'codex', 'primary'), 12.5);
+});
 
 function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
   const executor: PluginSqlExecutor = {
