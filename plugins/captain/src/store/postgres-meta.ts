@@ -11,7 +11,14 @@ import type {
   CaptainTurnRecord,
   CaptainTurnState,
 } from '../model.ts';
-import type { CreateGenerationInput, CreateTurnInput } from './contract.ts';
+import type {
+  AllocateNextGenerationInput,
+  AllocateNextGenerationResult,
+  CommitHandoverGenerationInput,
+  CommitHandoverGenerationResult,
+  CreateGenerationInput,
+  CreateTurnInput,
+} from './contract.ts';
 import {
   mapCursorRow,
   mapGenerationRow,
@@ -27,6 +34,10 @@ import {
   type RawTurnRow,
 } from './mappers.ts';
 import type { CaptainPgTables } from './migrations.ts';
+import {
+  allocateNextCaptainGenerationPostgres,
+  commitCaptainHandoverGenerationPostgres,
+} from './postgres-handover-tx.ts';
 
 export class PostgresCaptainMetaRepo {
   private readonly db: PluginPostgresDatabaseContext;
@@ -67,6 +78,18 @@ export class PostgresCaptainMetaRepo {
       ],
     );
     return mapGenerationRow(res.rows[0]!);
+  }
+
+  async allocateNextGeneration(
+    input: AllocateNextGenerationInput,
+  ): Promise<AllocateNextGenerationResult> {
+    return allocateNextCaptainGenerationPostgres(this.db, this.tables, input);
+  }
+
+  async commitHandoverGeneration(
+    input: CommitHandoverGenerationInput,
+  ): Promise<CommitHandoverGenerationResult> {
+    return commitCaptainHandoverGenerationPostgres(this.db, this.tables, input);
   }
 
   async getGenerationByRequestId(createRequestId: string): Promise<CaptainGeneration | undefined> {

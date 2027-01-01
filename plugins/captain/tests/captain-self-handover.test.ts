@@ -255,6 +255,12 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
     assert.ok(credential, `Expected daemon-minted MCP credential for requestId=${requestId}`);
     return { 'x-pier-mcp-session-credential': credential };
   };
+  const mcpHeadersForSession = (sessionId: string) => {
+    const servers = wrappedMcp.servers('read-write', { sessionId });
+    const credential = servers.pier_sessions?.env?.PIER_MCP_SESSION_CREDENTIAL;
+    assert.ok(credential, `Expected daemon-minted MCP credential for sessionId=${sessionId}`);
+    return { 'x-pier-mcp-session-credential': credential };
+  };
 
   try {
     // 1. Start Captain Gen 1 and discover lead public session ID.
@@ -599,7 +605,7 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
     const gen2InboxList = await app.inject({
       method: 'POST',
       url: '/api/agent/tools/captain_inbox_list',
-      headers: mcpHeadersForRequest(handoverReq1),
+      headers: mcpHeadersForSession(gen2SessionId),
       payload: {},
     });
     assert.equal(gen2InboxList.statusCode, 200, gen2InboxList.body);
@@ -610,7 +616,7 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
     const gen2ResolveRes = await app.inject({
       method: 'POST',
       url: '/api/agent/tools/captain_inbox_resolve',
-      headers: mcpHeadersForRequest(handoverReq1),
+      headers: mcpHeadersForSession(gen2SessionId),
       payload: {
         action: 'dismiss',
         itemId: itemOpen.id,
@@ -628,7 +634,7 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
     const selfBlockedApproval = await app.inject({
       method: 'POST',
       url: '/api/agent/tools/captain_handover',
-      headers: mcpHeadersForRequest(handoverReq1),
+      headers: mcpHeadersForSession(gen2SessionId),
       payload: { summary: '自触发换代（待审批应阻塞）' },
     });
     assert.equal(selfBlockedApproval.statusCode, 409, selfBlockedApproval.body);
@@ -637,7 +643,7 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
     const selfHandoverRes = await app.inject({
       method: 'POST',
       url: '/api/agent/tools/captain_handover',
-      headers: mcpHeadersForRequest(handoverReq1),
+      headers: mcpHeadersForSession(gen2SessionId),
       payload: {
         summary: '船长自触发瘦身换代',
         reason: 'self_slim',

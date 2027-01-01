@@ -11,6 +11,7 @@ import {
   assertHealthyHandoverDetail,
   buildHandoverOutcome,
   buildReplacementSessionPayload,
+  deterministicHandoverUuid,
   mergeHandoverNotes,
   type HandoverQuietWindowReport,
   type HandoverSessionQuietCheck,
@@ -223,6 +224,7 @@ async function createReplacementTargetSession(params: {
   deps: HandoverOpsDeps;
   matterTitle: string;
   input: HandoverLeadInput;
+  requestId: string;
   quietWindow: HandoverQuietWindowReport;
   handoverContext?: ReplacementHandoverContext;
 }): Promise<{
@@ -231,7 +233,7 @@ async function createReplacementTargetSession(params: {
   resolvedAgent: string;
   agentFallbackReason?: string;
 }> {
-  const { ctx, deps, matterTitle, input, quietWindow, handoverContext } = params;
+  const { ctx, deps, matterTitle, input, requestId, quietWindow, handoverContext } = params;
   const rep = input.createReplacement;
   if (!rep) {
     throw new PierError('invalid_request', '必须指定 toSessionId 或 createReplacement。', 400);
@@ -266,6 +268,58 @@ async function createReplacementTargetSession(params: {
     resolvedFromLocalAlias,
   });
 
+  // P1-7: Bind replacement creation idempotency deterministically to outer handover requestId
+  // and inspect durable operation records before issuing POST /api/workspace/sessions.
+  const createRequestId = deterministicHandoverUuid(
+    `captain-handover-lead-create:${requestId}:${input.matterId}`,
+  );
+  const host = ctx.service.host;
+  if (typeof host.readOperation === 'function') {
+    const existingOp = await host.readOperation(createRequestId);
+    if (existingOp?.state === 'completed' && existingOp.receipt?.sessionId) {
+      return {
+        sessionId: existingOp.receipt.sessionId,
+        resolvedDeviceId: deviceId,
+        resolvedAgent,
+        ...(agentFallbackReason && { agentFallbackReason }),
+      };
+    }
+    if (existingOp?.state === 'unknown' || existingOp?.state === 'submitted') {
+      throw new PierError(
+        'delivery_unknown',
+        existingOp.error?.message || '替代主控会话创建结果尚未确认，已拒绝重复创建。',
+        502,
+      );
+    }
+    if (
+      existingOp?.state === 'failed' &&
+      existingOp.error &&
+      existingOp.error.code !== 'delivery_unknown'
+    ) {
+      if (existingOp.error.code === 'pier_mcp_unavailable') {
+        throw buildPierMcpUnavailableError({
+          requestedAgent: resolvedAgent,
+          deviceId,
+          availableCreationAgents: device?.creationAgents,
+        });
+      }
+      throw new PierError(
+        existingOp.error.code || 'replacement_session_create_failed',
+        existingOp.error.message || '创建替代主控会话失败。',
+        existingOp.error.status ?? 500,
+      );
+    }
+  }
+  const existingCreatedSessionId = host.readCreatedSessionId?.(createRequestId);
+  if (existingCreatedSessionId) {
+    return {
+      sessionId: existingCreatedSessionId,
+      resolvedDeviceId: deviceId,
+      resolvedAgent,
+      ...(agentFallbackReason && { agentFallbackReason }),
+    };
+  }
+
   let receipt: Receipt;
   try {
     receipt = await deps.requestAuto<Receipt>(
@@ -277,7 +331,7 @@ async function createReplacementTargetSession(params: {
         agent: resolvedAgent,
         cwd,
         matterTitle,
-        requestId: randomUUID(),
+        requestId: createRequestId,
         rep,
         handoverContext,
       }),
@@ -293,7 +347,8 @@ async function createReplacementTargetSession(params: {
     throw error;
   }
 
-  if (!receipt.sessionId) {
+  const createdSessionId = receipt.sessionId ?? host.readCreatedSessionId?.(createRequestId);
+  if (!createdSessionId) {
     throw new PierError(
       'replacement_session_create_failed',
       '创建替代主控会话未返回 sessionId。',
@@ -301,7 +356,7 @@ async function createReplacementTargetSession(params: {
     );
   }
   return {
-    sessionId: receipt.sessionId,
+    sessionId: createdSessionId,
     resolvedDeviceId: deviceId,
     resolvedAgent,
     ...(agentFallbackReason && { agentFallbackReason }),
@@ -313,6 +368,7 @@ export async function runHandoverLead(
   input: HandoverLeadInput,
   deps: HandoverOpsDeps,
 ): Promise<Record<string, unknown>> {
+  const requestId = input.requestId ?? randomUUID();
   const cleanAuthBasis = sanitizeProjectionText(input.authorizationBasis, 300, '');
   if (cleanAuthBasis.length < 4) {
     throw new PierError('authorization_required', '主控交接必须提供授权依据或熔断说明。', 400);
@@ -399,6 +455,7 @@ export async function runHandoverLead(
       deps,
       matterTitle,
       input,
+      requestId,
       quietWindow,
       handoverContext: handoverContextForReplacement,
     });
@@ -408,7 +465,6 @@ export async function runHandoverLead(
     agentFallbackReason = created.agentFallbackReason;
   }
 
-  const requestId = input.requestId ?? randomUUID();
   const handoverUrl = `/api/matters/${encodeURIComponent(input.matterId)}/handover`;
   const handover = await deps.requestAuto<MattersHandoverResponse>(ctx, 'POST', handoverUrl, {
     toSessionId: targetSessionId,

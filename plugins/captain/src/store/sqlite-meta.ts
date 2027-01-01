@@ -12,7 +12,14 @@ import type {
   CaptainTurnRecord,
   CaptainTurnState,
 } from '../model.ts';
-import type { CreateGenerationInput, CreateTurnInput } from './contract.ts';
+import type {
+  AllocateNextGenerationInput,
+  AllocateNextGenerationResult,
+  CommitHandoverGenerationInput,
+  CommitHandoverGenerationResult,
+  CreateGenerationInput,
+  CreateTurnInput,
+} from './contract.ts';
 import {
   mapCursorRow,
   mapGenerationRow,
@@ -27,6 +34,10 @@ import {
   type RawSubjectRow,
   type RawTurnRow,
 } from './mappers.ts';
+import {
+  allocateNextCaptainGenerationSqlite,
+  commitCaptainHandoverGenerationSqlite,
+} from './sqlite-handover-tx.ts';
 
 export class SqliteCaptainMetaRepo {
   private readonly db: DatabaseSync;
@@ -61,6 +72,14 @@ export class SqliteCaptainMetaRepo {
         now,
       );
     return this.getGenerationByRequestId(input.createRequestId)!;
+  }
+
+  allocateNextGeneration(input: AllocateNextGenerationInput): AllocateNextGenerationResult {
+    return allocateNextCaptainGenerationSqlite(this.db, input);
+  }
+
+  commitHandoverGeneration(input: CommitHandoverGenerationInput): CommitHandoverGenerationResult {
+    return commitCaptainHandoverGenerationSqlite(this.db, this.bumpRevision, input);
   }
 
   getGenerationByRequestId(createRequestId: string): CaptainGeneration | undefined {

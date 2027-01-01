@@ -90,6 +90,54 @@ export interface CreateGenerationInput {
   seededAt?: string;
 }
 
+export interface AllocateNextGenerationInput {
+  captainId: string;
+  createRequestId: string;
+  channelOverride?: CaptainChannelOverride;
+}
+
+export type AllocateNextGenerationResult =
+  | { status: 'allocated'; generation: CaptainGeneration; fromGeneration: number }
+  | { status: 'existing_request'; generation: CaptainGeneration; fromGeneration: number }
+  | { status: 'in_flight'; generation: CaptainGeneration; fromGeneration: number }
+  | { status: 'captain_not_found' };
+
+export interface CommitHandoverGenerationInput {
+  captainId: string;
+  expectedFromGeneration: number;
+  targetGeneration: number;
+  newSessionId: string;
+  channel: {
+    agent: Agent;
+    provider: string | null;
+    model: string | null;
+    effort: string | null;
+    permissionMode: string | null;
+    cwd: string;
+    channelOverride?: CaptainChannelOverride | null;
+  };
+  initialTurn: {
+    id: string;
+    sourceTurnId: string;
+    inputRequestId: string;
+    inputRef: string;
+  };
+  subject?: PluginSubject;
+  now?: string;
+}
+
+export type CommitHandoverGenerationResult =
+  | { status: 'committed'; captain: CaptainInstance; generation: CaptainGeneration }
+  | { status: 'already_committed'; captain: CaptainInstance; generation: CaptainGeneration }
+  | {
+      status: 'conflict';
+      reason: 'generation_mismatch' | 'invalid_generation_state' | 'session_conflict';
+      currentGeneration: number;
+      expectedFromGeneration: number;
+      captain: CaptainInstance;
+    }
+  | { status: 'not_found' };
+
 export interface CreateTurnInput {
   id: string;
   captainId: string;
@@ -279,6 +327,12 @@ export interface CaptainStore {
 
   // Generations (tracks active + retired sessions for anti-loop & succession)
   createGeneration(input: CreateGenerationInput): MaybePromise<CaptainGeneration>;
+  allocateNextGeneration(
+    input: AllocateNextGenerationInput,
+  ): MaybePromise<AllocateNextGenerationResult>;
+  commitHandoverGeneration(
+    input: CommitHandoverGenerationInput,
+  ): MaybePromise<CommitHandoverGenerationResult>;
   getGenerationByRequestId(createRequestId: string): MaybePromise<CaptainGeneration | undefined>;
   getGenerationBySessionId(sessionId: string): MaybePromise<CaptainGeneration | undefined>;
   listGenerations(captainId: string): MaybePromise<CaptainGeneration[]>;

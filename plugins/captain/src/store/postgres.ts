@@ -26,7 +26,11 @@ import {
 } from '../model.ts';
 import { normalizeCaptainScope } from '../scope.ts';
 import type {
+  AllocateNextGenerationInput,
+  AllocateNextGenerationResult,
   CaptainStore,
+  CommitHandoverGenerationInput,
+  CommitHandoverGenerationResult,
   CreateCaptainInput,
   CreateChoiceInput,
   CreateDigestEntryInput,
@@ -278,6 +282,16 @@ export class PostgresCaptainStore implements CaptainStore {
 
   createGeneration(input: CreateGenerationInput): Promise<CaptainGeneration> {
     return this.meta.createGeneration(input);
+  }
+  allocateNextGeneration(
+    input: AllocateNextGenerationInput,
+  ): Promise<AllocateNextGenerationResult> {
+    return this.meta.allocateNextGeneration(input);
+  }
+  commitHandoverGeneration(
+    input: CommitHandoverGenerationInput,
+  ): Promise<CommitHandoverGenerationResult> {
+    return this.meta.commitHandoverGeneration(input);
   }
   getGenerationByRequestId(createRequestId: string): Promise<CaptainGeneration | undefined> {
     return this.meta.getGenerationByRequestId(createRequestId);

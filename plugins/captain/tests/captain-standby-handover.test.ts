@@ -23,6 +23,7 @@ import {
   createCaptainPlugin,
   type CaptainStore,
 } from '../src/index.ts';
+import { deriveCaptainGenerationCreateOperationId } from '../src/self-handover-helpers.ts';
 import { registerCaptainSuccessionAdapter } from '../src/succession-adapter.ts';
 
 function createPgliteDbContext(pglite: PGlite, schema = 'public'): PluginPostgresDatabaseContext {
@@ -139,9 +140,23 @@ function createSuccessionHarnessHost(options: {
     registerSendPromptContributor: () => undefined,
     notifyWorkspaceChange: () => undefined,
     listSessions: async () => ({ sessions: [], issues: [] }),
-    readSession: async () => {
-      throw new Error('not_used');
-    },
+    readSession: async (sessionId: string) => ({
+      session: {
+        id: sessionId,
+        agent: 'codex',
+        nativeId: sessionId,
+        title: sessionId,
+        cwd: '/tmp',
+        updatedAt: new Date().toISOString(),
+        activity: { state: 'idle' },
+      },
+      access: { mode: 'reply' as const },
+      acceptsImages: false,
+      messages: [],
+      turns: [],
+      approvals: [],
+      pendingQuestions: [],
+    }),
     readSessionConfiguration: async () => {
       throw new Error('not_used');
     },
@@ -323,8 +338,9 @@ async function runCaptainSuccessionSymmetrySuite(
           cwd: '/tmp/cap-gen3-cwd',
         },
       });
-      operations.set(reqGen3, {
-        requestId: reqGen3,
+      const opGen3 = deriveCaptainGenerationCreateOperationId(cap.id, 3, reqGen3);
+      operations.set(opGen3, {
+        requestId: opGen3,
         sessionId: 'cap-sess-gen3-recovered',
         state: 'completed',
         receipt: {
@@ -378,12 +394,19 @@ async function runCaptainSuccessionSymmetrySuite(
       assert.equal(restoredGen3?.permissionMode, 'plan');
       assert.equal(restoredGen3?.cwd, '/tmp/cap-gen3-cwd');
 
-      // Scenario C: readOperation returning delivery_unknown blocks duplicate createSession.
+      // Scenario C: Persisted starting generation with readOperation returning delivery_unknown blocks duplicate createSession.
       const h3 = makeHost();
       registerCaptainSuccessionAdapter(h3.host, store);
       const unknownReqId = randomUUID();
-      operations.set(unknownReqId, {
-        requestId: unknownReqId,
+      await store.createGeneration({
+        captainId: cap.id,
+        generation: 4,
+        createRequestId: unknownReqId,
+        state: 'starting',
+      });
+      const unknownOpId = deriveCaptainGenerationCreateOperationId(cap.id, 4, unknownReqId);
+      operations.set(unknownOpId, {
+        requestId: unknownOpId,
         sessionId: '',
         state: 'unknown',
       });

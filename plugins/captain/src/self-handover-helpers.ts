@@ -1,17 +1,19 @@
-import { PierError, type Agent, type Detail, type ReplySettings } from '@ai-pier/core';
-import type {
-  PierPluginServerHost,
-  PluginSubject,
-  SessionSuccessionTargetOverride,
-} from '@ai-pier/core/plugin';
-import type { CaptainChannelOverride, CaptainInstance } from './model.ts';
+import { PierError, type Agent, type ReplySettings } from '@ai-pier/core';
+import type { PierPluginServerHost, SessionSuccessionTargetOverride } from '@ai-pier/core/plugin';
+import type { CaptainChannelOverride, CaptainGeneration, CaptainInstance } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
+import { deterministicHandoverUuid } from './schemas-ops-handover.ts';
 import type {
-  CaptainQuietWindowBlockDetails,
   CaptainSelfHandoverInput,
   CaptainSelfHandoverResult,
 } from './schemas-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
+
+export {
+  assertCaptainQuietWindow,
+  evaluateCaptainQuietWindow,
+  type CaptainQuietWindowAssessment,
+} from './self-handover-quiet-window.ts';
 
 export const MAX_HANDOVER_BRIEF_CHARS = 3200;
 const MAX_BRIEF_INBOX_ITEMS = 12;
@@ -172,17 +174,53 @@ export function buildCreateSettings(channel: ResolvedCaptainChannel): ReplySetti
   return Object.keys(settings).length > 0 ? settings : undefined;
 }
 
+const NON_CREATION_OPERATION_KINDS = new Set(['approval', 'question', 'interrupt', 'fork']);
+
+/**
+ * Derives a deterministic operation UUID scoped strictly to a persisted
+ * `(captainId, generation, requestId)` tuple so Captain handover can never
+ * alias or adopt an unrelated global operation receipt.
+ */
+export function deriveCaptainGenerationCreateOperationId(
+  captainId: string,
+  generation: number,
+  requestId: string,
+): string {
+  return deterministicHandoverUuid(
+    `captain-generation-create:${captainId}:${generation}:${requestId}`,
+  );
+}
+
 export async function resolveRecordedCreationSessionId(
   host: PierPluginServerHost,
-  requestId: string,
+  createOperationId: string,
 ): Promise<{
   sessionId?: string;
   turnId?: string;
   failedError?: PierError;
 }> {
+  const restrictedCreatedSessionId = host.readCreatedSessionId?.(createOperationId);
   if (typeof host.readOperation === 'function') {
-    const op = await host.readOperation(requestId);
+    const op = await host.readOperation(createOperationId);
+    if (op?.kind && NON_CREATION_OPERATION_KINDS.has(op.kind)) {
+      return {
+        failedError: new PierError(
+          'captain_succession_identity_mismatch',
+          '记录的操作类型与船长会话创建不匹配，已拒绝恢复绑定。',
+          409,
+        ),
+      };
+    }
     if (op?.state === 'completed' && op.receipt?.sessionId) {
+      if (restrictedCreatedSessionId && restrictedCreatedSessionId !== op.receipt.sessionId) {
+        return {
+          failedError: new PierError(
+            'captain_succession_identity_mismatch',
+            '记录的创建回执会话与船长受限会话归属不一致，已拒绝绑定。',
+            403,
+          ),
+        };
+      }
       return { sessionId: op.receipt.sessionId, turnId: op.receipt.turnId };
     }
     if (op?.state === 'unknown' || op?.state === 'submitted') {
@@ -204,85 +242,101 @@ export async function resolveRecordedCreationSessionId(
       };
     }
   }
-  const createdSessionId = host.readCreatedSessionId?.(requestId);
-  if (createdSessionId) return { sessionId: createdSessionId };
+  if (restrictedCreatedSessionId) return { sessionId: restrictedCreatedSessionId };
   return {};
 }
 
-export async function assertCaptainQuietWindow(params: {
-  host: PierPluginServerHost;
+export async function assertRecoveredSessionOwnership(params: {
   store: CaptainStore;
   captain: CaptainInstance;
-  subject?: PluginSubject;
-  selfInitiated: boolean;
+  targetGeneration: number;
+  sessionId: string;
 }): Promise<void> {
-  const { host, store, captain, subject, selfInitiated } = params;
-  const blockedReasons: string[] = [];
-  let activityState: string | undefined;
-  let pendingApprovals = 0;
-  let pendingQuestions = 0;
-
-  const dispatchingRoutes = await store.listRoutes({
-    captainId: captain.id,
-    states: ['dispatching'],
-    limit: 20,
-  });
-  const dispatchingRouteIds = dispatchingRoutes.map((r) => r.id);
-  if (dispatchingRouteIds.length > 0) {
-    blockedReasons.push('routes_dispatching');
-  }
-
-  if (captain.sessionId && subject) {
-    try {
-      const detail = await host.requestAs<Detail>(subject, {
-        origin: 'automation',
-        method: 'GET',
-        url: `/api/sessions/${encodeURIComponent(captain.sessionId)}?turns=4`,
-      });
-      activityState = detail.session.activity?.state;
-      pendingApprovals = detail.approvals?.length ?? 0;
-      pendingQuestions = detail.pendingQuestions?.length ?? 0;
-
-      if (pendingApprovals > 0 || activityState === 'waiting-approval') {
-        blockedReasons.push('waiting_approval');
-      }
-      if (pendingQuestions > 0 || activityState === 'waiting-input') {
-        blockedReasons.push('waiting_input');
-      }
-      if (!selfInitiated && activityState === 'running') {
-        blockedReasons.push('session_running');
-      }
-    } catch (error) {
-      if (error instanceof PierError && error.status === 404) {
-        // Missing/archived session is treated as a fault-recovery state and allowed.
-      } else if (error instanceof PierError && error.status === 403) {
-        throw new PierError('session_access_denied', '无权读取当前船长会话状态。', 403);
-      } else {
-        blockedReasons.push('session_status_unavailable');
-      }
-    }
-  }
-
-  if (blockedReasons.length > 0) {
-    const details: CaptainQuietWindowBlockDetails = {
-      captainId: captain.id,
-      sessionId: captain.sessionId ?? null,
-      ...(activityState !== undefined && { activityState }),
-      ...(pendingApprovals > 0 && { pendingApprovals }),
-      ...(pendingQuestions > 0 && { pendingQuestions }),
-      dispatchingRouteIds,
-      blockedReasons,
-      selfInitiated,
-      suggestion: '请等待当前轮次与在途路由完成后重试，或显式传入 force: true 强制换代。',
-    };
+  const { store, captain, targetGeneration, sessionId } = params;
+  if (captain.generation < targetGeneration && captain.sessionId === sessionId) {
     throw new PierError(
-      'captain_quiet_window_blocked',
-      `当前船长未处于安静窗口（原因：${blockedReasons.join(', ')}），已拒绝换代；请稍后重试或显式传入 force: true。`,
+      'captain_succession_identity_mismatch',
+      '恢复的会话与当前旧代次船长会话相同，已拒绝绑定。',
       409,
-      undefined,
-      details,
     );
   }
+  const existingOwnerCaptain = await store.getCaptainBySessionId(sessionId);
+  if (existingOwnerCaptain && existingOwnerCaptain.id !== captain.id) {
+    throw new PierError(
+      'captain_succession_identity_mismatch',
+      '恢复的会话已归属其他船长实例，已拒绝绑定。',
+      403,
+    );
+  }
+  const existingOwnerGen = await store.getGenerationBySessionId(sessionId);
+  if (
+    existingOwnerGen &&
+    (existingOwnerGen.captainId !== captain.id || existingOwnerGen.generation !== targetGeneration)
+  ) {
+    throw new PierError(
+      'captain_succession_identity_mismatch',
+      '恢复的会话已归属其他船长代次，已拒绝绑定。',
+      409,
+    );
+  }
+}
+
+export async function authorizeHttpHandoverRoute(params: {
+  host: PierPluginServerHost;
+  req: unknown;
+  targetOverride?: SessionSuccessionTargetOverride;
+  channel: ResolvedCaptainChannel;
+}): Promise<void> {
+  const { host, req, targetOverride, channel } = params;
+  const principal = host.getRequestPrincipal(req);
+  if (principal?.role === 'user') {
+    throw new PierError('device_access_denied', '无权在汇总中心本机新建船长会话。', 403);
+  }
+  const explicitCwd = cleanOptionalText(targetOverride?.cwd);
+  if (explicitCwd && typeof host.authorizeDirectory === 'function') {
+    host.authorizeDirectory(explicitCwd);
+  }
+  if (typeof host.assertDispatchRouteAllowed === 'function') {
+    await host.assertDispatchRouteAllowed(req, {
+      agent: channel.agent,
+      cwd: channel.cwd,
+      ...(channel.provider && { provider: channel.provider }),
+      ...(channel.model && { model: channel.model }),
+    });
+  }
+}
+
+export async function buildCommittedReplayFromGeneration(params: {
+  store: CaptainStore;
+  captain: CaptainInstance;
+  generation: CaptainGeneration;
+  fromSessionId?: string;
+  requestId: string;
+  selfInitiated: boolean;
+  forced: boolean;
+}): Promise<CaptainSelfHandoverResult> {
+  const { store, captain, generation, requestId, selfInitiated, forced } = params;
+  const effectiveTarget =
+    generation.state === 'active'
+      ? generation.sessionId!
+      : (captain.sessionId ?? generation.sessionId!);
+  const prevGenNum = Math.max(1, generation.generation - 1);
+  let resolvedFromSessionId = params.fromSessionId ?? null;
+  if (!resolvedFromSessionId) {
+    const gens = await store.listGenerations(captain.id);
+    const prevGen = gens.find((g) => g.generation === prevGenNum);
+    resolvedFromSessionId = prevGen?.sessionId ?? null;
+  }
+  return buildReplayedResult({
+    captain,
+    fromSessionId: resolvedFromSessionId,
+    toSessionId: effectiveTarget,
+    fromGeneration: prevGenNum,
+    toGeneration: generation.generation,
+    requestId,
+    selfInitiated,
+    forced,
+  });
 }
 
 export async function buildCaptainHandoverBrief(params: {

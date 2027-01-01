@@ -6,6 +6,7 @@ import type {
   SessionSuccessionVerificationCheck,
 } from '@ai-pier/core/plugin';
 import type { CaptainEventPublisher } from './events.ts';
+import { evaluateCaptainQuietWindow } from './self-handover-helpers.ts';
 import { executeCaptainSelfHandover } from './service-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
 
@@ -45,12 +46,22 @@ export function registerCaptainSuccessionAdapter(
       const candidates: SessionSuccessionCandidate[] = [];
       for (const captain of captains) {
         if (!captain.enabled || !captain.sessionId) continue;
+        const quietWindow = await evaluateCaptainQuietWindow({
+          host,
+          store,
+          captain,
+          selfInitiated: false,
+          escapeRecovery: true,
+        });
         candidates.push({
           sessionId: captain.sessionId,
           groupId: captain.id,
           groupTitle: captain.name,
-          isCutoverBlocked: false,
-          openWorkCount: 0,
+          isCutoverBlocked: quietWindow.blocked,
+          ...(quietWindow.blocked && {
+            blockedReason: quietWindow.blockedReasons.join(', '),
+          }),
+          openWorkCount: quietWindow.openWorkCount,
           ownerId: captain.ownerId,
         });
       }
