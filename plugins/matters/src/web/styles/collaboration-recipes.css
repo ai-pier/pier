@@ -591,3 +591,10 @@
 .cr-official-grid {
   margin-top: 8px;
 }
+
+@media (max-width: 640px) {
+  .cr-ghost-btn,
+  .cr-apply-btn {
+    min-height: 44px;
+  }
+}
