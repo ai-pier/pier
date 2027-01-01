@@ -317,6 +317,7 @@ export function toPublicProviderProfile(
     ...(entry.apiKeyEnv && { apiKeyEnv: entry.apiKeyEnv }),
     ...(entry.agents?.length && { agents: entry.agents }),
     ...(entry.capabilities && { capabilities: entry.capabilities }),
+    ...(entry.trustDomain && { trustDomain: entry.trustDomain }),
     hasCredentials: meta.hasCredentials ?? hasStoredSecret,
     ...(meta.requiresCredentials && { requiresCredentials: true }),
     isDefault: defaults[entry.wireApi] === entry.id,

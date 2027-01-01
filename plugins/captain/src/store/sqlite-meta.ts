@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import type {
+  CaptainChannelOverride,
   CaptainCursorRecord,
   CaptainEventType,
   CaptainGeneration,
@@ -38,12 +39,15 @@ export class SqliteCaptainMetaRepo {
 
   createGeneration(input: CreateGenerationInput): CaptainGeneration {
     const now = new Date().toISOString();
+    const channelOverrideJson = input.channelOverride
+      ? JSON.stringify(input.channelOverride)
+      : null;
     this.db
       .prepare(
         `INSERT INTO captain_generations (
            captain_id, generation, create_request_id, session_id, state,
-           seeded_at, retired_at, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           channel_override_json, seeded_at, retired_at, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         input.captainId,
@@ -51,6 +55,7 @@ export class SqliteCaptainMetaRepo {
         input.createRequestId,
         input.sessionId ?? null,
         input.state,
+        channelOverrideJson,
         input.seededAt ?? null,
         now,
         now,
@@ -96,6 +101,7 @@ export class SqliteCaptainMetaRepo {
     patch: {
       sessionId?: string;
       state?: CaptainGenerationState;
+      channelOverride?: CaptainChannelOverride | null;
       seededAt?: string;
       retiredAt?: string;
     },
@@ -106,15 +112,22 @@ export class SqliteCaptainMetaRepo {
     if (!row) return undefined;
     const current = mapGenerationRow(row);
     const now = new Date().toISOString();
+    const nextOverrideJson =
+      patch.channelOverride === undefined
+        ? (row.channel_override_json ?? null)
+        : patch.channelOverride === null
+          ? null
+          : JSON.stringify(patch.channelOverride);
     this.db
       .prepare(
         `UPDATE captain_generations
-         SET session_id = ?, state = ?, seeded_at = ?, retired_at = ?, updated_at = ?
+         SET session_id = ?, state = ?, channel_override_json = ?, seeded_at = ?, retired_at = ?, updated_at = ?
          WHERE captain_id = ? AND generation = ?`,
       )
       .run(
         patch.sessionId ?? current.sessionId ?? null,
         patch.state ?? current.state,
+        nextOverrideJson,
         patch.seededAt ?? current.seededAt ?? null,
         patch.retiredAt ?? current.retiredAt ?? null,
         now,

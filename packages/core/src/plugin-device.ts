@@ -1,5 +1,5 @@
 import type { LocalQuotaService } from './quota-binding.ts';
-import type { Agent } from './index.ts';
+import type { Agent, TrustDomain } from './index.ts';
 
 export const pluginScopes = ['any', 'hub-only'] as const;
 /** Deployment topology scope declared by a PierPlugin v1 package (defaults to `'any'`). */
@@ -11,6 +11,7 @@ export interface PluginRuntimeRoot {
   sourcePrefix: string;
   rootDir: string;
   identityNamespace: Agent;
+  readonly trustDomain?: TrustDomain;
 }
 export interface PierDevicePluginDescriptor {
   id: string;

@@ -1,5 +1,6 @@
 import type { InjectOptions } from 'fastify';
 import { z } from 'zod';
+import { trustDomains } from '@ai-pier/core';
 import { agentIdPattern, providerIdPattern } from '@ai-pier/core/mcp-contracts';
 import {
   routingBudgetSchema,
@@ -28,6 +29,7 @@ export const routingAgentToolInputs = {
       target: routingTargetSchema.optional(),
       scope: routingScopeSchema.optional(),
       scopeId: routingScopeIdSchema.optional(),
+      allowedTrustDomains: z.array(z.enum(trustDomains)).max(trustDomains.length).optional(),
     })
     .refine((value) => value.operation === 'create' || Boolean(value.target?.sessionId), {
       message: 'operation "reply" or "fork" requires target.sessionId',

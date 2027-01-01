@@ -242,6 +242,12 @@ function createRuntime({
     events,
     override: quotaExhaustionsInput,
     quotaBindings: () => service.quotaBindings(),
+    onPublishError: (type, error) => {
+      app.log.warn(
+        { type, error: error instanceof Error ? error.message : String(error) },
+        'pier.quota.event_publish_failed',
+      );
+    },
   });
   const localNodeRuntime = new NodePluginRuntime({
     quota,

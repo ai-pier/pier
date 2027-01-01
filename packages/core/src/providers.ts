@@ -11,6 +11,25 @@ export const providerWireApis = ['anthropic-messages', 'openai-responses', 'open
 export type ProviderWireApi = (typeof providerWireApis)[number];
 export const providerRemoteCompactionModes = ['v2'] as const;
 export type ProviderRemoteCompactionMode = (typeof providerRemoteCompactionModes)[number];
+export const trustDomains = ['internal', 'external', 'custom'] as const;
+export type TrustDomain = (typeof trustDomains)[number];
+const trustDomainSet: ReadonlySet<string> = new Set(trustDomains);
+
+/**
+ * Strictly validate an optional trust domain declaration (`internal` | `external` | `custom`).
+ * Returns `undefined` when omitted so legacy extensions keep existing behavior unchanged.
+ */
+export function normalizeTrustDomain(input: unknown): TrustDomain | undefined {
+  if (input === undefined) return undefined;
+  if (typeof input !== 'string' || !trustDomainSet.has(input)) {
+    throw new PierError(
+      'invalid_provider',
+      `不支持的安全域声明（trustDomain 仅支持 ${trustDomains.join(', ')}）。`,
+      400,
+    );
+  }
+  return input as TrustDomain;
+}
 
 /** Optional protocol capabilities declared by a proxy provider gateway. */
 export interface ProviderCapabilities {
@@ -103,6 +122,8 @@ export interface ProviderProfile {
   apiKeyEnv?: string;
   agents?: readonly Agent[];
   readonly capabilities?: ProviderCapabilities;
+  /** Optional read-only trust domain boundary declared by this gateway or extension. */
+  readonly trustDomain?: TrustDomain;
   hasCredentials: boolean;
   /** Whether this extension gateway requires dynamic credentials (`resolveCredentials` declared). */
   requiresCredentials?: boolean;
@@ -122,6 +143,7 @@ export interface UpsertProviderInput {
   apiKey?: string;
   agents?: readonly Agent[];
   readonly capabilities?: ProviderCapabilities;
+  readonly trustDomain?: TrustDomain;
 }
 
 export interface ProviderProbeResult {

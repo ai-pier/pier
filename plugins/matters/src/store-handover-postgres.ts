@@ -260,6 +260,25 @@ export async function handoverCoordinatorPostgres(
           WHERE session_id = $3 AND matter_id = $4`,
         [toSessionId, now, oldId, matterId],
       );
+      // Path-compress historical retired pointers so every ancestor points in 1 hop to toSessionId without cycles.
+      await tx.query(
+        `WITH RECURSIVE retired_chain(session_id) AS (
+           SELECT session_id
+           FROM ${tables.sessions}
+           WHERE matter_id = $1 AND handed_over_to = $2 AND session_id != $3
+           UNION
+           SELECT ms.session_id
+           FROM ${tables.sessions} ms
+           INNER JOIN retired_chain rc ON ms.handed_over_to = rc.session_id
+           WHERE ms.matter_id = $1 AND ms.session_id != $3
+         )
+         UPDATE ${tables.sessions}
+            SET handed_over_to = $3,
+                updated_at = $4
+          WHERE matter_id = $1
+            AND session_id IN (SELECT session_id FROM retired_chain)`,
+        [matterId, oldId, toSessionId, now],
+      );
       const other = (
         await tx.query<{ matter_id: string }>(
           `SELECT matter_id FROM ${tables.sessions} WHERE session_id=$1 AND role='coordinator' AND work_state='active' ORDER BY focused DESC, joined_at DESC LIMIT 1`,

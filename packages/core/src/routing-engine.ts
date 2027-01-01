@@ -1,5 +1,5 @@
 import type { ChannelQuotaExhaustion } from './quota.ts';
-import { nativeProviderId } from './providers.ts';
+import { nativeProviderId, type TrustDomain } from './providers.ts';
 import {
   findReplyModel,
   type ReplyModel,
@@ -30,6 +30,7 @@ import {
   type RoutingQuotaAssessment,
 } from './routing-quota.ts';
 import {
+  filterRoutingChannelsByScope,
   findForbidViolation,
   policyEntryMatches,
   preferenceRuleMatchesCandidate,
@@ -51,6 +52,7 @@ export interface RoutingCatalogChannel {
   sourceBindingId?: string;
   agent: string;
   provider: string;
+  readonly trustDomain?: TrustDomain;
   catalog: ReplyModels;
   isDefaultGateway?: boolean;
   observedExhaustion?: ChannelQuotaExhaustion;
@@ -70,6 +72,8 @@ export interface RoutingEngineInput {
     model?: string;
   };
   channels: readonly RoutingCatalogChannel[];
+  /** Optional read-only trust domain allowlist (fail-closed when supplied). */
+  allowedTrustDomains?: readonly TrustDomain[];
   /** True when the catalog loader already rejected an explicit agent/provider before reading catalogs. */
   explicitChannelRejected?: boolean;
   quotaDevice?: RoutingQuotaDeviceSnapshot;
@@ -204,23 +208,15 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
   }
   const scopedReqEffortRes = resolveLayerRequiredEffort('scoped', layers.scopedRequireRules);
 
-  const filteredChannels = input.channels.filter((channel) => {
-    if (explicit.agent && channel.agent !== explicit.agent) return false;
-    if (
-      explicit.provider &&
-      normalizeRoutingProvider(channel.provider) !== normalizeRoutingProvider(explicit.provider)
-    ) {
-      return false;
-    }
-    return true;
-  });
-
-  if (filteredChannels.length === 0) {
-    return blocked(
-      'explicit_channel_unavailable',
-      'Requested agent or provider is not available in the authorized catalog',
-    );
+  const channelFilter = filterRoutingChannelsByScope(
+    input.channels,
+    explicit,
+    input.allowedTrustDomains,
+  );
+  if (!channelFilter.ok) {
+    return blocked(channelFilter.code, channelFilter.message);
   }
+  const filteredChannels = channelFilter.channels;
 
   const hasScopedConstraints =
     layers.scopedRequireRules.length > 0 || layers.scopedCapRules.length > 0;
@@ -585,6 +581,7 @@ export function evaluateRoutingDecision(input: RoutingEngineInput): RoutingDecis
   return {
     status: 'recommended',
     agent: winner.channel.agent,
+    ...(winner.channel.trustDomain && { trustDomain: winner.channel.trustDomain }),
     settings,
     reasons: winner.reasons.slice(0, 3),
     quota: formatQuotaSummary(winner.quota),

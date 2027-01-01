@@ -1,4 +1,10 @@
-import type { Agent, ProviderDefaults, ProviderProfile, RuntimeSource } from './index.ts';
+import type {
+  Agent,
+  ProviderDefaults,
+  ProviderProfile,
+  RuntimeSource,
+  TrustDomain,
+} from './index.ts';
 
 /** Account quota is independent of transcript token usage and context capacity. */
 export type QuotaModelMatch =
@@ -105,11 +111,22 @@ export interface QuotaView {
 export interface ChannelQuotaExhaustion {
   agent: Agent;
   providerId: string;
+  modelGroup?: string;
   observedAt: string;
   expiresAt: string;
   resetsAt?: string;
   code?: string;
   detail?: string;
+}
+
+/** Lightweight passive event payload emitted on channel exhaustion and recovery. */
+export interface QuotaChannelEventPayload {
+  agent: Agent;
+  provider: string;
+  modelGroup?: string;
+  reason: string;
+  resetsAt?: string;
+  observedAt: string;
 }
 
 export interface CreateCatalogChannel {
@@ -118,6 +135,7 @@ export interface CreateCatalogChannel {
   providerId: string;
   providerLabel: string;
   mode: 'native' | 'proxy';
+  readonly trustDomain?: TrustDomain;
   canCreate: boolean;
   canFork?: boolean;
   defaultModel?: string;

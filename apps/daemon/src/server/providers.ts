@@ -94,6 +94,7 @@ export function registerProviderRoutes(
           providerId: nativeProviderId,
           providerLabel: nativeProfile?.label ?? '原生（默认）',
           mode: 'native',
+          ...(runtime.trustDomain && { trustDomain: runtime.trustDomain }),
           canCreate: runtime.canCreate,
           ...(runtime.canFork !== undefined && { canFork: runtime.canFork }),
           isDefaultGateway: !defaultGw,
@@ -105,12 +106,14 @@ export function registerProviderRoutes(
           if (!profile.wireApi || !runtime.supportedWireApis.includes(profile.wireApi)) continue;
           if (!providerAllowsAgent(profile, runtime.id)) continue;
           const ex = exhaustionByKey.get(`${runtime.id}:${profile.id}`);
+          const trustDomain = profile.trustDomain ?? runtime.trustDomain;
           channels.push({
             agent: runtime.id,
             agentLabel: runtime.label,
             providerId: profile.id,
             providerLabel: profile.label,
             mode: 'proxy',
+            ...(trustDomain && { trustDomain }),
             canCreate: runtime.canCreate,
             ...(runtime.canFork !== undefined && { canFork: runtime.canFork }),
             ...(profile.defaultModel && { defaultModel: profile.defaultModel }),

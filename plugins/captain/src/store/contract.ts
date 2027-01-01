@@ -1,6 +1,7 @@
 import type { Agent } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import type {
+  CaptainChannelOverride,
   CaptainChoiceOption,
   CaptainChoiceReason,
   CaptainChoiceRecord,
@@ -56,6 +57,8 @@ export interface CreateCaptainInput {
   agent: Agent;
   provider?: string;
   model?: string;
+  effort?: string;
+  permissionMode?: string;
   cwd: string;
   sessionId?: string;
   generation?: number;
@@ -68,6 +71,8 @@ export interface UpdateCaptainInput {
   agent?: Agent;
   provider?: string | null;
   model?: string | null;
+  effort?: string | null;
+  permissionMode?: string | null;
   cwd?: string;
   sessionId?: string | null;
   generation?: number;
@@ -81,6 +86,7 @@ export interface CreateGenerationInput {
   createRequestId: string;
   sessionId?: string;
   state: CaptainGenerationState;
+  channelOverride?: CaptainChannelOverride;
   seededAt?: string;
 }
 
@@ -283,6 +289,7 @@ export interface CaptainStore {
     patch: {
       sessionId?: string;
       state?: CaptainGenerationState;
+      channelOverride?: CaptainChannelOverride | null;
       seededAt?: string;
       retiredAt?: string;
     },

@@ -101,7 +101,7 @@ export function catalogDigest(channels: readonly RoutingCatalogChannel[]): strin
   );
   for (const ch of sorted) {
     hash.update(
-      `${ch.deviceId}:${ch.agent}:${ch.provider}:${ch.catalog.controls?.effort === false ? 0 : 1}:`,
+      `${ch.deviceId}:${ch.agent}:${ch.provider}:${ch.trustDomain ?? ''}:${ch.catalog.controls?.effort === false ? 0 : 1}:`,
     );
     hash.update(
       ch.catalog.models
@@ -303,6 +303,14 @@ export async function loadAuthorizedChannels(
     const observedExhaustion = !deps.isRemoteDevice(resolvedDeviceId)
       ? deps.quotaExhaustions?.getActive(detail.session.agent, provider, deps.clock?.())
       : undefined;
+    const localRuntime = !deps.isRemoteDevice(resolvedDeviceId)
+      ? deps.service.runtimeSources().find((r) => r.id === detail.session.agent)
+      : undefined;
+    const localProvider =
+      !deps.isRemoteDevice(resolvedDeviceId) && provider !== nativeProviderId
+        ? deps.providerStore.get(provider)
+        : undefined;
+    const trustDomain = localProvider?.trustDomain ?? localRuntime?.trustDomain;
     return {
       explicitChannelRejected: false,
       channels: [
@@ -311,6 +319,7 @@ export async function loadAuthorizedChannels(
           ...(sourceBindingId && { sourceBindingId }),
           agent: detail.session.agent,
           provider,
+          ...(trustDomain && { trustDomain }),
           catalog,
           ...(observedExhaustion && { observedExhaustion }),
         },
@@ -359,6 +368,7 @@ export async function loadAuthorizedChannels(
         providerIds.push(provider.id);
       }
     }
+    const providerById = new Map(providers.map((p) => [p.id, p]));
     for (const providerId of providerIds) {
       if (providerFilter && normalizeRoutingProvider(providerId) !== providerFilter) continue;
       matchedAnyProvider = true;
@@ -374,11 +384,16 @@ export async function loadAuthorizedChannels(
       const observedExhaustion = !deps.isRemoteDevice(deviceId)
         ? deps.quotaExhaustions?.getActive(runtime.id, providerId, deps.clock?.())
         : undefined;
+      const trustDomain =
+        providerId === nativeProviderId
+          ? runtime.trustDomain
+          : (providerById.get(providerId)?.trustDomain ?? runtime.trustDomain);
       channels.push({
         deviceId,
         ...(runtime.sourceBindingId && { sourceBindingId: runtime.sourceBindingId }),
         agent: runtime.id,
         provider: providerId,
+        ...(trustDomain && { trustDomain }),
         catalog,
         isDefaultGateway: defaultGw === providerId,
         ...(observedExhaustion && { observedExhaustion }),

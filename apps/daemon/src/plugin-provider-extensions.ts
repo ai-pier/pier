@@ -2,6 +2,7 @@ import {
   agentIdPattern,
   nativeProviderId,
   normalizeProviderCapabilities,
+  normalizeTrustDomain,
   PierError,
   providerIdPattern,
   providerWireApis,
@@ -101,6 +102,7 @@ export function normalizeExtensionProviderDefinition(
     ? [...new Set(definition.agents.filter((a) => agentIdPattern.test(a)))]
     : undefined;
   const capabilities = normalizeProviderCapabilities(definition.capabilities);
+  const trustDomain = normalizeTrustDomain(definition.trustDomain);
   const tiers = modelTiersSchema.safeParse(definition.modelTiers);
   if (!tiers.success) throw new PierError('invalid_provider', '通道模型档位无效。', 400);
   return {
@@ -113,6 +115,7 @@ export function normalizeExtensionProviderDefinition(
     ...(publicHeaders && { publicHeaders }),
     ...(agents?.length && { agents }),
     ...(capabilities && { capabilities }),
+    ...(trustDomain && { trustDomain }),
     ...(tiers.data && { modelTiers: tiers.data }),
   };
 }

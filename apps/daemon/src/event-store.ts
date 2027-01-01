@@ -17,7 +17,12 @@ import { MarkBaselineCache } from './mark-baseline-cache.ts';
 import { ListenerErrorTracker } from './observation-budget/event-dispatcher.ts';
 import { SessionOwnershipPublicationGate } from './session-ownership-publication.ts';
 import type { CatalogChangeReadOptions } from './storage/catalog-change-log.ts';
-import { buildPluginEventBody, type EventEmission } from './storage/event-logic.ts';
+import {
+  buildCoreBusEventBody,
+  buildPluginEventBody,
+  type EventEmission,
+} from './storage/event-logic.ts';
+import type { CoreBusEventPublishInput, PluginEventPublishInput } from './storage/event-types.ts';
 import type {
   CatalogScanOptions,
   DeviceCatalogSync,
@@ -359,33 +364,40 @@ export class EventStore {
       ),
     );
   }
-  publishPluginEvent(
-    pluginId: string,
-    input: {
-      type: string;
-      resourceId?: string;
-      sessionId?: string;
-      ownerId?: string;
-      payload?: Record<string, unknown>;
-    },
+  private insertBusEvent(
+    sessionId: string,
+    agent: string,
+    body: ReturnType<typeof buildPluginEventBody> | ReturnType<typeof buildCoreBusEventBody>,
   ): PierEvent {
-    const body = buildPluginEventBody(pluginId, input);
     return this.transaction(() => {
       const at = new Date().toISOString();
-      const sessionId = input.sessionId?.trim() ?? '';
       const result = this.db
         .prepare('INSERT INTO events(session,agent,cwd,at,payload) VALUES (?,?,?,?,?)')
-        .run(sessionId, pluginId, '', at, JSON.stringify(body));
+        .run(sessionId, agent, '', at, JSON.stringify(body));
       const event: PierEvent = {
         ...body,
         cursor: Number(result.lastInsertRowid),
         sessionId,
-        agent: pluginId,
+        agent,
         observedAt: at,
       };
       this.enqueueNotification({ cwd: '', event });
       return event;
     });
+  }
+  publishPluginEvent(pluginId: string, input: PluginEventPublishInput): PierEvent {
+    return this.insertBusEvent(
+      input.sessionId?.trim() ?? '',
+      pluginId,
+      buildPluginEventBody(pluginId, input),
+    );
+  }
+  publishCoreEvent(input: CoreBusEventPublishInput): PierEvent {
+    return this.insertBusEvent(
+      input.sessionId?.trim() ?? '',
+      input.agent?.trim() || 'core',
+      buildCoreBusEventBody(input),
+    );
   }
   private emit(
     session: Pick<Session, 'id' | 'agent' | 'cwd'>,

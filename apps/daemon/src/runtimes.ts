@@ -14,8 +14,10 @@ import { pathToFileURL } from 'node:url';
 import {
   agentIdPattern,
   PierError,
+  trustDomains,
   type SessionMcpProvider,
   type SessionProviderResolver,
+  type TrustDomain,
 } from '@ai-pier/core';
 import {
   runtimeProtocolVersion,
@@ -63,7 +65,7 @@ export interface RuntimeConfigEntry {
 
 export interface ResolvedRuntimeEntry extends RuntimeConfigEntry {
   extension: RuntimeExtension;
-  identity: { id: string; label: string };
+  identity: { id: string; label: string; trustDomain?: TrustDomain };
 }
 
 export interface RuntimeEntrySummary extends RuntimeConfigEntry {
@@ -147,6 +149,8 @@ export async function importRuntimeExtension(
     !extension.label.trim() ||
     extension.label.length > 80 ||
     (extension.identify !== undefined && typeof extension.identify !== 'function') ||
+    (extension.trustDomain !== undefined &&
+      !(trustDomains as readonly string[]).includes(extension.trustDomain)) ||
     typeof extension.create !== 'function'
   ) {
     throw new PierError(
@@ -161,11 +165,15 @@ export async function importRuntimeExtension(
 export function resolveRuntimeIdentity(
   extension: RuntimeExtension,
   options?: Readonly<Record<string, unknown>>,
-): { id: string; label: string } {
+): { id: string; label: string; trustDomain?: TrustDomain } {
   if (!extension.identify) {
-    return { id: extension.id, label: extension.label };
+    return {
+      id: extension.id,
+      label: extension.label,
+      ...(extension.trustDomain && { trustDomain: extension.trustDomain }),
+    };
   }
-  let resolved: { id: string; label?: string };
+  let resolved: { id: string; label?: string; trustDomain?: TrustDomain };
   try {
     resolved = extension.identify(Object.freeze({ ...(options ?? {}) }));
   } catch (error) {
@@ -182,7 +190,11 @@ export function resolveRuntimeIdentity(
     typeof resolved.id !== 'string' ||
     !agentIdPattern.test(resolved.id) ||
     (resolved.label !== undefined &&
-      (typeof resolved.label !== 'string' || !resolved.label.trim() || resolved.label.length > 80))
+      (typeof resolved.label !== 'string' ||
+        !resolved.label.trim() ||
+        resolved.label.length > 80)) ||
+    (resolved.trustDomain !== undefined &&
+      !(trustDomains as readonly string[]).includes(resolved.trustDomain))
   ) {
     throw new PierError(
       'invalid_extension',
@@ -190,9 +202,11 @@ export function resolveRuntimeIdentity(
       400,
     );
   }
+  const trustDomain = resolved.trustDomain ?? extension.trustDomain;
   return {
     id: resolved.id,
     label: resolved.label ?? extension.label,
+    ...(trustDomain && { trustDomain }),
   };
 }
 
@@ -769,7 +783,16 @@ export async function loadRuntimeBindings(
           providers: (source) => sessionProviders(identity.id + ':' + source),
         }),
       });
-      bindings.push({ ...binding, label: identity.label });
+      const trustDomain =
+        binding.trustDomain ??
+        binding.adapter?.trustDomain ??
+        identity.trustDomain ??
+        extension.trustDomain;
+      bindings.push({
+        ...binding,
+        label: identity.label,
+        ...(trustDomain && { trustDomain }),
+      });
       if (
         !binding.source ||
         binding.adapter?.agent !== identity.id ||

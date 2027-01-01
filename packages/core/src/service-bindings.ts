@@ -1,4 +1,11 @@
-import { agentIdPattern, agentName, type Adapter, type Agent } from './index.ts';
+import {
+  agentIdPattern,
+  agentName,
+  normalizeTrustDomain,
+  type Adapter,
+  type Agent,
+  type TrustDomain,
+} from './index.ts';
 import type { Binding } from './service.ts';
 
 export interface ServiceBindingRoot {
@@ -7,6 +14,7 @@ export interface ServiceBindingRoot {
   sourcePrefix: string;
   rootDir: string;
   identityNamespace: Agent;
+  readonly trustDomain?: TrustDomain;
 }
 
 export function validateServiceBindings(
@@ -20,10 +28,17 @@ export function validateServiceBindings(
   const nextBindings = new Map<string, Adapter>();
   const nextRoots = new Map<string, ServiceBindingRoot>();
   const nextLabels = new Map<Agent, string>();
-  for (const { adapter, source, label, identityNamespace = adapter.agent } of bindings) {
+  for (const {
+    adapter,
+    source,
+    label,
+    identityNamespace = adapter.agent,
+    trustDomain,
+  } of bindings) {
     if (!source) throw new Error('a stable source identity is required');
     if (!agentIdPattern.test(adapter.agent) || !agentIdPattern.test(identityNamespace))
       throw new Error('invalid runtime identity');
+    const resolvedTrustDomain = normalizeTrustDomain(trustDomain ?? adapter.trustDomain);
     if (label) {
       const previous = nextLabels.get(adapter.agent);
       if (previous && previous !== label)
@@ -44,6 +59,7 @@ export function validateServiceBindings(
       sourcePrefix: key,
       rootDir: source,
       identityNamespace,
+      ...(resolvedTrustDomain && { trustDomain: resolvedTrustDomain }),
     });
   }
   return { nextBindings, nextRoots, nextLabels };

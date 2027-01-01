@@ -16,7 +16,13 @@ import {
   type SessionTurnFailure,
 } from '@ai-pier/core';
 import { liveHistory } from '@ai-pier/core/live';
-import type { ObservationWork, PluginEventPublishInput, StoredEventRow } from './event-types.ts';
+import type {
+  CoreBusEventPublishInput,
+  CoreBusEventType,
+  ObservationWork,
+  PluginEventPublishInput,
+  StoredEventRow,
+} from './event-types.ts';
 
 // Historical backfill and the initial snapshot cannot establish a new boundary.
 export function compactionEvent(
@@ -438,6 +444,11 @@ export function detailCapabilitiesHash(detail: Detail): string {
   ]);
 }
 
+const CORE_BUS_EVENT_TYPES: ReadonlySet<string> = new Set<CoreBusEventType>([
+  'quota.channel_exhausted',
+  'quota.channel_recovered',
+]);
+
 export function buildPluginEventBody(pluginId: string, input: PluginEventPublishInput) {
   if (!PLUGIN_EVENT_TYPE_PATTERN.test(input.type)) {
     throw new Error('Invalid plugin event type: ' + input.type);
@@ -449,6 +460,20 @@ export function buildPluginEventBody(pluginId: string, input: PluginEventPublish
     type: fullType,
     source: 'plugin' as const,
     pluginId,
+    ...(input.resourceId && { resourceId: input.resourceId }),
+    ...(input.ownerId && { ownerId: input.ownerId }),
+    ...(input.payload && { payload: input.payload }),
+  };
+}
+
+export function buildCoreBusEventBody(input: CoreBusEventPublishInput) {
+  if (!CORE_BUS_EVENT_TYPES.has(input.type)) {
+    throw new Error('Invalid core bus event type: ' + input.type);
+  }
+  return {
+    eventId: randomUUID(),
+    type: input.type as EventKind,
+    source: 'plugin' as const,
     ...(input.resourceId && { resourceId: input.resourceId }),
     ...(input.ownerId && { ownerId: input.ownerId }),
     ...(input.payload && { payload: input.payload }),

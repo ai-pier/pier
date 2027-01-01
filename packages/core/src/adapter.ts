@@ -19,6 +19,7 @@ import type {
   ToolBodyRef,
   PierError,
   ProviderWireApi,
+  TrustDomain,
 } from './index.ts';
 import type { ActivePlan } from './timeline.ts';
 import type { SessionPromptEntry } from './session-prompts.ts';
@@ -281,6 +282,8 @@ export interface Adapter {
   readonly supportsPierMcp?: boolean;
   readonly supportsDisallowedTools?: boolean;
   readonly supportedWireApis?: readonly ProviderWireApi[];
+  /** Optional read-only trust domain boundary declared by this runtime adapter. */
+  readonly trustDomain?: TrustDomain;
   readonly forkRequiresPrompt?: boolean;
   /**
    * Explicit five-flag runtime isolation declaration required before the host

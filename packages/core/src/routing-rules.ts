@@ -1,3 +1,4 @@
+import type { TrustDomain } from './providers.ts';
 import type { ReplyModel, ReplyModels } from './replies.ts';
 import type {
   RoutingPolicyRoleEntry,
@@ -411,4 +412,51 @@ export function selectEffortForModel(
     code: 'no_standard_effort',
     message: `Model ${model.id} exposes only high-cost effort tiers requiring explicit selection`,
   };
+}
+
+export function filterRoutingChannelsByScope<
+  T extends { agent: string; provider: string; trustDomain?: TrustDomain },
+>(
+  channels: readonly T[],
+  explicit: { agent?: string; provider?: string },
+  allowedTrustDomains?: readonly TrustDomain[],
+):
+  | { ok: true; channels: T[] }
+  | {
+      ok: false;
+      code: 'explicit_channel_unavailable' | 'trust_domain_unavailable';
+      message: string;
+    } {
+  const byExplicit = channels.filter((channel) => {
+    if (explicit.agent && channel.agent !== explicit.agent) return false;
+    if (
+      explicit.provider &&
+      normalizeRoutingProvider(channel.provider) !== normalizeRoutingProvider(explicit.provider)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  if (byExplicit.length === 0) {
+    return {
+      ok: false,
+      code: 'explicit_channel_unavailable',
+      message: 'Requested agent or provider is not available in the authorized catalog',
+    };
+  }
+  if (!allowedTrustDomains) {
+    return { ok: true, channels: byExplicit };
+  }
+  const allowSet = new Set(allowedTrustDomains);
+  const byTrust = byExplicit.filter(
+    (channel) => channel.trustDomain !== undefined && allowSet.has(channel.trustDomain),
+  );
+  if (byTrust.length === 0) {
+    return {
+      ok: false,
+      code: 'trust_domain_unavailable',
+      message: 'No authorized channel matches the required trust domain boundary',
+    };
+  }
+  return { ok: true, channels: byTrust };
 }

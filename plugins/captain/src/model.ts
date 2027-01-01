@@ -36,6 +36,15 @@ export const DEFAULT_CAPTAIN_SCOPE: CaptainScope = {
   isolatedGroupIds: [],
 };
 
+export interface CaptainChannelOverride {
+  agent?: Agent;
+  provider?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  permissionMode?: string | null;
+  cwd?: string;
+}
+
 export interface CaptainInstance {
   workspaceId: string;
   ownerId: string;
@@ -45,6 +54,8 @@ export interface CaptainInstance {
   agent: Agent;
   provider?: string;
   model?: string;
+  effort?: string;
+  permissionMode?: string;
   cwd: string;
   sessionId?: string;
   generation: number;
@@ -64,6 +75,7 @@ export interface CaptainGeneration {
   createRequestId: string;
   sessionId?: string;
   state: CaptainGenerationState;
+  channelOverride?: CaptainChannelOverride;
   seededAt?: string;
   retiredAt?: string;
   createdAt: string;

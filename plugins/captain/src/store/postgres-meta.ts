@@ -1,5 +1,6 @@
 import type { PluginPostgresDatabaseContext, PluginSubject } from '@ai-pier/core/plugin';
 import type {
+  CaptainChannelOverride,
   CaptainCursorRecord,
   CaptainEventType,
   CaptainGeneration,
@@ -44,11 +45,14 @@ export class PostgresCaptainMetaRepo {
 
   async createGeneration(input: CreateGenerationInput): Promise<CaptainGeneration> {
     const now = new Date().toISOString();
+    const channelOverrideJson = input.channelOverride
+      ? JSON.stringify(input.channelOverride)
+      : null;
     const res = await this.db.query<RawGenerationRow>(
       `INSERT INTO ${this.tables.generations} (
          captain_id, generation, create_request_id, session_id, state,
-         seeded_at, retired_at, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7, $8)
+         channel_override_json, seeded_at, retired_at, created_at, updated_at
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, $8, $9)
        RETURNING *`,
       [
         input.captainId,
@@ -56,6 +60,7 @@ export class PostgresCaptainMetaRepo {
         input.createRequestId,
         input.sessionId ?? null,
         input.state,
+        channelOverrideJson,
         input.seededAt ?? null,
         now,
         now,
@@ -103,6 +108,7 @@ export class PostgresCaptainMetaRepo {
     patch: {
       sessionId?: string;
       state?: CaptainGenerationState;
+      channelOverride?: CaptainChannelOverride | null;
       seededAt?: string;
       retiredAt?: string;
     },
@@ -114,14 +120,21 @@ export class PostgresCaptainMetaRepo {
     if (!existing.rows[0]) return undefined;
     const current = mapGenerationRow(existing.rows[0]);
     const now = new Date().toISOString();
+    const nextOverrideJson =
+      patch.channelOverride === undefined
+        ? (existing.rows[0].channel_override_json ?? null)
+        : patch.channelOverride === null
+          ? null
+          : JSON.stringify(patch.channelOverride);
     const res = await this.db.query<RawGenerationRow>(
       `UPDATE ${this.tables.generations}
-       SET session_id = $1, state = $2, seeded_at = $3, retired_at = $4, updated_at = $5
-       WHERE captain_id = $6 AND generation = $7
+       SET session_id = $1, state = $2, channel_override_json = $3, seeded_at = $4, retired_at = $5, updated_at = $6
+       WHERE captain_id = $7 AND generation = $8
        RETURNING *`,
       [
         patch.sessionId ?? current.sessionId ?? null,
         patch.state ?? current.state,
+        nextOverrideJson,
         patch.seededAt ?? current.seededAt ?? null,
         patch.retiredAt ?? current.retiredAt ?? null,
         now,

@@ -1,6 +1,7 @@
 import type { Agent } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import type {
+  CaptainChannelOverride,
   CaptainChoiceOption,
   CaptainChoiceReason,
   CaptainChoiceRecord,
@@ -43,6 +44,8 @@ export interface RawCaptainRow extends Record<string, unknown> {
   agent: string;
   provider: string | null;
   model: string | null;
+  effort?: string | null;
+  permission_mode?: string | null;
   cwd: string;
   session_id: string | null;
   generation: number | string;
@@ -64,6 +67,8 @@ export function mapCaptainRow(row: RawCaptainRow): CaptainInstance {
     agent: row.agent as Agent,
     ...(row.provider && { provider: row.provider }),
     ...(row.model && { model: row.model }),
+    ...(row.effort && { effort: row.effort }),
+    ...(row.permission_mode && { permissionMode: row.permission_mode }),
     cwd: row.cwd,
     ...(row.session_id && { sessionId: row.session_id }),
     generation: Number(row.generation),
@@ -82,19 +87,47 @@ export interface RawGenerationRow extends Record<string, unknown> {
   create_request_id: string;
   session_id: string | null;
   state: string;
+  channel_override_json?: string | null;
   seeded_at: string | null;
   retired_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
+function parseChannelOverrideJson(raw?: string | null): CaptainChannelOverride | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Record<string, unknown>;
+    const out: CaptainChannelOverride = {};
+    if (typeof rec.agent === 'string' && rec.agent.trim()) out.agent = rec.agent.trim() as Agent;
+    if (typeof rec.provider === 'string' || rec.provider === null) out.provider = rec.provider;
+    if (typeof rec.model === 'string' || rec.model === null) out.model = rec.model;
+    if (typeof rec.effort === 'string' || rec.effort === null) out.effort = rec.effort;
+    if (typeof rec.permissionMode === 'string' || rec.permissionMode === null) {
+      out.permissionMode = rec.permissionMode;
+    }
+    if (typeof rec.cwd === 'string' && rec.cwd.trim()) out.cwd = rec.cwd.trim();
+    return Object.keys(out).length > 0 ? out : undefined;
+  } catch (err) {
+    console.warn(
+      '[pier.captain] Ignoring invalid channel_override_json:',
+      err instanceof Error ? err.message : String(err),
+    );
+    return undefined;
+  }
+}
+
 export function mapGenerationRow(row: RawGenerationRow): CaptainGeneration {
+  const channelOverride = parseChannelOverrideJson(row.channel_override_json);
   return {
     captainId: row.captain_id,
     generation: Number(row.generation),
     createRequestId: row.create_request_id,
     ...(row.session_id && { sessionId: row.session_id }),
     state: row.state as CaptainGenerationState,
+    ...(channelOverride && { channelOverride }),
     ...(row.seeded_at && { seededAt: row.seeded_at }),
     ...(row.retired_at && { retiredAt: row.retired_at }),
     createdAt: row.created_at,

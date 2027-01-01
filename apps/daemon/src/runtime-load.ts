@@ -133,7 +133,7 @@ export async function resolveRuntimeEntriesResilient(
       continue;
     }
 
-    let identity: { id: string; label: string };
+    let identity: { id: string; label: string; trustDomain?: import('@ai-pier/core').TrustDomain };
     try {
       identity = resolveRuntimeIdentity(extension, entry.options);
     } catch (error) {
@@ -210,7 +210,16 @@ export async function loadRuntimeBindingsResilient(
       continue;
     }
 
-    const labelled: Binding = { ...binding, label: identity.label };
+    const trustDomain =
+      binding.trustDomain ??
+      binding.adapter?.trustDomain ??
+      identity.trustDomain ??
+      extension.trustDomain;
+    const labelled: Binding = {
+      ...binding,
+      label: identity.label,
+      ...(trustDomain && { trustDomain }),
+    };
     if (!adapterMatches(labelled, identity.id)) {
       await binding.adapter?.close?.().catch(() => {});
       const error = new Error('Runtime adapter does not match its registration: ' + identity.id);

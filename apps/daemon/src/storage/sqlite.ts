@@ -427,6 +427,7 @@ export function asEventStorage(input: EventStoreInput): EventStorage {
     overlay: async (detail) => store.overlay(detail),
     alignSourceAgents: async (sources) => store.alignSourceAgents(sources),
     publishPluginEvent: async (pluginId, body) => store.publishPluginEvent(pluginId, body),
+    publishCoreEvent: async (body) => store.publishCoreEvent(body),
     queueNative: async (id, fact) => {
       store.queueNative(id, fact);
     },

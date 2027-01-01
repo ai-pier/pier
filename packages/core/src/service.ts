@@ -43,6 +43,7 @@ import type {
   SessionPromptsResponse,
   SourceIssue,
   ToolBodyRef,
+  TrustDomain,
 } from './index.ts';
 import {
   agentIdPattern,
@@ -108,6 +109,8 @@ export interface Binding {
   label?: string;
   /** Stable identity for the storage family. Compatible runtimes can keep existing public IDs. */
   identityNamespace?: Agent;
+  /** Optional read-only trust domain boundary declared by this runtime binding. */
+  readonly trustDomain?: TrustDomain;
 }
 
 export interface SessionVisibilityFence {
@@ -442,6 +445,18 @@ export class PierService {
       const boundCwd = creators.length === 1 ? resolveAdapterBoundCwd(creators[0]![1]) : undefined;
       const supportsPierMcp = creators.length === 1 && adapterSupportsMcp(creators[0]![1]);
       const wireApis = [...new Set(matching.flatMap((a) => a.supportedWireApis ?? []))];
+      const creatorTrustDomain =
+        creators.length === 1
+          ? (this.roots.get(creators[0]![0])?.trustDomain ?? creators[0]![1].trustDomain)
+          : undefined;
+      const entryTrustDomains = new Set(
+        entries
+          .map(([key, adapter]) => this.roots.get(key)?.trustDomain ?? adapter.trustDomain)
+          .filter((domain): domain is TrustDomain => Boolean(domain)),
+      );
+      const trustDomain =
+        creatorTrustDomain ??
+        (entryTrustDomains.size === 1 ? [...entryTrustDomains][0] : undefined);
       return {
         id,
         label: agentName(id, this.labels.get(id)),
@@ -450,6 +465,7 @@ export class PierService {
         ...(creators.length === 1 && creators[0]![1].createModels && { canListModels: true }),
         ...(supportsPierMcp && { supportsPierMcp: true }),
         ...(boundCwd && { boundCwd }),
+        ...(trustDomain && { trustDomain }),
         ...(matching.some((adapter) => !!adapter.fork) && { canFork: true }),
         ...(wireApis.length > 0 && { supportedWireApis: wireApis }),
       };

@@ -20,6 +20,15 @@ const INBOX_V4_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
   { name: 'close_reason', sqlType: 'TEXT' },
 ];
 
+const CAPTAIN_V5_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'effort', sqlType: 'TEXT' },
+  { name: 'permission_mode', sqlType: 'TEXT' },
+];
+
+const GENERATION_V5_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'channel_override_json', sqlType: 'TEXT' },
+];
+
 export function migrateCaptainSqliteV2(db: DatabaseSync): void {
   const existingCols = new Set(
     (db.prepare('PRAGMA table_info(captain_inbox)').all() as Array<{ name: string }>).map(
@@ -30,6 +39,28 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
   for (const col of [...INBOX_V2_COLUMNS, ...INBOX_V4_COLUMNS]) {
     if (!existingCols.has(col.name)) {
       db.exec(`ALTER TABLE captain_inbox ADD COLUMN ${col.name} ${col.sqlType};`);
+    }
+  }
+
+  const existingCaptainCols = new Set(
+    (db.prepare('PRAGMA table_info(captains)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+  for (const col of CAPTAIN_V5_COLUMNS) {
+    if (!existingCaptainCols.has(col.name)) {
+      db.exec(`ALTER TABLE captains ADD COLUMN ${col.name} ${col.sqlType};`);
+    }
+  }
+
+  const existingGenCols = new Set(
+    (db.prepare('PRAGMA table_info(captain_generations)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+  for (const col of GENERATION_V5_COLUMNS) {
+    if (!existingGenCols.has(col.name)) {
+      db.exec(`ALTER TABLE captain_generations ADD COLUMN ${col.name} ${col.sqlType};`);
     }
   }
 
@@ -200,6 +231,30 @@ export async function migrateCaptainPostgresV2(
     await tx.query(
       `INSERT INTO ${tables.migrations} (plugin_id, version, name)
        VALUES ('captain', 4, '004_captain_v4_lineage_and_close_reason')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+
+  await db.transaction(async (tx) => {
+    const appliedV5 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 5`,
+    );
+    if (appliedV5.rows.length > 0) return;
+
+    for (const col of CAPTAIN_V5_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.captains} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+    for (const col of GENERATION_V5_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.generations} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 5, '005_captain_channel_override_metadata')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });

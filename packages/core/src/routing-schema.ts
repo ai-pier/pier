@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { agentIdPattern } from './agent-id.ts';
-import { providerIdPattern } from './providers.ts';
+import { providerIdPattern, trustDomains } from './providers.ts';
 import {
   routingNeeds,
   routingOperations,
@@ -163,6 +163,7 @@ export type RoutingTarget = z.infer<typeof routingTargetSchema>;
 export const routingDecisionSchema = z.strictObject({
   status: z.enum(routingDecisionStatuses),
   agent: z.string().regex(agentIdPattern).optional(),
+  trustDomain: z.enum(trustDomains).optional(),
   settings: z
     .strictObject({
       provider: z.string().regex(providerIdPattern).optional(),

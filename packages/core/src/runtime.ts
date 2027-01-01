@@ -12,9 +12,12 @@ export type {
 } from './plugin-provider.ts';
 export {
   normalizeProviderCapabilities,
+  normalizeTrustDomain,
   providerRemoteCompactionModes,
+  trustDomains,
   type ProviderCapabilities,
   type ProviderRemoteCompactionMode,
+  type TrustDomain,
 } from './providers.ts';
 
 export const runtimeProtocolVersion = 1;
@@ -42,8 +45,14 @@ export interface RuntimeExtension {
   readonly hosting?: 'broker' | 'in-process';
   id: Agent;
   label: string;
+  /** Optional read-only trust domain boundary declared by this runtime extension. */
+  readonly trustDomain?: import('./providers.ts').TrustDomain;
   /** Optional pure identity resolver for multi-instance runtime packages (e.g. generic ACP presets). */
-  identify?(options: Readonly<Record<string, unknown>>): { id: Agent; label?: string };
+  identify?(options: Readonly<Record<string, unknown>>): {
+    id: Agent;
+    label?: string;
+    trustDomain?: import('./providers.ts').TrustDomain;
+  };
   create(context: RuntimeContext): Omit<Binding, 'label'> | Promise<Omit<Binding, 'label'>>;
 }
 

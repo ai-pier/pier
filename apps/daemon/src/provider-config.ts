@@ -6,16 +6,19 @@ import {
   agentIdPattern,
   nativeProviderId,
   normalizeProviderCapabilities,
+  normalizeTrustDomain,
   PierError,
   providerIdPattern,
   providerRemoteCompactionModes,
   providerWireApis,
+  trustDomains,
   type Agent,
   type ProviderCapabilities,
   type ProviderDefaults,
   type ProviderProfile,
   type ProviderRemoteCompactionMode,
   type ProviderWireApi,
+  type TrustDomain,
   type UpsertProviderInput,
 } from '@ai-pier/core';
 
@@ -31,6 +34,7 @@ export interface StoredProvider {
   apiKey?: string;
   agents?: Agent[];
   capabilities?: ProviderCapabilities;
+  trustDomain?: TrustDomain;
   modelTiers?: ProviderProfile['modelTiers'];
 }
 
@@ -128,6 +132,10 @@ export function normalizeProvider(
     input.capabilities === undefined
       ? existing?.capabilities
       : normalizeProviderCapabilities(input.capabilities);
+  const trustDomain =
+    input.trustDomain === undefined
+      ? existing?.trustDomain
+      : normalizeTrustDomain(input.trustDomain);
   return {
     id,
     label,
@@ -140,6 +148,7 @@ export function normalizeProvider(
     ...(apiKey && { apiKey }),
     ...(agents?.length && { agents }),
     ...(capabilities && { capabilities }),
+    ...(trustDomain && { trustDomain }),
   };
 }
 
@@ -161,6 +170,13 @@ function readCompatibleStoredCapabilities(raw: unknown): ProviderCapabilities | 
   return Object.freeze({ remoteCompaction });
 }
 
+function readCompatibleStoredTrustDomain(raw: unknown): TrustDomain | undefined {
+  if (typeof raw === 'string' && (trustDomains as readonly string[]).includes(raw)) {
+    return raw as TrustDomain;
+  }
+  return undefined;
+}
+
 export function readStoredProviders(file: string): StoredProvider[] {
   if (!existsSync(file)) return [];
   let raw: unknown;
@@ -176,11 +192,13 @@ export function readStoredProviders(file: string): StoredProvider[] {
     try {
       const record = item as Record<string, unknown>;
       const compatibleCapabilities = readCompatibleStoredCapabilities(record.capabilities);
-      const { capabilities: _rawCapabilities, ...rest } = record;
+      const compatibleTrustDomain = readCompatibleStoredTrustDomain(record.trustDomain);
+      const { capabilities: _rawCapabilities, trustDomain: _rawTrustDomain, ...rest } = record;
       entries.push(
         normalizeProvider({
           ...(rest as unknown as UpsertProviderInput),
           ...(compatibleCapabilities && { capabilities: compatibleCapabilities }),
+          ...(compatibleTrustDomain && { trustDomain: compatibleTrustDomain }),
         }),
       );
     } catch {

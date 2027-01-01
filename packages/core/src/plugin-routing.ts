@@ -1,3 +1,4 @@
+import type { TrustDomain } from './providers.ts';
 import type { PluginResourceAction } from './plugin-access.ts';
 import type {
   RoutingBudget,
@@ -54,6 +55,8 @@ export interface PluginRouteResolveInput {
   scope?: string;
   scopeId?: string;
   ancestorScopeIds?: readonly string[];
+  /** Optional read-only trust domain allowlist (fail-closed when supplied). */
+  allowedTrustDomains?: readonly TrustDomain[];
 }
 
 export interface PluginRouteDispatchCheckInput {

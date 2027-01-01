@@ -14,6 +14,7 @@ import type {
   ProviderWireApi,
   ReplyEffort,
   ReplyModel,
+  TrustDomain,
 } from './index.ts';
 import type { PluginPrincipal } from './plugin-access.ts';
 
@@ -72,6 +73,8 @@ export interface ExtensionProviderDefinition {
   publicHeaders?: Readonly<Record<string, string>>;
   agents?: readonly Agent[];
   readonly capabilities?: ProviderCapabilities;
+  /** Optional read-only trust domain boundary declared by this provider extension. */
+  readonly trustDomain?: TrustDomain;
   /**
    * Declares that credentials, model catalogs, or quota for this provider vary per principal.
    * Caches are strictly partitioned by `principal.id` (and never shared when principal is absent).

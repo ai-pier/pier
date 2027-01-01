@@ -32,6 +32,7 @@ export function createPluginHost(context: RoutingContext) {
     hub,
     journal,
     providerStore,
+    quotaExhaustions,
     getDaemonOrigin,
     routingService,
     sessionQueue,
@@ -200,6 +201,12 @@ export function createPluginHost(context: RoutingContext) {
     },
     listRuntimeRoots() {
       return service.runtimeRoots();
+    },
+    listRuntimeSources() {
+      return service.runtimeSources();
+    },
+    listQuotaExhaustions() {
+      return quotaExhaustions.listActive();
     },
     authorizeDirectory(cwd) {
       service.authorizeDirectory(cwd);

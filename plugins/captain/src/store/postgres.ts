@@ -1,6 +1,7 @@
 import type { PluginPostgresDatabaseContext, PluginSubject } from '@ai-pier/core/plugin';
 import {
   DEFAULT_CAPTAIN_SCOPE,
+  type CaptainChannelOverride,
   type CaptainChoiceRecord,
   type CaptainChoiceState,
   type CaptainCursorRecord,
@@ -158,9 +159,9 @@ export class PostgresCaptainStore implements CaptainStore {
     const scope = normalizeCaptainScope(input.scope ?? DEFAULT_CAPTAIN_SCOPE);
     const res = await this.db.query<RawCaptainRow>(
       `INSERT INTO ${this.tables.captains} (
-         workspace_id, owner_id, id, name, enabled, agent, provider, model, cwd,
+         workspace_id, owner_id, id, name, enabled, agent, provider, model, effort, permission_mode, cwd,
          session_id, generation, scope_json, policy_revision, version, created_at, updated_at
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 0, 1, $13, $14)
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, 1, $15, $16)
        RETURNING *`,
       [
         input.workspaceId,
@@ -171,6 +172,8 @@ export class PostgresCaptainStore implements CaptainStore {
         input.agent,
         input.provider ?? null,
         input.model ?? null,
+        input.effort ?? null,
+        input.permissionMode ?? null,
         input.cwd,
         input.sessionId ?? null,
         input.generation ?? 1,
@@ -197,12 +200,15 @@ export class PostgresCaptainStore implements CaptainStore {
       patch.sessionId === undefined ? (current.sessionId ?? null) : patch.sessionId;
     const nextProvider = patch.provider === undefined ? (current.provider ?? null) : patch.provider;
     const nextModel = patch.model === undefined ? (current.model ?? null) : patch.model;
+    const nextEffort = patch.effort === undefined ? (current.effort ?? null) : patch.effort;
+    const nextPermissionMode =
+      patch.permissionMode === undefined ? (current.permissionMode ?? null) : patch.permissionMode;
     const res = await this.db.query<RawCaptainRow>(
       `UPDATE ${this.tables.captains}
-       SET name = $1, enabled = $2, agent = $3, provider = $4, model = $5, cwd = $6,
-           session_id = $7, generation = $8, scope_json = $9, policy_revision = $10,
-           version = version + 1, updated_at = $11
-       WHERE workspace_id = $12 AND owner_id = $13 AND id = $14
+       SET name = $1, enabled = $2, agent = $3, provider = $4, model = $5, effort = $6, permission_mode = $7, cwd = $8,
+           session_id = $9, generation = $10, scope_json = $11, policy_revision = $12,
+           version = version + 1, updated_at = $13
+       WHERE workspace_id = $14 AND owner_id = $15 AND id = $16
        RETURNING *`,
       [
         patch.name ?? current.name,
@@ -210,6 +216,8 @@ export class PostgresCaptainStore implements CaptainStore {
         patch.agent ?? current.agent,
         nextProvider,
         nextModel,
+        nextEffort,
+        nextPermissionMode,
         patch.cwd ?? current.cwd,
         nextSessionId,
         patch.generation ?? current.generation,
@@ -289,6 +297,7 @@ export class PostgresCaptainStore implements CaptainStore {
     patch: {
       sessionId?: string;
       state?: CaptainGenerationState;
+      channelOverride?: CaptainChannelOverride | null;
       seededAt?: string;
       retiredAt?: string;
     },

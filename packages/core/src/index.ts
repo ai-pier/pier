@@ -1,5 +1,5 @@
 import type { Detail, NativeTransition, PierMcpAccess, Receipt } from './adapter.ts';
-import type { ProviderWireApi } from './providers.ts';
+import type { ProviderWireApi, TrustDomain } from './providers.ts';
 import type { ActivityWaitItem } from './waiting.ts';
 import type { ActivityTransientNotice } from './activity-transient-notice.ts';
 import type { SessionNativeGroup } from './native-groups.ts';
@@ -76,6 +76,8 @@ export interface RuntimeSource {
   sourceBindingId?: string;
   /** Workspace directory bound to this runtime when creation is restricted to a project subtree. */
   boundCwd?: string;
+  /** Optional read-only trust domain boundary declared by this runtime. */
+  readonly trustDomain?: TrustDomain;
 }
 export interface DirectoryEntry {
   path: string;
@@ -431,6 +433,8 @@ export type EventKind =
   | 'tool.failed'
   | 'tool.interrupted'
   | 'tool.updated'
+  | 'quota.channel_exhausted'
+  | 'quota.channel_recovered'
   | `plugin.${string}`;
 
 /** A source observation. Only durable observations have a replay cursor. */

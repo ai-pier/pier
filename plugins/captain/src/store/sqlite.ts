@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import {
   DEFAULT_CAPTAIN_SCOPE,
+  type CaptainChannelOverride,
   type CaptainChoiceRecord,
   type CaptainChoiceState,
   type CaptainCursorRecord,
@@ -149,9 +150,9 @@ export class SqliteCaptainStore implements CaptainStore {
     this.db
       .prepare(
         `INSERT INTO captains (
-           workspace_id, owner_id, id, name, enabled, agent, provider, model, cwd,
+           workspace_id, owner_id, id, name, enabled, agent, provider, model, effort, permission_mode, cwd,
            session_id, generation, scope_json, policy_revision, version, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?, ?)`,
       )
       .run(
         input.workspaceId,
@@ -162,6 +163,8 @@ export class SqliteCaptainStore implements CaptainStore {
         input.agent,
         input.provider ?? null,
         input.model ?? null,
+        input.effort ?? null,
+        input.permissionMode ?? null,
         input.cwd,
         input.sessionId ?? null,
         input.generation ?? 1,
@@ -187,10 +190,13 @@ export class SqliteCaptainStore implements CaptainStore {
       patch.sessionId === undefined ? (current.sessionId ?? null) : patch.sessionId;
     const nextProvider = patch.provider === undefined ? (current.provider ?? null) : patch.provider;
     const nextModel = patch.model === undefined ? (current.model ?? null) : patch.model;
+    const nextEffort = patch.effort === undefined ? (current.effort ?? null) : patch.effort;
+    const nextPermissionMode =
+      patch.permissionMode === undefined ? (current.permissionMode ?? null) : patch.permissionMode;
     this.db
       .prepare(
         `UPDATE captains
-         SET name = ?, enabled = ?, agent = ?, provider = ?, model = ?, cwd = ?,
+         SET name = ?, enabled = ?, agent = ?, provider = ?, model = ?, effort = ?, permission_mode = ?, cwd = ?,
              session_id = ?, generation = ?, scope_json = ?, policy_revision = ?,
              version = version + 1, updated_at = ?
          WHERE workspace_id = ? AND owner_id = ? AND id = ?`,
@@ -201,6 +207,8 @@ export class SqliteCaptainStore implements CaptainStore {
         patch.agent ?? current.agent,
         nextProvider,
         nextModel,
+        nextEffort,
+        nextPermissionMode,
         patch.cwd ?? current.cwd,
         nextSessionId,
         patch.generation ?? current.generation,
@@ -273,6 +281,7 @@ export class SqliteCaptainStore implements CaptainStore {
     patch: {
       sessionId?: string;
       state?: CaptainGenerationState;
+      channelOverride?: CaptainChannelOverride | null;
       seededAt?: string;
       retiredAt?: string;
     },

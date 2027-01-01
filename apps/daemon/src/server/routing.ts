@@ -43,6 +43,7 @@ export function registerRoutingRoutes(
       target: data.target,
       scope: data.scope,
       scopeId: data.scopeId,
+      allowedTrustDomains: data.allowedTrustDomains,
     });
   });
 

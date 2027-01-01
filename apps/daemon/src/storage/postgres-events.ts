@@ -9,10 +9,16 @@ import type {
 } from '@ai-pier/core';
 import { MARK_MAINTENANCE_INTERVAL_MS, type MarkPruneResult } from '../mark-baseline-cache.ts';
 import type { CatalogChangeReadOptions } from './catalog-change-log.ts';
-import { buildPluginEventBody, EVENT_PAGE_LIMIT, formatStoredEventRow } from './event-logic.ts';
+import {
+  buildCoreBusEventBody,
+  buildPluginEventBody,
+  EVENT_PAGE_LIMIT,
+  formatStoredEventRow,
+} from './event-logic.ts';
 import type {
   CatalogMetaSnapshot,
   CatalogWorkState,
+  CoreBusEventPublishInput,
   DeviceCatalogSync,
   EventBounds,
   EventReplayResult,
@@ -338,8 +344,26 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
   }
 
   async publishPluginEvent(pluginId: string, input: PluginEventPublishInput): Promise<PierEvent> {
-    const body = buildPluginEventBody(pluginId, input);
-    const sessionId = input.sessionId?.trim() ?? '';
+    return this.insertBusEvent(
+      input.sessionId?.trim() ?? '',
+      pluginId,
+      buildPluginEventBody(pluginId, input),
+    );
+  }
+
+  async publishCoreEvent(input: CoreBusEventPublishInput): Promise<PierEvent> {
+    return this.insertBusEvent(
+      input.sessionId?.trim() ?? '',
+      input.agent?.trim() || 'core',
+      buildCoreBusEventBody(input),
+    );
+  }
+
+  private async insertBusEvent(
+    sessionId: string,
+    agent: string,
+    body: ReturnType<typeof buildPluginEventBody> | ReturnType<typeof buildCoreBusEventBody>,
+  ): Promise<PierEvent> {
     return this.txWithNotifications(async (tx, batch) => {
       const at = new Date().toISOString();
       await this.lockEventSequenceInTx(tx);
@@ -347,7 +371,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         `INSERT INTO ${this.tables.events} (session, agent, cwd, at, payload)
          VALUES ($1, $2, '', $3, $4::jsonb)
          RETURNING id`,
-        [sessionId, pluginId, at, JSON.stringify(body)],
+        [sessionId, agent, at, JSON.stringify(body)],
       );
       const cursor = Number(res.rows[0].id);
       await this.recordLastEventCursor(tx, cursor);
@@ -355,7 +379,7 @@ export class PostgresEventStorage extends PostgresEventObserverStorage implement
         ...body,
         cursor,
         sessionId,
-        agent: pluginId,
+        agent,
         observedAt: at,
       };
       batch.rows.push({ cwd: '', event });

@@ -11,6 +11,7 @@ import {
   providerRemoteCompactionModes,
   providerWireApis,
   serviceTierIdPattern,
+  trustDomains,
   sessionMentionLimits,
   sessionMentionModes,
   sessionVisibilities,
@@ -127,6 +128,7 @@ export const upsertProviderSchema = {
         remoteCompaction: { enum: [...providerRemoteCompactionModes] },
       },
     },
+    trustDomain: { enum: [...trustDomains] },
   },
 };
 export const probeProviderDraftSchema = {

@@ -297,6 +297,7 @@ export class RoutingService {
       rolePreset: input.rolePreset,
       inherited: input.inherited,
       channels,
+      ...(input.allowedTrustDomains && { allowedTrustDomains: input.allowedTrustDomains }),
       ...(explicitChannelRejected && { explicitChannelRejected }),
       quotaDevice,
       policy: policyState.status === 'active' ? policyState.policy : undefined,

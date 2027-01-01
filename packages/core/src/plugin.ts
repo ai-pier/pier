@@ -1,6 +1,7 @@
 import type {
   Agent,
   AttentionItem,
+  ChannelQuotaExhaustion,
   Detail,
   PermissionMode,
   ProviderProfile,
@@ -9,6 +10,7 @@ import type {
   Receipt,
   ReplyImage,
   ReplySettings,
+  RuntimeSource,
   SessionList,
   ToolBody,
   ToolBodyRef,
@@ -279,6 +281,10 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   daemonOrigin?(): string | undefined;
   /** Read-only profile root directories of loaded local runtime bindings. */
   listRuntimeRoots(): PluginRuntimeRoot[];
+  /** Read-only local runtime source descriptors (capabilities, wire APIs, optional trustDomain). */
+  listRuntimeSources?(): readonly RuntimeSource[];
+  /** Read-only snapshot of active channel-level quota exhaustion cooldowns observed by the daemon. */
+  listQuotaExhaustions?(): readonly ChannelQuotaExhaustion[];
   /** Register an attention provider merged into the unified `GET /api/attention` feed. */
   registerAttentionProvider(provider: PluginAttentionProvider): void;
   /** Optional generic attention filter hook (e.g. suppressing historical failure alerts on settled sessions). */

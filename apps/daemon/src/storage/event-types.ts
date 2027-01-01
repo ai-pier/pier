@@ -122,6 +122,17 @@ export interface PluginEventPublishInput {
   payload?: Record<string, unknown>;
 }
 
+export type CoreBusEventType = 'quota.channel_exhausted' | 'quota.channel_recovered';
+
+export interface CoreBusEventPublishInput {
+  type: CoreBusEventType;
+  agent?: Agent;
+  resourceId?: string;
+  sessionId?: string;
+  ownerId?: string;
+  payload?: Record<string, unknown>;
+}
+
 export interface EventBounds {
   first: number;
   last: number;
@@ -190,6 +201,7 @@ export interface EventStorage {
   overlay(detail: Detail): Promise<Detail>;
   alignSourceAgents(sources: ReadonlyArray<{ prefix: string; agent: Agent }>): Promise<number>;
   publishPluginEvent(pluginId: string, input: PluginEventPublishInput): Promise<PierEvent>;
+  publishCoreEvent?(input: CoreBusEventPublishInput): Promise<PierEvent>;
   queueNative(id: string, fact: NativeTransition): Promise<void>;
   queueHistory(id: string, turnId: string): Promise<void>;
   historyWork(id: string): Promise<ObservationWork>;
@@ -286,6 +298,7 @@ export type EventStoreInput =
         sources: ReadonlyArray<{ prefix: string; agent: Agent }>,
       ): MaybePromise<number>;
       publishPluginEvent(pluginId: string, input: PluginEventPublishInput): MaybePromise<PierEvent>;
+      publishCoreEvent?(input: CoreBusEventPublishInput): MaybePromise<PierEvent>;
       queueNative(id: string, fact: NativeTransition): MaybePromise<void>;
       queueHistory(id: string, turnId: string): MaybePromise<void>;
       historyWork(id: string): MaybePromise<ObservationWork>;
