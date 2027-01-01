@@ -26,7 +26,7 @@ export interface SystemCallbackSendOptions {
   queueIfBusy?: boolean;
   sendNowIfBusy?: boolean;
   steerIfBusy?: boolean;
-  sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
+  sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string; pluginId?: string };
   sessionQueue?: SessionQueueManager;
   beforeSend?: (effectiveSettings?: ReplySettings) => Promise<void>;
 }
@@ -134,9 +134,11 @@ export function createSystemCallbackSender({
         );
       }
       const label = normalizeQueuedSenderLabel(options?.sender?.label);
+      const pluginId = normalizeQueuedSenderLabel(options?.sender?.pluginId);
       const sender: QueuedMessageSender = {
         kind: senderKind,
         ...(label && { label }),
+        ...(pluginId && { pluginId }),
       };
       const digest = computeQueueRequestDigest({
         text,

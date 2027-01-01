@@ -18,6 +18,7 @@ export interface HostSessionThreadBridge {
   aboveComposerContainer?: HTMLElement | null;
   headerExtraContainer?: HTMLElement | null;
   composerPlaceholder?: string;
+  titleOverride?: string;
   onBeforeSend?: HostSessionBeforeSendHandler;
   onTranscriptScroll?(metrics: HostSessionTranscriptScrollMetrics): void;
   registerScrollToBottom?(fn: ((behavior?: 'auto' | 'smooth') => void) | null): void;

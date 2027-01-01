@@ -82,10 +82,10 @@ const DECLARATIVE_RESULT_SUFFIX_RE =
   /(?:已确认|已命中|未命中|已通过|已生效|已合并|已完成|已核查|正常|无异常|结论|结果)/u;
 
 const HIGH_RISK_CONCEPT_ZH_RE =
-  /(?:签署|合同|发布|上线|合并|合入|删除|清空|覆盖|回滚|强制(?:推送|覆盖|切)?|生产(?:环境|库|索引|配置|流量)?|不可逆|破坏性|迁移|扣款|支付|高风险)/u;
+  /(?:签署|合同|发布|上线|合并|合入|删除|清空|覆盖|回滚|强制(?:推送|覆盖|切)?|生产(?:环境|库|索引|配置|流量)?|不可逆|破坏性|迁移|扣款|支付|高风险|对外(?:发送|同步|通知|公告|广播)|外发|发群|群公告|发送.{0,12}(?:消息|邮件|通知|请审))/u;
 
 const HIGH_RISK_CONCEPT_EN_RE =
-  /\b(?:breaking\s+change|force\s+push|drop\s+table|delete\s+production|irreversible|destructive|production\s+(?:release|deploy(?:ment)?|db|database|migration|cutover)|deploy(?:ing)?\s+to\s+prod(?:uction)?|sign\s+contract)\b/i;
+  /\b(?:breaking\s+change|force\s+push|drop\s+table|delete\s+production|irreversible|destructive|production\s+(?:release|deploy(?:ment)?|db|database|migration|cutover)|deploy(?:ing)?\s+to\s+prod(?:uction)?|sign\s+contract|external\s+(?:message|notification|broadcast|email|announcement))\b/i;
 
 const COMPLETED_BROADCAST_RE =
   /(?:(?:生产|Prod)\s*(?:发布|上线|部署|迁移|切换)\s*(?:已|已经)?(?:完成|结束|成功)|已(?:完成|结束)\s*(?:生产|Prod)?\s*(?:发布|上线|部署|合并|迁移)|\b(?:completed|finished|succeeded|deployed|released|merged)\s+(?:the\s+)?(?:production\s+)?(?:release|deployment|migration|cutover)|\b(?:production\s+)?(?:release|deployment|migration)\s+(?:completed|finished|succeeded|is\s+live|went\s+live)\b)/iu;

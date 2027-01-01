@@ -357,11 +357,30 @@ async function readTopologyIfMissing(
   }
 }
 
+function resolveStrictTurnId(item: CaptainInboxItem, detail: Detail): string | undefined {
+  const raw = item.sourceTurnId?.trim();
+  if (!raw) return undefined;
+  if (
+    item.sourceKind === 'escalation' ||
+    raw.startsWith('escalation:') ||
+    raw.startsWith('approval:') ||
+    raw.startsWith('cursor:')
+  ) {
+    return undefined;
+  }
+  if (raw.startsWith('input:')) {
+    const key = raw.slice('input:'.length);
+    return detail.pendingQuestions?.find((q) => q.key === key)?.turnId?.trim() || undefined;
+  }
+  return raw;
+}
+
 /**
  * Loads the complete, untruncated detail of a single Captain inbox item.
  * Prefers reading `/api/sessions/:id` and extracting visible assistant text via
- * `extractAssistantTextForTurn` (stripping reasoning/commentary/provisional/`<think>`),
- * falling back to full persisted `item.summary` without 1200/2000-char clipping.
+ * `extractAssistantTextForTurn` with strict turn matching (never borrowing unrelated turns,
+ * stripping reasoning/commentary/provisional/`<think>`), falling back to full persisted
+ * `item.summary` without 1200/2000-char clipping.
  */
 export async function loadFullCaptainInboxItemDetail(
   input: LoadFullCaptainInboxItemDetailInput,
@@ -379,21 +398,33 @@ export async function loadFullCaptainInboxItemDetail(
       ? await resolveMissingParentTitle(host, subject, lineage.parentMatterId)
       : undefined);
 
+  const rawTurnId = item.sourceTurnId?.trim() ?? '';
+  const skipTurnScrape =
+    !rawTurnId ||
+    item.sourceKind === 'escalation' ||
+    rawTurnId.startsWith('escalation:') ||
+    rawTurnId.startsWith('approval:') ||
+    rawTurnId.startsWith('cursor:');
+
   let fullBody = '';
   let fullBodySource: 'origin_session' | 'persisted_summary' = 'persisted_summary';
   try {
-    const detail = await host.requestAs<Detail>(subject, {
-      origin: 'automation',
-      method: 'GET',
-      url: `/api/sessions/${encodeURIComponent(item.sessionId)}?turns=${DETAIL_SESSION_TURNS_WINDOW}`,
-    });
-    if (detail.messages?.length) {
-      const extracted = extractAssistantTextForTurn(detail.messages, item.sourceTurnId, {
-        strictTurn: item.sourceKind === 'failed',
+    if (!skipTurnScrape || enforceSessionReadAcl) {
+      const turnsWindow = skipTurnScrape ? 1 : DETAIL_SESSION_TURNS_WINDOW;
+      const detail = await host.requestAs<Detail>(subject, {
+        origin: 'automation',
+        method: 'GET',
+        url: `/api/sessions/${encodeURIComponent(item.sessionId)}?turns=${turnsWindow}`,
       });
-      if (extracted) {
-        fullBody = extracted;
-        fullBodySource = 'origin_session';
+      const strictTurnId = skipTurnScrape ? undefined : resolveStrictTurnId(item, detail);
+      if (strictTurnId && detail.messages?.length) {
+        const extracted = extractAssistantTextForTurn(detail.messages, strictTurnId, {
+          strictTurn: true,
+        });
+        if (extracted) {
+          fullBody = extracted;
+          fullBodySource = 'origin_session';
+        }
       }
     }
   } catch (error) {

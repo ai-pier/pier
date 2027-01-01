@@ -175,7 +175,16 @@ test('parseSystemEnvelopes structures all Pier system envelopes and stays idempo
   );
   assert.equal(wakeupRes.isStandalone, true);
   assert.equal(wakeupRes.envelopes[0]!.kind, 'wakeup');
-  assert.equal(wakeupRes.envelopes[0]!.title, '已确认归组 · 主控');
+  assert.equal(wakeupRes.envelopes[0]!.title, '已确认归组 · coordinator');
+
+  // Generic third-party wakeup with kind="dismiss" must NOT be mislabeled as grouping dismissal
+  const customWakeupRes = parseSystemEnvelopes(
+    '<pier-custom-wakeup kind="dismiss" requestId="wk-2">\n已取消提醒\n</pier-custom-wakeup>',
+  );
+  assert.equal(customWakeupRes.isStandalone, true);
+  assert.equal(customWakeupRes.envelopes[0]!.kind, 'wakeup');
+  assert.equal(customWakeupRes.envelopes[0]!.title, '已取消提醒 · dismiss');
+  assert.ok(!customWakeupRes.envelopes[0]!.title.includes('归组'));
 
   const unknownRes = parseSystemEnvelopes(
     '<pier-custom-audit requestId="aud-9" title="网格状态通知">\nnode=edge-1 ok\n</pier-custom-audit>',

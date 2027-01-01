@@ -1,84 +1,23 @@
 import { decodeXML } from 'entities';
+import type {
+  ParsedSystemEnvelope,
+  ParsedSystemEnvelopesResult,
+  SystemEnvelopeEventItem,
+  SystemEnvelopeKind,
+  SystemEnvelopeSection,
+  SystemEnvelopeTone,
+  SystemEnvelopeTraceMeta,
+} from './system-envelope-types.ts';
 
-export type SystemEnvelopeKind =
-  | 'events'
-  | 'alert'
-  | 'handover'
-  | 'context'
-  | 'wakeup'
-  | 'cron'
-  | 'memory-updates'
-  | 'generic';
-
-export type SystemEnvelopeTone = 'neutral' | 'info' | 'positive' | 'warning' | 'danger';
-
-export interface SystemEnvelopeEventItem {
-  title: string;
-  scopeTitle?: string;
-  scopeId?: string;
-  sessionId?: string;
-  supervisorSessionId?: string;
-  delegationId?: string;
-  status?: string;
-  rounds?: string;
-  eventType?: string;
-  goal?: string;
-  doneWhen?: string;
-  digest?: string;
-  reason?: string;
-  raisedBy?: string;
-  escalationRevision?: string;
-  failureKind?: string;
-  code?: string;
-  resetsAt?: string;
-  escalation?: string;
-  options?: string[];
-  rawFields: Record<string, string>;
-}
-
-export interface SystemEnvelopeSection {
-  id?: string;
-  title: string;
-  body: string;
-  kind: 'report' | 'guidance' | 'pack' | 'memory-refs' | 'session-refs' | 'detail';
-}
-
-export interface SystemEnvelopeTraceMeta {
-  tagName: string;
-  requestId?: string;
-  sessionIds: string[];
-  delegationIds: string[];
-  scopeIds: string[];
-  attributes: Record<string, string>;
-}
-
-export interface ParsedSystemEnvelope {
-  kind: SystemEnvelopeKind;
-  tone: SystemEnvelopeTone;
-  tagName: string;
-  attributes: Record<string, string>;
-  redirectNotice?: string;
-  title: string;
-  scopeTitle?: string;
-  status?: string;
-  summary: string;
-  items: SystemEnvelopeEventItem[];
-  role?: string;
-  fromSessionIds?: string[];
-  toSessionId?: string;
-  note?: string;
-  memoryKeys?: string[];
-  sections: SystemEnvelopeSection[];
-  trace: SystemEnvelopeTraceMeta;
-  raw: string;
-}
-
-export interface ParsedSystemEnvelopesResult {
-  envelopes: ParsedSystemEnvelope[];
-  humanBody: string;
-  hasSystemEnvelope: boolean;
-  isStandalone: boolean;
-}
+export type {
+  ParsedSystemEnvelope,
+  ParsedSystemEnvelopesResult,
+  SystemEnvelopeEventItem,
+  SystemEnvelopeKind,
+  SystemEnvelopeSection,
+  SystemEnvelopeTone,
+  SystemEnvelopeTraceMeta,
+} from './system-envelope-types.ts';
 
 const RESERVED = new Set(['peer-message', 'mentions']);
 const REDIRECT_RE = /^\[自动转投：([^\r\n]+)\]\r?\n+/;
@@ -89,9 +28,9 @@ const SINGLELINE_TAG_RE =
 const ATTR_RE = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 const CRON_PREFIX_RE =
   /^\[(?:定时唤醒|定时巡检|Cron Wakeup)\s*[·：:]\s*([^\r\n\]]+)\]\r?\n([\s\S]*)$/;
-const REPORT_HEADER_RE = /^子会话终稿（([^）\r\n]+)）$/;
-const GUIDANCE_RE =
-  /^(?:no_progress 巡检告警：|人工中断：|doneWhen 清单：|waiting-approval |escalation \/ needs-human |成员异常：|失败改派（|限流提示（|上下文超限（|失败待核实（|验收：|单向升级告警（|\[hint\])/;
+const REPORT_HEADER_RE = /^([^\r\n（(]{1,36})（([a-z0-9._:-]{4,64})）$/i;
+const GENERIC_GUIDANCE_LINE_RE =
+  /^(?:\[hint\]|[^:\r\n：]{1,28}[：:]\s*\S|[a-z][a-z0-9/_ -]{1,28}\s*[：:]\s*\S)/i;
 const SUFFIX_RULES: ReadonlyArray<readonly [string, SystemEnvelopeKind, boolean]> = [
   ['-events', 'events', true],
   ['-escalation-alert', 'alert', true],
@@ -228,11 +167,12 @@ function parseEventLine(rawLine: string, domain?: string): SystemEnvelopeEventIt
   const scopeTitle = (domain ? f[domain] : undefined) || f.group || f.scope;
   const scopeId = (domain ? f[`${domain}Id`] : undefined) || f.groupId || f.scopeId;
   const sessionId = f.sessionId || f.childSessionId;
-  const eventStatus: Record<string, string> = {
-    member_failed: 'failed',
-    member_interrupted: 'interrupted',
-  };
-  const status = f.status || (f.event ? (eventStatus[f.event] ?? f.event) : undefined);
+  const inferredEventStatus = f.event?.endsWith('_failed')
+    ? 'failed'
+    : f.event?.endsWith('_interrupted')
+      ? 'interrupted'
+      : f.event;
+  const status = f.status || inferredEventStatus;
   const rawOpts = raw.options?.trim();
   const p = rawOpts?.startsWith('[') && rawOpts.endsWith(']') ? parseJson(rawOpts) : undefined;
   const opts = Array.isArray(p)
@@ -260,27 +200,41 @@ function splitEventsTail(
 ): SystemEnvelopeSection[] {
   const norm = tail.replace(/\r\n/g, '\n').trim();
   if (!norm) return [];
-  const lines = norm.split('\n');
-  let footerStart = lines.length;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const t = lines[i]!.trim();
-    if (!t) continue;
-    if (GUIDANCE_RE.test(t)) footerStart = i;
-    else break;
+  const paragraphs = norm
+    .split(/\n{2,}/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const guidanceBlocks: string[] = [];
+  while (paragraphs.length > 0) {
+    const last = paragraphs[paragraphs.length - 1]!;
+    const pLines = last
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const hasReportHeader = pLines.some((l) => REPORT_HEADER_RE.test(l));
+    const looksLikeGuidance =
+      !hasReportHeader &&
+      pLines.length > 0 &&
+      pLines.length <= 6 &&
+      pLines.every((l) => GENERIC_GUIDANCE_LINE_RE.test(l));
+    if (!looksLikeGuidance) break;
+    guidanceBlocks.unshift(paragraphs.pop()!);
   }
   const sections: SystemEnvelopeSection[] = [];
-  const before = lines.slice(0, footerStart).join('\n').trim();
+  const before = paragraphs.join('\n\n').trim();
   if (before) {
     let curId: string | undefined;
+    let curLabel: string | undefined;
     let buf: string[] = [];
     const leading: string[] = [];
     const flush = () => {
       const body = curId ? buf.join('\n').trim() : '';
       if (curId && body) {
         const hit = items.find((i) => i.delegationId === curId);
+        const prefix = curLabel || '终稿';
         sections.push({
           id: curId,
-          title: hit?.title ? `子会话终稿 · ${clip(hit.title, 48)}` : '子会话终稿',
+          title: hit?.title ? `${prefix} · ${clip(hit.title, 48)}` : prefix,
           body,
           kind: 'report',
         });
@@ -291,14 +245,15 @@ function splitEventsTail(
       const m = REPORT_HEADER_RE.exec(line.trim());
       if (m) {
         flush();
-        curId = m[1]?.trim();
+        curLabel = m[1]?.trim();
+        curId = m[2]?.trim();
       } else (curId ? buf : leading).push(line);
     }
     flush();
     const extra = leading.join('\n').trim();
     if (extra) sections.push({ title: '附加内容', body: extra, kind: 'detail' });
   }
-  const guidance = lines.slice(footerStart).join('\n').trim();
+  const guidance = guidanceBlocks.join('\n\n').trim();
   if (guidance) sections.push({ title: '系统指引', body: guidance, kind: 'guidance' });
   return sections;
 }
@@ -451,31 +406,49 @@ function parseContext(block: LeadingBlock): ParsedSystemEnvelope {
   });
 }
 
-const WARN_STATUS = new Set(['needs-human', 'waiting-approval']);
-const WARN_EVENT = new Set(['no_progress', 'member_interrupted']);
-const WAKEUP_TITLES: Record<string, string> = {
-  coordinator: '已确认归组 · 主控',
-  dismiss: '已忽略归组 · 独立继续',
-};
+const WARN_STATUS = new Set(['needs-human', 'waiting-approval', 'warning', 'blocked']);
+const DANGER_STATUS = new Set(['failed', 'error']);
+const POSITIVE_STATUS = new Set(['completed', 'passed', 'ok']);
 
 function resolveTone(
   kind: 'events' | 'alert',
   items: readonly SystemEnvelopeEventItem[],
   raisedBy?: string,
+  explicitTone?: string,
 ): SystemEnvelopeTone {
+  if (
+    explicitTone === 'neutral' ||
+    explicitTone === 'info' ||
+    explicitTone === 'positive' ||
+    explicitTone === 'warning' ||
+    explicitTone === 'danger'
+  ) {
+    return explicitTone;
+  }
   if (kind === 'alert') return raisedBy === 'system' ? 'danger' : 'warning';
-  if (items.some((i) => i.failureKind || i.status === 'failed' || i.eventType === 'member_failed'))
+  if (
+    items.some(
+      (i) =>
+        i.failureKind ||
+        (i.status && DANGER_STATUS.has(i.status)) ||
+        i.eventType?.endsWith('_failed'),
+    )
+  ) {
     return 'danger';
+  }
   if (
     items.some(
       (i) =>
         (i.status && WARN_STATUS.has(i.status)) ||
-        (i.eventType && WARN_EVENT.has(i.eventType)) ||
+        i.eventType?.endsWith('_interrupted') ||
         i.escalation,
     )
-  )
+  ) {
     return 'warning';
-  return items.length > 0 && items.every((i) => i.status === 'completed') ? 'positive' : 'info';
+  }
+  return items.length > 0 && items.every((i) => Boolean(i.status && POSITIVE_STATUS.has(i.status)))
+    ? 'positive'
+    : 'info';
 }
 
 function buildEnvelope(block: LeadingBlock) {
@@ -524,7 +497,7 @@ function buildEnvelope(block: LeadingBlock) {
       consumedRest: true,
       envelope: makeEnvelope(block, {
         kind,
-        tone: resolveTone(kind, items, raisedBy),
+        tone: resolveTone(kind, items, raisedBy, block.attributes.tone),
         title: clip(title, 96),
         scopeTitle: first?.scopeTitle,
         status,
@@ -539,9 +512,19 @@ function buildEnvelope(block: LeadingBlock) {
 
   const a = block.attributes;
   const attr = a.jobName || a.name || a.title || a.kind;
+  const firstInnerLine = inner
+    .split('\n')
+    .map((l) => l.trim())
+    .find(Boolean);
+  const wakeupTitle =
+    a.title ||
+    a.name ||
+    (firstInnerLine && a.kind
+      ? `${clip(firstInnerLine, 48)} · ${a.kind}`
+      : firstInnerLine || (a.kind ? `系统唤醒 · ${a.kind}` : '系统唤醒'));
   const title =
     kind === 'wakeup'
-      ? (WAKEUP_TITLES[a.kind ?? ''] ?? (attr || '系统唤醒'))
+      ? wakeupTitle
       : kind === 'cron'
         ? attr || '定时任务唤醒'
         : kind === 'memory-updates'

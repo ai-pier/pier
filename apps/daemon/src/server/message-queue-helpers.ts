@@ -53,7 +53,7 @@ export function buildAuthoritativeQueuedSender(input: {
   actor?: 'agent';
   isInternalAgentTool: boolean;
   isInternalAutomation: boolean;
-  internalSenderMeta?: { kind?: QueuedMessageSender['kind']; label?: string };
+  internalSenderMeta?: { kind?: QueuedMessageSender['kind']; label?: string; pluginId?: string };
   mcpCallerSessionId?: string;
   sessions: readonly Session[];
   localDeviceName: string;
@@ -75,6 +75,7 @@ export function buildAuthoritativeQueuedSender(input: {
 
   if (input.internalSenderMeta?.kind) {
     const internalLabel = normalizeQueuedSenderLabel(input.internalSenderMeta.label);
+    const internalPluginId = normalizeQueuedSenderLabel(input.internalSenderMeta.pluginId);
     if (input.internalSenderMeta.kind === 'user') {
       const principalLabel = readPrincipalDisplayLabel(input.principal);
       const label =
@@ -89,11 +90,18 @@ export function buildAuthoritativeQueuedSender(input: {
     return {
       kind: input.internalSenderMeta.kind,
       ...(internalLabel && { label: internalLabel }),
+      ...(internalPluginId && { pluginId: internalPluginId }),
     };
   }
 
   if (input.isInternalAutomation) {
-    return { kind: 'plugin' };
+    const internalLabel = normalizeQueuedSenderLabel(input.internalSenderMeta?.label);
+    const internalPluginId = normalizeQueuedSenderLabel(input.internalSenderMeta?.pluginId);
+    return {
+      kind: 'plugin',
+      ...(internalLabel && { label: internalLabel }),
+      ...(internalPluginId && { pluginId: internalPluginId }),
+    };
   }
 
   if (input.actor === 'agent' || input.isInternalAgentTool) {

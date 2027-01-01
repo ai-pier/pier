@@ -37,6 +37,7 @@ type HeaderProps = OutlineProps &
     onNewChat?(): void;
     sidePaneTriggers?: ReactNode;
     headerExtraContainer?: HTMLElement | null;
+    titleOverride?: string;
     onOpenSidebar?(): void;
     connectionDegraded: boolean;
   };
@@ -62,6 +63,7 @@ export function ThreadHeader({
   onManageProviders,
   sidePaneTriggers,
   headerExtraContainer,
+  titleOverride,
   onOpenSidebar,
   connectionDegraded,
 }: HeaderProps) {
@@ -77,7 +79,8 @@ export function ThreadHeader({
 
   useToolsDialogOverlay(header, mobile);
 
-  const title = session?.title || (isEn ? 'Untitled session' : '未命名会话');
+  const title =
+    titleOverride?.trim() || session?.title || (isEn ? 'Untitled session' : '未命名会话');
   const menuLabel = isEn ? 'Session menu' : '会话菜单';
   const outlineLabel = isEn ? 'Turn outline' : '对话目录';
   // Single-source native activity projection: unresolved approvals/questions override running/idle

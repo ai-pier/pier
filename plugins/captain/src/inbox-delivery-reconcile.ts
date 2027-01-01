@@ -82,14 +82,32 @@ export async function inspectDeliveryOperation(
 
 export interface PriorDeliveryTargetResolution {
   wasDelegation: boolean;
+  wasHandoff?: boolean;
   targetSessionId: string;
-  targetState: 'replied' | 'delegated';
+  targetState: 'replied' | 'delegated' | 'dismissed';
+  closeReason?: string;
+}
+
+const HANDOFF_PENDING_PREFIX = 'handoff_pending:';
+
+export function formatPendingHandoffCloseReason(matterId: string, sessionId: string): string {
+  return `${HANDOFF_PENDING_PREFIX}${matterId}:${sessionId}`;
+}
+
+export function parsePendingHandoffCloseReason(
+  closeReason?: string,
+): { matterId: string; sessionId: string } | undefined {
+  if (!closeReason?.startsWith(HANDOFF_PENDING_PREFIX)) return undefined;
+  const rest = closeReason.slice(HANDOFF_PENDING_PREFIX.length);
+  const sep = rest.indexOf(':');
+  if (sep <= 0 || sep >= rest.length - 1) return undefined;
+  return { matterId: rest.slice(0, sep), sessionId: rest.slice(sep + 1) };
 }
 
 /**
  * Resolves the verified delivery target of a prior persisted claim that completed in
  * the Journal. Fails closed with `409 request_conflict` if the completed operation
- * belongs to an unrelated session rather than this item's lead or Captain session.
+ * belongs to an unrelated session rather than this item's lead, Captain, or handoff target.
  */
 export function resolvePriorDeliveryTarget(params: {
   captain: CaptainInstance;
@@ -98,6 +116,26 @@ export function resolvePriorDeliveryTarget(params: {
   receipt?: Receipt;
 }): PriorDeliveryTargetResolution {
   const { captain, item, completedSessionId, receipt } = params;
+  const pendingHandoff = parsePendingHandoffCloseReason(item.closeReason);
+  if (pendingHandoff) {
+    if (
+      completedSessionId !== pendingHandoff.sessionId ||
+      (receipt?.sessionId && receipt.sessionId !== pendingHandoff.sessionId)
+    ) {
+      throw new PierError(
+        'request_conflict',
+        '历史转交操作目标与当前待拍板条目不匹配，已拒绝自动结案。',
+        409,
+      );
+    }
+    return {
+      wasDelegation: false,
+      wasHandoff: true,
+      targetSessionId: pendingHandoff.sessionId,
+      targetState: 'dismissed',
+      closeReason: `captain_handoff:${pendingHandoff.matterId}`,
+    };
+  }
   const wasDelegation = Boolean(
     captain.sessionId &&
     completedSessionId === captain.sessionId &&

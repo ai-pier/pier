@@ -249,8 +249,10 @@ async function runPauseRetries(
   const candidates = await ctx.service.store.listInboxItems({
     captainId: captain.id,
     ownerId: captain.ownerId,
+    matterId: input.matterId,
+    ...(input.sessionId && { sessionId: input.sessionId }),
     states: ['open', 'delegated'],
-    limit: 200,
+    limit: 1000,
   });
   const snoozedItemIds: string[] = [];
   for (const item of candidates) {

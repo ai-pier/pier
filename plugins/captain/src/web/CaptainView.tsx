@@ -174,6 +174,9 @@ export function CaptainView({
   );
 
   const captainSessionId = state.captain?.sessionId;
+  const captainHeaderTitle = state.captain?.name?.trim() || copy.title;
+  const captainHeaderTitleRef = useRef(captainHeaderTitle);
+  captainHeaderTitleRef.current = captainHeaderTitle;
   const hasMountHostSession = typeof mountHostSession === 'function';
   const mountHostSessionRef = useRef(mountHostSession);
   mountHostSessionRef.current = mountHostSession;
@@ -194,6 +197,7 @@ export function CaptainView({
       composerPlaceholder: activeTarget
         ? copyRef.current.routeComposerPlaceholder(getDecisionSourceLabel(activeTarget))
         : copyRef.current.composerPlaceholder,
+      titleOverride: captainHeaderTitleRef.current,
       onBeforeSend: activeTarget ? handleRouteBeforeSend : undefined,
     });
     hostHandleRef.current = handle;
@@ -239,7 +243,7 @@ export function CaptainView({
     handleRouteBeforeSend,
   ]);
 
-  // Synchronize RouteChip placeholder & onBeforeSend intercept without remounting the session portal.
+  // Synchronize RouteChip placeholder, header title & onBeforeSend intercept without remounting the session portal.
   useEffect(() => {
     const handle = hostHandleRef.current;
     if (!handle) return;
@@ -247,9 +251,10 @@ export function CaptainView({
       composerPlaceholder: routeTarget
         ? copy.routeComposerPlaceholder(getDecisionSourceLabel(routeTarget))
         : copy.composerPlaceholder,
+      titleOverride: captainHeaderTitle,
       onBeforeSend: routeTarget ? handleRouteBeforeSend : undefined,
     });
-  }, [copy, handleRouteBeforeSend, routeTarget]);
+  }, [captainHeaderTitle, copy, handleRouteBeforeSend, routeTarget]);
 
   const handlePreviewSession = useCallback(
     (sessionId: string) => {

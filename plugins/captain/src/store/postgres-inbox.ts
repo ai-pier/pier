@@ -10,6 +10,8 @@ import type {
 import type {
   CreateInboxItemInput,
   FindRecentParentDecisionInput,
+  ListInboxItemsFilter,
+  OpenActionableInboxCountRow,
   ResolveInboxExternallyPatch,
   SupersedeOpenL1InboxInput,
   UpdateInboxStatePatch,
@@ -106,16 +108,7 @@ export class PostgresCaptainInboxRepo {
     return res.rows[0] ? mapInboxRow(res.rows[0]) : undefined;
   }
 
-  async listInboxItems(filter?: {
-    captainId?: string;
-    ownerId?: string;
-    sessionId?: string;
-    peerSourceSessionId?: string;
-    state?: CaptainInboxState;
-    states?: readonly CaptainInboxState[];
-    verdict?: CaptainTriageVerdict;
-    limit?: number;
-  }): Promise<CaptainInboxItem[]> {
+  async listInboxItems(filter?: ListInboxItemsFilter): Promise<CaptainInboxItem[]> {
     if (filter?.states !== undefined && filter.states.length === 0) return [];
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -127,6 +120,10 @@ export class PostgresCaptainInboxRepo {
       params.push(filter.ownerId);
       clauses.push(`owner_id = $${params.length}`);
     }
+    if (filter?.matterId) {
+      params.push(filter.matterId);
+      clauses.push(`matter_id = $${params.length}`);
+    }
     if (filter?.sessionId) {
       params.push(filter.sessionId);
       clauses.push(`session_id = $${params.length}`);
@@ -134,6 +131,10 @@ export class PostgresCaptainInboxRepo {
     if (filter?.peerSourceSessionId) {
       params.push(filter.peerSourceSessionId);
       clauses.push(`peer_source_session_id = $${params.length}`);
+    }
+    if (filter?.sourceKind) {
+      params.push(filter.sourceKind);
+      clauses.push(`source_kind = $${params.length}`);
     }
     if (filter?.state) {
       params.push(filter.state);
@@ -148,13 +149,37 @@ export class PostgresCaptainInboxRepo {
       clauses.push(`verdict = $${params.length}`);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
+    const limit = Math.max(1, Math.min(1000, filter?.limit ?? 100));
     params.push(limit);
     const res = await this.db.query<RawInboxRow>(
       `SELECT * FROM ${this.tables.inbox} ${where} ORDER BY created_at DESC LIMIT $${params.length}`,
       params,
     );
     return res.rows.map(mapInboxRow);
+  }
+
+  async countOpenActionableInboxBySession(filter: {
+    captainId: string;
+    ownerId: string;
+  }): Promise<OpenActionableInboxCountRow[]> {
+    const res = await this.db.query<{
+      matter_id: string;
+      session_id: string;
+      cnt: string | number;
+    }>(
+      `SELECT matter_id, session_id, COUNT(*)::int AS cnt
+       FROM ${this.tables.inbox}
+       WHERE captain_id = $1 AND owner_id = $2
+         AND state = 'open' AND verdict = 'decision'
+         AND bucket NOT IN ('info', 'filtered')
+       GROUP BY matter_id, session_id`,
+      [filter.captainId, filter.ownerId],
+    );
+    return res.rows.map((r) => ({
+      matterId: r.matter_id,
+      sessionId: r.session_id,
+      count: Number(r.cnt),
+    }));
   }
 
   async listOpenInboxBySession(sessionId: string): Promise<CaptainInboxItem[]> {

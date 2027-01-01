@@ -61,6 +61,7 @@ export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPlugin
     .requiredOption('--action <action>', 'Batch action (dismiss|archive_progress)')
     .option('--ids <csv>', 'Comma-separated inbox item IDs (max 50)')
     .option('--matter <matterId>', 'Target all open/delegated/snoozed items in a Matter')
+    .option('--states <csv>', 'Optional comma-separated states when targeting by --matter')
     .option('--captain <id>', 'Optional Captain ID when targeting by --matter')
     .option('--reason <text>', 'Reason recorded in closeReason')
     .option('--learn-scope <scope>', 'Policy scope for archive_progress (none|matter|category)')
@@ -72,6 +73,7 @@ export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPlugin
           action: string;
           ids?: string;
           matter?: string;
+          states?: string;
           captain?: string;
           reason?: string;
           learnScope?: string;
@@ -94,10 +96,17 @@ export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPlugin
         if (!itemIds?.length && !matterId) {
           throw new Error('Provide either --ids <id1,id2,...> or --matter <matterId>.');
         }
+        const states = opts.states
+          ? opts.states
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined;
         const body: Record<string, unknown> = {
           action,
           ...(itemIds?.length && { itemIds }),
           ...(matterId && { matterId }),
+          ...(states?.length && { states }),
           ...(opts.captain?.trim() && { captainId: opts.captain.trim() }),
           ...(opts.reason?.trim() && { reason: opts.reason.trim() }),
           ...(action === 'archive_progress' &&

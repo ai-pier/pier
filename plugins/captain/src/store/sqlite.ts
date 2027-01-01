@@ -38,6 +38,8 @@ import type {
   CreateTriagePolicyInput,
   CreateTurnInput,
   FindRecentParentDecisionInput,
+  ListInboxItemsFilter,
+  OpenActionableInboxCountRow,
   LegacyInboxBackfillOptions,
   LegacyInboxBackfillResult,
   ResolveInboxExternallyPatch,
@@ -385,17 +387,14 @@ export class SqliteCaptainStore implements CaptainStore {
   getInboxItem(id: string) {
     return this.inbox.getInboxItem(id);
   }
-  listInboxItems(filter?: {
-    captainId?: string;
-    ownerId?: string;
-    sessionId?: string;
-    peerSourceSessionId?: string;
-    state?: CaptainInboxState;
-    states?: readonly CaptainInboxState[];
-    verdict?: CaptainTriageVerdict;
-    limit?: number;
-  }): CaptainInboxItem[] {
+  listInboxItems(filter?: ListInboxItemsFilter): CaptainInboxItem[] {
     return this.inbox.listInboxItems(filter);
+  }
+  countOpenActionableInboxBySession(filter: {
+    captainId: string;
+    ownerId: string;
+  }): OpenActionableInboxCountRow[] {
+    return this.inbox.countOpenActionableInboxBySession(filter);
   }
   listOpenInboxBySession(sessionId: string): CaptainInboxItem[] {
     return this.inbox.listOpenInboxBySession(sessionId);

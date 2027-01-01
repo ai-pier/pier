@@ -53,6 +53,7 @@ export interface PluginRequestAsInput {
   payload?: object;
   senderKind?: 'user' | 'agent' | 'cron' | 'plugin' | 'system';
   senderLabel?: string;
+  senderPluginId?: string;
 }
 export interface PluginEventWatchOptions {
   types: readonly string[];

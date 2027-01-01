@@ -278,6 +278,7 @@ export function SessionThreadPane({
         }
         onOpenSidebar={onOpenSidebar}
         headerExtraContainer={hostBridge?.headerExtraContainer}
+        titleOverride={hostBridge?.titleOverride}
         connectionDegraded={disconnected}
       />
       {transportError && !offline && !suppressNetworkError && (

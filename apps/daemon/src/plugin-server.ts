@@ -2,7 +2,7 @@ import { Ajv } from 'ajv';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import formats from 'ajv-formats';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
-import { PierError } from '@ai-pier/core';
+import { normalizeQueuedSenderLabel, PierError } from '@ai-pier/core';
 import {
   pluginToolNamePattern,
   reservedMcpMetaToolNames,
@@ -135,8 +135,33 @@ export function pluginServer(
             ...(plugin.node && { node: true }),
           };
           const published = new Map<string, unknown>();
+          const defaultSenderLabel =
+            normalizeQueuedSenderLabel(name) ?? normalizeQueuedSenderLabel(id);
           const handle = await plugin.server?.({
             ...host,
+            requestAs(subject, input) {
+              if (input.origin === 'automation') {
+                return host.requestAs(subject, {
+                  ...input,
+                  senderKind: input.senderKind ?? 'plugin',
+                  senderLabel: input.senderLabel ?? defaultSenderLabel,
+                  senderPluginId: input.senderPluginId ?? id,
+                });
+              }
+              return host.requestAs(subject, input);
+            },
+            sendSystemMessage(sessionId, text, requestId, sendOptions) {
+              const sender = sendOptions?.sender;
+              const resolvedLabel = sender?.label ?? defaultSenderLabel;
+              return host.sendSystemMessage(sessionId, text, requestId, {
+                ...sendOptions,
+                sender: {
+                  kind: sender?.kind ?? 'plugin',
+                  ...(resolvedLabel && { label: resolvedLabel }),
+                  pluginId: sender?.pluginId ?? id,
+                },
+              });
+            },
             ...(scopedShareHost && {
               scopedShare: scopedShareHost.forPlugin(id, (off) => subscriptions.track(off)),
             }),

@@ -38,6 +38,7 @@
     "open": "node apps/daemon/src/cli.ts open",
     "pier": "node apps/daemon/src/cli.ts",
     "test": "node scripts/test.mjs",
+    "test:captain-reliability": "node scripts/test.mjs --concurrency=1 plugins/captain/tests/captain-no-blackhole-and-no-false-close.test.ts plugins/captain/tests/captain-v2-lineage-and-echo.test.ts plugins/captain/tests/captain-v01657-inbox-governance.test.ts plugins/captain/tests/captain-v2-external-resolution.test.ts",
     "verify:release-confidence": "node scripts/verify-release-confidence.mjs",
     "release:canary": "node scripts/release-canary.mjs",
     "format": "prettier --write .",

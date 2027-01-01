@@ -10,6 +10,8 @@ import type {
 import type {
   CreateInboxItemInput,
   FindRecentParentDecisionInput,
+  ListInboxItemsFilter,
+  OpenActionableInboxCountRow,
   ResolveInboxExternallyPatch,
   SupersedeOpenL1InboxInput,
   UpdateInboxStatePatch,
@@ -97,16 +99,7 @@ export class SqliteCaptainInboxRepo {
     return row ? mapInboxRow(row) : undefined;
   }
 
-  listInboxItems(filter?: {
-    captainId?: string;
-    ownerId?: string;
-    sessionId?: string;
-    peerSourceSessionId?: string;
-    state?: CaptainInboxState;
-    states?: readonly CaptainInboxState[];
-    verdict?: CaptainTriageVerdict;
-    limit?: number;
-  }): CaptainInboxItem[] {
+  listInboxItems(filter?: ListInboxItemsFilter): CaptainInboxItem[] {
     if (filter?.states !== undefined && filter.states.length === 0) return [];
     const clauses: string[] = [];
     const params: Array<string | number> = [];
@@ -118,6 +111,10 @@ export class SqliteCaptainInboxRepo {
       clauses.push('owner_id = ?');
       params.push(filter.ownerId);
     }
+    if (filter?.matterId) {
+      clauses.push('matter_id = ?');
+      params.push(filter.matterId);
+    }
     if (filter?.sessionId) {
       clauses.push('session_id = ?');
       params.push(filter.sessionId);
@@ -125,6 +122,10 @@ export class SqliteCaptainInboxRepo {
     if (filter?.peerSourceSessionId) {
       clauses.push('peer_source_session_id = ?');
       params.push(filter.peerSourceSessionId);
+    }
+    if (filter?.sourceKind) {
+      clauses.push('source_kind = ?');
+      params.push(filter.sourceKind);
     }
     if (filter?.state) {
       clauses.push('state = ?');
@@ -140,12 +141,37 @@ export class SqliteCaptainInboxRepo {
       params.push(filter.verdict);
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const limit = Math.max(1, Math.min(200, filter?.limit ?? 100));
+    const limit = Math.max(1, Math.min(1000, filter?.limit ?? 100));
     params.push(limit);
     const rows = this.db
       .prepare(`SELECT * FROM captain_inbox ${where} ORDER BY created_at DESC LIMIT ?`)
       .all(...params) as unknown as RawInboxRow[];
     return rows.map(mapInboxRow);
+  }
+
+  countOpenActionableInboxBySession(filter: {
+    captainId: string;
+    ownerId: string;
+  }): OpenActionableInboxCountRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT matter_id, session_id, COUNT(*) AS cnt
+         FROM captain_inbox
+         WHERE captain_id = ? AND owner_id = ?
+           AND state = 'open' AND verdict = 'decision'
+           AND bucket NOT IN ('info', 'filtered')
+         GROUP BY matter_id, session_id`,
+      )
+      .all(filter.captainId, filter.ownerId) as unknown as Array<{
+      matter_id: string;
+      session_id: string;
+      cnt: number | bigint;
+    }>;
+    return rows.map((r) => ({
+      matterId: r.matter_id,
+      sessionId: r.session_id,
+      count: Number(r.cnt),
+    }));
   }
 
   listOpenInboxBySession(sessionId: string): CaptainInboxItem[] {

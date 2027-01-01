@@ -451,8 +451,11 @@ test('evaluateOpenItemExternalResolution ignores synthetic system/peer user enve
         ],
       ),
     });
-    assert.equal(afterSysTurn?.state, 'superseded');
-    assert.equal(afterSysTurn?.reason, 'auto_close:superseded_by_newer_turn');
+    assert.equal(
+      afterSysTurn,
+      undefined,
+      'synthetic system/peer/route turn MUST NOT auto-supersede an unanswered decision card',
+    );
   }
 
   const afterHumanReply = evaluateOpenItemExternalResolution({

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
+import { formatCaptainRouteEnvelope } from './collector-child-relay.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { resolveOwnerId } from './identity.ts';
 import type { CaptainMattersClient, MattersRoutingCandidate } from './matters-client.ts';
@@ -424,7 +425,13 @@ export class CaptainRoutingService {
         method: 'POST',
         url: `/api/sessions/${encodeURIComponent(targetSessionId)}/messages`,
         payload: {
-          text: intent,
+          text: formatCaptainRouteEnvelope({
+            routeId: claimed.id,
+            requestId,
+            matterId: candidate.matterId,
+            matterTitle: candidate.title,
+            intent,
+          }),
           requestId,
         },
       });

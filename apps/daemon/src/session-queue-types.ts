@@ -250,6 +250,9 @@ export function serializeQueuePayload(payload: StoredQueuedMessagePayload): {
     ...(normalizeQueuedSenderLabel(payload.sender.label) && {
       label: normalizeQueuedSenderLabel(payload.sender.label),
     }),
+    ...(normalizeQueuedSenderLabel(payload.sender.pluginId) && {
+      pluginId: normalizeQueuedSenderLabel(payload.sender.pluginId),
+    }),
     ...(payload.sender.sessionId && { sessionId: payload.sender.sessionId }),
     ...(payload.sender.agent && { agent: payload.sender.agent }),
     ...(normalizeQueuedSenderLabel(payload.sender.deviceName) && {

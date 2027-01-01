@@ -35,6 +35,8 @@ import type {
   CreateTriagePolicyInput,
   CreateTurnInput,
   FindRecentParentDecisionInput,
+  ListInboxItemsFilter,
+  OpenActionableInboxCountRow,
   LegacyInboxBackfillOptions,
   LegacyInboxBackfillResult,
   ResolveInboxExternallyPatch,
@@ -401,17 +403,14 @@ export class PostgresCaptainStore implements CaptainStore {
   getInboxItem(id: string) {
     return this.inbox.getInboxItem(id);
   }
-  listInboxItems(filter?: {
-    captainId?: string;
-    ownerId?: string;
-    sessionId?: string;
-    peerSourceSessionId?: string;
-    state?: CaptainInboxState;
-    states?: readonly CaptainInboxState[];
-    verdict?: CaptainTriageVerdict;
-    limit?: number;
-  }): Promise<CaptainInboxItem[]> {
+  listInboxItems(filter?: ListInboxItemsFilter): Promise<CaptainInboxItem[]> {
     return this.inbox.listInboxItems(filter);
+  }
+  countOpenActionableInboxBySession(filter: {
+    captainId: string;
+    ownerId: string;
+  }): Promise<OpenActionableInboxCountRow[]> {
+    return this.inbox.countOpenActionableInboxBySession(filter);
   }
   listOpenInboxBySession(sessionId: string): Promise<CaptainInboxItem[]> {
     return this.inbox.listOpenInboxBySession(sessionId);

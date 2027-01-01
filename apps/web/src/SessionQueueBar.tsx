@@ -9,6 +9,7 @@ import {
 import type { PierClient } from '@ai-pier/sdk';
 import { problem } from './environment.ts';
 import { usePierKeys } from './pier-cache.ts';
+import { getActivePluginHost } from './plugin-host.ts';
 
 export type SessionQueueSendNowMode = 'direct' | 'steer' | 'interrupt';
 
@@ -34,6 +35,43 @@ function formatEnqueuedClock(iso?: string): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function pickLocalizedLabel(value: unknown, isEn: boolean): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (value && typeof value === 'object') {
+    const rec = value as { zh?: unknown; en?: unknown };
+    const preferred = isEn ? (rec.en ?? rec.zh) : (rec.zh ?? rec.en);
+    if (typeof preferred === 'string') return preferred.trim() || undefined;
+  }
+  return undefined;
+}
+
+function resolveRegisteredPluginLabel(
+  pluginId: string | undefined,
+  rawLabel: string | undefined,
+  isEn: boolean,
+): string | undefined {
+  const host = pluginId ? getActivePluginHost() : undefined;
+  if (host && pluginId) {
+    const view = host.workspaceViews.find((entry) => entry.pluginId === pluginId);
+    if (view) {
+      const localized = pickLocalizedLabel(view.view.title, isEn);
+      const enTitle = pickLocalizedLabel(view.view.title, true);
+      if (localized && (!rawLabel || rawLabel === enTitle || rawLabel === pluginId)) {
+        return localized;
+      }
+    }
+    const tab = host.sidePaneTabs.find((entry) => entry.pluginId === pluginId);
+    if (tab) {
+      const localized = pickLocalizedLabel(tab.tab.title, isEn);
+      const enTitle = pickLocalizedLabel(tab.tab.title, true);
+      if (localized && (!rawLabel || rawLabel === enTitle || rawLabel === pluginId)) {
+        return localized;
+      }
+    }
+  }
+  return rawLabel || pluginId;
 }
 
 function senderBadgeParts(
@@ -75,18 +113,22 @@ function senderBadgeParts(
         sessionId: sender.sessionId,
       };
     }
-    case 'cron':
+    case 'cron': {
+      const resolved = resolveRegisteredPluginLabel(sender.pluginId, sender.label, isEn);
       return {
         icon: '⏰',
-        label: sender.label || (isEn ? 'Scheduled task' : '定时任务'),
+        label: resolved || (isEn ? 'Scheduled task' : '定时任务'),
         tone: 'cron',
       };
-    case 'plugin':
+    }
+    case 'plugin': {
+      const resolved = resolveRegisteredPluginLabel(sender.pluginId, sender.label, isEn);
       return {
         icon: '🔌',
-        label: sender.label || (isEn ? 'Plugin' : '插件'),
+        label: resolved || (isEn ? 'Plugin' : '插件'),
         tone: 'plugin',
       };
+    }
     case 'system':
       return {
         icon: '',

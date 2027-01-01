@@ -176,6 +176,9 @@ export function createPluginRequests({
             'x-pier-internal-origin': input.origin,
             ...(input.senderKind && { 'x-pier-internal-sender-kind': input.senderKind }),
             ...(input.senderLabel && { 'x-pier-internal-sender-label': input.senderLabel }),
+            ...(input.senderPluginId && {
+              'x-pier-internal-sender-plugin-id': input.senderPluginId,
+            }),
           },
         });
         if (res.statusCode >= 400) {

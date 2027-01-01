@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PierEvent } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginEventBatch } from '@ai-pier/core/plugin';
 import type { CaptainCaptureExclusions } from './capture-exclusions.ts';
+import { handleDeferredChildTurn } from './collector-child-relay.ts';
 import {
   CollectorEscalationHandler,
   type AttentionEscalationReconcileSummary,
@@ -460,54 +461,9 @@ export class CaptainUpstreamCollector {
 
       const sourceTurnId = resolveNonEscalationSourceTurnId(event, detail);
       const isTurnEvent = isTurnOutcomeEvent(event);
-
-      // Entry-layer hierarchy gate: child matters defer ordinary turns and turn failures
-      // to the nearest active co-managed parent lead; only physical human gates remain exempt.
       const l0Match = evaluateL0HardGate(event, detail);
       const isPhysicalHumanGate =
         l0Match?.sourceKind === 'approval' || l0Match?.sourceKind === 'input';
-      if (lineage.activeParent.deferred && !isPhysicalHumanGate) {
-        const isFailure = l0Match?.sourceKind === 'failed';
-        const deferredSummary = resolveDeferredChildSummary({
-          assistantText,
-          isFailure,
-          parentMatterTitle: lineage.activeParent.parentMatterTitle,
-          failureDetail: event.lastFailure?.detail ?? detail.lastFailure?.detail,
-        });
-        if (deferredSummary) {
-          await archiveDeferredChildDigest({
-            store: this.store,
-            events: this.events,
-            captainId: winner.id,
-            ownerId,
-            matterId: topo.groupId,
-            matterTitle,
-            sessionId,
-            sourceTurnId,
-            summaryText: deferredSummary,
-            parentMatterId: lineage.activeParent.parentMatterId,
-            parentMatterTitle: lineage.activeParent.parentMatterTitle,
-            parentLeadSessionId: lineage.activeParent.parentLeadSessionId,
-            ...(isFailure && { needsLook: true }),
-            onBeforeArchive: isTurnEvent
-              ? async () => {
-                  await this.reconciler?.supersedeOlderForSession({
-                    captainId: winner.id,
-                    sessionId,
-                    excludeSourceTurnId: sourceTurnId,
-                  });
-                }
-              : undefined,
-          });
-        } else if (isTurnEvent) {
-          await this.reconciler?.supersedeOlderForSession({
-            captainId: winner.id,
-            sessionId,
-            excludeSourceTurnId: sourceTurnId,
-          });
-        }
-        continue;
-      }
 
       const outcome = runCaptainTriagePipeline({
         event,
@@ -525,6 +481,56 @@ export class CaptainUpstreamCollector {
         }),
         ...(lineage.hasManagedParentLead && { hasManagedParentLead: true }),
       });
+
+      if (lineage.activeParent.deferred && !isPhysicalHumanGate) {
+        const { parentMatterId, parentMatterTitle, parentLeadSessionId } = lineage.activeParent;
+        const matterId = topo.groupId;
+        const handled = await handleDeferredChildTurn({
+          host: this.host,
+          subject: winnerSubject,
+          captainId: winner.id,
+          ownerId,
+          matterId,
+          matterTitle,
+          sessionId,
+          sourceTurnId,
+          parentMatterId,
+          parentMatterTitle,
+          parentLeadSessionId,
+          assistantText,
+          isFailure: l0Match?.sourceKind === 'failed',
+          failureDetail: event.lastFailure?.detail ?? detail.lastFailure?.detail,
+          isTurnEvent,
+          triggeredByHuman: lineage.triggeredByHuman,
+          outcome,
+          resolveDeferredSummary: resolveDeferredChildSummary,
+          archiveDigest: (args) =>
+            archiveDeferredChildDigest({
+              store: this.store,
+              events: this.events,
+              captainId: winner.id,
+              ownerId,
+              matterId,
+              matterTitle,
+              sessionId,
+              sourceTurnId,
+              parentMatterId,
+              parentMatterTitle,
+              parentLeadSessionId,
+              ...args,
+            }),
+          supersedeOlder: this.reconciler
+            ? async () => {
+                await this.reconciler?.supersedeOlderForSession({
+                  captainId: winner.id,
+                  sessionId,
+                  excludeSourceTurnId: sourceTurnId,
+                });
+              }
+            : undefined,
+        });
+        if (handled) continue;
+      }
 
       if (outcome.verdict === 'decision') {
         await persistTriagedDecision({
@@ -548,7 +554,7 @@ export class CaptainUpstreamCollector {
         continue;
       }
 
-      if (isTurnEvent) {
+      if (isTurnEvent && lineage.triggeredByHuman) {
         await this.reconciler?.supersedeOlderForSession({
           captainId: winner.id,
           sessionId,

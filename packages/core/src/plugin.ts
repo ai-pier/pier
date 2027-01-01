@@ -434,7 +434,7 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
       queueIfBusy?: boolean;
       sendNowIfBusy?: boolean;
       steerIfBusy?: boolean;
-      sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string };
+      sender?: { kind: 'cron' | 'plugin' | 'system'; label?: string; pluginId?: string };
       skipTargetRedirect?: boolean;
     },
   ): Promise<Receipt>;

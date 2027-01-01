@@ -1,11 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { peerSessionIdPattern, PierError, type Receipt } from '@ai-pier/core';
+import { peerSessionIdPattern, PierError } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import { toMcpInboxItemView, type CaptainMcpInboxItemView } from './delegate-prompt.ts';
-import {
-  inspectDeliveryOperation,
-  isDefinitiveClientRejection,
-} from './inbox-delivery-reconcile.ts';
+import { formatPendingHandoffCloseReason } from './inbox-delivery-reconcile.ts';
 import {
   assertItemReadableByCaptain,
   buildCaptainHandoffBody,
@@ -275,15 +272,13 @@ export async function executeCaptainInboxBatch(params: {
       );
     }
 
-    const rawItems = await service.store.listInboxItems({
+    const matched = await service.store.listInboxItems({
       ownerId,
       ...(restrictedCaptainId && { captainId: restrictedCaptainId }),
+      matterId: input.matterId,
       states: input.states ?? DEFAULT_INBOX_LIST_STATES,
-      limit: 200,
+      limit: CAPTAIN_INBOX_BATCH_MAX_ITEMS,
     });
-    const matched = rawItems
-      .filter((row) => row.matterId === input.matterId)
-      .slice(0, CAPTAIN_INBOX_BATCH_MAX_ITEMS);
     for (const item of matched) {
       const captain = captainById.get(item.captainId);
       if (!captain) continue;
@@ -479,62 +474,25 @@ export async function handoffInboxItemForActor(params: {
         ? item.sessionId
         : undefined;
   const requestId = input.requestId ?? randomUUID();
-
-  let receipt: Receipt;
-  try {
-    receipt = await service.host.requestAs<Receipt>(subject, {
-      origin,
-      method: 'POST',
-      url: `/api/sessions/${encodeURIComponent(target.sessionId)}/messages`,
-      payload: {
-        text: outboundText,
-        requestId,
-        replyMode: 'none',
-        ...(fromSessionId && { fromSessionId }),
-      },
-    });
-  } catch (error) {
-    if (isDefinitiveClientRejection(error)) throw error;
-    const outcome = await inspectDeliveryOperation(service.host, requestId, target.sessionId);
-    if (outcome.kind === 'completed') {
-      receipt = outcome.receipt ?? { nativeId: target.sessionId, sessionId: target.sessionId };
-    } else if (outcome.kind === 'mismatch') {
-      throw new PierError(
-        'request_conflict',
-        '转交操作回执与目标主控不匹配，已拒绝关闭卡片。',
-        409,
-      );
-    } else {
-      throw error;
-    }
-  }
-
   const closeReason = `captain_handoff:${target.matterId}`;
-  const updated = await service.store.updateInboxState(item.id, captain.id, expectedVersion, {
-    state: 'dismissed',
-    replyRequestId: null,
+  const { item: settled, receipt } = await service.inbox.deliverSubjectInboxMessage({
+    subject,
+    ownerId: captain.ownerId,
+    captain,
+    item,
+    expectedVersion,
+    requestId,
+    targetSessionId: target.sessionId,
+    origin,
+    targetState: 'dismissed',
+    text: outboundText,
+    extraPayload: {
+      replyMode: 'none',
+      ...(fromSessionId && { fromSessionId }),
+    },
+    pendingCloseReason: formatPendingHandoffCloseReason(target.matterId, target.sessionId),
     closeReason,
-  });
-  if (!updated) {
-    const latest = await service.store.getInboxItem(item.id);
-    if (latest?.state === 'dismissed' && latest.closeReason === closeReason) {
-      return {
-        ok: true,
-        action: 'handoff',
-        item: latest,
-        targetMatterId: target.matterId,
-        targetMatterTitle: target.matterTitle,
-        targetSessionId: target.sessionId,
-        receipt,
-        requestId,
-      };
-    }
-    throw new PierError('version_conflict', '转交已送达，但当前卡片版本已变更。', 409);
-  }
-
-  await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
-    sessionId: target.sessionId,
-    extra: {
+    eventExtra: {
       resolvedBy,
       handoff: true,
       targetMatterId: target.matterId,
@@ -546,7 +504,7 @@ export async function handoffInboxItemForActor(params: {
   return {
     ok: true,
     action: 'handoff',
-    item: updated,
+    item: settled,
     targetMatterId: target.matterId,
     targetMatterTitle: target.matterTitle,
     targetSessionId: target.sessionId,

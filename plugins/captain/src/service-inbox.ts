@@ -13,6 +13,7 @@ import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
 import {
   inspectDeliveryOperation,
   isDefinitiveClientRejection,
+  parsePendingHandoffCloseReason,
   resolvePriorDeliveryTarget,
 } from './inbox-delivery-reconcile.ts';
 import type { CaptainInboxItem, CaptainInstance, CaptainTriagePolicy } from './model.ts';
@@ -44,8 +45,10 @@ export interface DeliverSubjectInboxMessageInput {
   requestId: string;
   targetSessionId: string;
   origin: 'human' | 'automation';
-  targetState?: 'replied' | 'delegated';
+  targetState?: 'replied' | 'delegated' | 'dismissed';
   text: string | ((claimed: CaptainInboxItem) => string);
+  extraPayload?: Record<string, unknown>;
+  pendingCloseReason?: string;
   closeReason?: string;
   eventExtra?: Record<string, unknown>;
 }
@@ -186,12 +189,14 @@ export class CaptainInboxService {
   }
 
   private releaseClaim(captainId: string, target: CaptainInboxItem, requestId: string) {
-    if (target.state === 'open') {
+    const clearPendingClose = Boolean(parsePendingHandoffCloseReason(target.closeReason));
+    if (target.state === 'open' && !clearPendingClose) {
       return this.store.releaseInboxReplyClaim(target.id, captainId, target.version, requestId);
     }
     return this.store.updateInboxState(target.id, captainId, target.version, {
       state: target.state,
       replyRequestId: null,
+      ...(clearPendingClose && { closeReason: null }),
     });
   }
 
@@ -201,13 +206,13 @@ export class CaptainInboxService {
     item: CaptainInboxItem,
     requestId: string,
     targetSessionId: string,
-    targetState: 'replied' | 'delegated',
+    targetState: 'replied' | 'delegated' | 'dismissed',
     closeReason?: string,
     eventExtra?: Record<string, unknown>,
   ): Promise<CaptainInboxItem> {
     const updated = await this.store.updateInboxState(item.id, captain.id, item.version, {
       state: targetState,
-      replyRequestId: targetState === 'delegated' ? null : requestId,
+      replyRequestId: targetState === 'replied' ? requestId : null,
       ...(closeReason !== undefined && { closeReason }),
     });
     if (!updated) {
@@ -216,7 +221,10 @@ export class CaptainInboxService {
         (targetState === 'replied' &&
           latest?.state === 'replied' &&
           latest.replyRequestId === requestId) ||
-        (targetState === 'delegated' && latest?.state === 'delegated' && !latest.replyRequestId)
+        (targetState === 'delegated' && latest?.state === 'delegated' && !latest.replyRequestId) ||
+        (targetState === 'dismissed' &&
+          latest?.state === 'dismissed' &&
+          (!closeReason || latest.closeReason === closeReason))
       ) {
         return latest;
       }
@@ -245,6 +253,8 @@ export class CaptainInboxService {
       origin,
       targetState = 'replied',
       text,
+      extraPayload,
+      pendingCloseReason,
       closeReason,
       eventExtra,
     } = params;
@@ -279,7 +289,7 @@ export class CaptainInboxService {
           current.replyRequestId,
           priorTarget.targetSessionId,
           priorTarget.targetState,
-          closeReason,
+          priorTarget.closeReason ?? closeReason,
           priorTarget.wasDelegation ? { delegated: true } : eventExtra,
         );
         if (current.replyRequestId === requestId) {
@@ -306,12 +316,13 @@ export class CaptainInboxService {
     }
 
     const claimed =
-      current.state === 'open'
+      current.state === 'open' && !pendingCloseReason
         ? await this.store.claimInboxReply(current.id, captain.id, expectedVersion, requestId)
-        : current.state === 'delegated' || current.state === 'snoozed'
+        : current.state === 'open' || current.state === 'delegated' || current.state === 'snoozed'
           ? await this.store.updateInboxState(current.id, captain.id, expectedVersion, {
               state: current.state,
               replyRequestId: requestId,
+              ...(pendingCloseReason !== undefined && { closeReason: pendingCloseReason }),
             })
           : undefined;
     if (!claimed) throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
@@ -323,7 +334,7 @@ export class CaptainInboxService {
         origin,
         method: 'POST',
         url: `/api/sessions/${encodeURIComponent(targetSessionId)}/messages`,
-        payload: { text: outboundText, requestId },
+        payload: { text: outboundText, requestId, ...extraPayload },
       });
     } catch (error) {
       // Never recover deterministic 4xx rejections (notably 409 request_conflict) from

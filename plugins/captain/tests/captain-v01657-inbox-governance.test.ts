@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import {
+  PierError,
   parsePeerMessageEnvelope,
   type Detail,
   type Message,
@@ -76,7 +77,11 @@ class GovernanceTestAdapter extends TriageTestAdapter {
 
   override async send(nativeId: string, text: string) {
     if (this.failSendNativeIds.has(nativeId)) {
-      throw new Error(`Simulated delivery failure for ${nativeId}`);
+      throw new PierError(
+        'runtime_unavailable',
+        `Simulated pre-write failure for ${nativeId}`,
+        503,
+      );
     }
     return super.send(nativeId, text);
   }
@@ -274,10 +279,8 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
       return boot.decisions.find((d) => d.matterId === childMatterId);
     });
 
-    // Clear waiting state so subsequent checks don't re-trigger L0
-    adapter.clearWaiting(childLead.id);
-
     // 1a. captain_inbox_get works on read-only access and returns full 3500+ char body + topology
+    //     while the live pendingQuestion binds exact turnId -> origin_session
     const mcpGetRes = await callTool(
       'captain_inbox_get',
       { itemId: childCard.id },
@@ -298,6 +301,9 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
       'Persisted summary should also retain > 2000 chars up to 16_000 threshold',
     );
     assert.equal(mcpDetail.fullBody.includes('INLINE_THINK_SECRET_DRAFT'), false);
+
+    // Clear waiting state after live origin_session verification so subsequent turns don't re-trigger L0
+    adapter.clearWaiting(childLead.id);
     assert.equal(mcpDetail.fullBody.includes('SECOND_THINK_BLOCK'), false);
     assert.equal(mcpDetail.fullBody.includes('INTERNAL_REASONING_DRAFT_MUST_NOT_LEAK'), false);
     assert.equal(mcpDetail.fullBody.includes('INTERMEDIATE_COMMENTARY_MUST_NOT_LEAK'), false);
@@ -534,27 +540,53 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
         item: CaptainInboxItemFullDetail;
       }>().item;
       assert.equal(afterFailDetail.state, 'open', 'Fail-Closed: card must remain open');
-      assert.equal(afterFailDetail.version, mcpDetail.version, 'Fail-Closed: version unchanged');
+      assert.ok(
+        afterFailDetail.version >= mcpDetail.version,
+        'Fail-Closed: durable claim released cleanly on terminal send failure',
+      );
+      assert.equal(afterFailDetail.replyRequestId, undefined);
       assert.equal(afterFailDetail.closeReason, undefined);
       assert.equal(adapter.sentFor(childLead.id).length, childSentBeforeFail);
     } finally {
       adapter.failSendNativeIds.delete(parentLead.id);
     }
 
-    // 3b. Atomic handoff target='parent' -> parent receives <pier-peer-message> with full 3500-char body,
-    //     card silently dismissed with closeReason='captain_handoff:<parentMatterId>', 0 msgs to childLead!
+    const readyForHandoffDetail = (
+      await callTool('captain_inbox_get', { itemId: childCard.id })
+    ).json<{ item: CaptainInboxItemFullDetail }>().item;
+
+    // 3b. Atomic handoff target='parent' -> concurrent duplicate callers MUST only deliver ONCE!
     const parentSentBefore = adapter.sentFor(parentLead.id).length;
     const childSentBefore = adapter.sentFor(childLead.id).length;
     const handoffReqId = randomUUID();
-    const parentHandoffRes = await callTool('captain_inbox_handoff', {
-      itemId: childCard.id,
-      target: 'parent',
-      expectedVersion: mcpDetail.version,
-      note: '子事项涉及全局发布门禁，交由父主控统一决策',
-      requestId: handoffReqId,
-    });
-    assert.equal(parentHandoffRes.statusCode, 200, parentHandoffRes.body);
-    const parentHandoffBody = parentHandoffRes.json<{
+    const [parentHandoffRes, duplicateHandoffRes] = await Promise.all([
+      callTool('captain_inbox_handoff', {
+        itemId: childCard.id,
+        target: 'parent',
+        expectedVersion: readyForHandoffDetail.version,
+        note: '子事项涉及全局发布门禁，交由父主控统一决策',
+        requestId: handoffReqId,
+      }),
+      callTool('captain_inbox_handoff', {
+        itemId: childCard.id,
+        target: 'parent',
+        expectedVersion: readyForHandoffDetail.version,
+        note: '并发重复转交请求（必须被 claim-before-send 拒绝且 0 重复投递）',
+        requestId: randomUUID(),
+      }),
+    ]);
+    const handoffPair = [parentHandoffRes, duplicateHandoffRes];
+    const okHandoffRes = handoffPair.find((r) => r.statusCode === 200);
+    const conflictHandoffRes = handoffPair.find((r) => r.statusCode === 409);
+    assert.ok(
+      okHandoffRes,
+      `expected exactly one 200 handoff, got ${handoffPair.map((r) => r.statusCode)}`,
+    );
+    assert.ok(
+      conflictHandoffRes,
+      `expected concurrent duplicate handoff to fail 409, got ${handoffPair.map((r) => r.statusCode)}`,
+    );
+    const parentHandoffBody = okHandoffRes!.json<{
       ok: boolean;
       action: string;
       item: CaptainMcpInboxItemView;
@@ -566,7 +598,6 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
     assert.equal(parentHandoffBody.action, 'handoff');
     assert.equal(parentHandoffBody.targetMatterId, parentMatterId);
     assert.equal(parentHandoffBody.targetSessionId, parentPubId);
-    assert.equal(parentHandoffBody.requestId, handoffReqId);
     assert.equal(parentHandoffBody.item.state, 'dismissed');
     assert.equal(parentHandoffBody.item.closeReason, `captain_handoff:${parentMatterId}`);
     assert.equal(
@@ -574,7 +605,11 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
       childSentBefore,
       'handoff MUST send 0 messages to origin lead',
     );
-    assert.equal(adapter.sentFor(parentLead.id).length, parentSentBefore + 1);
+    assert.equal(
+      adapter.sentFor(parentLead.id).length,
+      parentSentBefore + 1,
+      'concurrent duplicate handoff MUST deliver EXACTLY 1 message to target lead',
+    );
 
     const handedMessage = adapter.sentFor(parentLead.id).at(-1)!;
     const parsedEnvelope = parsePeerMessageEnvelope(handedMessage);
@@ -587,7 +622,6 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
       parsedEnvelope.text.includes(tailMarker),
       'Handoff envelope must carry full 3500-char body',
     );
-    assert.ok(parsedEnvelope.text.includes('子事项涉及全局发布门禁，交由父主控统一决策'));
     assert.ok(parsedEnvelope.text.includes(`originMatterId: ${childMatterId}`));
 
     // 3c. Top-level matter with target='parent' -> 409 no_parent_matter; self-handoff -> 400
@@ -635,6 +669,130 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
     assert.equal(adapter.sentFor(peerLead.id).length, peerSentBeforeHttpHandoff);
     assert.equal(adapter.sentFor(parentLead.id).length, parentSentBeforeHttpHandoff + 1);
     assert.ok(parsePeerMessageEnvelope(adapter.sentFor(parentLead.id).at(-1)!).meta);
+
+    // 3e & 3f. Regression P1-2 (no wrong-turn borrowing) & P1-3 (SQL pushdown + count aggregation >200)
+    const regStore: CaptainStore = pglite
+      ? new PostgresCaptainStore(createPgliteContext(pglite))
+      : new SqliteCaptainStore(dir);
+    try {
+      const newerUnrelatedMarker = 'UNRELATED_NEWER_TURN_MUST_NEVER_BE_BORROWED_999';
+      adapter.completeTurn(
+        peerLead.id,
+        `全新无关回复：${newerUnrelatedMarker}`,
+        'peer-newer-unrelated',
+      );
+      const escalationItem = (
+        await regStore.createInboxItem({
+          id: randomUUID(),
+          captainId: 'cap-gov',
+          ownerId: 'admin',
+          matterId: peerMatterId,
+          matterTitle: 'Peer Matter',
+          sessionId: peerPubId,
+          sessionTitle: 'Peer Lead',
+          sourceTurnId: 'escalation:del-synthetic-1:1',
+          sourceKind: 'escalation',
+          severity: 'urgent',
+          priority: 'urgent',
+          bucket: 'action_needed',
+          verdict: 'decision',
+          triageReason: 'escalation',
+          summary: '原升级卡片唯一事实正文：等待审批通过上线',
+          question: '是否同意该升级放行？',
+        })
+      ).item;
+      const escDetail = (await callTool('captain_inbox_get', { itemId: escalationItem.id })).json<{
+        item: CaptainInboxItemFullDetail;
+      }>().item;
+      assert.equal(escDetail.fullBodySource, 'persisted_summary');
+      assert.ok(escDetail.fullBody.includes('原升级卡片唯一事实正文'));
+      assert.ok(
+        !escDetail.fullBody.includes(newerUnrelatedMarker),
+        'escalation item MUST NOT borrow newer unrelated session turn text',
+      );
+
+      const buriedItem = (
+        await regStore.createInboxItem({
+          id: randomUUID(),
+          captainId: 'cap-gov',
+          ownerId: 'admin',
+          matterId: childMatterId,
+          matterTitle: 'Child Matter',
+          sessionId: childPubId,
+          sessionTitle: 'Child Lead',
+          sourceTurnId: 'buried-before-205-turn',
+          sourceKind: 'triage',
+          severity: 'decision',
+          priority: 'high',
+          bucket: 'action_needed',
+          verdict: 'decision',
+          summary: '埋在 205 条其他事项卡片之前的目标卡片',
+          question: '请确认埋藏卡片可被 matterId 下推检索？',
+        })
+      ).item;
+      for (let idx = 0; idx < 205; idx++) {
+        await regStore.createInboxItem({
+          id: randomUUID(),
+          captainId: 'cap-gov',
+          ownerId: 'admin',
+          matterId: parentMatterId,
+          matterTitle: 'Parent Matter',
+          sessionId: parentPubId,
+          sessionTitle: 'Parent Lead',
+          sourceTurnId: `filler-turn-${idx}`,
+          sourceKind: 'triage',
+          severity: 'decision',
+          priority: 'normal',
+          bucket: 'action_needed',
+          verdict: 'decision',
+          summary: `填充卡片 ${idx}`,
+          question: `填充问题 ${idx}？`,
+        });
+      }
+      const countsAfter205 = await regStore.countOpenActionableInboxBySession({
+        captainId: 'cap-gov',
+        ownerId: 'admin',
+      });
+      const parentCountRow = countsAfter205.find((r) => r.matterId === parentMatterId);
+      const childCountRow = countsAfter205.find((r) => r.matterId === childMatterId);
+      assert.ok(
+        (parentCountRow?.count ?? 0) >= 205,
+        `SQL count aggregation must exceed 200 cap (got ${parentCountRow?.count})`,
+      );
+      assert.equal(childCountRow?.count, 1, 'buried child item must be counted accurately');
+
+      const buriedBatchRes = await callTool('captain_inbox_batch', {
+        action: 'dismiss',
+        matterId: childMatterId,
+        reason: 'p1_3_pushdown_cleanup',
+      });
+      assert.equal(buriedBatchRes.statusCode, 200, buriedBatchRes.body);
+      const buriedBatch = buriedBatchRes.json<CaptainInboxBatchResult>();
+      assert.ok(
+        buriedBatch.processed.some((p) => p.itemId === buriedItem.id),
+        'batch by matterId MUST find item past 200 unrelated rows via SQL WHERE pushdown',
+      );
+      await regStore.updateInboxState(escalationItem.id, 'cap-gov', escalationItem.version, {
+        state: 'dismissed',
+        closeReason: 'test_cleanup',
+      });
+      for (const filler of await regStore.listInboxItems({
+        captainId: 'cap-gov',
+        ownerId: 'admin',
+        matterId: parentMatterId,
+        state: 'open',
+        limit: 500,
+      })) {
+        if (filler.sourceTurnId?.startsWith('filler-turn-')) {
+          await regStore.updateInboxState(filler.id, 'cap-gov', filler.version, {
+            state: 'dismissed',
+            closeReason: 'test_cleanup',
+          });
+        }
+      }
+    } finally {
+      await regStore.close();
+    }
 
     // -------------------------------------------------------------------------
     // Part 4: captain_inbox_batch & REST POST /inbox/batch (itemIds & matterId)

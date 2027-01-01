@@ -220,6 +220,25 @@ export interface CreateDigestEntryInput {
   needsLook?: boolean;
 }
 
+export interface ListInboxItemsFilter {
+  captainId?: string;
+  ownerId?: string;
+  matterId?: string;
+  sessionId?: string;
+  peerSourceSessionId?: string;
+  sourceKind?: CaptainDecisionSourceKind;
+  state?: CaptainInboxState;
+  states?: readonly CaptainInboxState[];
+  verdict?: CaptainTriageVerdict;
+  limit?: number;
+}
+
+export interface OpenActionableInboxCountRow {
+  matterId: string;
+  sessionId: string;
+  count: number;
+}
+
 export interface CaptainStore {
   init?(): Promise<void>;
   close(): MaybePromise<void>;
@@ -347,16 +366,11 @@ export interface CaptainStore {
     input: CreateInboxItemInput,
   ): MaybePromise<{ item: CaptainInboxItem; created: boolean }>;
   getInboxItem(id: string): MaybePromise<CaptainInboxItem | undefined>;
-  listInboxItems(filter?: {
-    captainId?: string;
-    ownerId?: string;
-    sessionId?: string;
-    peerSourceSessionId?: string;
-    state?: CaptainInboxState;
-    states?: readonly CaptainInboxState[];
-    verdict?: CaptainTriageVerdict;
-    limit?: number;
-  }): MaybePromise<CaptainInboxItem[]>;
+  listInboxItems(filter?: ListInboxItemsFilter): MaybePromise<CaptainInboxItem[]>;
+  countOpenActionableInboxBySession(filter: {
+    captainId: string;
+    ownerId: string;
+  }): MaybePromise<OpenActionableInboxCountRow[]>;
   listOpenInboxBySession(sessionId: string): MaybePromise<CaptainInboxItem[]>;
   listOpenInboxByDelegation(delegationId: string): MaybePromise<CaptainInboxItem[]>;
   findInboxByReplyRequestId(

@@ -29,6 +29,18 @@ export interface InboxReconcileSummary {
 const DEFAULT_RECONCILE_LIMIT = 200;
 const DEFAULT_RECONCILE_COOLDOWN_MS = 15_000;
 const TERMINAL_DELEGATION_STATUSES = new Set(['completed', 'cancelled']);
+const PROTECTED_DECISION_REASONS = new Set([
+  'explicit_confirmation',
+  'high_risk_confirmation',
+  'option_tradeoff',
+  'unresolved_blocker',
+  'l0_turn_failed',
+]);
+
+function isProtectedUnansweredDecision(item: CaptainInboxItem): boolean {
+  if (item.severity === 'urgent' || item.sourceKind === 'failed') return true;
+  return Boolean(item.triageReason && PROTECTED_DECISION_REASONS.has(item.triageReason));
+}
 
 export function extractDelegationIdFromSourceTurnId(sourceTurnId: string): string | undefined {
   if (!sourceTurnId.startsWith('escalation:')) return undefined;
@@ -64,8 +76,9 @@ export function evaluateOpenItemExternalResolution(params: {
   item: CaptainInboxItem;
   detail?: Detail;
   delegationStatus?: string;
+  automatedRequestIds?: ReadonlySet<string>;
 }): ExternalResolutionDecision | undefined {
-  const { item, detail, delegationStatus } = params;
+  const { item, detail, delegationStatus, automatedRequestIds } = params;
   if (item.state !== 'open' || item.replyRequestId) return undefined;
 
   // 1. Linked delegation reached a terminal state (`completed` / `cancelled`).
@@ -125,6 +138,7 @@ export function evaluateOpenItemExternalResolution(params: {
   const turns = detail.turns ?? [];
 
   // 4. Exact turn-order check when `sourceTurnId` appears in the recent transcript window.
+  const protectedDecision = isProtectedUnansweredDecision(item);
   if (!isSyntheticTurn) {
     let lastSourceMsgIdx = -1;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
@@ -133,37 +147,46 @@ export function evaluateOpenItemExternalResolution(params: {
         break;
       }
     }
+    const syntheticTurns = new Set<string>();
+    let sawAnySyntheticUserAfter = false;
     let sawNewerNonSyntheticTurn = false;
     if (lastSourceMsgIdx >= 0) {
       for (let i = lastSourceMsgIdx + 1; i < messages.length; i += 1) {
         const msg = messages[i];
         if (!msg || msg.provisional) continue;
         if (msg.role === 'user') {
-          if (isSyntheticUserEnvelopeMessage(msg)) continue;
+          if (isSyntheticUserEnvelopeMessage(msg, automatedRequestIds)) {
+            sawAnySyntheticUserAfter = true;
+            if (msg.turnId) syntheticTurns.add(msg.turnId);
+            continue;
+          }
           return {
             state: 'resolved_externally',
             reason: 'auto_close:user_replied_in_origin',
           };
         }
-        if (msg.turnId && msg.turnId !== item.sourceTurnId) {
+        if (
+          msg.turnId &&
+          msg.turnId !== item.sourceTurnId &&
+          !syntheticTurns.has(msg.turnId) &&
+          !sawAnySyntheticUserAfter
+        ) {
           sawNewerNonSyntheticTurn = true;
         }
       }
     }
 
     const sourceTurnIdx = turns.findIndex((t) => t.id === item.sourceTurnId);
-    const hasCompletedNewerTurn =
-      sourceTurnIdx >= 0 && turns.slice(sourceTurnIdx + 1).some((t) => t.status !== 'running');
-    if (sawNewerNonSyntheticTurn || hasCompletedNewerTurn) {
-      return {
-        state: 'superseded',
-        reason: 'auto_close:superseded_by_newer_turn',
-      };
+    const hasCompletedNonSyntheticNewerTurn =
+      !sawAnySyntheticUserAfter &&
+      sourceTurnIdx >= 0 &&
+      turns
+        .slice(sourceTurnIdx + 1)
+        .some((t) => t.status !== 'running' && !syntheticTurns.has(t.id));
+    if (!protectedDecision && (sawNewerNonSyntheticTurn || hasCompletedNonSyntheticNewerTurn)) {
+      return { state: 'superseded', reason: 'auto_close:superseded_by_newer_turn' };
     }
-    if (lastSourceMsgIdx >= 0 || sourceTurnIdx >= 0) {
-      // Source turn is still the latest turn in the session with no later human user message.
-      return undefined;
-    }
+    if (lastSourceMsgIdx >= 0 || sourceTurnIdx >= 0) return undefined;
   }
 
   // 5. Fallback check when the inbox item predates the recent turn window
@@ -171,35 +194,37 @@ export function evaluateOpenItemExternalResolution(params: {
   const itemCreatedMs = parseMs(item.createdAt);
   if (Number.isFinite(itemCreatedMs)) {
     let sawAnyMessageTimestamp = false;
+    let sawAnySyntheticUserAfter = false;
+    const syntheticTurns = new Set<string>();
     let sawNewerNonSyntheticTurn = false;
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const msg = messages[i];
+    for (const msg of messages) {
       if (!msg || msg.provisional) continue;
       const msgMs = parseMs(msg.at);
       if (!Number.isFinite(msgMs)) continue;
       sawAnyMessageTimestamp = true;
       if (msgMs <= itemCreatedMs) continue;
       if (msg.role === 'user') {
-        if (isSyntheticUserEnvelopeMessage(msg)) continue;
-        return {
-          state: 'resolved_externally',
-          reason: 'auto_close:user_replied_in_origin',
-        };
+        if (isSyntheticUserEnvelopeMessage(msg, automatedRequestIds)) {
+          sawAnySyntheticUserAfter = true;
+          if (msg.turnId) syntheticTurns.add(msg.turnId);
+          continue;
+        }
+        return { state: 'resolved_externally', reason: 'auto_close:user_replied_in_origin' };
       }
-      if (!isSyntheticTurn && msg.turnId && msg.turnId !== item.sourceTurnId) {
+      if (
+        !isSyntheticTurn &&
+        msg.turnId &&
+        msg.turnId !== item.sourceTurnId &&
+        !syntheticTurns.has(msg.turnId) &&
+        !sawAnySyntheticUserAfter
+      ) {
         sawNewerNonSyntheticTurn = true;
       }
     }
-    if (sawNewerNonSyntheticTurn) {
-      return {
-        state: 'superseded',
-        reason: 'auto_close:superseded_by_newer_turn',
-      };
+    if (!protectedDecision && sawNewerNonSyntheticTurn) {
+      return { state: 'superseded', reason: 'auto_close:superseded_by_newer_turn' };
     }
 
-    // Some adapters omit per-message `at` timestamps. If the source turn is no longer
-    // present in the latest non-empty turn window and the session advanced past
-    // `item.createdAt`, treat the older turn card as handled or superseded.
     const sessionUpdatedMs = parseMs(detail.session?.updatedAt);
     if (
       !isSyntheticTurn &&
@@ -208,16 +233,26 @@ export function evaluateOpenItemExternalResolution(params: {
       Number.isFinite(sessionUpdatedMs) &&
       sessionUpdatedMs > itemCreatedMs
     ) {
-      const hasNewerUserMsg = messages.some(
+      const hasHuman = messages.some(
         (m) =>
           !m.provisional &&
           m.role === 'user' &&
-          !isSyntheticUserEnvelopeMessage(m) &&
+          !isSyntheticUserEnvelopeMessage(m, automatedRequestIds) &&
           m.turnId !== item.sourceTurnId,
       );
-      return hasNewerUserMsg
-        ? { state: 'resolved_externally', reason: 'auto_close:user_replied_in_origin' }
-        : { state: 'superseded', reason: 'auto_close:superseded_by_newer_turn' };
+      if (hasHuman) {
+        return { state: 'resolved_externally', reason: 'auto_close:user_replied_in_origin' };
+      }
+      const hasSynthetic = messages.some(
+        (m) =>
+          !m.provisional &&
+          m.role === 'user' &&
+          isSyntheticUserEnvelopeMessage(m, automatedRequestIds) &&
+          m.turnId !== item.sourceTurnId,
+      );
+      if (!protectedDecision && !hasSynthetic) {
+        return { state: 'superseded', reason: 'auto_close:superseded_by_newer_turn' };
+      }
     }
   }
 
@@ -424,6 +459,7 @@ export class CaptainInboxReconciler {
 
     const detailByGroup = new Map<string, Detail | undefined>();
     const delegationStatusCache = new Map<string, string | undefined>();
+    const automatedRequestIdsByCaptain = new Map<string, ReadonlySet<string>>();
 
     for (const item of openItems) {
       if (item.replyRequestId) {
@@ -433,6 +469,17 @@ export class CaptainInboxReconciler {
       summary.checked += 1;
       const subject = await this.resolveSubject(item.ownerId, item.captainId);
       const groupKey = `${subject.id}\0${subject.role}`;
+
+      let automatedRequestIds = automatedRequestIdsByCaptain.get(item.captainId);
+      if (!automatedRequestIds) {
+        const routes = await this.store.listRoutes({ captainId: item.captainId, limit: 200 });
+        const ids = new Set<string>();
+        for (const r of routes) {
+          if (r.requestId) ids.add(r.requestId);
+        }
+        automatedRequestIds = ids;
+        automatedRequestIdsByCaptain.set(item.captainId, ids);
+      }
 
       let detail = prefetchedDetail;
       if (!detail) {
@@ -456,7 +503,12 @@ export class CaptainInboxReconciler {
         }
       }
 
-      const decision = evaluateOpenItemExternalResolution({ item, detail, delegationStatus });
+      const decision = evaluateOpenItemExternalResolution({
+        item,
+        detail,
+        delegationStatus,
+        automatedRequestIds,
+      });
       if (!decision) continue;
 
       const applied = await this.applyExternalResolution(item, decision);

@@ -25,7 +25,6 @@ import {
 import type * as O from './schemas-overview.ts';
 import { evaluateCaptainScope, type ScopeDecision } from './scope.ts';
 import type { CaptainService } from './service.ts';
-import { isActionableOpenDecision } from './triage-pipeline.ts';
 
 export interface OverviewCallerContext {
   captain: CaptainInstance;
@@ -164,19 +163,17 @@ export class CaptainOverviewService {
     }
     const { host, store } = this.service;
     const mattersEnabled = host.workspace().sessionGroupingPluginId === 'matters';
-    const [topology, sessions, workspace, openInboxRaw, captainSessionIdList] = await Promise.all([
-      fetchSessionTopology(host, ctx),
-      fetchVisibleSessions(host, ctx),
-      fetchMattersWorkspace(host, ctx.subject, mattersEnabled),
-      store.listInboxItems({
-        captainId: ctx.captain.id,
-        ownerId: ctx.captain.ownerId,
-        state: 'open',
-        verdict: 'decision',
-        limit: 200,
-      }),
-      store.listAllCaptainSessionIds(),
-    ]);
+    const [topology, sessions, workspace, openInboxCounts, captainSessionIdList] =
+      await Promise.all([
+        fetchSessionTopology(host, ctx),
+        fetchVisibleSessions(host, ctx),
+        fetchMattersWorkspace(host, ctx.subject, mattersEnabled),
+        store.countOpenActionableInboxBySession({
+          captainId: ctx.captain.id,
+          ownerId: ctx.captain.ownerId,
+        }),
+        store.listAllCaptainSessionIds(),
+      ]);
 
     const sessionsById = new Map(sessions.map((s) => [s.id, s]));
     const captainSessionIds = new Set(captainSessionIdList);
@@ -219,23 +216,23 @@ export class CaptainOverviewService {
 
     const openInboxCountByMatter = new Map<string, number>();
     let totalOpenInboxCount = 0;
-    for (const item of openInboxRaw) {
-      const d = scopeByMatter.get(item.matterId);
+    for (const row of openInboxCounts) {
+      const d = scopeByMatter.get(row.matterId);
       if (
-        !isActionableOpenDecision(item) ||
+        row.count <= 0 ||
         !d ||
         d.isolated ||
         d.muted ||
-        !visibleMatterIds.has(item.matterId) ||
-        !sessionsById.has(item.sessionId)
+        !visibleMatterIds.has(row.matterId) ||
+        !sessionsById.has(row.sessionId)
       ) {
         continue;
       }
       openInboxCountByMatter.set(
-        item.matterId,
-        (openInboxCountByMatter.get(item.matterId) ?? 0) + 1,
+        row.matterId,
+        (openInboxCountByMatter.get(row.matterId) ?? 0) + row.count,
       );
-      totalOpenInboxCount += 1;
+      totalOpenInboxCount += row.count;
     }
 
     const activeDelegations: O.OverviewWorkspaceDelegation[] = [];

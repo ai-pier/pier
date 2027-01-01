@@ -31,6 +31,8 @@ export interface HostSessionMountOptions {
   aboveComposerContainer?: PierWebContainer | null;
   headerExtraContainer?: PierWebContainer | null;
   composerPlaceholder?: string;
+  /** Optional display title override for the hosted session header (falls back to session title). */
+  titleOverride?: string;
   /** Optional intercept hook for hosted session replies. Return `{ handled: true }` to intercept normal session send. */
   onBeforeSend?: HostSessionBeforeSendHandler;
 }

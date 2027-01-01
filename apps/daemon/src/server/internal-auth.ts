@@ -57,7 +57,7 @@ export function createInternalAuth() {
     },
     internalSenderMeta(
       headers: Record<string, unknown>,
-    ): { kind?: QueuedMessageSenderKind; label?: string } | undefined {
+    ): { kind?: QueuedMessageSenderKind; label?: string; pluginId?: string } | undefined {
       if (!hasInternalSecret(headers)) return undefined;
       const rawKind = headers['x-pier-internal-sender-kind'];
       const kind =
@@ -66,8 +66,11 @@ export function createInternalAuth() {
           : undefined;
       const rawLabel = headers['x-pier-internal-sender-label'];
       const label = typeof rawLabel === 'string' ? normalizeQueuedSenderLabel(rawLabel) : undefined;
-      if (!kind && !label) return undefined;
-      return { ...(kind && { kind }), ...(label && { label }) };
+      const rawPluginId = headers['x-pier-internal-sender-plugin-id'];
+      const pluginId =
+        typeof rawPluginId === 'string' ? normalizeQueuedSenderLabel(rawPluginId) : undefined;
+      if (!kind && !label && !pluginId) return undefined;
+      return { ...(kind && { kind }), ...(label && { label }), ...(pluginId && { pluginId }) };
     },
   };
 }

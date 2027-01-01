@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import {
+  parseSystemEnvelopes,
   replyImageLimits,
   type Adapter,
   type Detail,
@@ -564,7 +565,9 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
     assert.equal(routes.find((r) => r.itemKey === 'task-room')?.sourceTurnId, current.turnId);
     const lead1Dispatched = adapter.sentForNative(lead1.id);
     assert.equal(lead1Dispatched.length, 1);
-    assert.ok(lead1Dispatched[0]!.startsWith('查询今天下午可用会议室 MARKER_A_7K'));
+    const parsedRoute = parseSystemEnvelopes(lead1Dispatched[0]!);
+    assert.equal(parsedRoute.hasSystemEnvelope, true);
+    assert.ok(parsedRoute.humanBody.startsWith('查询今天下午可用会议室 MARKER_A_7K'));
 
     const routeCreate = await hub.app.inject({
       method: 'POST',

@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { parsePeerMessageEnvelope, type Detail, type Message, type PierEvent } from '@ai-pier/core';
 import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
+import { isSyntheticUserEnvelopeMessage } from './collector-child-relay.ts';
+export { isSyntheticUserEnvelopeMessage } from './collector-child-relay.ts';
 import type { ActiveMatterCoordinatorEvidence } from './collector-host-reads.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import type { CaptainInboxReconciler } from './inbox-reconciliation.ts';
@@ -15,10 +17,6 @@ import type { TriageDecisionOutcome } from './triage-pipeline.ts';
 export const PARENT_DECISION_CAUSAL_WINDOW_MS = 10 * 60_000;
 export const SUPERSEDED_BY_PARENT_CLOSE_REASON = 'superseded_by_parent_decision';
 export const CHILD_DEFERRED_TO_ACTIVE_PARENT_REASON = 'child_deferred_to_active_parent';
-
-/** Leading `<pier-...>` envelopes synthesized by runtime/plugins as `role: 'user'` (never human). */
-const SYNTHETIC_USER_ENVELOPE_PREFIX_RE =
-  /^\s*<pier-(?:peer-message|[a-z0-9-]+-events|[a-z0-9-]+-escalation-alert|intake-wakeup|matter-context|matter-handover)(?=[\s/>])/i;
 
 export type VerifyActiveMattersFn = (
   matterIds: readonly string[],
@@ -45,6 +43,7 @@ export type ActiveParentLeadResolution =
 export interface TurnLineageContext {
   isReplyEcho: boolean;
   repliedQuestionFingerprint?: string;
+  triggeredByHuman: boolean;
   activeParent: ActiveParentLeadResolution;
   hasManagedParentLead: boolean;
   childPeerSessionIds: string[];
@@ -60,14 +59,6 @@ interface LineageScopeBase {
   matterTitle: string;
   sessionId: string;
   sourceTurnId: string;
-}
-
-export function isSyntheticUserEnvelopeMessage(msg: Pick<Message, 'role' | 'text'>): boolean {
-  if (msg.role !== 'user' || typeof msg.text !== 'string') return false;
-  return (
-    parsePeerMessageEnvelope(msg.text).meta !== undefined ||
-    SYNTHETIC_USER_ENVELOPE_PREFIX_RE.test(msg.text)
-  );
 }
 
 /**
@@ -300,6 +291,7 @@ export async function resolveTurnLineage(params: {
 
   let isReplyEcho = false;
   let repliedQuestionFingerprint: string | undefined;
+  const automatedRequestIds = new Set<string>();
   for (const reqId of triggerReqIds) {
     const repliedItem = await params.store.findInboxByReplyRequestId(
       params.captainId,
@@ -308,21 +300,22 @@ export async function resolveTurnLineage(params: {
     );
     if (repliedItem) {
       isReplyEcho = true;
+      automatedRequestIds.add(reqId);
       const rawQuestion = repliedItem.question?.trim() || repliedItem.summary.trim();
       const fingerprint = rawQuestion ? normalizeQuestionFingerprint(rawQuestion) : '';
       if (fingerprint) repliedQuestionFingerprint = fingerprint;
       break;
     }
+    const route = await params.store.getRouteByRequestId(reqId);
+    if (route) automatedRequestIds.add(reqId);
   }
+  const triggeredByHuman = triggerUsers.some(
+    (u) => !isSyntheticUserEnvelopeMessage(u, automatedRequestIds),
+  );
 
   const activeParent = await resolveActiveManagedParentLead({
-    sessionId: params.sessionId,
-    ancestorGroupIds: params.ancestorGroupIds,
-    ownerTopology: params.ownerTopology,
-    ownerCaptains: params.ownerCaptains,
-    defaultCaptainId: params.defaultCaptainId,
+    ...params,
     winnerCaptainId: params.captainId,
-    verifyActiveMatters: params.verifyActiveMatters,
   });
 
   const childPeerSessionIds = extractDescendantPeerSources({
@@ -335,6 +328,7 @@ export async function resolveTurnLineage(params: {
   return {
     isReplyEcho,
     ...(repliedQuestionFingerprint && { repliedQuestionFingerprint }),
+    triggeredByHuman,
     activeParent,
     hasManagedParentLead: activeParent.deferred,
     childPeerSessionIds,
@@ -402,6 +396,8 @@ export async function archiveDeferredChildDigest(
     parentMatterTitle: string;
     parentLeadSessionId?: string;
     needsLook?: boolean;
+    relayedToParent?: boolean;
+    relayRequestId?: string;
     onBeforeArchive?: () => Promise<void>;
   },
 ): Promise<boolean> {
@@ -414,6 +410,8 @@ export async function archiveDeferredChildDigest(
       ...(params.parentLeadSessionId && {
         deferredToParentSessionId: params.parentLeadSessionId,
       }),
+      ...(params.relayedToParent && { relayedToParent: true }),
+      ...(params.relayRequestId && { relayRequestId: params.relayRequestId }),
     },
   });
 }
@@ -566,7 +564,7 @@ export async function persistTriagedDecision(
       : supersedeChildDecisionsByParent({ store, events, ...supParams }));
   }
 
-  if (params.isTurnEvent) {
+  if (params.isTurnEvent && lineage.triggeredByHuman) {
     await reconciler?.supersedeOlderForSession({
       captainId,
       sessionId,

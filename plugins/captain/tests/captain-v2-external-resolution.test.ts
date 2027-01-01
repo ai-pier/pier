@@ -458,7 +458,9 @@ async function runRealtimeAutoCloseSuite(backend: 'sqlite' | 'postgres') {
       });
     }
 
-    // 5. Newer routine turn.completed on the same origin session supersedes older open turn decision.
+    // 5. A newer routine non-decision turn WITHOUT a real human reply must NOT falsely
+    //    auto-close an unanswered open decision card, while still recording clean digest text.
+    //    Once the user genuinely replies in origin, the decision card resolves cleanly.
     const tDec = adapter.completeTurn(
       lead.id,
       '请拍板选择发布策略：\n方案 A：灰度 10%\n方案 B：全量发布',
@@ -487,6 +489,33 @@ async function runRealtimeAutoCloseSuite(backend: 'sqlite' | 'postgres') {
     await hub.events.queueNative(pubLead, { type: 'turn.completed', turnId: tDone });
     await hub.events.publishNative();
 
+    const bootAfterRoutine = await waitForCondition(async () => {
+      const body = (
+        await hub.app.inject({
+          method: 'GET',
+          url: '/api/plugins/captain/bootstrap?captainId=cap-live',
+          headers: hub.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      return body.digest.entries.some((entry) => entry.summary.includes('!2049'))
+        ? body
+        : undefined;
+    });
+    assert.equal(
+      bootAfterRoutine.decisions.some((d) => d.id === oldDecisionId),
+      true,
+      'routine non-decision turn without human reply must preserve unanswered decision card',
+    );
+    const latestDigest = bootAfterRoutine.digest.entries.find((entry) =>
+      entry.summary.includes('!2049'),
+    )!;
+    assert.ok(!latestDigest.summary.includes('**') && !latestDigest.summary.includes('https://'));
+
+    await adapter.send(lead.id, '确认选方案 A，按灰度 10% 推进。');
+    const dAfterHuman = await adapter.read(lead.id);
+    dAfterHuman.session.id = pubLead;
+    await hub.events.detail(dAfterHuman);
+
     await waitForCondition(async () => {
       const body = (
         await hub.app.inject({
@@ -495,28 +524,20 @@ async function runRealtimeAutoCloseSuite(backend: 'sqlite' | 'postgres') {
           headers: hub.adminHeaders,
         })
       ).json<CaptainBootstrapResponse>();
-      return body.decisions.length === 0 && body.digest.entries.length >= 1 ? body : undefined;
+      return body.decisions.length === 0 ? body : undefined;
     });
 
-    const [supList, finalBoot] = await Promise.all([
-      hub.app.inject({
-        method: 'GET',
-        url: '/api/plugins/captain/inbox?captainId=cap-live&state=superseded',
-        headers: hub.adminHeaders,
-      }),
-      hub.app.inject({
-        method: 'GET',
-        url: '/api/plugins/captain/bootstrap?captainId=cap-live',
-        headers: hub.adminHeaders,
-      }),
-    ]);
+    const resolvedAfterHumanList = await hub.app.inject({
+      method: 'GET',
+      url: '/api/plugins/captain/inbox?captainId=cap-live&state=resolved_externally',
+      headers: hub.adminHeaders,
+    });
     assert.equal(
-      supList.json<{ items: CaptainInboxItem[] }>().items.some((i) => i.id === oldDecisionId),
+      resolvedAfterHumanList
+        .json<{ items: CaptainInboxItem[] }>()
+        .items.some((i) => i.id === oldDecisionId),
       true,
     );
-    const latestDigest = finalBoot.json<CaptainBootstrapResponse>().digest.entries[0]!;
-    assert.ok(latestDigest.summary.includes('!2049'));
-    assert.ok(!latestDigest.summary.includes('**') && !latestDigest.summary.includes('https://'));
   } finally {
     await hub.close();
     if (pglite) await pglite.close();

@@ -376,9 +376,19 @@ test(
       url: '/api/plugins/captain/captains',
       headers,
     });
-    const captain = (capRes.json() as { captains: Array<{ id: string; sessionId: string }> })
-      .captains[0]!;
+    const captain = (
+      capRes.json() as { captains: Array<{ id: string; name: string; sessionId: string }> }
+    ).captains[0]!;
     assert.ok(captain.sessionId, 'Captain session must be persisted');
+    const captainHeaderText = await portalRoot.locator('.thread-head').innerText();
+    assert.ok(
+      captainHeaderText.includes(captain.name),
+      `Captain hosted session header must render captain name (${captain.name}), got: ${captainHeaderText}`,
+    );
+    assert.ok(
+      !/initialize\s+pier-capta/i.test(captainHeaderText),
+      `Captain hosted session header must not leak raw init prompt, got: ${captainHeaderText}`,
+    );
 
     const capNativeId = [...adapter.sessions.keys()].find((id) =>
       id.startsWith('captain-native-'),
@@ -403,6 +413,9 @@ test(
     assert.ok(capCred, 'Must mint restricted MCP credential for captain session');
     const mcpHeaders = { 'x-pier-mcp-session-credential': capCred };
 
+    // Temporarily mark leadOps busy so captain_route queues and we verify authoritative plugin sender metadata + UI badge.
+    const prevOpsActivity = leadOps.activityState;
+    leadOps.activityState = 'running';
     // Trigger 1 real dispatch_existing route + 1 real ambiguous ask_user choice
     const routeRes = await server.inject({
       method: 'POST',
@@ -422,12 +435,48 @@ test(
       headers,
     });
     assert.equal(opsQueueRes.statusCode, 200, opsQueueRes.body);
-    const opsQueueItems = (opsQueueRes.json() as { items: Array<{ text: string }> }).items;
+    const opsQueueItems = (
+      opsQueueRes.json() as {
+        items: Array<{
+          text: string;
+          sender?: { kind: string; label?: string; pluginId?: string };
+        }>;
+      }
+    ).items;
     assert.ok(
-      adapter.sentForNative(leadOps.id).some((txt) => txt.includes('可用会议室')) ||
-        opsQueueItems.some((item) => item.text.includes('可用会议室')),
-      'dispatch_existing route must deliver or queue intent on target matter lead',
+      opsQueueItems.some(
+        (item) =>
+          item.text.includes('可用会议室') &&
+          item.sender?.kind === 'plugin' &&
+          item.sender?.pluginId === 'captain' &&
+          item.sender?.label === 'Captain',
+      ),
+      `dispatch_existing route queued on busy matter lead must carry plugin sender metadata, got: ${JSON.stringify(opsQueueItems)}`,
     );
+
+    // Preview opsSessionId briefly in browser to verify SessionQueueBar renders localized plugin name ("船长") instead of generic "插件"
+    const queueCheckPage = await browser.newPage({
+      locale: 'zh-CN',
+      viewport: { width: 390, height: 844 },
+    });
+    queueCheckPage.setDefaultTimeout(12_000);
+    await queueCheckPage.goto(`${base}/#token=${encodeURIComponent(journal.token)}`);
+    await queueCheckPage.locator('[data-workspace-view-tab="captain"]').first().waitFor();
+    await queueCheckPage
+      .getByTestId('session-row')
+      .filter({ hasText: leadOps.title })
+      .first()
+      .click();
+    const queueBar = queueCheckPage.getByTestId('reply-queue');
+    await queueBar.waitFor({ state: 'visible' });
+    await queueBar.locator('summary').click();
+    const senderBadgeText = await queueBar.getByTestId('queue-sender-badge').first().innerText();
+    assert.ok(
+      senderBadgeText.includes('船长') && !senderBadgeText.includes('插件'),
+      `SessionQueueBar must resolve pluginId="captain" to localized "船长" instead of bare "插件", got: ${senderBadgeText}`,
+    );
+    await queueCheckPage.close();
+    leadOps.activityState = prevOpsActivity;
 
     const askRes = await server.inject({
       method: 'POST',

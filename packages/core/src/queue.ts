@@ -11,6 +11,7 @@ export type QueuedMessageSenderKind = (typeof queuedMessageSenderKinds)[number];
 export interface QueuedMessageSender {
   kind: QueuedMessageSenderKind;
   label?: string;
+  pluginId?: string;
   sessionId?: string;
   agent?: Agent;
   deviceName?: string;
