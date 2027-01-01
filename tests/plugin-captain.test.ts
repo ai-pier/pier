@@ -18,7 +18,7 @@ import {
 } from '../packages/core/src/index.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
-import { PierClient } from '../packages/sdk/src/index.ts';
+import { PierClient, PierClientError } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import type { SessionMcpCredentials } from '../apps/daemon/src/storage/session-mcp-credentials.ts';
 import { EventStore } from '../apps/daemon/src/event-store.ts';
@@ -519,12 +519,31 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
     assert.equal(pending.receipt.queued, true);
     await api.cancelQueuedMessage(capSessionId, hold.queuedId!);
     session.activityState = 'idle';
-    const dispatched = await api.sendQueuedMessageNow(capSessionId, pending.receipt.queuedId!);
+    let dispatchedTurnId: string | undefined;
+    try {
+      const dispatched = await api.sendQueuedMessageNow(capSessionId, pending.receipt.queuedId!);
+      dispatchedTurnId = dispatched.receipt?.turnId;
+    } catch (error) {
+      // On slow CI runners, the 2s queue backstop timer may start dispatching `pending`
+      // right as `session.activityState` flips to `idle`.
+      if (
+        !(error instanceof PierClientError) ||
+        (error.code !== 'queue_dispatching' && error.code !== 'queue_already_settled')
+      ) {
+        throw error;
+      }
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && session.messages.at(-1)?.images?.length !== 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      dispatchedTurnId = session.turns.at(-1)?.id;
+    }
+    assert.ok(dispatchedTurnId);
     assert.deepEqual(session.messages.at(-1)?.images, [photo]);
     const current = await client.sendMessage('cap-main', { text: 'current B' });
     const replay = await client.sendMessage('cap-main', input);
     assert.equal(replay.receipt.replayedFromQueue, true);
-    assert.equal(replay.turnId, dispatched.receipt?.turnId);
+    assert.equal(replay.turnId, dispatchedTurnId);
     assert.equal(session.turns.at(-1)?.id, current.turnId);
 
     // 8. One sentence split into two independent tasks (dispatch_existing + create_matter with git worktree)

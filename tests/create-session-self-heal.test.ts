@@ -173,7 +173,8 @@ test('BrokerPeer.request enforces timeoutMs and rejects immediately on non-writa
     peer.request({ method: 'broker.status' }, { timeoutMs: 2_000 }),
     (error: unknown) => {
       assert.ok(error instanceof PierError);
-      assert.equal(error.code, 'delivery_unknown');
+      assert.equal(error.code, 'broker_detached');
+      assert.equal(error.status, 503);
       return true;
     },
   );

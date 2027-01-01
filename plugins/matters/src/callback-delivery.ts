@@ -396,20 +396,33 @@ export class CallbackDelivery {
     const live = new Set(
       current.filter((d) => callback(d).delivery?.requestId === requestId).map((d) => d.id),
     );
-    const claimed = batch.filter((d) => live.has(d.id));
+    let claimed = batch.filter((d) => live.has(d.id));
     for (const d of batch) {
       if (live.has(d.id)) continue;
       const target = (await this.store.getDelegation(d.id))?.supervisorSessionId;
       if (target && target !== supervisor) this.options.scheduleImmediate?.(target);
     }
     if (!claimed.length || this.options.stopped()) return false;
-    // If a partial handover shrunk a brand-new batch between claim and send, release the
-    // remaining rows before dispatch so the persisted payload snapshot stays byte-identical
-    // to what is actually sent.
+    // If a partial handover shrunk a brand-new batch between claim and send, re-snapshot
+    // the surviving subset's exact payload in-place before dispatch so persisted
+    // `pendingPayloadText` stays byte-identical to what is actually sent.
     if (!replayPayloadText && claimed.length < batch.length) {
-      await this.abortClaimed(claimed);
-      this.options.scheduleImmediate?.(supervisor);
-      return false;
+      const shrunkText = formatEnvelope(claimed, requestId);
+      const resnapshotted: MatterDelegation[] = [];
+      for (const d of claimed) {
+        const updated = await this.store.transitionDelegation(d.id, {
+          expected: d,
+          observation: { kind: 'resnapshot', requestId, payloadText: shrunkText },
+        });
+        if (updated) resnapshotted.push(updated);
+      }
+      if (!resnapshotted.length || this.options.stopped()) return false;
+      if (resnapshotted.length < claimed.length) {
+        await this.abortClaimed(resnapshotted);
+        this.options.scheduleImmediate?.(supervisor);
+        return false;
+      }
+      claimed = resnapshotted;
     }
     if (this.isShuttingDown()) {
       await this.abortClaimed(claimed, replayPayloadText !== undefined);

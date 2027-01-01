@@ -237,6 +237,7 @@ export async function registerNotifyServer(
         return {
           app: feishu.getAppConfigPublic(),
           binding: feishu.getBindingPublic(ownerKey),
+          status: buildStatusSnapshot(ownerKey),
         };
       });
 
@@ -274,6 +275,7 @@ export async function registerNotifyServer(
         return {
           app: feishu.getAppConfigPublic(),
           binding: feishu.getBindingPublic(ownerKey),
+          status: buildStatusSnapshot(ownerKey),
         };
       };
       api.patch('/notify/feishu/binding', updateFeishuBindingHandler);
@@ -285,6 +287,7 @@ export async function registerNotifyServer(
         return {
           deleted,
           binding: feishu.getBindingPublic(ownerKey),
+          status: buildStatusSnapshot(ownerKey),
         };
       });
 

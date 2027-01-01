@@ -268,7 +268,11 @@ export async function inspectRuntimeBroker(
     // before the old broker closes its UDS. Treat an immediate peer close
     // consistently with `openBrokerSocket` returning undefined, while keeping
     // timeouts and other errors fail-closed.
-    if (peer.isClosed && error instanceof PierError && error.code === 'delivery_unknown') {
+    if (
+      peer.isClosed &&
+      error instanceof PierError &&
+      (error.code === 'broker_detached' || error.code === 'delivery_unknown')
+    ) {
       return { running: false };
     }
     throw error;

@@ -11,6 +11,7 @@ export type CallbackSignal =
   | { kind: 'reconcile_retry'; code: string; retryLimit?: number }
   | { kind: 'unconfirmed_timeout'; reason: string }
   | { kind: 'failure'; code: string; busyLimit?: number }
+  | { kind: 'resnapshot'; requestId: string; payloadText: string }
   | {
       kind: 'abort_ineligible';
       requestId: string;
@@ -135,6 +136,13 @@ export function observeCallbackDelivery(
       };
     }
     return { delivery: undefined, patch: { pendingCallback: true } };
+  }
+  if (signal.kind === 'resnapshot') {
+    if (delivery.requestId !== signal.requestId || delivery.phase !== 'sending') return;
+    return {
+      delivery: { ...delivery, pendingPayloadText: signal.payloadText },
+      patch: {},
+    };
   }
   if (delivery.phase === 'delivered') return;
   if (

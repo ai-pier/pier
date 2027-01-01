@@ -276,17 +276,18 @@ export function useNotifySettings(host: PierWebPluginHost, isEn: boolean) {
       const payload: Record<string, unknown> = { domain };
       if (appId.trim()) payload.appId = appId.trim();
       if (appSecret.trim()) payload.appSecret = appSecret.trim();
-      const res = await host.request<{ app: FeishuAppConfigPublic; binding: FeishuBindingPublic }>(
-        '/api/notify/feishu/binding',
-        {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        },
-      );
+      const res = await host.request<{
+        app: FeishuAppConfigPublic;
+        binding: FeishuBindingPublic;
+        status?: NotifyStatusSnapshot;
+      }>('/api/notify/feishu/binding', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
       setFeishuApp(res.app);
       setFeishuBinding(res.binding);
-      setStatus(await host.request<NotifyStatusSnapshot>('/api/notify/status'));
+      if (res.status) setStatus(res.status);
       setAppSecret('');
       setFeedback({
         kind: 'ok',
@@ -305,17 +306,15 @@ export function useNotifySettings(host: PierWebPluginHost, isEn: boolean) {
     setBusy(true);
     setFeedback(null);
     try {
-      const [feishuRes, nextStatus] = await Promise.all([
-        host.request<{
-          app: FeishuAppConfigPublic;
-          binding: FeishuBindingPublic;
-        }>('/api/notify/feishu/binding'),
-        host.request<NotifyStatusSnapshot>('/api/notify/status'),
-      ]);
+      const feishuRes = await host.request<{
+        app: FeishuAppConfigPublic;
+        binding: FeishuBindingPublic;
+        status?: NotifyStatusSnapshot;
+      }>('/api/notify/feishu/binding');
       const wasBound = Boolean(feishuBinding?.bound);
       setFeishuApp(feishuRes.app);
       setFeishuBinding(feishuRes.binding);
-      setStatus(nextStatus);
+      if (feishuRes.status) setStatus(feishuRes.status);
       if (!wasBound && feishuRes.binding.bound) {
         setPairCode(null);
         const dt = feishuRes.binding.defaultTarget;
@@ -350,13 +349,14 @@ export function useNotifySettings(host: PierWebPluginHost, isEn: boolean) {
     setBusy(true);
     setFeedback(null);
     try {
-      const res = await host.request<{ deleted: boolean; binding: FeishuBindingPublic }>(
-        '/api/notify/feishu/binding',
-        { method: 'DELETE' },
-      );
+      const res = await host.request<{
+        deleted: boolean;
+        binding: FeishuBindingPublic;
+        status?: NotifyStatusSnapshot;
+      }>('/api/notify/feishu/binding', { method: 'DELETE' });
       setFeishuBinding(res.binding);
       setPairCode(null);
-      setStatus(await host.request<NotifyStatusSnapshot>('/api/notify/status'));
+      if (res.status) setStatus(res.status);
       setFeedback({ kind: 'ok', text: isEn ? 'Feishu account unbound.' : '已解除飞书账号绑定。' });
     } catch (err) {
       setFeedback({ kind: 'err', text: errMsg(err) });

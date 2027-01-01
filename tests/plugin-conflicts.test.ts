@@ -385,6 +385,7 @@ test('human lifecycle wraps native delivery and exposes durable operation outcom
     assert.deepEqual(await host.readOperation(requestId), {
       requestId,
       sessionId,
+      kind: 'message',
       state: 'completed',
       receipt: result.json(),
     });
