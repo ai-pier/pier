@@ -7,16 +7,22 @@ import type { MatterDelegation } from './model.ts';
 import { dispatchParentEscalationGroup } from './parent-escalation-dispatch.ts';
 import {
   classifyParentEscalationRaisedBy,
+  MAX_PARENT_ESCALATION_BATCH,
   type VerifiedParentAlert,
 } from './parent-escalation-format.ts';
 import {
+  addBoundedSet,
+  drainMatchedSupervisorAlerts,
   loadParentEscalationBacklog,
+  makeAlertEntry,
   MAX_DEFERRED_ENTRIES,
+  MAX_KNOWN_BUSY_PARENTS,
   MAX_PARENT_ESCALATION_AUTO_RETRIES,
   MAX_PENDING_ENTRIES,
   reconcileEscalationAlertOperation,
   resolveParentAlertRetryDelayMs,
   resolveParentEscalationDeliveryGroups,
+  stripAlertDueAt,
   trySetBoundedMapNoEvict,
   type PendingParentAlert,
 } from './parent-escalation-recovery.ts';
@@ -32,17 +38,7 @@ export {
 export { MAX_DEFERRED_ENTRIES, MAX_PENDING_ENTRIES } from './parent-escalation-recovery.ts';
 
 export const DEFAULT_PARENT_ESCALATION_DEBOUNCE_MS = 10_000;
-
 const MAX_IDLE_SEQ_ENTRIES = 2048;
-
-function stripAlertDueAt(entry: PendingParentAlert): PendingParentAlert {
-  return {
-    delegationId: entry.delegationId,
-    escalationRevision: entry.escalationRevision,
-    ...(entry.parentMatterId && { parentMatterId: entry.parentMatterId }),
-    ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
-  };
-}
 
 export interface ParentEscalationNotifierOptions {
   debounceMs?: number;
@@ -53,16 +49,9 @@ export interface ParentEscalationNotifierOptions {
 }
 
 /**
- * Single-hop anti-silence notifier: when a child-matter delegation enters `needs-human`
- * with `raisedBy` classified as `'system'` or `'agent'` (including child coordinator
- * `matter_escalate`), alerts the active parent matter's active coordinator (same
- * `ownerId`, strictly 1 hop, never bubbles to grandparent, never creates a new `needs-human`).
- *
- * Guardrails:
- * 1. Strict 1-hop (`replyMode="none"`), failure isolated to warn log.
- * 2. Symmetric SQLite + PostgreSQL two-phase CAS (`claimed` -> `delivered`) with durable `requestId`.
- * 3. Unified pre-delivery transient failure rollback (via `callback-errors.ts`) with bounded backoff.
- * 4. Busy deferral + debounce + SendJournal startup recovery + pre-send TOCTOU + 16-item batch cap.
+ * Single-hop anti-silence notifier: routes child-matter `needs-human` (`system`/`agent`)
+ * escalations to the active parent matter's coordinator (1-hop `replyMode="none"`, two-phase
+ * CAS, busy deferral with multi-parent fairness, debounce, SendJournal recovery, 16-item cap).
  */
 export class ParentEscalationNotifier {
   private readonly store: MattersStoreLike;
@@ -75,6 +64,7 @@ export class ParentEscalationNotifier {
   private readonly queuedTrustedIdle = new Map<string, number>();
   private readonly deferred = new Map<string, PendingParentAlert>();
   private readonly inFlightDelegationIds = new Set<string>();
+  private readonly knownBusyParents = new Set<string>();
   private readonly idleSeqBySession = new Map<string, number>();
   private readonly busyAfterIdleSeq = new Map<string, number>();
   private readonly retryAttempts = new Map<string, number>();
@@ -84,6 +74,7 @@ export class ParentEscalationNotifier {
   private queuedHasDeferred = false;
   private pendingBacklog = false;
   private deferredBacklog = false;
+  private knownBusyOverflowed = false;
   private isRefillingBacklog = false;
   private refillRequested = false;
   private draining = false;
@@ -127,29 +118,38 @@ export class ParentEscalationNotifier {
   }
 
   close(): void {
-    this.closed = true;
-    this.draining = true;
+    this.closed = this.draining = true;
     this.clearFlushTimer();
-    this.pendingBacklog = false;
-    this.deferredBacklog = false;
-    this.refillRequested = false;
-    this.queuedHasDeferred = false;
-    this.pending.clear();
-    this.queuedEntries.clear();
-    this.queuedTrustedIdle.clear();
-    this.deferred.clear();
-    this.inFlightDelegationIds.clear();
+    this.pendingBacklog = this.deferredBacklog = this.knownBusyOverflowed = false;
+    this.refillRequested = this.queuedHasDeferred = false;
+    for (const m of [this.pending, this.queuedEntries, this.queuedTrustedIdle, this.deferred]) {
+      m.clear();
+    }
+    for (const c of [this.inFlightDelegationIds, this.knownBusyParents, this.retryAttempts]) {
+      c.clear();
+    }
     this.idleSeqBySession.clear();
     this.busyAfterIdleSeq.clear();
-    this.retryAttempts.clear();
+  }
+
+  private logWarn(
+    event: string,
+    error: unknown,
+    extra?: Record<string, unknown>,
+    fallbackCode = event,
+  ): void {
+    if (this.isStopping()) return;
+    this.host.log('warn', `pier.matters.parent_escalation_${event}`, {
+      ...extra,
+      code: error instanceof PierError ? error.code : fallbackCode,
+    });
   }
 
   private clearFlushTimer(): void {
-    if (this.flushTimer !== undefined) {
-      clearTimeout(this.flushTimer);
-      this.flushTimer = undefined;
-      this.flushTimerDueAt = undefined;
-    }
+    if (this.flushTimer === undefined) return;
+    clearTimeout(this.flushTimer);
+    this.flushTimer = undefined;
+    this.flushTimerDueAt = undefined;
   }
 
   private isStopping(): boolean {
@@ -157,8 +157,7 @@ export class ParentEscalationNotifier {
       this.closed ||
       this.draining ||
       this.options.stopped() ||
-      Boolean(this.options.isShuttingDown?.()) ||
-      Boolean(this.host.isShuttingDown?.())
+      Boolean(this.options.isShuttingDown?.() || this.host.isShuttingDown?.())
     );
   }
 
@@ -195,17 +194,15 @@ export class ParentEscalationNotifier {
   }
 
   observe(delegation: MatterDelegation, options?: { delayMs?: number }): void {
-    if (this.isStopping()) return;
-    if (!classifyParentEscalationRaisedBy(delegation)) return;
+    if (this.isStopping() || !classifyParentEscalationRaisedBy(delegation)) return;
     const alerted = delegationEscalationAlertedRevision(delegation);
     if (alerted !== undefined && alerted >= delegation.escalationRevision) return;
     const now = Date.now();
     const existing = this.pending.get(delegation.id);
-    const delayMs = options?.delayMs ?? this.debounceMs;
     const dueAt =
       options?.delayMs !== undefined
-        ? now + Math.max(0, delayMs)
-        : (existing?.dueAt ?? now + delayMs);
+        ? now + Math.max(0, options.delayMs)
+        : (existing?.dueAt ?? now + this.debounceMs);
     this.insertPending({
       delegationId: delegation.id,
       escalationRevision: delegation.escalationRevision,
@@ -213,6 +210,40 @@ export class ParentEscalationNotifier {
       dueAt,
     });
     this.scheduleNextFlush();
+  }
+
+  private addKnownBusyParent(sessionId: string): void {
+    if (addBoundedSet(this.knownBusyParents, sessionId, MAX_KNOWN_BUSY_PARENTS)) {
+      this.knownBusyOverflowed = true;
+    }
+  }
+
+  private removeKnownBusyParent(sessionId: string): void {
+    this.knownBusyParents.delete(sessionId);
+    if (this.knownBusyParents.size < MAX_KNOWN_BUSY_PARENTS) this.knownBusyOverflowed = false;
+  }
+
+  private loadBacklog(filter: {
+    skipParentSessionIds?: ReadonlySet<string>;
+    onlyParentSessionId?: string;
+  }): Promise<{ loadedPendingIds: string[] }> {
+    return loadParentEscalationBacklog({
+      store: this.store,
+      host: this.host,
+      isStopping: () => this.isStopping(),
+      pending: this.pending,
+      queuedEntries: this.queuedEntries,
+      deferred: this.deferred,
+      inFlightDelegationIds: this.inFlightDelegationIds,
+      debounceMs: this.debounceMs,
+      ...filter,
+      onPendingOverflow: () => {
+        this.pendingBacklog = true;
+      },
+      onDeferredOverflow: () => {
+        this.deferredBacklog = true;
+      },
+    });
   }
 
   private needsBacklogRefill(): boolean {
@@ -223,8 +254,7 @@ export class ParentEscalationNotifier {
   }
 
   private async refillBacklogFromStore(force = false): Promise<void> {
-    if (this.isStopping()) return;
-    if (!force && !this.needsBacklogRefill()) return;
+    if (this.isStopping() || (!force && !this.needsBacklogRefill())) return;
     if (this.isRefillingBacklog) {
       this.refillRequested = true;
       return;
@@ -233,43 +263,24 @@ export class ParentEscalationNotifier {
     try {
       let runAgain = true;
       while (runAgain && !this.isStopping()) {
-        runAgain = false;
-        this.refillRequested = false;
+        runAgain = this.refillRequested = false;
         const hadPending = this.pendingBacklog;
         const hadDeferred = this.deferredBacklog;
-        this.pendingBacklog = false;
-        this.deferredBacklog = false;
+        this.pendingBacklog = this.deferredBacklog = false;
         try {
-          await loadParentEscalationBacklog({
-            store: this.store,
-            host: this.host,
-            isStopping: () => this.isStopping(),
-            pending: this.pending,
-            queuedEntries: this.queuedEntries,
-            deferred: this.deferred,
-            inFlightDelegationIds: this.inFlightDelegationIds,
-            debounceMs: this.debounceMs,
-            onPendingOverflow: () => {
-              this.pendingBacklog = true;
-            },
-            onDeferredOverflow: () => {
-              this.deferredBacklog = true;
-            },
+          const { loadedPendingIds } = await this.loadBacklog({
+            skipParentSessionIds: this.knownBusyParents,
           });
           if (this.isStopping()) {
             this.pendingBacklog ||= hadPending;
             this.deferredBacklog ||= hadDeferred;
             return;
           }
-          this.scheduleNextFlush();
+          if (loadedPendingIds.length > 0) this.scheduleNextFlush();
         } catch (error) {
           this.pendingBacklog ||= hadPending;
           this.deferredBacklog ||= hadDeferred;
-          if (!this.isStopping()) {
-            this.host.log('warn', 'pier.matters.parent_escalation_backlog_refill_failed', {
-              code: error instanceof PierError ? error.code : 'backlog_refill_failed',
-            });
-          }
+          this.logWarn('backlog_refill_failed', error);
           return;
         }
         if (this.refillRequested && this.needsBacklogRefill()) runAgain = true;
@@ -294,8 +305,8 @@ export class ParentEscalationNotifier {
   }
 
   async onSupervisorIdle(idleSessionId: string): Promise<void> {
-    if (this.isStopping()) return;
-    if (isSupervisorBusy(this.options.getActivity(idleSessionId))) return;
+    if (this.isStopping() || isSupervisorBusy(this.options.getActivity(idleSessionId))) return;
+    this.removeKnownBusyParent(idleSessionId);
     const idleSeq = this.bumpIdleSeq(idleSessionId);
     this.busyAfterIdleSeq.delete(idleSessionId);
     await this.flushDeferredForSupervisor(idleSessionId, idleSeq);
@@ -312,21 +323,17 @@ export class ParentEscalationNotifier {
       this.clearFlushTimer();
       return;
     }
-    if (
-      this.flushTimer !== undefined &&
-      this.flushTimerDueAt !== undefined &&
-      this.flushTimerDueAt <= earliest
-    ) {
-      return;
-    }
+    if (this.flushTimer !== undefined && (this.flushTimerDueAt ?? Infinity) <= earliest) return;
     this.clearFlushTimer();
-    const delayMs = Math.max(0, earliest - Date.now());
     this.flushTimerDueAt = earliest;
-    this.flushTimer = setTimeout(() => {
-      this.flushTimer = undefined;
-      this.flushTimerDueAt = undefined;
-      this.flushDue();
-    }, delayMs);
+    this.flushTimer = setTimeout(
+      () => {
+        this.flushTimer = undefined;
+        this.flushTimerDueAt = undefined;
+        this.flushDue();
+      },
+      Math.max(0, earliest - Date.now()),
+    );
     this.flushTimer.unref();
   }
 
@@ -343,37 +350,29 @@ export class ParentEscalationNotifier {
     this.scheduleNextFlush();
     if (batch.length === 0) return;
     void this.enqueueDelivery(batch).catch((error) => {
-      if (!this.isStopping()) {
-        this.host.log('warn', 'pier.matters.parent_escalation_flush_failed', {
-          entryCount: batch.length,
-          code: error instanceof PierError ? error.code : 'flush_failed',
-        });
-      }
+      this.logWarn('flush_failed', error, { entryCount: batch.length });
     });
   }
 
-  private deferEntry(entry: PendingParentAlert): void {
-    if (
-      !trySetBoundedMapNoEvict(
-        this.deferred,
-        entry.delegationId,
-        stripAlertDueAt(entry),
-        MAX_DEFERRED_ENTRIES,
-      )
-    ) {
+  private deferEntry(entry: PendingParentAlert, busyParentSessionId?: string): void {
+    if (busyParentSessionId) this.addKnownBusyParent(busyParentSessionId);
+    const clean = stripAlertDueAt(entry);
+    if (!trySetBoundedMapNoEvict(this.deferred, entry.delegationId, clean, MAX_DEFERRED_ENTRIES)) {
       this.deferredBacklog = true;
     }
   }
 
-  private deferVerified(items: readonly VerifiedParentAlert[], claimedRequestId?: string): void {
+  private deferVerified(items: readonly VerifiedParentAlert[], claimedRequestId?: string): boolean {
+    let busyObserved = false;
     for (const item of items) {
-      this.deferEntry({
-        delegationId: item.delegation.id,
-        escalationRevision: item.delegation.escalationRevision,
-        parentMatterId: item.parentMatter.id,
-        ...(claimedRequestId && { claimedRequestId }),
-      });
+      const busy = isSupervisorBusy(this.options.getActivity(item.parentCoordinatorSessionId));
+      if (busy) busyObserved = true;
+      this.deferEntry(
+        makeAlertEntry(item, { claimedRequestId }),
+        busy ? item.parentCoordinatorSessionId : undefined,
+      );
     }
+    return busyObserved;
   }
 
   private scheduleTransientBackoff(items: readonly VerifiedParentAlert[]): void {
@@ -381,21 +380,12 @@ export class ParentEscalationNotifier {
       const key = `${item.delegation.id}:${item.delegation.escalationRevision}`;
       const attempt = (this.retryAttempts.get(key) ?? 0) + 1;
       if (attempt > MAX_PARENT_ESCALATION_AUTO_RETRIES) {
-        this.deferEntry({
-          delegationId: item.delegation.id,
-          escalationRevision: item.delegation.escalationRevision,
-          parentMatterId: item.parentMatter.id,
-        });
+        this.deferEntry(makeAlertEntry(item));
         continue;
       }
       setBoundedMap(this.retryAttempts, key, attempt, MAX_PENDING_ENTRIES);
       const delayMs = resolveParentAlertRetryDelayMs(attempt, this.retryBackoffMs);
-      this.insertPending({
-        delegationId: item.delegation.id,
-        escalationRevision: item.delegation.escalationRevision,
-        parentMatterId: item.parentMatter.id,
-        dueAt: Date.now() + delayMs,
-      });
+      this.insertPending(makeAlertEntry(item, { dueAt: Date.now() + delayMs }));
     }
     this.scheduleNextFlush();
   }
@@ -408,28 +398,56 @@ export class ParentEscalationNotifier {
   }
 
   private async flushDeferredForSupervisor(idleSessionId: string, idleSeq: number): Promise<void> {
-    if (this.isStopping() || (this.deferred.size === 0 && !this.deferredBacklog)) return;
-    if (this.isIdleSessionNoLongerIdle(idleSessionId, idleSeq)) return;
+    const hasBacklog = () => this.deferredBacklog || this.pendingBacklog || this.isRefillingBacklog;
+    if (
+      this.isStopping() ||
+      (this.deferred.size === 0 && !hasBacklog()) ||
+      this.isIdleSessionNoLongerIdle(idleSessionId, idleSeq)
+    ) {
+      return;
+    }
+    this.removeKnownBusyParent(idleSessionId);
     const bindings = await this.store.sessionBindings(idleSessionId);
     if (this.isStopping() || this.isIdleSessionNoLongerIdle(idleSessionId, idleSeq)) return;
-    const activeCoordinatorMatters = new Set(
+    const activeMatters = new Set(
       bindings
         .filter((b) => b.role === 'coordinator' && b.workState === 'active' && !b.handedOverTo)
         .map((b) => b.matterId),
     );
-    if (activeCoordinatorMatters.size === 0) return;
+    if (activeMatters.size === 0) return;
 
-    if (this.deferred.size === 0 && this.deferredBacklog) {
-      await this.refillBacklogFromStore();
+    let deferredMatches = 0;
+    for (const entry of this.deferred.values()) {
+      if (!entry.parentMatterId || activeMatters.has(entry.parentMatterId)) deferredMatches += 1;
+    }
+
+    let recoveredIds: string[] = [];
+    if (deferredMatches < MAX_PARENT_ESCALATION_BATCH && hasBacklog()) {
+      try {
+        recoveredIds = (await this.loadBacklog({ onlyParentSessionId: idleSessionId }))
+          .loadedPendingIds;
+      } catch (error) {
+        this.logWarn('backlog_refill_failed', error, { parentCoordinatorSessionId: idleSessionId });
+      }
       if (this.isStopping()) return;
+      if (this.isIdleSessionNoLongerIdle(idleSessionId, idleSeq)) {
+        if (recoveredIds.length > 0) {
+          for (const id of recoveredIds) this.pending.delete(id);
+          this.deferredBacklog = true;
+          this.addKnownBusyParent(idleSessionId);
+          this.scheduleNextFlush();
+        }
+        return;
+      }
     }
 
-    const matched: PendingParentAlert[] = [];
-    for (const [key, entry] of this.deferred) {
-      if (entry.parentMatterId && !activeCoordinatorMatters.has(entry.parentMatterId)) continue;
-      this.deferred.delete(key);
-      matched.push(entry);
-    }
+    const matched = drainMatchedSupervisorAlerts(
+      this.deferred,
+      this.pending,
+      activeMatters,
+      recoveredIds,
+    );
+    if (recoveredIds.length > 0) this.scheduleNextFlush();
     if (matched.length === 0) return;
     await this.enqueueDelivery(matched, { sessionId: idleSessionId, idleSeq }, true);
   }
@@ -442,25 +460,19 @@ export class ParentEscalationNotifier {
     if (this.isStopping() || entries.length === 0) return Promise.resolve();
     if (fromDeferred) this.queuedHasDeferred = true;
     for (const entry of entries) {
+      const clean = stripAlertDueAt(entry);
       if (
-        !trySetBoundedMapNoEvict(
-          this.queuedEntries,
-          entry.delegationId,
-          stripAlertDueAt(entry),
-          MAX_PENDING_ENTRIES,
-        )
+        !trySetBoundedMapNoEvict(this.queuedEntries, entry.delegationId, clean, MAX_PENDING_ENTRIES)
       ) {
         this.pendingBacklog = true;
       }
     }
     if (trustedIdle) {
-      const prev = this.queuedTrustedIdle.get(trustedIdle.sessionId) ?? 0;
-      setBoundedMap(
-        this.queuedTrustedIdle,
-        trustedIdle.sessionId,
-        Math.max(prev, trustedIdle.idleSeq),
-        MAX_IDLE_SEQ_ENTRIES,
+      const next = Math.max(
+        this.queuedTrustedIdle.get(trustedIdle.sessionId) ?? 0,
+        trustedIdle.idleSeq,
       );
+      setBoundedMap(this.queuedTrustedIdle, trustedIdle.sessionId, next, MAX_IDLE_SEQ_ENTRIES);
     }
     if (this.isFlushing) return Promise.resolve();
     this.isFlushing = true;
@@ -469,6 +481,7 @@ export class ParentEscalationNotifier {
 
   private async drainDeliveryQueue(): Promise<void> {
     let progressed = false;
+    let movedBusy = false;
     try {
       while (!this.isStopping() && this.queuedEntries.size > 0) {
         const batch = [...this.queuedEntries.values()];
@@ -480,9 +493,9 @@ export class ParentEscalationNotifier {
         this.queuedTrustedIdle.clear();
         for (const item of batch) this.inFlightDelegationIds.add(item.delegationId);
         try {
-          if (await this.deliverEntries(batch, trustedIdleBySession, fromDeferred)) {
-            progressed = true;
-          }
+          const out = await this.deliverEntries(batch, trustedIdleBySession, fromDeferred);
+          progressed ||= out.progressed;
+          movedBusy ||= out.movedBusy;
         } finally {
           for (const item of batch) this.inFlightDelegationIds.delete(item.delegationId);
         }
@@ -490,7 +503,13 @@ export class ParentEscalationNotifier {
     } finally {
       this.isFlushing = false;
     }
-    if (!this.isStopping() && progressed && this.needsBacklogRefill()) {
+    if (this.isStopping()) return;
+    const refillOnBusySkip =
+      movedBusy &&
+      !this.knownBusyOverflowed &&
+      this.pendingBacklog &&
+      this.pending.size < MAX_PENDING_ENTRIES;
+    if ((progressed && this.needsBacklogRefill()) || refillOnBusySkip) {
       await this.refillBacklogFromStore();
     }
   }
@@ -499,25 +518,28 @@ export class ParentEscalationNotifier {
     entries: readonly PendingParentAlert[],
     trustedIdleBySession?: ReadonlyMap<string, number>,
     fromDeferred = false,
-  ): Promise<boolean> {
-    if (this.isStopping() || entries.length === 0) return false;
-
+  ): Promise<{ progressed: boolean; movedBusy: boolean }> {
+    const empty = { progressed: false, movedBusy: false };
+    if (this.isStopping() || entries.length === 0) return empty;
     const idleSeqBeforeList = new Map(this.idleSeqBySession);
     let sessionsById: Map<string, Session>;
     try {
       const listed = await this.host.listSessions();
-      if (this.isStopping()) return false;
+      if (this.isStopping()) return empty;
       sessionsById = new Map(listed.sessions.map((s) => [s.id, s]));
     } catch (error) {
-      if (this.isStopping()) return false;
-      this.host.log('warn', 'pier.matters.parent_escalation_catalog_unavailable', {
-        entryCount: entries.length,
-        code: error instanceof PierError ? error.code : 'catalog_failed',
-      });
-      for (const entry of entries) this.deferEntry(entry);
-      return false;
+      this.logWarn('catalog_unavailable', error, { entryCount: entries.length }, 'catalog_failed');
+      if (!this.isStopping()) for (const entry of entries) this.deferEntry(entry);
+      return empty;
     }
 
+    let movedBusy = false;
+    const hooks = {
+      isStopping: () => this.isStopping(),
+      getIdleSeq: (id: string) => this.getIdleSeq(id),
+      hasBusySinceIdle: (id: string, seq: number) => this.hasBusySinceIdle(id, seq),
+      getActivity: (id: string) => this.options.getActivity(id),
+    };
     const { readyByGroup, progressed: resolvedProgressed } =
       await resolveParentEscalationDeliveryGroups({
         store: this.store,
@@ -527,27 +549,23 @@ export class ParentEscalationNotifier {
         idleSeqBeforeList,
         trustedIdleBySession,
         fromDeferred,
-        isStopping: () => this.isStopping(),
-        getIdleSeq: (id) => this.getIdleSeq(id),
-        hasBusySinceIdle: (id, seq) => this.hasBusySinceIdle(id, seq),
-        getActivity: (id) => this.options.getActivity(id),
-        deferEntry: (entry) => this.deferEntry(entry),
+        ...hooks,
+        deferEntry: (entry, busyParentSessionId) => {
+          if (busyParentSessionId) movedBusy = true;
+          this.deferEntry(entry, busyParentSessionId);
+        },
       });
     let progressed = resolvedProgressed;
-
-    if (this.isStopping() || readyByGroup.size === 0) return progressed;
+    if (this.isStopping() || readyByGroup.size === 0) return { progressed, movedBusy };
 
     for (const group of readyByGroup.values()) {
       let requeuedCount = 0;
       await dispatchParentEscalationGroup(this.store, this.host, group, {
-        getActivity: (id) => this.options.getActivity(id),
-        isStopping: () => this.isStopping(),
+        ...hooks,
         isClosed: () => this.closed,
-        getIdleSeq: (id) => this.getIdleSeq(id),
-        hasBusySinceIdle: (id, seq) => this.hasBusySinceIdle(id, seq),
         deferVerified: (items, claimedReqId) => {
           requeuedCount += items.length;
-          this.deferVerified(items, claimedReqId);
+          if (this.deferVerified(items, claimedReqId)) movedBusy = true;
         },
         scheduleTransientBackoff: (items) => {
           requeuedCount += items.length;
@@ -555,31 +573,24 @@ export class ParentEscalationNotifier {
         },
         clearRetryAttempts: (items) => {
           if (items.length > 0) progressed = true;
-          for (const item of items) {
-            this.retryAttempts.delete(
-              `${item.delegation.id}:${item.delegation.escalationRevision}`,
-            );
+          for (const { delegation: d } of items) {
+            this.retryAttempts.delete(`${d.id}:${d.escalationRevision}`);
           }
         },
-        scheduleDeferredIdleRetry: (parentCoordId, retryIdleSeq) => {
+        scheduleDeferredIdleRetry: (id, seq) =>
           queueMicrotask(() => {
             if (!this.isStopping()) {
-              void this.flushDeferredForSupervisor(parentCoordId, retryIdleSeq).catch(
-                (retryError) => {
-                  if (!this.isStopping()) {
-                    this.host.log('warn', 'pier.matters.parent_escalation_retry_failed', {
-                      parentCoordinatorSessionId: parentCoordId,
-                      code: retryError instanceof PierError ? retryError.code : 'retry_failed',
-                    });
-                  }
-                },
-              );
+              void this.flushDeferredForSupervisor(id, seq).catch((error) => {
+                this.logWarn('retry_failed', error, { parentCoordinatorSessionId: id });
+              });
             }
-          });
-        },
+          }),
       });
-      if (group.items.length > requeuedCount) progressed = true;
+      if (group.items.length > requeuedCount) {
+        progressed = true;
+        this.removeKnownBusyParent(group.parentCoordId);
+      }
     }
-    return progressed;
+    return { progressed, movedBusy };
   }
 }

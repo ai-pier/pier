@@ -19,6 +19,7 @@ import type { MattersStoreLike } from './store-types.ts';
 
 export const MAX_PENDING_ENTRIES = 512;
 export const MAX_DEFERRED_ENTRIES = 256;
+export const MAX_KNOWN_BUSY_PARENTS = 512;
 
 export interface PendingParentAlert {
   delegationId: string;
@@ -27,6 +28,22 @@ export interface PendingParentAlert {
   dueAt?: number;
   /** Non-empty only when replaying a `claimed` alert after `operation_not_found` recovery. */
   claimedRequestId?: string;
+}
+
+/** Add or refresh a key in a bounded Set, returning `true` if an oldest entry was evicted. */
+export function addBoundedSet<T>(set: Set<T>, value: T, maxEntries: number): boolean {
+  let evicted = false;
+  if (set.has(value)) {
+    set.delete(value);
+  } else if (set.size >= maxEntries) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) {
+      set.delete(oldest);
+      evicted = true;
+    }
+  }
+  set.add(value);
+  return evicted;
 }
 
 /**
@@ -71,20 +88,59 @@ export function createCachedParentTargetStore(store: ParentTargetStoreLike): Par
   return {
     getMatter(id: string) {
       let cached = matterCache.get(id);
-      if (!cached) {
-        cached = Promise.resolve(store.getMatter(id));
-        matterCache.set(id, cached);
-      }
+      if (!cached) matterCache.set(id, (cached = Promise.resolve(store.getMatter(id))));
       return cached;
     },
     listBindings(matterId: string) {
       let cached = bindingsCache.get(matterId);
-      if (!cached) {
-        cached = Promise.resolve(store.listBindings(matterId));
-        bindingsCache.set(matterId, cached);
-      }
+      if (!cached)
+        bindingsCache.set(matterId, (cached = Promise.resolve(store.listBindings(matterId))));
       return cached;
     },
+  };
+}
+
+export function stripAlertDueAt(entry: PendingParentAlert): PendingParentAlert {
+  return {
+    delegationId: entry.delegationId,
+    escalationRevision: entry.escalationRevision,
+    ...(entry.parentMatterId && { parentMatterId: entry.parentMatterId }),
+    ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
+  };
+}
+
+/** Drain in-memory `deferred` matches and targeted `pending` recoveries into one deduplicated batch. */
+export function drainMatchedSupervisorAlerts(
+  deferred: Map<string, PendingParentAlert>,
+  pending: Map<string, PendingParentAlert>,
+  activeMatters: ReadonlySet<string>,
+  recoveredIds: readonly string[],
+): PendingParentAlert[] {
+  const matched = new Map<string, PendingParentAlert>();
+  for (const [key, entry] of deferred) {
+    if (entry.parentMatterId && !activeMatters.has(entry.parentMatterId)) continue;
+    deferred.delete(key);
+    matched.set(key, entry);
+  }
+  for (const id of recoveredIds) {
+    const entry = pending.get(id);
+    if (!entry) continue;
+    pending.delete(id);
+    if (!matched.has(id)) matched.set(id, stripAlertDueAt(entry));
+  }
+  return [...matched.values()];
+}
+
+export function makeAlertEntry(
+  target: VerifiedParentAlert,
+  extra?: { dueAt?: number; claimedRequestId?: string },
+): PendingParentAlert {
+  return {
+    delegationId: target.delegation.id,
+    escalationRevision: target.delegation.escalationRevision,
+    parentMatterId: target.parentMatter.id,
+    ...(extra?.dueAt !== undefined && { dueAt: extra.dueAt }),
+    ...(extra?.claimedRequestId && { claimedRequestId: extra.claimedRequestId }),
   };
 }
 
@@ -185,16 +241,9 @@ async function applyOperationOutcomeToClaimedGroup(params: {
 }
 
 /**
- * Startup reconciliation for `escalation_alert_state = 'claimed'` rows left behind by a
- * crash between CAS claim and delivery settlement (or an earlier `delivery_unknown`).
- *
- * Uses `host.readOperation(alertReqId)` against SendJournal as single source of truth:
- * - `completed` -> advance to `delivered` (zero resend).
- * - `failed` (pre-delivery transient) -> release claim and schedule normal delivery.
- * - `failed` (permanent) -> advance to `failed` (no infinite retry).
- * - `operation_not_found` -> replay under the EXACT SAME `alertReqId` so SendJournal
- *   deduplication guarantees zero double-send even under concurrency.
- * - `submitted` / `unknown` / lookup error -> keep `claimed` (never auto double-send).
+ * Startup reconciliation for `claimed` escalation alerts using SendJournal as single source of
+ * truth: `completed` -> delivered; transient `failed` -> release; permanent `failed` -> failed;
+ * `operation_not_found` -> replay under same `requestId`; `submitted`/`unknown`/error -> hold.
  */
 export async function recoverClaimedEscalationAlerts(params: {
   store: MattersStoreLike;
@@ -248,14 +297,11 @@ export async function recoverClaimedEscalationAlerts(params: {
 }
 
 /**
- * Populate bounded in-memory `pending` / `deferred` maps from persisted unalerted and
- * `claimed` parent escalations without ever evicting existing unconsumed entries.
- * Parents that already have deferred work receive refilled items into `deferred` (up to
- * `MAX_DEFERRED_ENTRIES`); all other eligible parents enter `pending` (up to
- * `MAX_PENDING_ENTRIES`). Any overflow flags the corresponding backlog watermark for
- * automatic follow-up draining once slots free up.
+ * Populate bounded `pending` / `deferred` maps from persisted unalerted and `claimed` escalations.
+ * `skipParentSessionIds` skips known-busy parents (flagging `onDeferredOverflow` while continuing
+ * to scan); `onlyParentSessionId` loads only that parent's backlog into `pending`.
  */
-export async function loadParentEscalationBacklog(params: {
+export async function loadParentEscalationBacklog(p: {
   store: MattersStoreLike;
   host: PierPluginServerHost;
   isStopping: () => boolean;
@@ -264,35 +310,28 @@ export async function loadParentEscalationBacklog(params: {
   deferred: Map<string, PendingParentAlert>;
   inFlightDelegationIds: ReadonlySet<string>;
   debounceMs: number;
+  skipParentSessionIds?: ReadonlySet<string>;
+  onlyParentSessionId?: string;
   onPendingOverflow: () => void;
   onDeferredOverflow: () => void;
-}): Promise<void> {
-  const {
-    store,
-    host,
-    isStopping,
-    pending,
-    queuedEntries,
-    deferred,
-    inFlightDelegationIds,
-    debounceMs,
-    onPendingOverflow,
-    onDeferredOverflow,
-  } = params;
-  if (isStopping()) return;
+}): Promise<{ loadedPendingIds: string[] }> {
+  const loadedPendingIds: string[] = [];
+  if (p.isStopping()) return { loadedPendingIds };
 
-  const cachedStore = createCachedParentTargetStore(store);
+  const cachedStore = createCachedParentTargetStore(p.store);
   const deferredParentMatters = new Set<string>();
-  for (const entry of deferred.values()) {
-    if (entry.parentMatterId) deferredParentMatters.add(entry.parentMatterId);
+  if (p.onlyParentSessionId === undefined) {
+    for (const entry of p.deferred.values()) {
+      if (entry.parentMatterId) deferredParentMatters.add(entry.parentMatterId);
+    }
   }
   const hasDeferredTargets = deferredParentMatters.size > 0;
   let pendingOverflowed = false;
   let deferredOverflowed = false;
 
   const isTracked = (d: MatterDelegation, claimedRequestId?: string): boolean => {
-    if (inFlightDelegationIds.has(d.id)) return true;
-    for (const map of [pending, deferred] as const) {
+    if (p.inFlightDelegationIds.has(d.id)) return true;
+    for (const map of [p.pending, p.deferred] as const) {
       const existing = map.get(d.id);
       if (!existing) continue;
       if (d.escalationRevision > existing.escalationRevision) {
@@ -304,123 +343,125 @@ export async function loadParentEscalationBacklog(params: {
       }
       return true;
     }
-    const queued = queuedEntries.get(d.id);
+    const queued = p.queuedEntries.get(d.id);
     return Boolean(queued && queued.escalationRevision >= d.escalationRevision);
   };
 
+  const markDeferredOverflow = (): void => {
+    deferredOverflowed = true;
+    p.onDeferredOverflow();
+  };
+
   const routeTarget = (target: VerifiedParentAlert, now: number): void => {
-    const { delegation: d, parentMatter } = target;
-    if (deferredParentMatters.has(parentMatter.id)) {
+    if (p.onlyParentSessionId !== undefined) {
+      if (target.parentCoordinatorSessionId !== p.onlyParentSessionId) return;
+    } else if (p.skipParentSessionIds?.has(target.parentCoordinatorSessionId)) {
+      markDeferredOverflow();
+      return;
+    }
+    if (p.onlyParentSessionId === undefined && deferredParentMatters.has(target.parentMatter.id)) {
       if (
         !trySetBoundedMapNoEvict(
-          deferred,
-          d.id,
-          {
-            delegationId: d.id,
-            escalationRevision: d.escalationRevision,
-            parentMatterId: parentMatter.id,
-          },
+          p.deferred,
+          target.delegation.id,
+          makeAlertEntry(target),
           MAX_DEFERRED_ENTRIES,
         )
       ) {
-        deferredOverflowed = true;
-        onDeferredOverflow();
+        markDeferredOverflow();
       }
       return;
     }
     if (
       !trySetBoundedMapNoEvict(
-        pending,
-        d.id,
-        {
-          delegationId: d.id,
-          escalationRevision: d.escalationRevision,
-          parentMatterId: parentMatter.id,
-          dueAt: now + debounceMs,
-        },
+        p.pending,
+        target.delegation.id,
+        makeAlertEntry(target, { dueAt: now + p.debounceMs }),
         MAX_PENDING_ENTRIES,
       )
     ) {
       pendingOverflowed = true;
-      onPendingOverflow();
+      p.onPendingOverflow();
+      return;
     }
+    loadedPendingIds.push(target.delegation.id);
   };
 
   const routeClaimedGroup = async (
     requestId: string,
     group: readonly MatterDelegation[],
   ): Promise<void> => {
-    if (isStopping() || group.length === 0) return;
+    if (p.isStopping() || group.length === 0) return;
     const verified: VerifiedParentAlert[] = [];
     for (const d of group) {
-      if (isStopping()) return;
+      if (p.isStopping()) return;
       if (isTracked(d, requestId)) continue;
       const target = await resolveSingleHopParentTarget(cachedStore, d, { includeAlerted: true });
       if (target) verified.push(target);
     }
     if (verified.length === 0) return;
-    const allDeferred = verified.every((v) => deferredParentMatters.has(v.parentMatter.id));
+    if (p.onlyParentSessionId !== undefined) {
+      if (!verified.every((v) => v.parentCoordinatorSessionId === p.onlyParentSessionId)) return;
+    } else if (verified.some((v) => p.skipParentSessionIds?.has(v.parentCoordinatorSessionId))) {
+      markDeferredOverflow();
+      return;
+    }
+    const allDeferred =
+      p.onlyParentSessionId === undefined &&
+      verified.every((v) => deferredParentMatters.has(v.parentMatter.id));
     const keys = verified.map((v) => v.delegation.id);
     if (allDeferred) {
-      if (!canFitBoundedKeys(deferred, keys, MAX_DEFERRED_ENTRIES)) {
-        deferredOverflowed = true;
-        onDeferredOverflow();
+      if (!canFitBoundedKeys(p.deferred, keys, MAX_DEFERRED_ENTRIES)) {
+        markDeferredOverflow();
         return;
       }
       for (const v of verified) {
-        deferred.set(v.delegation.id, {
-          delegationId: v.delegation.id,
-          escalationRevision: v.delegation.escalationRevision,
-          parentMatterId: v.parentMatter.id,
-          claimedRequestId: requestId,
-        });
+        p.deferred.set(v.delegation.id, makeAlertEntry(v, { claimedRequestId: requestId }));
       }
       return;
     }
-    if (!canFitBoundedKeys(pending, keys, MAX_PENDING_ENTRIES)) {
+    if (!canFitBoundedKeys(p.pending, keys, MAX_PENDING_ENTRIES)) {
       pendingOverflowed = true;
-      onPendingOverflow();
+      p.onPendingOverflow();
       return;
     }
-    const dueAt = Date.now() + debounceMs;
+    const dueAt = Date.now() + p.debounceMs;
     for (const v of verified) {
-      pending.set(v.delegation.id, {
-        delegationId: v.delegation.id,
-        escalationRevision: v.delegation.escalationRevision,
-        parentMatterId: v.parentMatter.id,
-        claimedRequestId: requestId,
-        dueAt,
-      });
+      p.pending.set(v.delegation.id, makeAlertEntry(v, { claimedRequestId: requestId, dueAt }));
+      loadedPendingIds.push(v.delegation.id);
     }
   };
 
-  const unalerted = await store.listUnalertedSystemEscalations();
-  if (isStopping()) return;
+  const unalerted = await p.store.listUnalertedSystemEscalations();
+  if (p.isStopping()) return { loadedPendingIds };
   const now = Date.now();
   for (const d of unalerted) {
-    if (isStopping()) return;
+    if (p.isStopping()) return { loadedPendingIds };
     if (isTracked(d)) continue;
     const target = await resolveSingleHopParentTarget(cachedStore, d);
-    if (isStopping()) return;
+    if (p.isStopping()) return { loadedPendingIds };
     if (!target) continue;
     routeTarget(target, now);
-    const pendingFull = pending.size >= MAX_PENDING_ENTRIES && pendingOverflowed;
+    const pendingFull = p.pending.size >= MAX_PENDING_ENTRIES && pendingOverflowed;
     const deferredFull =
-      !hasDeferredTargets || (deferred.size >= MAX_DEFERRED_ENTRIES && deferredOverflowed);
+      p.onlyParentSessionId !== undefined ||
+      !hasDeferredTargets ||
+      (p.deferred.size >= MAX_DEFERRED_ENTRIES && deferredOverflowed);
     if (pendingFull && deferredFull) break;
   }
 
   await recoverClaimedEscalationAlerts({
-    store,
-    host,
-    isStopping,
+    store: p.store,
+    host: p.host,
+    isStopping: p.isStopping,
     onReleased: async (d) => {
-      if (isStopping() || isTracked(d)) return;
+      if (p.isStopping() || isTracked(d)) return;
       const target = await resolveSingleHopParentTarget(cachedStore, d);
       if (target) routeTarget(target, Date.now());
     },
     onReplayClaimed: (requestId, group) => routeClaimedGroup(requestId, group),
   });
+  return { loadedPendingIds };
 }
 
 /**
@@ -452,12 +493,8 @@ export async function reconcileEscalationAlertOperation(params: {
   });
 }
 
-/**
- * Resolve, verify, and group a pending delivery batch by parent coordinator (and claimed
- * `requestId`, when replaying). Returns ready dispatch groups plus whether any stale
- * deferred entries were dropped so callers can advance persistent backlog refilling.
- */
-export async function resolveParentEscalationDeliveryGroups(params: {
+/** Resolve, verify, and group a pending batch by parent coordinator (and claimed `requestId`). */
+export async function resolveParentEscalationDeliveryGroups(p: {
   store: MattersStoreLike;
   host: PierPluginServerHost;
   entries: readonly PendingParentAlert[];
@@ -469,32 +506,18 @@ export async function resolveParentEscalationDeliveryGroups(params: {
   getIdleSeq: (sessionId: string) => number;
   hasBusySinceIdle: (sessionId: string, idleSeq: number) => boolean;
   getActivity: (sessionId: string) => Activity | undefined;
-  deferEntry: (entry: PendingParentAlert) => void;
+  deferEntry: (entry: PendingParentAlert, busyParentSessionId?: string) => void;
 }): Promise<{ readyByGroup: Map<string, ParentEscalationDispatchGroup>; progressed: boolean }> {
-  const {
-    store,
-    host,
-    entries,
-    sessionsById,
-    idleSeqBeforeList,
-    trustedIdleBySession,
-    fromDeferred,
-    isStopping,
-    getIdleSeq,
-    hasBusySinceIdle,
-    getActivity,
-    deferEntry,
-  } = params;
-  const cachedTargetStore = createCachedParentTargetStore(store);
+  const cachedTargetStore = createCachedParentTargetStore(p.store);
   const readyByGroup = new Map<string, ParentEscalationDispatchGroup>();
   let progressed = false;
 
-  for (const entry of entries) {
-    if (isStopping()) break;
-    const latest = await store.getDelegation(entry.delegationId);
-    if (isStopping()) break;
+  for (const entry of p.entries) {
+    if (p.isStopping()) break;
+    const latest = await p.store.getDelegation(entry.delegationId);
+    if (p.isStopping()) break;
     if (!latest) {
-      if (fromDeferred) progressed = true;
+      if (p.fromDeferred) progressed = true;
       continue;
     }
     if (
@@ -503,7 +526,7 @@ export async function resolveParentEscalationDeliveryGroups(params: {
         delegationEscalationAlertState(latest) !== 'claimed' ||
         delegationEscalationAlertRequestId(latest) !== entry.claimedRequestId)
     ) {
-      if (fromDeferred) progressed = true;
+      if (p.fromDeferred) progressed = true;
       continue;
     }
     const target = await resolveSingleHopParentTarget(
@@ -511,16 +534,16 @@ export async function resolveParentEscalationDeliveryGroups(params: {
       latest,
       entry.claimedRequestId ? { includeAlerted: true } : undefined,
     );
-    if (isStopping()) break;
+    if (p.isStopping()) break;
     if (!target) {
-      if (fromDeferred) progressed = true;
+      if (p.fromDeferred) progressed = true;
       continue;
     }
 
     const parentCoordId = target.parentCoordinatorSessionId;
-    const liveCoord = sessionsById.get(parentCoordId);
+    const liveCoord = p.sessionsById.get(parentCoordId);
     if (!isParentCoordinatorSessionLive(liveCoord)) {
-      host.log('warn', 'pier.matters.parent_escalation_coordinator_unavailable', {
+      p.host.log('warn', 'pier.matters.parent_escalation_coordinator_unavailable', {
         delegationId: latest.id,
         matterId: latest.matterId,
         parentMatterId: target.parentMatter.id,
@@ -534,24 +557,22 @@ export async function resolveParentEscalationDeliveryGroups(params: {
       continue;
     }
 
-    const seqBefore = idleSeqBeforeList.get(parentCoordId) ?? 0;
-    const currentIdleSeq = getIdleSeq(parentCoordId);
-    const idleArrivedDuringList = currentIdleSeq !== seqBefore;
-    const trustedIdleSeq = trustedIdleBySession?.get(parentCoordId);
-    const matchesTrustedIdle = trustedIdleSeq !== undefined && currentIdleSeq >= trustedIdleSeq;
-    const busySinceLatestIdle = hasBusySinceIdle(parentCoordId, currentIdleSeq);
-    const cachedActivity = getActivity(parentCoordId);
-    const trustLiveIdle = (matchesTrustedIdle || idleArrivedDuringList) && !busySinceLatestIdle;
+    const seqBefore = p.idleSeqBeforeList.get(parentCoordId) ?? 0;
+    const currentIdleSeq = p.getIdleSeq(parentCoordId);
+    const trustedIdleSeq = p.trustedIdleBySession?.get(parentCoordId);
+    const trustLiveIdle =
+      ((trustedIdleSeq !== undefined && currentIdleSeq >= trustedIdleSeq) ||
+        currentIdleSeq !== seqBefore) &&
+      !p.hasBusySinceIdle(parentCoordId, currentIdleSeq);
+    const cachedActivity = p.getActivity(parentCoordId);
     const coordBusy = trustLiveIdle
       ? isSupervisorBusy(cachedActivity)
       : isSupervisorBusy(cachedActivity) || isSupervisorBusy(liveCoord!.activity);
     if (coordBusy) {
-      deferEntry({
-        delegationId: latest.id,
-        escalationRevision: latest.escalationRevision,
-        parentMatterId: target.parentMatter.id,
-        ...(entry.claimedRequestId && { claimedRequestId: entry.claimedRequestId }),
-      });
+      p.deferEntry(
+        makeAlertEntry(target, { claimedRequestId: entry.claimedRequestId }),
+        parentCoordId,
+      );
       continue;
     }
 

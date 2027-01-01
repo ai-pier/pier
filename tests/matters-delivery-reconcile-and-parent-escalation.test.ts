@@ -2865,3 +2865,480 @@ test('P1-02: 260 busy deferred escalations (>256) retain persistent backlog with
   notifier.close();
   assert.equal(notifier.hasPendingTimers(), false);
 });
+
+// ============================================================================
+// P1-02 (Multi-Parent Fairness — Path A) [SQLite + PGlite]:
+//       512 persisted escalations for continuously `running` parent A + 1
+//       escalation (#513) for `idle` parent B. After `recoverPending()`:
+//       - While A stays `running`, B receives its 1 alert immediately (0 starvation),
+//         in-memory buffers stay <= 512/256, and 0 spin timers remain active.
+//       - Once A transitions to `idle`, all 512 escalations of A also drain
+//         completely (0 lost, 0 duplicated).
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`P1-02 Path A [${backend}]: 512 running-parent A + 1 idle-parent B delivers B without starvation or spin timers, then drains all 512 of A on idle`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-p1-02-path-a');
+    const store1 = await openStore();
+
+    const parentA = `codex.local.p102a-parent-a-${backend}`;
+    const childSupA = `codex.local.p102a-sup-a-${backend}`;
+    const parentB = `codex.local.p102a-parent-b-${backend}`;
+    const childSupB = `codex.local.p102a-sup-b-${backend}`;
+
+    const parentMatterA = await store1.createMatter({ title: 'Busy Parent A' });
+    const childMatterA = await store1.createMatter({
+      title: 'Child A',
+      parentId: parentMatterA.id,
+    });
+    await store1.assignSession(parentMatterA.id, {
+      sessionId: parentA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store1.assignSession(childMatterA.id, {
+      sessionId: childSupA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const parentMatterB = await store1.createMatter({ title: 'Idle Parent B' });
+    const childMatterB = await store1.createMatter({
+      title: 'Child B',
+      parentId: parentMatterB.id,
+    });
+    await store1.assignSession(parentMatterB.id, {
+      sessionId: parentB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store1.assignSession(childMatterB.id, {
+      sessionId: childSupB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const expectedAIds = new Set<string>();
+    const raisedAtA = new Date().toISOString();
+    for (let i = 0; i < MAX_PENDING_ENTRIES; i++) {
+      const del = await store1.createDelegation({
+        matterId: childMatterA.id,
+        supervisorSessionId: childSupA,
+        childSessionId: `worker-path-a-${i}`,
+        goal: `Parent A persisted alert #${i}`,
+      });
+      await store1.transitionDelegation(del.id, {
+        status: 'needs-human',
+        escalation: {
+          reason: `Persisted system escalation A#${i}`,
+          raisedBy: 'system',
+          raisedAt: raisedAtA,
+        },
+        bumpEscalationRevision: true,
+      });
+      expectedAIds.add(del.id);
+    }
+
+    // Ensure row #513 (idle parent B) has a strictly later `updated_at` so SQL `ORDER BY updated_at ASC`
+    // places all 512 rows of A ahead of B deterministically across SQLite and PostgreSQL.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const delB = await store1.createDelegation({
+      matterId: childMatterB.id,
+      supervisorSessionId: childSupB,
+      childSessionId: 'worker-path-b-513',
+      goal: 'Parent B persisted alert #513',
+    });
+    await store1.transitionDelegation(delB.id, {
+      status: 'needs-human',
+      escalation: {
+        reason: 'Persisted system escalation B#513',
+        raisedBy: 'system',
+        raisedAt: new Date().toISOString(),
+      },
+      bumpEscalationRevision: true,
+    });
+    await store1.close();
+
+    const store2 = await openStore();
+    const persistedOrder = await store2.listUnalertedSystemEscalations();
+    assert.equal(persistedOrder.length, MAX_PENDING_ENTRIES + 1);
+    assert.equal(
+      persistedOrder[MAX_PENDING_ENTRIES]!.id,
+      delB.id,
+      `[${backend}] row #513 must belong to idle parent B behind all 512 rows of A`,
+    );
+
+    let activityA: Activity = { state: 'running' };
+    const activityB: Activity = { state: 'idle' };
+    const h = createMockHost([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+    let listSessionsCalls = 0;
+    const origListSessions = h.host.listSessions.bind(h.host);
+    h.host.listSessions = async () => {
+      listSessionsCalls += 1;
+      return origListSessions();
+    };
+
+    const notifier = new ParentEscalationNotifier(store2, h.host, {
+      debounceMs: 5,
+      getActivity: (id) =>
+        id === parentA ? activityA : id === parentB ? activityB : { state: 'idle' },
+      stopped: () => false,
+    });
+    t.after(async () => {
+      notifier.close();
+      await store2.close();
+    });
+
+    let maxPending = 0;
+    let maxQueued = 0;
+    let maxDeferred = 0;
+    const deliveredA: string[] = [];
+    const deliveredB: string[] = [];
+    const recordWatermarks = () => {
+      maxPending = Math.max(maxPending, notifier.pendingCount());
+      maxQueued = Math.max(maxQueued, notifier.queuedCount());
+      maxDeferred = Math.max(maxDeferred, notifier.deferredCount());
+    };
+
+    h.setSendHandler(async (sessionId, text) => {
+      recordWatermarks();
+      const matches = [...text.matchAll(/^- delegationId=([^\s|]+)/gm)];
+      assert.ok(
+        matches.length >= 1 && matches.length <= 16,
+        `[${backend}] every alert batch must contain 1..16 items, got ${matches.length}`,
+      );
+      for (const m of matches) {
+        if (sessionId === parentA) deliveredA.push(m[1]!);
+        else if (sessionId === parentB) deliveredB.push(m[1]!);
+      }
+      return { nativeId: sessionId, sessionId, turnId: `turn-path-a-${h.sent.length}` };
+    });
+
+    await notifier.recoverPending();
+    recordWatermarks();
+    assert.equal(notifier.pendingCount(), MAX_PENDING_ENTRIES);
+    assert.equal(notifier.hasRecoveryBacklog(), true);
+
+    // While A remains continuously `running`, idle parent B MUST receive its alert (0 starvation).
+    await waitFor(
+      () =>
+        deliveredB.length === 1 &&
+        notifier.pendingCount() === 0 &&
+        notifier.queuedCount() === 0 &&
+        !notifier.hasPendingTimers(),
+      10_000,
+    );
+    recordWatermarks();
+    assert.deepEqual(deliveredB, [delB.id], `[${backend}] idle parent B must receive its alert`);
+    assert.equal(deliveredA.length, 0, `[${backend}] running parent A must not be interrupted`);
+    assert.equal(notifier.deferredCount(), MAX_DEFERRED_ENTRIES);
+    assert.equal(notifier.hasRecoveryBacklog(), true);
+    assert.equal(notifier.hasPendingTimers(), false, `[${backend}] must sleep with 0 spin timers`);
+
+    // Verify strict zero-spin sleep while A remains running.
+    const listCallsAtRest = listSessionsCalls;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(
+      listSessionsCalls,
+      listCallsAtRest,
+      `[${backend}] must perform 0 background polls while all remaining backlog belongs to busy A`,
+    );
+    assert.equal(notifier.hasPendingTimers(), false);
+    assert.equal(deliveredA.length, 0);
+
+    // Now transition A to `idle` and drain all 512 records of A completely.
+    activityA = { state: 'idle' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+
+    let idleTurns = 0;
+    while (
+      (notifier.deferredCount() > 0 ||
+        notifier.hasRecoveryBacklog() ||
+        notifier.pendingCount() > 0) &&
+      idleTurns < 64
+    ) {
+      idleTurns += 1;
+      await notifier.onSupervisorIdle(parentA);
+      recordWatermarks();
+    }
+    await waitFor(() => deliveredA.length === MAX_PENDING_ENTRIES, 15_000);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.ok(
+      maxPending <= MAX_PENDING_ENTRIES,
+      `[${backend}] pending exceeded cap: ${maxPending} > ${MAX_PENDING_ENTRIES}`,
+    );
+    assert.ok(
+      maxQueued <= MAX_PENDING_ENTRIES,
+      `[${backend}] queued exceeded cap: ${maxQueued} > ${MAX_PENDING_ENTRIES}`,
+    );
+    assert.ok(
+      maxDeferred <= MAX_DEFERRED_ENTRIES,
+      `[${backend}] deferred exceeded cap: ${maxDeferred} > ${MAX_DEFERRED_ENTRIES}`,
+    );
+    assert.equal(deliveredB.length, 1, `[${backend}] B must receive exactly 1 alert`);
+    assert.equal(
+      deliveredA.length,
+      MAX_PENDING_ENTRIES,
+      `[${backend}] A must receive all 512 alerts with 0 duplicates`,
+    );
+    assert.equal(
+      new Set(deliveredA).size,
+      MAX_PENDING_ENTRIES,
+      `[${backend}] A must receive all 512 distinct alerts with 0 lost`,
+    );
+    assert.equal(
+      delegationEscalationAlertState(await store2.requireDelegation(delB.id)),
+      'delivered',
+    );
+    for (const id of expectedAIds) {
+      assert.equal(
+        delegationEscalationAlertState(await store2.requireDelegation(id)),
+        'delivered',
+        `[${backend}] A delegation ${id} must be settled as delivered`,
+      );
+    }
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.deferredCount(), 0);
+    assert.equal(notifier.hasRecoveryBacklog(), false);
+    assert.equal(notifier.hasPendingTimers(), false);
+  });
+}
+
+// ============================================================================
+// P1-02 (Multi-Parent Fairness — Path B) [SQLite + PGlite]:
+//       256 busy deferred escalations for `running` parent A fill `deferred` to
+//       MAX_DEFERRED_ENTRIES (256), then the 257th escalation for `running`
+//       parent B overflows into persistent backlog. When ONLY `onSupervisorIdle(B)`
+//       fires (while A stays `running`), B receives its alert immediately via
+//       targeted persistent backlog recovery; then `onSupervisorIdle(A)` drains
+//       all 256 alerts of A completely (0 lost, 0 duplicated).
+// ============================================================================
+for (const backend of ['sqlite', 'postgres'] as const) {
+  test(`P1-02 Path B [${backend}]: 256 busy deferred A + overflowed B delivers B immediately on onSupervisorIdle(B) while A stays running, then drains all 256 of A`, async (t) => {
+    const openStore = await createDualBackendStoreFactory(t, backend, 'pier-p1-02-path-b');
+    const store = await openStore();
+    t.after(() => store.close());
+
+    const parentA = `codex.local.p102b-parent-a-${backend}`;
+    const childSupA = `codex.local.p102b-sup-a-${backend}`;
+    const parentB = `codex.local.p102b-parent-b-${backend}`;
+    const childSupB = `codex.local.p102b-sup-b-${backend}`;
+
+    const parentMatterA = await store.createMatter({ title: 'Deferred Full Parent A' });
+    const childMatterA = await store.createMatter({
+      title: 'Child A 256',
+      parentId: parentMatterA.id,
+    });
+    await store.assignSession(parentMatterA.id, {
+      sessionId: parentA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(childMatterA.id, {
+      sessionId: childSupA,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    const parentMatterB = await store.createMatter({ title: 'Overflowed Parent B' });
+    const childMatterB = await store.createMatter({
+      title: 'Child B 257',
+      parentId: parentMatterB.id,
+    });
+    await store.assignSession(parentMatterB.id, {
+      sessionId: parentB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+    await store.assignSession(childMatterB.id, {
+      sessionId: childSupB,
+      role: 'coordinator',
+      contextMode: 'collaborate',
+    });
+
+    let activityA: Activity = { state: 'running' };
+    let activityB: Activity = { state: 'running' };
+    const h = createMockHost([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+
+    const notifier = new ParentEscalationNotifier(store, h.host, {
+      debounceMs: 5,
+      getActivity: (id) =>
+        id === parentA ? activityA : id === parentB ? activityB : { state: 'idle' },
+      stopped: () => false,
+    });
+    t.after(() => notifier.close());
+
+    let maxPending = 0;
+    let maxDeferred = 0;
+    const deliveredA: string[] = [];
+    const deliveredB: string[] = [];
+    const recordWatermarks = () => {
+      maxPending = Math.max(maxPending, notifier.pendingCount());
+      maxDeferred = Math.max(maxDeferred, notifier.deferredCount());
+    };
+
+    h.setSendHandler(async (sessionId, text) => {
+      recordWatermarks();
+      const matches = [...text.matchAll(/^- delegationId=([^\s|]+)/gm)];
+      assert.ok(
+        matches.length >= 1 && matches.length <= 16,
+        `[${backend}] every alert batch must contain 1..16 items, got ${matches.length}`,
+      );
+      for (const m of matches) {
+        if (sessionId === parentA) deliveredA.push(m[1]!);
+        else if (sessionId === parentB) deliveredB.push(m[1]!);
+      }
+      return { nativeId: sessionId, sessionId, turnId: `turn-path-b-${h.sent.length}` };
+    });
+
+    // 1. Fill all 256 `deferred` slots with continuously `running` parent A.
+    const expectedAIds = new Set<string>();
+    const raisedAt = new Date().toISOString();
+    for (let i = 0; i < MAX_DEFERRED_ENTRIES; i++) {
+      const del = await store.createDelegation({
+        matterId: childMatterA.id,
+        supervisorSessionId: childSupA,
+        childSessionId: `worker-path-b-a-${i}`,
+        goal: `Deferred A alert #${i}`,
+      });
+      const escalated = (await store.transitionDelegation(del.id, {
+        status: 'needs-human',
+        escalation: { reason: `Busy A #${i}`, raisedBy: 'system', raisedAt },
+        bumpEscalationRevision: true,
+      }))!;
+      expectedAIds.add(del.id);
+      notifier.observe(escalated);
+    }
+    await waitFor(
+      () =>
+        notifier.pendingCount() === 0 &&
+        notifier.queuedCount() === 0 &&
+        notifier.deferredCount() === MAX_DEFERRED_ENTRIES,
+      10_000,
+    );
+    assert.equal(notifier.hasRecoveryBacklog(), false);
+
+    // 2. Observe the 257th escalation for `running` parent B -> overflows `deferred` to DB backlog.
+    const delB = await store.createDelegation({
+      matterId: childMatterB.id,
+      supervisorSessionId: childSupB,
+      childSessionId: 'worker-path-b-257',
+      goal: 'Overflowed B alert #257',
+    });
+    const escalatedB = (await store.transitionDelegation(delB.id, {
+      status: 'needs-human',
+      escalation: { reason: 'Busy B overflow #257', raisedBy: 'system', raisedAt },
+      bumpEscalationRevision: true,
+    }))!;
+    notifier.observe(escalatedB);
+    await waitFor(
+      () =>
+        notifier.pendingCount() === 0 &&
+        notifier.queuedCount() === 0 &&
+        notifier.deferredCount() === MAX_DEFERRED_ENTRIES &&
+        notifier.hasRecoveryBacklog(),
+      10_000,
+    );
+    recordWatermarks();
+    assert.equal(h.sent.length, 0, `[${backend}] neither busy parent should be sent to yet`);
+    assert.equal(notifier.hasPendingTimers(), false);
+
+    // 3. Transition ONLY B to `idle` (A stays `running` and still occupies all 256 `deferred` slots!).
+    activityB = { state: 'idle' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+    await notifier.onSupervisorIdle(parentB);
+    recordWatermarks();
+
+    assert.deepEqual(
+      deliveredB,
+      [delB.id],
+      `[${backend}] onSupervisorIdle(B) must immediately deliver B's overflowed alert despite full deferred map`,
+    );
+    assert.equal(
+      delegationEscalationAlertState(await store.requireDelegation(delB.id)),
+      'delivered',
+    );
+    assert.equal(
+      deliveredA.length,
+      0,
+      `[${backend}] running parent A must still not be interrupted`,
+    );
+    assert.equal(notifier.deferredCount(), MAX_DEFERRED_ENTRIES);
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.hasPendingTimers(), false);
+
+    // 4. Transition A to `idle` and verify all 256 alerts of A drain completely (0 lost, 0 dup).
+    activityA = { state: 'idle' };
+    h.setSessions([
+      makeSession(parentA, { activity: activityA }),
+      makeSession(childSupA),
+      makeSession(parentB, { activity: activityB }),
+      makeSession(childSupB),
+    ]);
+
+    let idleTurns = 0;
+    while (
+      (notifier.deferredCount() > 0 ||
+        notifier.hasRecoveryBacklog() ||
+        notifier.pendingCount() > 0) &&
+      idleTurns < 32
+    ) {
+      idleTurns += 1;
+      await notifier.onSupervisorIdle(parentA);
+      recordWatermarks();
+    }
+    await waitFor(() => deliveredA.length === MAX_DEFERRED_ENTRIES, 10_000);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    assert.ok(
+      maxPending <= MAX_PENDING_ENTRIES,
+      `[${backend}] pending exceeded cap: ${maxPending} > ${MAX_PENDING_ENTRIES}`,
+    );
+    assert.ok(
+      maxDeferred <= MAX_DEFERRED_ENTRIES,
+      `[${backend}] deferred exceeded cap: ${maxDeferred} > ${MAX_DEFERRED_ENTRIES}`,
+    );
+    assert.equal(deliveredB.length, 1, `[${backend}] B must receive exactly 1 alert`);
+    assert.equal(
+      deliveredA.length,
+      MAX_DEFERRED_ENTRIES,
+      `[${backend}] A must receive all 256 alerts with 0 duplicates`,
+    );
+    assert.equal(
+      new Set(deliveredA).size,
+      MAX_DEFERRED_ENTRIES,
+      `[${backend}] A must receive all 256 distinct alerts with 0 lost`,
+    );
+    for (const id of expectedAIds) {
+      assert.equal(
+        delegationEscalationAlertState(await store.requireDelegation(id)),
+        'delivered',
+        `[${backend}] A delegation ${id} must be settled as delivered`,
+      );
+    }
+    assert.equal(notifier.pendingCount(), 0);
+    assert.equal(notifier.deferredCount(), 0);
+    assert.equal(notifier.hasRecoveryBacklog(), false);
+    assert.equal(notifier.hasPendingTimers(), false);
+  });
+}
