@@ -13,27 +13,33 @@ import {
   ACTIVE_DUTY_STATUS_SQL,
   collectDutyPatchColumns,
   DUTY_INSERT_COLUMNS,
-  DUTY_MIGRATION_COLUMNS,
   dutyInsertValues,
   hydratePolicyRow,
   hydrateWorkerStandbyRow,
   mapDutyRow,
   mapEventRow,
   mapUniqueConstraintError,
+  matchesWorkerStandbyExpected,
   mergeStandbyPolicy,
+  nextWorkerStandbyState,
+  normalizeRedirectSessionIds,
   resolveStandbyDataDir,
   standbyDatabaseFile,
   type DutyRow,
   type EventRow,
   type PolicyRow,
 } from './store-helpers.ts';
+import { migrateSqliteStandbySchema } from './store-schema.ts';
 import type {
   ClaimDutySwitchPatch,
+  CompareAndSetWorkerStandbyResult,
   ListDutiesFilter,
+  ListSwitchingDutiesOptions,
   StandaloneRedirectWrite,
   StandbyStoreLike,
   UpdateDutyExpected,
   UpdateDutyPatch,
+  WorkerStandbyExpected,
 } from './store-types.ts';
 
 export { resolveStandbyDataDir, standbyDatabaseFile };
@@ -51,135 +57,7 @@ export class SqliteStandbyStore implements StandbyStoreLike {
   }
 
   private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS standby_policies (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        policy_json TEXT NOT NULL,
-        revision INTEGER NOT NULL DEFAULT 1,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS standby_duties (
-        id TEXT PRIMARY KEY,
-        seq INTEGER NOT NULL DEFAULT 0,
-        matter_id TEXT,
-        target_kind TEXT NOT NULL,
-        origin_session_id TEXT NOT NULL,
-        standby_session_id TEXT NOT NULL,
-        origin_channel_key TEXT NOT NULL,
-        origin_label TEXT NOT NULL,
-        standby_channel_key TEXT NOT NULL,
-        standby_label TEXT NOT NULL,
-        origin_agent TEXT NOT NULL,
-        origin_provider TEXT NOT NULL,
-        origin_model TEXT,
-        origin_effort TEXT,
-        standby_agent TEXT NOT NULL,
-        standby_provider TEXT NOT NULL,
-        standby_model TEXT,
-        standby_effort TEXT,
-        trust_domain TEXT,
-        role_scope TEXT,
-        group_id TEXT,
-        status TEXT NOT NULL,
-        switched_at TEXT NOT NULL,
-        recovered_at TEXT,
-        returned_at TEXT,
-        last_reason TEXT,
-        dismissed_return_at TEXT,
-        pending_request_id TEXT,
-        pending_action TEXT,
-        pending_from_session_id TEXT,
-        pending_target_channel_key TEXT,
-        pending_target_label TEXT,
-        pending_target_agent TEXT,
-        pending_target_provider TEXT,
-        pending_target_model TEXT,
-        pending_target_effort TEXT,
-        pending_reason TEXT,
-        pending_previous_status TEXT,
-        next_recovery_check_at TEXT,
-        updated_at TEXT NOT NULL
-      );
-    `);
-
-    const existingCols = new Set(
-      (
-        this.db.prepare('PRAGMA table_info(standby_duties)').all() as unknown as Array<{
-          name: string;
-        }>
-      ).map((c) => c.name),
-    );
-    for (const [col, type] of DUTY_MIGRATION_COLUMNS) {
-      if (!existingCols.has(col)) {
-        this.db.exec(`ALTER TABLE standby_duties ADD COLUMN ${col} ${type};`);
-      }
-    }
-
-    this.db.exec(`
-      CREATE INDEX IF NOT EXISTS idx_standby_duties_status_updated
-        ON standby_duties(status, updated_at DESC, seq DESC);
-      CREATE INDEX IF NOT EXISTS idx_standby_duties_origin_session
-        ON standby_duties(origin_session_id, status);
-      CREATE INDEX IF NOT EXISTS idx_standby_duties_standby_session
-        ON standby_duties(standby_session_id, status);
-      CREATE INDEX IF NOT EXISTS idx_standby_duties_matter
-        ON standby_duties(matter_id, status);
-      CREATE INDEX IF NOT EXISTS idx_standby_duties_next_recovery
-        ON standby_duties(next_recovery_check_at)
-        WHERE status = 'on_duty' AND next_recovery_check_at IS NOT NULL;
-
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_matter
-        ON standby_duties(matter_id)
-        WHERE matter_id IS NOT NULL AND status IN ${ACTIVE_DUTY_STATUS_SQL};
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_origin
-        ON standby_duties(origin_session_id)
-        WHERE status IN ${ACTIVE_DUTY_STATUS_SQL};
-      CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_standby
-        ON standby_duties(standby_session_id)
-        WHERE standby_session_id <> '' AND status IN ${ACTIVE_DUTY_STATUS_SQL};
-
-      CREATE TABLE IF NOT EXISTS standby_redirects (
-        from_session_id TEXT PRIMARY KEY,
-        to_session_id TEXT NOT NULL,
-        root_session_id TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_standby_redirects_to
-        ON standby_redirects(to_session_id);
-
-      INSERT INTO standby_redirects (from_session_id, to_session_id, root_session_id, updated_at)
-      SELECT origin_session_id, standby_session_id, origin_session_id, updated_at
-      FROM standby_duties
-      WHERE target_kind = 'session'
-        AND status IN ('on_duty', 'origin_recovered')
-        AND standby_session_id <> ''
-        AND origin_session_id <> standby_session_id
-      ON CONFLICT(from_session_id) DO NOTHING;
-
-      CREATE TABLE IF NOT EXISTS standby_events (
-        id TEXT PRIMARY KEY,
-        seq INTEGER NOT NULL DEFAULT 0,
-        kind TEXT NOT NULL,
-        duty_id TEXT,
-        session_id TEXT,
-        matter_id TEXT,
-        origin_channel_key TEXT,
-        target_channel_key TEXT,
-        reason TEXT,
-        detail TEXT,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_standby_events_created
-        ON standby_events(created_at DESC, seq DESC);
-
-      CREATE TABLE IF NOT EXISTS standby_worker_state (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        state_json TEXT,
-        updated_at TEXT NOT NULL
-      );
-    `);
+    migrateSqliteStandbySchema(this.db);
   }
 
   close(): void {
@@ -278,6 +156,29 @@ export class SqliteStandbyStore implements StandbyStoreLike {
     return rows.map(mapDutyRow);
   }
 
+  listSwitchingDuties(options: ListSwitchingDutiesOptions = {}): StandbyDuty[] {
+    const limit = Math.max(1, Math.min(500, options.limit ?? 200));
+    const afterId = options.afterId?.trim();
+    const rows = afterId
+      ? (this.db
+          .prepare(
+            `SELECT * FROM standby_duties
+             WHERE status = 'switching' AND id > ?
+             ORDER BY id ASC
+             LIMIT ?`,
+          )
+          .all(afterId, limit) as unknown as DutyRow[])
+      : (this.db
+          .prepare(
+            `SELECT * FROM standby_duties
+             WHERE status = 'switching'
+             ORDER BY id ASC
+             LIMIT ?`,
+          )
+          .all(limit) as unknown as DutyRow[]);
+    return rows.map(mapDutyRow);
+  }
+
   getLatestStandaloneRedirect(
     fromSessionId: string,
   ): { targetSessionId: string; reason: string } | undefined {
@@ -326,6 +227,21 @@ export class SqliteStandbyStore implements StandbyStoreLike {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  deleteRedirectsForSessions(sessionIds: readonly string[]): number {
+    const ids = normalizeRedirectSessionIds(sessionIds);
+    if (ids.length === 0) return 0;
+    const placeholders = ids.map(() => '?').join(', ');
+    const res = this.db
+      .prepare(
+        `DELETE FROM standby_redirects
+         WHERE from_session_id IN (${placeholders})
+            OR to_session_id IN (${placeholders})
+            OR root_session_id IN (${placeholders})`,
+      )
+      .run(...ids, ...ids, ...ids);
+    return Number(res.changes);
   }
 
   listDuties(filter: ListDutiesFilter = {}): StandbyDuty[] {
@@ -562,6 +478,11 @@ export class SqliteStandbyStore implements StandbyStoreLike {
   setWorkerStandby(state: StandbyWorkerDuty | null, nowIso: string): StandbyWorkerDuty | null {
     this.db.exec('BEGIN IMMEDIATE');
     try {
+      const row = this.db
+        .prepare('SELECT state_json FROM standby_worker_state WHERE id = 1')
+        .get() as { state_json: string | null } | undefined;
+      const current = hydrateWorkerStandbyRow(row);
+      const next = nextWorkerStandbyState(current, state);
       this.db
         .prepare(
           `INSERT INTO standby_worker_state (id, state_json, updated_at)
@@ -570,9 +491,42 @@ export class SqliteStandbyStore implements StandbyStoreLike {
              state_json = excluded.state_json,
              updated_at = excluded.updated_at`,
         )
-        .run(state ? JSON.stringify(state) : null, nowIso);
+        .run(next ? JSON.stringify(next) : null, nowIso);
       this.db.exec('COMMIT');
-      return state;
+      return next;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  compareAndSetWorkerStandby(
+    state: StandbyWorkerDuty | null,
+    nowIso: string,
+    expected: WorkerStandbyExpected,
+  ): CompareAndSetWorkerStandbyResult {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.db
+        .prepare('SELECT state_json FROM standby_worker_state WHERE id = 1')
+        .get() as { state_json: string | null } | undefined;
+      const current = hydrateWorkerStandbyRow(row);
+      if (!matchesWorkerStandbyExpected(current, expected)) {
+        this.db.exec('ROLLBACK');
+        return { updated: false, current };
+      }
+      const next = nextWorkerStandbyState(current, state);
+      this.db
+        .prepare(
+          `INSERT INTO standby_worker_state (id, state_json, updated_at)
+           VALUES (1, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             state_json = excluded.state_json,
+             updated_at = excluded.updated_at`,
+        )
+        .run(next ? JSON.stringify(next) : null, nowIso);
+      this.db.exec('COMMIT');
+      return { updated: true, current: next };
     } catch (err) {
       this.db.exec('ROLLBACK');
       throw err;

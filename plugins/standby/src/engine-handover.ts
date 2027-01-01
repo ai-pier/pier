@@ -45,6 +45,7 @@ export interface StandbyHandoverInput {
   classification?: ClassifiedStandbyTarget;
   target: StandbyHandoverTarget;
   note: string;
+  groupReason?: string;
   requestId?: string;
   request?: unknown;
 }
@@ -217,6 +218,7 @@ async function tryReuseSessionGroupMember(
     }
     if (targetModel && !cfg.replySelection?.model) continue;
     await host.sessionGroups.switchActive(group.groupId, memberId, {
+      expectedRevision: group.revision,
       reason: 'standby_switch',
       requestId,
     });
@@ -276,6 +278,7 @@ export async function tryReturnViaSessionGroup(
   duty: StandbyDuty,
   requestId: string,
 ): Promise<{ toSessionId: string; groupId: string } | undefined> {
+  if (duty.targetKind !== 'session') return undefined;
   if (!host.sessionGroups) return undefined;
   const group =
     (duty.groupId ? await host.sessionGroups.getByGroupId(duty.groupId) : undefined) ??
@@ -286,11 +289,16 @@ export async function tryReturnViaSessionGroup(
   }
   try {
     await host.readSession(duty.originSessionId, 1);
-  } catch {
+  } catch (err) {
+    host.log('debug', 'pier.standby.return_origin_unreadable', {
+      sessionId: duty.originSessionId,
+      code: err instanceof PierError ? err.code : 'read_session_failed',
+    });
     return undefined;
   }
   if (group.activeSessionId !== duty.originSessionId) {
     await host.sessionGroups.switchActive(group.groupId, duty.originSessionId, {
+      expectedRevision: group.revision,
       reason: 'standby_return',
       requestId,
     });
@@ -303,23 +311,30 @@ export async function executeStandbyHandover(
   input: StandbyHandoverInput,
 ): Promise<StandbyHandoverResult> {
   const requestId = input.requestId ?? randomUUID();
+  const groupReason = input.groupReason ?? 'standby_switch';
   const classification =
     input.classification ?? (await classifyTarget(host, input.fromSessionId, input.matterId));
 
-  const reused = await tryReuseSessionGroupMember(
-    host,
-    input.fromSessionId,
-    input.target,
-    requestId,
-  );
-  if (reused) {
-    return {
-      toSessionId: reused.toSessionId,
-      groupId: reused.groupId,
-      reusedMember: true,
-      targetKind: classification.targetKind,
-      ...(classification.matterId && { matterId: classification.matterId }),
-    };
+  // Hard rule (P1-2): Only standalone sessions without a succession adapter may reuse
+  // dormant session-group members directly. Captain / Matter-lead targets must ALWAYS
+  // commit through their authoritative SessionSuccessionAdapter so generation/lead
+  // state machines are never bypassed.
+  if (classification.targetKind === 'session' && !classification.successionCandidate) {
+    const reused = await tryReuseSessionGroupMember(
+      host,
+      input.fromSessionId,
+      input.target,
+      requestId,
+    );
+    if (reused) {
+      return {
+        toSessionId: reused.toSessionId,
+        groupId: reused.groupId,
+        reusedMember: true,
+        targetKind: classification.targetKind,
+        ...(classification.matterId && { matterId: classification.matterId }),
+      };
+    }
   }
 
   if (
@@ -343,7 +358,7 @@ export async function executeStandbyHandover(
         host,
         input.fromSessionId,
         result.toSessionId,
-        'standby_switch',
+        groupReason,
       );
       return {
         toSessionId: result.toSessionId,
@@ -396,7 +411,7 @@ export async function executeStandbyHandover(
     host,
     input.fromSessionId,
     toSessionId,
-    'standby_switch',
+    groupReason,
   );
   return {
     toSessionId,

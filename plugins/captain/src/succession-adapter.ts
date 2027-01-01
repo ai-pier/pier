@@ -11,6 +11,7 @@ import type { CaptainEventPublisher } from './events.ts';
 import {
   deriveCaptainGenerationCreateOperationId,
   evaluateCaptainQuietWindow,
+  isCaptainGenerationInProcessActive,
 } from './self-handover-helpers.ts';
 import { executeCaptainSelfHandover } from './service-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
@@ -166,7 +167,14 @@ export function registerCaptainSuccessionAdapter(
           return { status: 'failed', reason: 'captain_generation_failed', groupId: captain.id };
         }
         if (gen.state === 'starting') {
-          return { status: 'in_flight', groupId: captain.id };
+          // Distinguish live in-process execution from a pre-delivery crash restart:
+          // when no operation record and no created session exist and this process is
+          // not actively running the handover, report `needs_resume` so Standby/recovery
+          // resumes the same requestId instead of stranding in `in_flight` forever.
+          if (isCaptainGenerationInProcessActive(captain.id, gen.generation)) {
+            return { status: 'in_flight', groupId: captain.id };
+          }
+          return { status: 'needs_resume', groupId: captain.id };
         }
         return { status: 'not_found' };
       }

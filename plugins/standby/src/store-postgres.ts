@@ -12,25 +12,31 @@ import {
   ACTIVE_DUTY_STATUS_SQL,
   collectDutyPatchColumns,
   DUTY_INSERT_COLUMNS,
-  DUTY_MIGRATION_COLUMNS,
   dutyInsertValues,
   hydratePolicyRow,
   hydrateWorkerStandbyRow,
   mapDutyRow,
   mapEventRow,
   mapUniqueConstraintError,
+  matchesWorkerStandbyExpected,
   mergeStandbyPolicy,
+  nextWorkerStandbyState,
+  normalizeRedirectSessionIds,
   type DutyRow,
   type EventRow,
   type PolicyRow,
 } from './store-helpers.ts';
+import { initPostgresStandbySchema } from './store-schema.ts';
 import type {
   ClaimDutySwitchPatch,
+  CompareAndSetWorkerStandbyResult,
   ListDutiesFilter,
+  ListSwitchingDutiesOptions,
   StandaloneRedirectWrite,
   StandbyStoreLike,
   UpdateDutyExpected,
   UpdateDutyPatch,
+  WorkerStandbyExpected,
 } from './store-types.ts';
 
 function q(schema: string, name: string): string {
@@ -59,148 +65,14 @@ export class PostgresStandbyStore implements StandbyStoreLike {
   }
 
   async init(): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      await tx.query(`CREATE SEQUENCE IF NOT EXISTS ${this.dutiesSeq}`);
-      await tx.query(`CREATE SEQUENCE IF NOT EXISTS ${this.eventsSeq}`);
-      await tx.query(`
-        CREATE TABLE IF NOT EXISTS ${this.policiesTable} (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          policy_json TEXT NOT NULL,
-          revision INTEGER NOT NULL DEFAULT 1,
-          updated_at TEXT NOT NULL
-        )
-      `);
-      await tx.query(`
-        CREATE TABLE IF NOT EXISTS ${this.dutiesTable} (
-          id TEXT PRIMARY KEY,
-          seq BIGINT NOT NULL DEFAULT nextval('${this.dutiesSeq}'),
-          matter_id TEXT,
-          target_kind TEXT NOT NULL,
-          origin_session_id TEXT NOT NULL,
-          standby_session_id TEXT NOT NULL,
-          origin_channel_key TEXT NOT NULL,
-          origin_label TEXT NOT NULL,
-          standby_channel_key TEXT NOT NULL,
-          standby_label TEXT NOT NULL,
-          origin_agent TEXT NOT NULL,
-          origin_provider TEXT NOT NULL,
-          origin_model TEXT,
-          origin_effort TEXT,
-          standby_agent TEXT NOT NULL,
-          standby_provider TEXT NOT NULL,
-          standby_model TEXT,
-          standby_effort TEXT,
-          trust_domain TEXT,
-          role_scope TEXT,
-          group_id TEXT,
-          status TEXT NOT NULL,
-          switched_at TEXT NOT NULL,
-          recovered_at TEXT,
-          returned_at TEXT,
-          last_reason TEXT,
-          dismissed_return_at TEXT,
-          pending_request_id TEXT,
-          pending_action TEXT,
-          pending_from_session_id TEXT,
-          pending_target_channel_key TEXT,
-          pending_target_label TEXT,
-          pending_target_agent TEXT,
-          pending_target_provider TEXT,
-          pending_target_model TEXT,
-          pending_target_effort TEXT,
-          pending_reason TEXT,
-          pending_previous_status TEXT,
-          next_recovery_check_at TEXT,
-          updated_at TEXT NOT NULL
-        )
-      `);
-      for (const [col, type] of DUTY_MIGRATION_COLUMNS) {
-        await tx.query(`ALTER TABLE ${this.dutiesTable} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
-      }
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_duties_status_updated
-          ON ${this.dutiesTable}(status, updated_at DESC, seq DESC)
-      `);
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_duties_origin_session
-          ON ${this.dutiesTable}(origin_session_id, status)
-      `);
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_duties_standby_session
-          ON ${this.dutiesTable}(standby_session_id, status)
-      `);
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_duties_matter
-          ON ${this.dutiesTable}(matter_id, status)
-      `);
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_duties_next_recovery
-          ON ${this.dutiesTable}(next_recovery_check_at)
-          WHERE status = 'on_duty' AND next_recovery_check_at IS NOT NULL
-      `);
-      await tx.query(`
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_matter
-          ON ${this.dutiesTable}(matter_id)
-          WHERE matter_id IS NOT NULL AND status IN ${ACTIVE_DUTY_STATUS_SQL}
-      `);
-      await tx.query(`
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_origin
-          ON ${this.dutiesTable}(origin_session_id)
-          WHERE status IN ${ACTIVE_DUTY_STATUS_SQL}
-      `);
-      await tx.query(`
-        CREATE UNIQUE INDEX IF NOT EXISTS uq_standby_duties_active_standby
-          ON ${this.dutiesTable}(standby_session_id)
-          WHERE standby_session_id <> '' AND status IN ${ACTIVE_DUTY_STATUS_SQL}
-      `);
-      await tx.query(`
-        CREATE TABLE IF NOT EXISTS ${this.redirectsTable} (
-          from_session_id TEXT PRIMARY KEY,
-          to_session_id TEXT NOT NULL,
-          root_session_id TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )
-      `);
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_redirects_to
-          ON ${this.redirectsTable}(to_session_id)
-      `);
-      await tx.query(`
-        INSERT INTO ${this.redirectsTable} (from_session_id, to_session_id, root_session_id, updated_at)
-        SELECT origin_session_id, standby_session_id, origin_session_id, updated_at
-        FROM ${this.dutiesTable}
-        WHERE target_kind = 'session'
-          AND status IN ('on_duty', 'origin_recovered')
-          AND standby_session_id <> ''
-          AND origin_session_id <> standby_session_id
-        ON CONFLICT(from_session_id) DO NOTHING
-      `);
-      await tx.query(`
-        CREATE TABLE IF NOT EXISTS ${this.eventsTable} (
-          id TEXT PRIMARY KEY,
-          seq BIGINT NOT NULL DEFAULT nextval('${this.eventsSeq}'),
-          kind TEXT NOT NULL,
-          duty_id TEXT,
-          session_id TEXT,
-          matter_id TEXT,
-          origin_channel_key TEXT,
-          target_channel_key TEXT,
-          reason TEXT,
-          detail TEXT,
-          created_at TEXT NOT NULL
-        )
-      `);
-      await tx.query(`
-        CREATE INDEX IF NOT EXISTS idx_standby_events_created
-          ON ${this.eventsTable}(created_at DESC, seq DESC)
-      `);
-      await tx.query(`
-        CREATE TABLE IF NOT EXISTS ${this.workerStateTable} (
-          id INTEGER PRIMARY KEY CHECK (id = 1),
-          state_json TEXT,
-          updated_at TEXT NOT NULL
-        )
-      `);
+    await initPostgresStandbySchema(this.db, {
+      policiesTable: this.policiesTable,
+      dutiesTable: this.dutiesTable,
+      dutiesSeq: this.dutiesSeq,
+      redirectsTable: this.redirectsTable,
+      eventsTable: this.eventsTable,
+      eventsSeq: this.eventsSeq,
+      workerStateTable: this.workerStateTable,
     });
   }
 
@@ -290,6 +162,27 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     return res.rows.map(mapDutyRow);
   }
 
+  async listSwitchingDuties(options: ListSwitchingDutiesOptions = {}): Promise<StandbyDuty[]> {
+    const limit = Math.max(1, Math.min(500, options.limit ?? 200));
+    const afterId = options.afterId?.trim();
+    const res = afterId
+      ? await this.db.query<DutyRow & Record<string, unknown>>(
+          `SELECT * FROM ${this.dutiesTable}
+           WHERE status = 'switching' AND id > $1
+           ORDER BY id ASC
+           LIMIT $2`,
+          [afterId, limit],
+        )
+      : await this.db.query<DutyRow & Record<string, unknown>>(
+          `SELECT * FROM ${this.dutiesTable}
+           WHERE status = 'switching'
+           ORDER BY id ASC
+           LIMIT $1`,
+          [limit],
+        );
+    return res.rows.map(mapDutyRow);
+  }
+
   async getLatestStandaloneRedirect(
     fromSessionId: string,
   ): Promise<{ targetSessionId: string; reason: string } | undefined> {
@@ -334,6 +227,19 @@ export class PostgresStandbyStore implements StandbyStoreLike {
 
   async upsertStandaloneRedirect(input: StandaloneRedirectWrite): Promise<void> {
     await this.db.transaction((tx) => this.writeStandaloneRedirectInTx(tx, input));
+  }
+
+  async deleteRedirectsForSessions(sessionIds: readonly string[]): Promise<number> {
+    const ids = normalizeRedirectSessionIds(sessionIds);
+    if (ids.length === 0) return 0;
+    const res = await this.db.query(
+      `DELETE FROM ${this.redirectsTable}
+       WHERE from_session_id = ANY($1::text[])
+          OR to_session_id = ANY($1::text[])
+          OR root_session_id = ANY($1::text[])`,
+      [ids],
+    );
+    return res.rowCount ?? 0;
   }
 
   async listDuties(filter: ListDutiesFilter = {}): Promise<StandbyDuty[]> {
@@ -560,14 +466,51 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     state: StandbyWorkerDuty | null,
     nowIso: string,
   ): Promise<StandbyWorkerDuty | null> {
-    await this.db.query(
-      `INSERT INTO ${this.workerStateTable} (id, state_json, updated_at)
-       VALUES (1, $1, $2)
-       ON CONFLICT(id) DO UPDATE SET
-         state_json = EXCLUDED.state_json,
-         updated_at = EXCLUDED.updated_at`,
-      [state ? JSON.stringify(state) : null, nowIso],
-    );
-    return state;
+    return this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO ${this.workerStateTable} (id, state_json, updated_at)
+         VALUES (1, NULL, $1)
+         ON CONFLICT(id) DO NOTHING`,
+        [nowIso],
+      );
+      const res = await tx.query<{ state_json: string | null } & Record<string, unknown>>(
+        `SELECT state_json FROM ${this.workerStateTable} WHERE id = 1 FOR UPDATE`,
+      );
+      const current = hydrateWorkerStandbyRow(res.rows[0]);
+      const next = nextWorkerStandbyState(current, state);
+      await tx.query(
+        `UPDATE ${this.workerStateTable} SET state_json = $1, updated_at = $2 WHERE id = 1`,
+        [next ? JSON.stringify(next) : null, nowIso],
+      );
+      return next;
+    });
+  }
+
+  async compareAndSetWorkerStandby(
+    state: StandbyWorkerDuty | null,
+    nowIso: string,
+    expected: WorkerStandbyExpected,
+  ): Promise<CompareAndSetWorkerStandbyResult> {
+    return this.db.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO ${this.workerStateTable} (id, state_json, updated_at)
+         VALUES (1, NULL, $1)
+         ON CONFLICT(id) DO NOTHING`,
+        [nowIso],
+      );
+      const res = await tx.query<{ state_json: string | null } & Record<string, unknown>>(
+        `SELECT state_json FROM ${this.workerStateTable} WHERE id = 1 FOR UPDATE`,
+      );
+      const current = hydrateWorkerStandbyRow(res.rows[0]);
+      if (!matchesWorkerStandbyExpected(current, expected)) {
+        return { updated: false, current };
+      }
+      const next = nextWorkerStandbyState(current, state);
+      await tx.query(
+        `UPDATE ${this.workerStateTable} SET state_json = $1, updated_at = $2 WHERE id = 1`,
+        [next ? JSON.stringify(next) : null, nowIso],
+      );
+      return { updated: true, current: next };
+    });
   }
 }

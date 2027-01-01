@@ -24,6 +24,9 @@ import {
   cleanOptionalText,
   deriveCaptainGenerationCreateOperationId,
   extractTargetOverride,
+  isCaptainGenerationInProcessActive,
+  isStalePreDeliveryGeneration,
+  markCaptainGenerationInProcess,
   MAX_HANDOVER_BRIEF_CHARS,
   resolveCaptainNextChannel,
   resolveRecordedCreationSessionId,
@@ -148,10 +151,15 @@ export async function executeCaptainSelfHandover(
         inFlight.createRequestId,
       );
       const inFlightRecorded = await resolveRecordedCreationSessionId(host, inFlightOpId);
-      if (
-        inFlightRecorded.failedError &&
-        inFlightRecorded.failedError.code !== 'delivery_unknown'
-      ) {
+      const definiteFailure =
+        inFlightRecorded.failedError && inFlightRecorded.failedError.code !== 'delivery_unknown';
+      const abandonedPreDelivery =
+        !isCaptainGenerationInProcessActive(captain.id, inFlight.generation) &&
+        !inFlight.sessionId &&
+        !inFlightRecorded.sessionId &&
+        !inFlightRecorded.failedError &&
+        isStalePreDeliveryGeneration(inFlight);
+      if (definiteFailure || abandonedPreDelivery) {
         await store.updateGeneration(captain.id, inFlight.generation, { state: 'failed' });
         alloc = await store.allocateNextGeneration({
           captainId: captain.id,
@@ -272,92 +280,99 @@ export async function executeCaptainSelfHandover(
     fromGeneration = captain.generation;
   }
 
-  const createOperationId = deriveCaptainGenerationCreateOperationId(
-    captain!.id,
-    targetGeneration!,
-    activeGenerationRow!.createRequestId,
-  );
-
-  const brief = await buildCaptainHandoverBrief({
-    store,
-    captain: captain!,
-    targetGeneration: targetGeneration!,
-    summary: input?.summary,
-    note: input?.note,
-    reason: input?.reason,
-  });
-
-  if (confirmedSessionId && !activeGenerationRow!.sessionId) {
-    await store.updateGeneration(captain!.id, targetGeneration!, {
-      sessionId: confirmedSessionId,
-      channelOverride: channel!.persistedOverride,
-    });
-  }
-
+  const releaseInProcess = markCaptainGenerationInProcess(captain!.id, targetGeneration!);
   let newSessionId = confirmedSessionId;
   let newTurnId = confirmedTurnId;
+  let brief: Awaited<ReturnType<typeof buildCaptainHandoverBrief>>;
+  let commitResult: Awaited<ReturnType<CaptainStore['commitHandoverGeneration']>>;
+  try {
+    const createOperationId = deriveCaptainGenerationCreateOperationId(
+      captain!.id,
+      targetGeneration!,
+      activeGenerationRow!.createRequestId,
+    );
 
-  if (!newSessionId) {
-    const seedText = formatCaptainFirstTurnText(brief.text);
-    const settings = buildCreateSettings(channel!);
-    let receipt: Receipt;
-    try {
-      receipt = await host.createSession({
-        agent: channel!.agent,
-        cwd: channel!.cwd,
-        text: seedText,
-        requestId: createOperationId,
-        restrictedMcp: true,
-        pierMcp: 'read-write',
-        ...(settings && { settings }),
-        ...(params.req !== undefined && { request: params.req }),
+    brief = await buildCaptainHandoverBrief({
+      store,
+      captain: captain!,
+      targetGeneration: targetGeneration!,
+      summary: input?.summary,
+      note: input?.note,
+      reason: input?.reason,
+    });
+
+    if (confirmedSessionId && !activeGenerationRow!.sessionId) {
+      await store.updateGeneration(captain!.id, targetGeneration!, {
+        sessionId: confirmedSessionId,
+        channelOverride: channel!.persistedOverride,
       });
-    } catch (error) {
-      if (isPreDeliveryRejectionError(error)) {
-        await store.updateGeneration(captain!.id, targetGeneration!, { state: 'failed' });
-      }
-      throw error;
     }
 
-    newSessionId = receipt.sessionId ?? host.readCreatedSessionId?.(createOperationId);
-    newTurnId = receipt.turnId;
     if (!newSessionId) {
-      await store.updateGeneration(captain!.id, targetGeneration!, { state: 'failed' });
-      throw new PierError(
-        'captain_succession_failed',
-        '船长接班会话创建未返回有效 sessionId。',
-        502,
-      );
-    }
-  }
+      const seedText = formatCaptainFirstTurnText(brief.text);
+      const settings = buildCreateSettings(channel!);
+      let receipt: Receipt;
+      try {
+        receipt = await host.createSession({
+          agent: channel!.agent,
+          cwd: channel!.cwd,
+          text: seedText,
+          requestId: createOperationId,
+          restrictedMcp: true,
+          pierMcp: 'read-write',
+          ...(settings && { settings }),
+          ...(params.req !== undefined && { request: params.req }),
+        });
+      } catch (error) {
+        if (isPreDeliveryRejectionError(error)) {
+          await store.updateGeneration(captain!.id, targetGeneration!, { state: 'failed' });
+        }
+        throw error;
+      }
 
-  // P1-2: Commit generation retirement, activation, captain pointer update, subject,
-  // and initial turn in a single CAS-guarded atomic transaction.
-  const now = new Date().toISOString();
-  const initialTurnId = newTurnId ?? `turn-${requestId}`;
-  const commitResult = await store.commitHandoverGeneration({
-    captainId: captain!.id,
-    expectedFromGeneration: fromGeneration!,
-    targetGeneration: targetGeneration!,
-    newSessionId,
-    channel: {
-      agent: channel!.agent,
-      provider: channel!.provider ?? null,
-      model: channel!.model ?? null,
-      effort: channel!.effort ?? null,
-      permissionMode: channel!.permissionMode ?? null,
-      cwd: channel!.cwd,
-      channelOverride: channel!.persistedOverride,
-    },
-    initialTurn: {
-      id: randomUUID(),
-      sourceTurnId: initialTurnId,
-      inputRequestId: requestId,
-      inputRef: cleanOptionalText(input?.summary) ?? cleanOptionalText(input?.reason) ?? 'handover',
-    },
-    ...(params.subject && params.mode === 'user_rest' && { subject: params.subject }),
-    now,
-  });
+      newSessionId = receipt.sessionId ?? host.readCreatedSessionId?.(createOperationId);
+      newTurnId = receipt.turnId;
+      if (!newSessionId) {
+        await store.updateGeneration(captain!.id, targetGeneration!, { state: 'failed' });
+        throw new PierError(
+          'captain_succession_failed',
+          '船长接班会话创建未返回有效 sessionId。',
+          502,
+        );
+      }
+    }
+
+    // P1-2: Commit generation retirement, activation, captain pointer update, subject,
+    // and initial turn in a single CAS-guarded atomic transaction.
+    const now = new Date().toISOString();
+    const initialTurnId = newTurnId ?? `turn-${requestId}`;
+    commitResult = await store.commitHandoverGeneration({
+      captainId: captain!.id,
+      expectedFromGeneration: fromGeneration!,
+      targetGeneration: targetGeneration!,
+      newSessionId,
+      channel: {
+        agent: channel!.agent,
+        provider: channel!.provider ?? null,
+        model: channel!.model ?? null,
+        effort: channel!.effort ?? null,
+        permissionMode: channel!.permissionMode ?? null,
+        cwd: channel!.cwd,
+        channelOverride: channel!.persistedOverride,
+      },
+      initialTurn: {
+        id: randomUUID(),
+        sourceTurnId: initialTurnId,
+        inputRequestId: requestId,
+        inputRef:
+          cleanOptionalText(input?.summary) ?? cleanOptionalText(input?.reason) ?? 'handover',
+      },
+      ...(params.subject && params.mode === 'user_rest' && { subject: params.subject }),
+      now,
+    });
+  } finally {
+    releaseInProcess();
+  }
 
   if (commitResult.status === 'not_found') {
     throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);

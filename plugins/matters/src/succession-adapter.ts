@@ -35,6 +35,7 @@ import {
   buildDegradedFallbackSummary,
   buildSuccessorInitialPrompt,
   deterministicUuid,
+  findReusableSessionGroupMemberForSuccession,
   formatNextGenerationTitle,
   inspectMatterSuccession,
   resolveSuccessorPierMcp,
@@ -48,6 +49,7 @@ export {
   DISTILL_PROMPT_EXTERNAL_ISOLATED,
   buildDegradedFallbackSummary,
   deterministicUuid,
+  findReusableSessionGroupMemberForSuccession,
   formatNextGenerationTitle,
   resolveSuccessorPierMcp,
   sanitizeFallbackSummaryText,
@@ -438,8 +440,23 @@ export function registerMatterSuccessionHooks(
       }
 
       // Step 2: Create clean Gen-N+1 session inheriting runtime configuration and capabilities,
-      // unless a successor was already durably created for this execution request.
+      // unless a successor was already durably created for this execution request or an
+      // eligible dormant member in the coordinator's logical SessionGroup matches the escape target.
       let toSessionId = existingCreatedSessionId;
+      if (
+        !toSessionId &&
+        input.reason === 'escape' &&
+        input.distillBeforeCutover === false &&
+        input.targetOverride
+      ) {
+        toSessionId = await findReusableSessionGroupMemberForSuccession(
+          host,
+          store,
+          matter.id,
+          input.fromSessionId,
+          input.targetOverride,
+        );
+      }
       let pilotEnrollment:
         | {
             cwd: string;

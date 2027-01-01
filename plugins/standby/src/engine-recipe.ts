@@ -1,13 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
-import type {
-  DispatchProfileOverrideContext,
-  DispatchProfileOverrideResult,
-  SessionSuccessionCandidate,
-} from '@ai-pier/core/plugin';
+import type { SessionSuccessionCandidate } from '@ai-pier/core/plugin';
 import { extractRemainingPercent, resolveChannelLabel } from './candidates.ts';
 import {
-  assertStandbyTrustDomain,
   evaluateStandbyTrustDomain,
   isMatterInScope,
   readSessionConfigSafe,
@@ -30,9 +25,10 @@ import {
   isSlotActivelyExhausted,
   matchesSlotExhaustion,
   sameRecipeSlot,
-  WORKER_OVERRIDE_ROLES,
   type ExhaustionScope,
 } from './recipe-links.ts';
+
+export { resolveWorkerDispatchOverride } from './engine-worker-override.ts';
 
 function slotLabel(ctx: StandbyEngineContext, slot: StandbyRecipeSlot): string {
   return resolveChannelLabel(
@@ -43,64 +39,6 @@ function slotLabel(ctx: StandbyEngineContext, slot: StandbyRecipeSlot): string {
     [],
     slot.model,
   );
-}
-
-export async function resolveWorkerDispatchOverride(
-  ctx: StandbyEngineContext,
-  overrideCtx: DispatchProfileOverrideContext,
-): Promise<DispatchProfileOverrideResult | undefined> {
-  if (!WORKER_OVERRIDE_ROLES.has(overrideCtx.role)) return undefined;
-  const workerDuty = await ctx.store.getWorkerStandby();
-  if (!workerDuty) return undefined;
-
-  const policy = await ctx.store.getPolicy();
-  const targetSlot: StandbyRecipeSlot = {
-    agent: workerDuty.standbyAgent,
-    provider: workerDuty.standbyProvider,
-    ...(workerDuty.standbyModel && { model: workerDuty.standbyModel }),
-    ...(workerDuty.standbyEffort && { effort: workerDuty.standbyEffort }),
-    ...(policy.linkedRecipe?.standbyWorker?.trustDomain && {
-      trustDomain: policy.linkedRecipe.standbyWorker.trustDomain,
-    }),
-  };
-
-  await assertStandbyTrustDomain(ctx, {
-    policy,
-    action: 'auto_switch',
-    sessionId: 'worker-dispatch',
-    ...(overrideCtx.matterId && { matterId: overrideCtx.matterId }),
-    persistedTrustDomain: workerDuty.trustDomain,
-    sourceAgent: workerDuty.originAgent,
-    sourceProvider: workerDuty.originProvider,
-    targetAgent: targetSlot.agent,
-    targetProvider: targetSlot.provider,
-    targetFallbackTrustDomain: targetSlot.trustDomain,
-  });
-
-  const activeExhaustions = ctx.host.listQuotaExhaustions?.() ?? [];
-  if (isSlotActivelyExhausted(targetSlot, activeExhaustions, ctx.now())) {
-    await ctx.recordEvent({
-      kind: 'candidate_unavailable',
-      ...(overrideCtx.matterId && { matterId: overrideCtx.matterId }),
-      originChannelKey: workerDuty.originChannelKey,
-      targetChannelKey: workerDuty.standbyChannelKey,
-      reason: 'standby_worker_cooling',
-      detail: `worker override blocked because standby worker ${workerDuty.standbyChannelKey} is cooling`,
-    });
-    throw new PierError(
-      'standby_worker_unavailable',
-      '替补方案的干活通道当前也已耗尽额度，无法自动改派。',
-      409,
-    );
-  }
-
-  return {
-    agent: targetSlot.agent,
-    provider: targetSlot.provider,
-    ...(targetSlot.model && { model: targetSlot.model }),
-    ...(targetSlot.effort && { effort: targetSlot.effort }),
-    reason: 'standby_worker_override',
-  };
 }
 
 export async function activateWorkerStandbyIfEligible(
@@ -128,6 +66,8 @@ export async function activateWorkerStandbyIfEligible(
 
   if (
     existing &&
+    (existing.primaryRecipeId ?? '') === (linked.primaryRecipeId ?? '') &&
+    (existing.standbyRecipeId ?? '') === linked.standbyRecipeId &&
     existing.originChannelKey === originKey &&
     existing.standbyChannelKey === standbyKey &&
     (existing.originModel ?? '') === (linked.primaryWorker.model ?? '') &&
@@ -169,6 +109,7 @@ export async function activateWorkerStandbyIfEligible(
   const nowIso = ctx.nowIso();
   const duty: StandbyWorkerDuty = {
     id: randomUUID(),
+    revision: (existing?.revision ?? 0) + 1,
     status: 'on_duty',
     ...(linked.primaryRecipeId && { primaryRecipeId: linked.primaryRecipeId }),
     ...(linked.primaryRecipeName && { primaryRecipeName: linked.primaryRecipeName }),
@@ -190,7 +131,17 @@ export async function activateWorkerStandbyIfEligible(
     updatedAt: nowIso,
   };
 
-  await ctx.store.setWorkerStandby(duty, nowIso);
+  const cas = await ctx.store.compareAndSetWorkerStandby(
+    duty,
+    nowIso,
+    existing
+      ? { dutyId: existing.id, status: existing.status, revision: existing.revision }
+      : { absent: true },
+  );
+  if (!cas.updated || !cas.current) {
+    return cas.current ?? undefined;
+  }
+  const committed = cas.current;
 
   // Sync existing active lead duties to roleScope='both' when worker also enters standby.
   const activeLeads = await ctx.store.listDuties({ statuses: ['on_duty', 'origin_recovered'] });
@@ -202,7 +153,7 @@ export async function activateWorkerStandbyIfEligible(
 
   await ctx.recordEvent({
     kind: 'auto_switch',
-    dutyId: duty.id,
+    dutyId: committed.id,
     originChannelKey: originKey,
     targetChannelKey: standbyKey,
     reason,
@@ -211,17 +162,17 @@ export async function activateWorkerStandbyIfEligible(
   ctx.publishChange(
     'standby.duty_changed',
     {
-      dutyId: duty.id,
+      dutyId: committed.id,
       roleScope: activeLeads.length > 0 ? 'both' : 'worker_only',
-      status: duty.status,
-      standbyChannelKey: duty.standbyChannelKey,
-      standbyRecipeId: duty.standbyRecipeId,
+      status: committed.status,
+      standbyChannelKey: committed.standbyChannelKey,
+      standbyRecipeId: committed.standbyRecipeId,
     },
     undefined,
-    duty.id,
+    committed.id,
   );
   ctx.scheduleRecoveryCheck();
-  return duty;
+  return committed;
 }
 
 export async function handleLinkedRecipeExhaustion(
@@ -397,6 +348,12 @@ export async function evaluateWorkerStandbyRecovery(
 ): Promise<void> {
   if (workerDuty.status !== 'on_duty') return;
 
+  const expected = {
+    dutyId: workerDuty.id,
+    status: 'on_duty' as const,
+    revision: workerDuty.revision,
+  };
+
   const nowMs = ctx.now();
   const originSlot: StandbyRecipeSlot = {
     agent: workerDuty.originAgent,
@@ -411,11 +368,13 @@ export async function evaluateWorkerStandbyRecovery(
   const deferCheck = async (dueMs: number) => {
     const nextCheckAt = new Date(dueMs).toISOString();
     if (workerDuty.nextRecoveryCheckAt !== nextCheckAt) {
-      await ctx.store.setWorkerStandby(
-        { ...workerDuty, nextRecoveryCheckAt: nextCheckAt, updatedAt: ctx.nowIso() },
-        ctx.nowIso(),
+      const nowIso = ctx.nowIso();
+      const cas = await ctx.store.compareAndSetWorkerStandby(
+        { ...workerDuty, nextRecoveryCheckAt: nextCheckAt, updatedAt: nowIso },
+        nowIso,
+        expected,
       );
-      ctx.scheduleRecoveryCheck();
+      if (cas.updated) ctx.scheduleRecoveryCheck();
     }
   };
 
@@ -445,8 +404,12 @@ export async function evaluateWorkerStandbyRecovery(
         workerDuty.originAgent,
         workerDuty.originProvider,
       );
-    } catch {
+    } catch (err) {
       quotaReadFailed = true;
+      ctx.host.log('debug', 'pier.standby.worker_quota_overview_unavailable', {
+        dutyId: workerDuty.id,
+        code: err instanceof PierError ? err.code : 'quota_overview_failed',
+      });
     }
   }
 
@@ -468,42 +431,53 @@ export async function evaluateWorkerStandbyRecovery(
     nextRecoveryCheckAt: undefined,
     updatedAt: nowIso,
   };
-  await ctx.store.setWorkerStandby(nextDuty, nowIso);
+  const promotedCas = await ctx.store.compareAndSetWorkerStandby(nextDuty, nowIso, expected);
+  if (!promotedCas.updated || !promotedCas.current) {
+    // Stale evaluation: worker standby was manually returned, replaced, or mutated concurrently.
+    return;
+  }
+  const committed = promotedCas.current;
+
   await ctx.recordEvent({
     kind: 'origin_recovered',
-    dutyId: nextDuty.id,
-    originChannelKey: nextDuty.originChannelKey,
-    targetChannelKey: nextDuty.standbyChannelKey,
+    dutyId: committed.id,
+    originChannelKey: committed.originChannelKey,
+    targetChannelKey: committed.standbyChannelKey,
     reason: 'worker_quota_recovered',
     ...(remainingPercent !== undefined && { detail: `remainingPct=${remainingPercent}` }),
   });
   ctx.publishChange(
     'standby.origin_recovered',
     {
-      dutyId: nextDuty.id,
+      dutyId: committed.id,
       roleScope: 'worker_only',
-      status: nextDuty.status,
-      originChannelKey: nextDuty.originChannelKey,
+      status: committed.status,
+      originChannelKey: committed.originChannelKey,
     },
     undefined,
-    nextDuty.id,
+    committed.id,
   );
   ctx.scheduleRecoveryCheck();
 
   if (policy.returnMode === 'auto_idle') {
-    await ctx.store.setWorkerStandby(null, ctx.nowIso());
+    const returnedCas = await ctx.store.compareAndSetWorkerStandby(null, ctx.nowIso(), {
+      dutyId: committed.id,
+      status: 'origin_recovered',
+      revision: committed.revision,
+    });
+    if (!returnedCas.updated) return;
     await ctx.recordEvent({
       kind: 'return_completed',
-      dutyId: nextDuty.id,
-      originChannelKey: nextDuty.standbyChannelKey,
-      targetChannelKey: nextDuty.originChannelKey,
+      dutyId: committed.id,
+      originChannelKey: committed.standbyChannelKey,
+      targetChannelKey: committed.originChannelKey,
       reason: 'worker_auto_returned',
     });
     ctx.publishChange(
       'standby.returned',
-      { dutyId: nextDuty.id, roleScope: 'worker_only', status: 'returned' },
+      { dutyId: committed.id, roleScope: 'worker_only', status: 'returned' },
       undefined,
-      nextDuty.id,
+      committed.id,
     );
   }
 }
@@ -533,22 +507,30 @@ export async function executeReturnRecipe(
   if ((scope === 'all' || scope === 'worker_only') && workerDuty) {
     if (force || workerDuty.status === 'origin_recovered') {
       const nowIso = ctx.nowIso();
-      await ctx.store.setWorkerStandby(null, nowIso);
-      returnedWorker = true;
-      await ctx.recordEvent({
-        kind: 'return_completed',
+      const cas = await ctx.store.compareAndSetWorkerStandby(null, nowIso, {
         dutyId: workerDuty.id,
-        originChannelKey: workerDuty.standbyChannelKey,
-        targetChannelKey: workerDuty.originChannelKey,
-        reason: 'worker_returned_to_origin',
+        status: workerDuty.status,
+        revision: workerDuty.revision,
       });
-      ctx.publishChange(
-        'standby.returned',
-        { dutyId: workerDuty.id, roleScope: 'worker_only', status: 'returned' },
-        undefined,
-        workerDuty.id,
-      );
-      workerDuty = null;
+      if (cas.updated) {
+        returnedWorker = true;
+        await ctx.recordEvent({
+          kind: 'return_completed',
+          dutyId: workerDuty.id,
+          originChannelKey: workerDuty.standbyChannelKey,
+          targetChannelKey: workerDuty.originChannelKey,
+          reason: 'worker_returned_to_origin',
+        });
+        ctx.publishChange(
+          'standby.returned',
+          { dutyId: workerDuty.id, roleScope: 'worker_only', status: 'returned' },
+          undefined,
+          workerDuty.id,
+        );
+        workerDuty = null;
+      } else {
+        workerDuty = cas.current;
+      }
     }
   }
 

@@ -19,6 +19,35 @@ export const MAX_HANDOVER_BRIEF_CHARS = 3200;
 const MAX_BRIEF_INBOX_ITEMS = 12;
 const MAX_BRIEF_ROUTES = 6;
 const MAX_BRIEF_POLICIES = 10;
+export const CAPTAIN_PRE_DELIVERY_STALE_MS = 60_000;
+
+const inProcessActiveHandovers = new Set<string>();
+
+function activeHandoverKey(captainId: string, generation: number): string {
+  return `${captainId}:${generation}`;
+}
+
+export function isCaptainGenerationInProcessActive(captainId: string, generation: number): boolean {
+  return inProcessActiveHandovers.has(activeHandoverKey(captainId, generation));
+}
+
+export function markCaptainGenerationInProcess(captainId: string, generation: number): () => void {
+  const key = activeHandoverKey(captainId, generation);
+  inProcessActiveHandovers.add(key);
+  return () => {
+    inProcessActiveHandovers.delete(key);
+  };
+}
+
+export function isStalePreDeliveryGeneration(
+  generation: CaptainGeneration,
+  nowMs = Date.now(),
+): boolean {
+  if (generation.state !== 'starting' || generation.sessionId) return false;
+  const updatedMs = Date.parse(generation.updatedAt || generation.createdAt);
+  if (!Number.isFinite(updatedMs)) return false;
+  return nowMs - updatedMs >= CAPTAIN_PRE_DELIVERY_STALE_MS;
+}
 
 export interface ResolvedCaptainChannel {
   agent: Agent;

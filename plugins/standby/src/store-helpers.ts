@@ -254,7 +254,38 @@ export function hydrateWorkerStandbyRow(
   ) {
     return null;
   }
-  return parsed as StandbyWorkerDuty;
+  const revision =
+    typeof parsed.revision === 'number' && Number.isFinite(parsed.revision) && parsed.revision >= 1
+      ? Math.trunc(parsed.revision)
+      : 1;
+  return { ...(parsed as StandbyWorkerDuty), revision };
+}
+
+export function matchesWorkerStandbyExpected(
+  current: StandbyWorkerDuty | null,
+  expected: import('./store-types.ts').WorkerStandbyExpected,
+): boolean {
+  if (expected.absent) return current === null;
+  if (!current) return false;
+  if (expected.dutyId !== undefined && current.id !== expected.dutyId) return false;
+  if (expected.status !== undefined && current.status !== expected.status) return false;
+  if (expected.revision !== undefined && (current.revision ?? 1) !== expected.revision) {
+    return false;
+  }
+  return true;
+}
+
+export function nextWorkerStandbyState(
+  current: StandbyWorkerDuty | null,
+  next: StandbyWorkerDuty | null,
+): StandbyWorkerDuty | null {
+  if (!next) return null;
+  const nextRevision = (current?.revision ?? 0) + 1;
+  return { ...next, revision: nextRevision };
+}
+
+export function normalizeRedirectSessionIds(sessionIds: readonly string[]): string[] {
+  return [...new Set(sessionIds.map((id) => id.trim()).filter(Boolean))];
 }
 
 export function mapDutyRow(row: DutyRow): StandbyDuty {

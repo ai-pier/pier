@@ -1,222 +1,23 @@
 import { PierError } from '@ai-pier/core';
 import { buildActiveExhaustionMap, extractRemainingPercent } from './candidates.ts';
 import type { StandbyEngineContext } from './engine-context.ts';
-import {
-  commitDurableReturn,
-  commitDurableSwitch,
-  rollbackPendingSwitch,
-} from './engine-durability.ts';
 import { evaluateWorkerStandbyRecovery } from './engine-recipe.ts';
 import { executeReturnToOrigin } from './engine-switch.ts';
+import {
+  recoverPendingSwitches,
+  type RecoverPendingSwitchesResult,
+} from './engine-switch-recovery.ts';
 import type { StandbyDuty, StandbyPolicy } from './model.ts';
 import { isSlotActivelyExhausted } from './recipe-links.ts';
 
+export { recoverPendingSwitches, type RecoverPendingSwitchesResult };
+
 export const MAX_RECOVERY_TIMER_DELAY_MS = 60 * 60_000;
 export const RECOVERY_RETRY_DELAY_MS = 60_000;
+export const IN_FLIGHT_SWITCH_RETRY_DELAY_MS = 5_000;
 export const OBSERVED_RECOVERY_PROOF_TTL_MS = 5 * 60_000;
 
 export type StandbySessionIdleState = 'idle' | 'running' | 'unknown';
-
-export interface RecoverPendingSwitchesResult {
-  recovered: number;
-  rolledBack: number;
-  pending: number;
-}
-
-async function resumePendingSuccession(
-  ctx: StandbyEngineContext,
-  duty: StandbyDuty,
-  reqId: string,
-  fromSessionId: string,
-): Promise<{ status: 'completed'; toSessionId: string } | { status: 'in_flight' }> {
-  if (!ctx.host.executeSessionSuccession) {
-    return { status: 'in_flight' };
-  }
-  try {
-    const targetAgent = duty.pendingTargetAgent ?? duty.standbyAgent;
-    const targetProvider = duty.pendingTargetProvider ?? duty.standbyProvider;
-    const targetModel = duty.pendingTargetModel ?? duty.standbyModel;
-    const targetEffort = duty.pendingTargetEffort ?? duty.standbyEffort;
-    const resumed = await ctx.host.executeSessionSuccession({
-      fromSessionId,
-      ...(duty.matterId && { groupId: duty.matterId }),
-      reason: 'escape',
-      requestId: reqId,
-      distillBeforeCutover: false,
-      note:
-        duty.pendingAction === 'return'
-          ? `恢复未完成切回：原通道 ${duty.originLabel} 接力提交。`
-          : `恢复未完成顶班：接力提交至 ${duty.pendingTargetLabel ?? duty.standbyLabel}。`,
-      targetOverride: {
-        agent: targetAgent,
-        provider: targetProvider,
-        ...(targetModel && { model: targetModel }),
-        ...(targetEffort && { effort: targetEffort }),
-      },
-    });
-    if (resumed.toSessionId && resumed.toSessionId !== fromSessionId) {
-      return { status: 'completed', toSessionId: resumed.toSessionId };
-    }
-    return { status: 'in_flight' };
-  } catch (err) {
-    ctx.host.log('warn', 'pier.standby.recover_resume_succession_failed', {
-      dutyId: duty.id,
-      requestId: reqId,
-      code: err instanceof PierError ? err.code : 'resume_succession_failed',
-    });
-    return { status: 'in_flight' };
-  }
-}
-
-async function resolveCompletedHandoverSessionId(
-  ctx: StandbyEngineContext,
-  duty: StandbyDuty,
-): Promise<
-  { status: 'completed'; toSessionId: string } | { status: 'in_flight' } | { status: 'failed' }
-> {
-  const reqId = duty.pendingRequestId;
-  const fromSessionId = duty.pendingFromSessionId ?? duty.originSessionId;
-
-  if (reqId && duty.targetKind !== 'session' && ctx.host.inspectSessionSuccession) {
-    try {
-      const inspected = await ctx.host.inspectSessionSuccession({
-        requestId: reqId,
-        fromSessionId,
-        ...(duty.matterId && { groupId: duty.matterId }),
-      });
-      if (inspected.status === 'completed' && inspected.toSessionId !== fromSessionId) {
-        return { status: 'completed', toSessionId: inspected.toSessionId };
-      }
-      if (inspected.status === 'needs_resume') {
-        return resumePendingSuccession(ctx, duty, reqId, fromSessionId);
-      }
-      if (inspected.status === 'in_flight') {
-        return { status: 'in_flight' };
-      }
-      if (inspected.status === 'failed') {
-        return { status: 'failed' };
-      }
-    } catch (err) {
-      ctx.host.log('warn', 'pier.standby.recover_inspect_succession_failed', {
-        dutyId: duty.id,
-        requestId: reqId,
-        code: err instanceof PierError ? err.code : 'inspect_succession_failed',
-      });
-      return { status: 'in_flight' };
-    }
-  }
-
-  if (reqId) {
-    const created = ctx.host.readCreatedSessionId?.(reqId);
-    if (created && created !== fromSessionId) {
-      return { status: 'completed', toSessionId: created };
-    }
-    try {
-      const op = await ctx.host.readOperation(reqId);
-      if (op) {
-        if (op.state === 'completed') {
-          const opSessionId = op.receipt?.sessionId ?? op.sessionId;
-          if (opSessionId && opSessionId !== fromSessionId) {
-            return { status: 'completed', toSessionId: opSessionId };
-          }
-        }
-        if (op.state === 'submitted') {
-          return { status: 'in_flight' };
-        }
-        if (op.state === 'failed') {
-          return { status: 'failed' };
-        }
-      }
-    } catch (err) {
-      ctx.host.log('warn', 'pier.standby.recover_read_operation_failed', {
-        dutyId: duty.id,
-        requestId: reqId,
-        code: err instanceof PierError ? err.code : 'read_operation_failed',
-      });
-      return { status: 'in_flight' };
-    }
-  }
-
-  if (fromSessionId && ctx.host.resolveSessionTarget) {
-    try {
-      const resolved = await ctx.host.resolveSessionTarget(fromSessionId);
-      if (
-        resolved?.targetSessionId &&
-        resolved.targetSessionId !== fromSessionId &&
-        resolved.targetSessionId !== duty.standbySessionId
-      ) {
-        return { status: 'completed', toSessionId: resolved.targetSessionId };
-      }
-    } catch (err) {
-      ctx.host.log('debug', 'pier.standby.recover_resolve_target_failed', {
-        dutyId: duty.id,
-        code: err instanceof PierError ? err.code : 'resolve_target_failed',
-      });
-    }
-  }
-
-  return { status: 'failed' };
-}
-
-export async function recoverPendingSwitches(
-  ctx: StandbyEngineContext,
-): Promise<RecoverPendingSwitchesResult> {
-  const pendingDuties = await ctx.store.listDuties({ statuses: ['switching'], limit: 200 });
-  let recovered = 0;
-  let rolledBack = 0;
-  let pending = 0;
-
-  for (const duty of pendingDuties) {
-    const outcome = await resolveCompletedHandoverSessionId(ctx, duty);
-    if (outcome.status === 'in_flight') {
-      pending += 1;
-      continue;
-    }
-    if (outcome.status === 'failed') {
-      await rollbackPendingSwitch(ctx, duty);
-      rolledBack += 1;
-      continue;
-    }
-
-    const fromSessionId = duty.pendingFromSessionId ?? duty.originSessionId;
-    if (duty.pendingAction === 'return') {
-      await commitDurableReturn(ctx, {
-        duty,
-        fromSessionId,
-        toSessionId: outcome.toSessionId,
-      });
-    } else {
-      await commitDurableSwitch(ctx, {
-        duty,
-        action: duty.pendingReason === 'manual_switch' ? 'manual_switch' : 'auto_switch',
-        fromSessionId,
-        toSessionId: outcome.toSessionId,
-        target: {
-          channelKey: duty.pendingTargetChannelKey ?? duty.standbyChannelKey,
-          label: duty.pendingTargetLabel ?? duty.standbyLabel,
-          agent: duty.pendingTargetAgent ?? duty.standbyAgent,
-          provider: duty.pendingTargetProvider ?? duty.standbyProvider,
-          ...(duty.pendingTargetModel
-            ? { model: duty.pendingTargetModel }
-            : duty.standbyModel
-              ? { model: duty.standbyModel }
-              : {}),
-          ...(duty.pendingTargetEffort
-            ? { effort: duty.pendingTargetEffort }
-            : duty.standbyEffort
-              ? { effort: duty.standbyEffort }
-              : {}),
-        },
-        reason: duty.pendingReason ?? duty.lastReason ?? 'recovered_switch',
-        originLabel: duty.originLabel,
-        originChannelKey: duty.originChannelKey,
-      });
-    }
-    recovered += 1;
-  }
-
-  return { recovered, rolledBack, pending };
-}
 
 export async function readSessionIdleState(
   ctx: StandbyEngineContext,
@@ -431,14 +232,14 @@ export class StandbyRecoveryDriver {
     const { host, store, now } = this.ctx;
     const groups = host.sessionGroups;
     if (!groups) return;
-    const reconcile = async (duty: StandbyDuty) => {
-      if (!duty.groupId || (duty.status !== 'on_duty' && duty.status !== 'origin_recovered'))
-        return;
-      const current = await groups.getByGroupId(duty.groupId);
-      if (current?.activeSessionId === duty.standbySessionId) return;
+    const convergeDuty = async (
+      duty: StandbyDuty,
+      returned: boolean,
+      extraSessions: readonly string[] = [],
+    ) => {
+      if (duty.status !== 'on_duty' && duty.status !== 'origin_recovered') return;
       const updatedAt = new Date(now()).toISOString();
-      const returned = current?.activeSessionId === duty.originSessionId;
-      await store.updateDuty(
+      const updated = await store.updateDuty(
         duty.id,
         {
           updatedAt,
@@ -449,14 +250,65 @@ export class StandbyRecoveryDriver {
         },
         { status: duty.status, standbySessionId: duty.standbySessionId, updatedAt: duty.updatedAt },
       );
+      if (updated) {
+        await store.deleteRedirectsForSessions([
+          duty.originSessionId,
+          duty.standbySessionId,
+          ...extraSessions,
+        ]);
+      }
+    };
+    const reconcile = async (duty: StandbyDuty) => {
+      if (!duty.groupId || (duty.status !== 'on_duty' && duty.status !== 'origin_recovered'))
+        return;
+      const current = await groups.getByGroupId(duty.groupId);
+      if (current?.activeSessionId === duty.standbySessionId) return;
+      const returned = current?.activeSessionId === duty.originSessionId;
+      await convergeDuty(duty, returned);
     };
     for (const duty of await store.listActiveGroupDuties()) await reconcile(duty);
     this.unsubscribeGroup?.();
     this.unsubscribeGroup = host.registerSessionGroupSwitchHook?.({
-      onSwitched: async ({ groupId, fromSessionId }) => {
-        const duty = await store.getActiveDutyBySession(fromSessionId);
-        if (duty?.groupId !== groupId || duty.status === 'switching') return;
-        await reconcile(duty);
+      onSwitched: async ({ groupId, fromSessionId, toSessionId }) => {
+        const matched = new Map<string, StandbyDuty>();
+        const byFrom = await store.getActiveDutyBySession(fromSessionId);
+        if (byFrom && byFrom.groupId === groupId && byFrom.status !== 'switching') {
+          matched.set(byFrom.id, byFrom);
+        }
+        for (const groupDuty of await store.listActiveGroupDuties()) {
+          if (groupDuty.groupId === groupId && groupDuty.status !== 'switching') {
+            matched.set(groupDuty.id, groupDuty);
+          }
+        }
+        if (matched.size === 0) return;
+        for (const duty of matched.values()) {
+          if (toSessionId === duty.standbySessionId) continue;
+          await convergeDuty(duty, toSessionId === duty.originSessionId);
+        }
+        await this.scheduleNext();
+      },
+      onDissolved: async ({ groupId, promotedSessionId, previousMemberSessionIds }) => {
+        const matched = new Map<string, StandbyDuty>();
+        for (const groupDuty of await store.listActiveGroupDuties()) {
+          if (groupDuty.groupId === groupId && groupDuty.status !== 'switching') {
+            matched.set(groupDuty.id, groupDuty);
+          }
+        }
+        for (const sessionId of previousMemberSessionIds) {
+          const bySession = await store.getActiveDutyBySession(sessionId);
+          if (bySession && bySession.status !== 'switching') {
+            matched.set(bySession.id, bySession);
+          }
+        }
+        const redirectTargets = new Set<string>(previousMemberSessionIds);
+        for (const duty of matched.values()) {
+          redirectTargets.add(duty.originSessionId);
+          redirectTargets.add(duty.standbySessionId);
+          await convergeDuty(duty, promotedSessionId === duty.originSessionId, [
+            ...previousMemberSessionIds,
+          ]);
+        }
+        await store.deleteRedirectsForSessions([...redirectTargets]);
         await this.scheduleNext();
       },
     });
@@ -474,9 +326,10 @@ export class StandbyRecoveryDriver {
     const seq = ++this.scheduleSeq;
     this.clearTimer();
 
-    const [pending, workerDuty] = await Promise.all([
+    const [pending, workerDuty, switchingSample] = await Promise.all([
       this.ctx.store.listPendingRecoveryDuties(),
       this.ctx.store.getWorkerStandby(),
+      this.ctx.store.listSwitchingDuties({ limit: 1 }),
     ]);
     if (this.closed || seq !== this.scheduleSeq) return;
 
@@ -492,6 +345,12 @@ export class StandbyRecoveryDriver {
       const ms = Date.parse(workerDuty.nextRecoveryCheckAt);
       if (Number.isFinite(ms) && ms < earliestMs) {
         earliestMs = ms;
+      }
+    }
+    if (switchingSample.length > 0) {
+      const retryMs = this.ctx.now() + IN_FLIGHT_SWITCH_RETRY_DELAY_MS;
+      if (retryMs < earliestMs) {
+        earliestMs = retryMs;
       }
     }
     if (!Number.isFinite(earliestMs)) return;
@@ -514,6 +373,16 @@ export class StandbyRecoveryDriver {
       return;
     }
     const run = (async () => {
+      const switchingSample = await this.ctx.store.listSwitchingDuties({ limit: 1 });
+      if (!this.closed && switchingSample.length > 0) {
+        try {
+          await recoverPendingSwitches(this.ctx);
+        } catch (err) {
+          this.ctx.host.log('warn', 'pier.standby.due_switching_recovery_failed', {
+            code: err instanceof PierError ? err.code : 'due_switching_recovery_failed',
+          });
+        }
+      }
       const [policy, pending, workerDuty] = await Promise.all([
         this.ctx.store.getPolicy(),
         this.ctx.store.listPendingRecoveryDuties(),

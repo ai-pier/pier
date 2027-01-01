@@ -275,11 +275,17 @@ export interface CreateDigestEntryInput {
   createdAt?: string;
 }
 
+export interface ListDigestEntriesCursor {
+  createdAt: string;
+  id: string;
+}
+
 export interface ListDigestEntriesFilter {
   ownerId: string;
   captainId?: string;
   since?: string;
   limit?: number;
+  before?: ListDigestEntriesCursor;
 }
 
 export interface DigestArchiveStats {
@@ -522,7 +528,7 @@ export interface CaptainStore {
   ): MaybePromise<{ entry: CaptainDigestEntry; created: boolean }>;
   listDigestEntries(filter: ListDigestEntriesFilter): MaybePromise<CaptainDigestEntry[]>;
   countDigestEntries(
-    filter: Omit<ListDigestEntriesFilter, 'limit'>,
+    filter: Omit<ListDigestEntriesFilter, 'limit' | 'before'>,
   ): MaybePromise<DigestArchiveStats>;
   markDigestEntriesSeen(ownerId: string, captainId?: string): MaybePromise<number>;
 

@@ -16,6 +16,24 @@ export interface ListDutiesFilter {
   limit?: number;
 }
 
+export interface ListSwitchingDutiesOptions {
+  limit?: number;
+  afterId?: string;
+}
+
+export interface WorkerStandbyExpected {
+  /** Expect no active worker standby row (null). */
+  absent?: boolean;
+  dutyId?: string;
+  status?: StandbyWorkerDuty['status'];
+  revision?: number;
+}
+
+export interface CompareAndSetWorkerStandbyResult {
+  updated: boolean;
+  current: StandbyWorkerDuty | null;
+}
+
 export interface UpdateDutyPatch {
   standbySessionId?: string;
   standbyChannelKey?: string;
@@ -89,6 +107,7 @@ export interface StandbyStoreLike {
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
   listActiveGroupDuties(): StandbyDuty[] | Promise<StandbyDuty[]>;
   listPendingRecoveryDuties(): StandbyDuty[] | Promise<StandbyDuty[]>;
+  listSwitchingDuties(options?: ListSwitchingDutiesOptions): StandbyDuty[] | Promise<StandbyDuty[]>;
   getLatestStandaloneRedirect(
     fromSessionId: string,
   ):
@@ -96,6 +115,7 @@ export interface StandbyStoreLike {
     | undefined
     | Promise<{ targetSessionId: string; reason: string } | undefined>;
   upsertStandaloneRedirect(input: StandaloneRedirectWrite): void | Promise<void>;
+  deleteRedirectsForSessions(sessionIds: readonly string[]): number | Promise<number>;
   listDuties(filter?: ListDutiesFilter): StandbyDuty[] | Promise<StandbyDuty[]>;
   createDuty(duty: StandbyDuty): StandbyDuty | Promise<StandbyDuty>;
   claimDutyForSwitch(
@@ -123,5 +143,10 @@ export interface StandbyStoreLike {
     state: StandbyWorkerDuty | null,
     nowIso: string,
   ): StandbyWorkerDuty | null | Promise<StandbyWorkerDuty | null>;
+  compareAndSetWorkerStandby(
+    state: StandbyWorkerDuty | null,
+    nowIso: string,
+    expected: WorkerStandbyExpected,
+  ): CompareAndSetWorkerStandbyResult | Promise<CompareAndSetWorkerStandbyResult>;
   close(): void | Promise<void>;
 }

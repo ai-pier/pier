@@ -321,6 +321,8 @@ export async function executeDurableSwitch(
   } catch (err) {
     if (await shouldRollbackFailedSwitch(ctx, pendingDuty, requestId, params.fromSessionId)) {
       await rollbackPendingSwitch(ctx, pendingDuty);
+    } else {
+      ctx.scheduleRecoveryCheck();
     }
     throw err;
   }

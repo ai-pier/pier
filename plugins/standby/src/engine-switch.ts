@@ -172,7 +172,10 @@ export async function executeReturnLocked(
 
   let toSessionId: string;
   try {
-    const groupReturn = await tryReturnViaSessionGroup(ctx.host, duty, requestId);
+    const groupReturn =
+      duty.targetKind === 'session'
+        ? await tryReturnViaSessionGroup(ctx.host, duty, requestId)
+        : undefined;
     if (groupReturn) {
       toSessionId = groupReturn.toSessionId;
     } else {
@@ -191,6 +194,7 @@ export async function executeReturnLocked(
           ...(duty.originEffort && { effort: duty.originEffort }),
         },
         note: `原通道 ${duty.originLabel} 已恢复，正在将最新进展交接切回原号。`,
+        groupReason: 'standby_return',
         requestId,
         request,
       });
@@ -199,6 +203,8 @@ export async function executeReturnLocked(
   } catch (err) {
     if (await shouldRollbackFailedSwitch(ctx, claimed, requestId, duty.standbySessionId)) {
       await rollbackPendingSwitch(ctx, claimed);
+    } else {
+      ctx.scheduleRecoveryCheck();
     }
     throw err;
   }
@@ -438,17 +444,20 @@ export async function executeDismissReturn(
     let dismissedWorker = false;
     const worker = await ctx.store.getWorkerStandby();
     if (worker) {
-      await ctx.store.setWorkerStandby(
+      const cas = await ctx.store.compareAndSetWorkerStandby(
         { ...worker, dismissedReturnAt: nowIso, updatedAt: nowIso },
         nowIso,
+        { dutyId: worker.id, status: worker.status, revision: worker.revision },
       );
-      dismissedWorker = true;
-      await ctx.recordEvent({
-        kind: 'return_dismissed',
-        dutyId: worker.id,
-        originChannelKey: worker.originChannelKey,
-        reason: 'user_dismissed_return',
-      });
+      if (cas.updated) {
+        dismissedWorker = true;
+        await ctx.recordEvent({
+          kind: 'return_dismissed',
+          dutyId: worker.id,
+          originChannelKey: worker.originChannelKey,
+          reason: 'user_dismissed_return',
+        });
+      }
     }
     let lastDuty: StandbyDuty | undefined;
     if (input.dismissAll) {

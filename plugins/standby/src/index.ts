@@ -18,9 +18,12 @@ export { PostgresStandbyStore } from './store-postgres.ts';
 export type {
   StandbyStoreLike,
   ListDutiesFilter,
+  ListSwitchingDutiesOptions,
   UpdateDutyPatch,
   ClaimDutySwitchPatch,
   StandaloneRedirectWrite,
+  WorkerStandbyExpected,
+  CompareAndSetWorkerStandbyResult,
 } from './store-types.ts';
 export { StandbyEngine } from './engine.ts';
 export {

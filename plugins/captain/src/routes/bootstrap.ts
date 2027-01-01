@@ -274,21 +274,50 @@ export function registerCaptainBootstrapRoutes(
           unseenCount = digestStats.unseenCount;
           needsLook = digestStats.needsLook;
         } else {
-          const fullTodayRaw = await service.store.listDigestEntries({
-            ownerId,
-            ...(captain && { captainId: captain.id }),
-            since: digestSince,
-            limit: Math.min(digestStats.total, 1000),
-          });
-          const fullAuthorized = await filterAuthorizedDigestEntries({
-            acl,
-            captainById,
-            entries: fullTodayRaw,
-          });
-          todayCount = fullAuthorized.length;
-          unseenCount = fullAuthorized.filter((entry) => !entry.seen).length;
-          needsLook = fullAuthorized.some((entry) => entry.needsLook && !entry.seen);
-          visibleAuthorizedDigest = fullAuthorized.slice(0, digestLimit);
+          // Paginate through all today's digest rows in bounded batches (500/page)
+          // using keyset cursor so restricted principals get exact counts even above 1000 rows.
+          const PAGE_SIZE = 500;
+          let count = 0;
+          let unseen = 0;
+          let anyNeedsLook = false;
+          const visible: CaptainDigestEntry[] = [];
+          let cursor: { createdAt: string; id: string } | undefined;
+
+          while (true) {
+            const batch = await service.store.listDigestEntries({
+              ownerId,
+              ...(captain && { captainId: captain.id }),
+              since: digestSince,
+              limit: PAGE_SIZE,
+              ...(cursor && { before: cursor }),
+            });
+            if (batch.length === 0) break;
+
+            const authorizedBatch = await filterAuthorizedDigestEntries({
+              acl,
+              captainById,
+              entries: batch,
+            });
+            count += authorizedBatch.length;
+            for (const entry of authorizedBatch) {
+              if (!entry.seen) {
+                unseen += 1;
+                if (entry.needsLook) anyNeedsLook = true;
+              }
+              if (visible.length < digestLimit) {
+                visible.push(entry);
+              }
+            }
+
+            if (batch.length < PAGE_SIZE) break;
+            const last = batch[batch.length - 1]!;
+            cursor = { createdAt: last.createdAt, id: last.id };
+          }
+
+          todayCount = count;
+          unseenCount = unseen;
+          needsLook = anyNeedsLook;
+          visibleAuthorizedDigest = visible;
         }
       }
 

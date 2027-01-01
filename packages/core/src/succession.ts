@@ -101,7 +101,7 @@ export interface InspectSessionSuccessionInput {
 
 export type InspectSessionSuccessionResult =
   | { status: 'completed'; toSessionId: string; groupId?: string }
-  | { status: 'needs_resume'; toSessionId: string; groupId?: string }
+  | { status: 'needs_resume'; toSessionId?: string; groupId?: string }
   | { status: 'in_flight'; groupId?: string }
   | { status: 'failed'; reason?: string; groupId?: string }
   | { status: 'not_found' };

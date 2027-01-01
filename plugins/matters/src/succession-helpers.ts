@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  nativeProviderId,
   PierError,
   type Agent,
   type Detail,
@@ -10,6 +11,7 @@ import type {
   InspectSessionSuccessionInput,
   InspectSessionSuccessionResult,
   PierPluginServerHost,
+  SessionSuccessionTargetOverride,
 } from '@ai-pier/core/plugin';
 import type { DeliveryReceipt } from './delivery-receipt.ts';
 import { formatHandoverCard, type HandoverMemorySummary } from './handover-types.ts';
@@ -391,4 +393,84 @@ export async function inspectMatterSuccession(
     };
   }
   return { status: 'not_found' };
+}
+
+function normalizeProviderForMatch(provider?: string | null): string {
+  const trimmed = provider?.trim();
+  return trimmed || nativeProviderId;
+}
+
+/**
+ * Finds an existing dormant member inside the coordinator's logical SessionGroup
+ * that already runs on the exact requested `targetOverride` channel so escape
+ * standbys/returns can hand over without cloning redundant sessions while still
+ * executing the full authoritative Matters coordinator handover transaction.
+ */
+export async function findReusableSessionGroupMemberForSuccession(
+  host: PierPluginServerHost,
+  store: MattersStoreLike,
+  matterId: string,
+  fromSessionId: string,
+  targetOverride: SessionSuccessionTargetOverride,
+): Promise<string | undefined> {
+  if (!host.sessionGroups) return undefined;
+  const group = await host.sessionGroups.getBySessionId(fromSessionId);
+  if (!group || group.memberSessionIds.length < 2) return undefined;
+
+  let expectedAgent = targetOverride.agent?.trim();
+  if (!expectedAgent) {
+    try {
+      expectedAgent = (await host.readSessionConfiguration(fromSessionId)).session.agent;
+    } catch (err) {
+      host.log('debug', 'pier.matters.succession_group_reuse_from_config_failed', {
+        sessionId: fromSessionId,
+        code: err instanceof PierError ? err.code : 'read_config_failed',
+      });
+      return undefined;
+    }
+  }
+  const hasExplicitProvider = targetOverride.provider !== undefined;
+  const expectedProvider = hasExplicitProvider
+    ? normalizeProviderForMatch(targetOverride.provider)
+    : undefined;
+  const expectedModel = targetOverride.model?.trim();
+
+  for (const memberId of group.memberSessionIds) {
+    if (memberId === fromSessionId) continue;
+    const binding = await store.getBinding(memberId, matterId);
+    if (binding?.workState === 'archived') continue;
+    const protection = await host.readSessionProtection?.(memberId);
+    if (protection?.preventGrouping) continue;
+
+    let cfg: Awaited<ReturnType<PierPluginServerHost['readSessionConfiguration']>>;
+    try {
+      cfg = await host.readSessionConfiguration(memberId);
+    } catch (err) {
+      host.log('debug', 'pier.matters.succession_group_reuse_member_config_failed', {
+        sessionId: memberId,
+        code: err instanceof PierError ? err.code : 'read_config_failed',
+      });
+      continue;
+    }
+    if (cfg.session.agent !== expectedAgent) continue;
+    if (
+      expectedProvider !== undefined &&
+      normalizeProviderForMatch(cfg.provider ?? cfg.session.provider) !== expectedProvider
+    ) {
+      continue;
+    }
+    if (expectedModel && cfg.replySelection?.model !== expectedModel) continue;
+
+    try {
+      await host.readSession(memberId, 1);
+    } catch (err) {
+      host.log('debug', 'pier.matters.succession_group_reuse_member_unreadable', {
+        sessionId: memberId,
+        code: err instanceof PierError ? err.code : 'read_session_failed',
+      });
+      continue;
+    }
+    return memberId;
+  }
+  return undefined;
 }

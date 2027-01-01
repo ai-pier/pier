@@ -197,6 +197,10 @@ export class SqliteCaptainTriagePolicyRepo {
       clauses.push('created_at >= ?');
       params.push(filter.since);
     }
+    if (filter.before) {
+      clauses.push('(created_at < ? OR (created_at = ? AND id < ?))');
+      params.push(filter.before.createdAt, filter.before.createdAt, filter.before.id);
+    }
     const limit = Math.max(1, Math.min(1000, filter.limit ?? 50));
     params.push(limit);
     const rows = this.db
@@ -210,7 +214,9 @@ export class SqliteCaptainTriagePolicyRepo {
     return rows.map(mapDigestArchiveRow);
   }
 
-  countDigestEntries(filter: Omit<ListDigestEntriesFilter, 'limit'>): DigestArchiveStats {
+  countDigestEntries(
+    filter: Omit<ListDigestEntriesFilter, 'limit' | 'before'>,
+  ): DigestArchiveStats {
     const clauses: string[] = ['owner_id = ?'];
     const params: string[] = [filter.ownerId];
     if (filter.captainId) {
@@ -436,6 +442,15 @@ export class PostgresCaptainTriagePolicyRepo {
       params.push(filter.since);
       clauses.push(`created_at >= $${params.length}`);
     }
+    if (filter.before) {
+      params.push(filter.before.createdAt);
+      const createdParam = params.length;
+      params.push(filter.before.id);
+      const idParam = params.length;
+      clauses.push(
+        `(created_at < $${createdParam} OR (created_at = $${createdParam} AND id < $${idParam}))`,
+      );
+    }
     const limit = Math.max(1, Math.min(1000, filter.limit ?? 50));
     params.push(limit);
     const res = await this.db.query<RawDigestArchiveRow>(
@@ -449,7 +464,7 @@ export class PostgresCaptainTriagePolicyRepo {
   }
 
   async countDigestEntries(
-    filter: Omit<ListDigestEntriesFilter, 'limit'>,
+    filter: Omit<ListDigestEntriesFilter, 'limit' | 'before'>,
   ): Promise<DigestArchiveStats> {
     const clauses: string[] = ['owner_id = $1'];
     const params: unknown[] = [filter.ownerId];

@@ -63,6 +63,7 @@ export interface StandbyLinkedRecipe {
 
 export interface StandbyWorkerDuty {
   id: string;
+  revision: number;
   status: 'on_duty' | 'origin_recovered';
   primaryRecipeId?: string;
   primaryRecipeName?: string;
