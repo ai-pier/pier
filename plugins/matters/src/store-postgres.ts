@@ -24,6 +24,11 @@ import {
   getBootstrapOperationPostgres,
   upsertBootstrapOperationPostgres,
 } from './store-bootstrap-ops.ts';
+import {
+  listPendingSessionGroupSyncsPostgres,
+  markSessionGroupSyncCompletedPostgres,
+  recordPendingSessionGroupSyncPostgres,
+} from './store-session-group-sync.ts';
 import type { PluginPostgresDatabaseContext, PluginSqlExecutor } from '@ai-pier/core/plugin';
 import {
   compareMatterTimestamps,
@@ -1368,5 +1373,27 @@ export class PostgresMattersStore
   }) {
     this.ensureOpen();
     return upsertBootstrapOperationPostgres(this.db, input);
+  }
+
+  async recordPendingSessionGroupSync(input: {
+    operationId: string;
+    matterId: string;
+    matterTitle: string;
+    demotedSessionIds: readonly string[];
+    toSessionId: string;
+    reason: string;
+  }) {
+    this.ensureOpen();
+    return recordPendingSessionGroupSyncPostgres(this.db, input);
+  }
+
+  async listPendingSessionGroupSyncs() {
+    this.ensureOpen();
+    return listPendingSessionGroupSyncsPostgres(this.db);
+  }
+
+  async markSessionGroupSyncCompleted(operationId: string) {
+    this.ensureOpen();
+    await markSessionGroupSyncCompletedPostgres(this.db, operationId);
   }
 }

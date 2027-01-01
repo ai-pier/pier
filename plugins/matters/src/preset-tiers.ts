@@ -1,5 +1,21 @@
-import type { CollaborationRecipeSlotSummary } from '@ai-pier/core/plugin';
+import type { Agent, TrustDomain } from '@ai-pier/core';
 import type { MatterSettings, ProfileRole } from './model.ts';
+
+export interface CollaborationRecipeSlotSummary {
+  readonly agent?: Agent;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+export interface CollaborationRecipeOption {
+  readonly id: string;
+  readonly name: string;
+  readonly source: 'recommended' | 'custom' | 'official';
+  readonly lead?: CollaborationRecipeSlotSummary;
+  readonly worker?: CollaborationRecipeSlotSummary;
+  readonly trustDomain?: TrustDomain;
+}
 
 export type DispatchProfilesMap = MatterSettings['dispatchProfiles'];
 

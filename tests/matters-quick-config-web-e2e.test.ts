@@ -303,14 +303,15 @@ test('Scenario B (Matters + mock ProviderExtension + mock footer slot): quick gr
 
           function syncOptions(nextCtx) {
             ctx = nextCtx;
+            const payload = ctx.payload || {};
             const prev = linkedId;
             select.replaceChildren();
             const noneOpt = document.createElement('option');
             noneOpt.value = '';
             noneOpt.textContent = '未关联';
             select.append(noneOpt);
-            for (const r of ctx.recipes || []) {
-              if (r.id === ctx.activeRecipeId) continue;
+            for (const r of payload.recipes || []) {
+              if (r.id === payload.activeRecipeId) continue;
               const opt = document.createElement('option');
               opt.value = r.id;
               opt.textContent = r.name;
@@ -325,7 +326,7 @@ test('Scenario B (Matters + mock ProviderExtension + mock footer slot): quick gr
 
           select.addEventListener('change', () => {
             linkedId = select.value;
-            ctx.onLinkedStandbyChange?.(linkedId || undefined);
+            ctx.payload?.onLinkedRecipeChange?.(linkedId || undefined);
           });
 
           syncOptions(initialCtx);

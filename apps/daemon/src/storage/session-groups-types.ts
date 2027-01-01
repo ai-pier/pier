@@ -21,6 +21,25 @@ export interface SessionGroupBeforeCommitContext {
   readonly toSessionId: string;
 }
 
+export type SessionGroupSyncIntentKind = 'switched' | 'dissolved';
+
+export interface SessionGroupSyncIntent {
+  readonly operationId: string;
+  readonly eventKind: SessionGroupSyncIntentKind;
+  readonly groupId: string;
+  readonly fromSessionId: string;
+  readonly toSessionId?: string;
+  readonly removedSessionId?: string;
+  readonly promotedSessionId?: string;
+  readonly previousActiveSessionId?: string;
+  readonly memberSessionIds: readonly string[];
+  readonly previousGroup?: SessionGroup;
+  readonly nextGroup?: SessionGroup;
+  readonly reason?: string;
+  readonly requestId?: string;
+  readonly createdAt: string;
+}
+
 export interface SessionGroupSwitchStorageOptions extends SessionGroupSwitchInput {
   readonly beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
 }
@@ -33,6 +52,10 @@ export interface SessionGroupSwitchStorageResult {
 
 export interface SessionGroupDetachStorageOptions extends SessionGroupDetachInput {
   readonly beforeCommit?: (ctx: SessionGroupBeforeCommitContext) => void | Promise<void>;
+}
+
+export interface SessionGroupDetachStorageResult extends SessionGroupDetachResult {
+  readonly previousGroup: SessionGroup;
 }
 
 export interface SessionGroupStorage {
@@ -54,8 +77,10 @@ export interface SessionGroupStorage {
     groupId: string,
     sessionId: string,
     options?: SessionGroupDetachStorageOptions,
-  ): Promise<SessionGroupDetachResult>;
+  ): Promise<SessionGroupDetachStorageResult>;
   updateTitle(groupId: string, title: string | null): Promise<SessionGroup | undefined>;
+  listPendingSyncIntents(groupId?: string): Promise<SessionGroupSyncIntent[]>;
+  markSyncIntentCompleted(operationId: string): Promise<void>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
 }

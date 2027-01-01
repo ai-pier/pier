@@ -103,15 +103,36 @@ export interface SessionGroupSwitchContext {
   readonly group: SessionGroup;
   readonly reason?: string;
   readonly requestId?: string;
+  /** Optional HTTP request passed from REST routes for caller-scoped authorization. */
+  readonly authRequest?: unknown;
+  /** True when initiated by an internal daemon/plugin system workflow without an external HTTP caller. */
+  readonly internalSystem?: boolean;
 }
 
 export interface SessionGroupSwitchedContext extends SessionGroupSwitchContext {
   readonly nextGroup: SessionGroup;
+  /** Durable idempotency key for post-commit synchronization and restart replay. */
+  readonly operationId: string;
+}
+
+export interface SessionGroupDissolvedContext {
+  readonly groupId: string;
+  readonly removedSessionId: string;
+  readonly promotedSessionId?: string;
+  readonly previousMemberSessionIds: readonly string[];
+  readonly previousActiveSessionId: string;
+  readonly reason?: string;
+  /** Durable idempotency key for post-commit dissolution replay. */
+  readonly operationId: string;
 }
 
 export interface SessionGroupSwitchHook {
+  /** Strictly read-only pre-commit guard (authorization and invariant checks). Must not mutate external state. */
   beforeSwitch?(ctx: SessionGroupSwitchContext): void | Promise<void>;
+  /** Post-commit notification invoked after durable commit and replayed on restart until completed. */
   onSwitched?(ctx: SessionGroupSwitchedContext): void | Promise<void>;
+  /** Post-commit notification invoked when a group dissolves (<= 1 member remaining) and replayed until completed. */
+  onDissolved?(ctx: SessionGroupDissolvedContext): void | Promise<void>;
 }
 
 export interface LogicalTargetResolution {
@@ -133,6 +154,9 @@ export interface SessionGroupCreateOrJoinInput {
   readonly memberSessionIds: readonly string[];
   readonly activateSessionId?: string;
   readonly reason?: string;
+  readonly requestId?: string;
+  readonly authRequest?: unknown;
+  readonly internalSystem?: boolean;
 }
 
 export interface SessionGroupSwitchInput {
@@ -140,6 +164,8 @@ export interface SessionGroupSwitchInput {
   readonly expectedRevision?: number;
   readonly reason?: string;
   readonly requestId?: string;
+  readonly authRequest?: unknown;
+  readonly internalSystem?: boolean;
 }
 
 export interface SessionGroupDetachInput {
@@ -147,6 +173,9 @@ export interface SessionGroupDetachInput {
   readonly promoteSessionId?: string;
   readonly strictPromote?: boolean;
   readonly reason?: string;
+  readonly requestId?: string;
+  readonly authRequest?: unknown;
+  readonly internalSystem?: boolean;
 }
 
 export interface SessionGroupDetachResult {

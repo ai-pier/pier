@@ -1,12 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import {
-  PierError,
-  type SessionGroup,
-  type SessionGroupCreateOrJoinInput,
-  type SessionGroupDetachResult,
-} from '@ai-pier/core';
+import { PierError, type SessionGroup, type SessionGroupCreateOrJoinInput } from '@ai-pier/core';
 import type { PgRunner } from './postgres.ts';
-import type { PostgresMigration, PostgresTableNames } from './postgres-schema.ts';
 import type { SqlExecutor } from './types.ts';
 import {
   AsyncMutex,
@@ -16,9 +10,11 @@ import {
   normalizeSessionGroupId,
   type SessionGroupBeforeCommitContext,
   type SessionGroupDetachStorageOptions,
+  type SessionGroupDetachStorageResult,
   type SessionGroupStorage,
   type SessionGroupSwitchStorageOptions,
   type SessionGroupSwitchStorageResult,
+  type SessionGroupSyncIntent,
 } from './session-groups-types.ts';
 import {
   assertSwitchActivePreconditions,
@@ -32,69 +28,46 @@ import {
   type StoredHandoffRow,
   type StoredMemberRow,
 } from './session-groups-logic.ts';
+import {
+  buildDissolveSyncIntents,
+  collectCreateOrJoinTransitions,
+  makeSwitchedIntentRecord,
+} from './session-groups-sync.ts';
+import {
+  LockDiscoveryRetryError,
+  buildSessionGroupsMigration,
+  executePostgresCreateOrJoinTx,
+  insertPostgresSyncIntents,
+  listPostgresPendingSyncIntents,
+  markPostgresSyncIntentCompleted,
+  type PgSessionGroupTables,
+} from './postgres-session-groups-intents.ts';
+
+export { buildSessionGroupsMigration };
 
 type PgGroupRow = StoredGroupRow & Record<string, unknown>;
 type PgMemberRow = StoredMemberRow & Record<string, unknown>;
 type PgHandoffRow = StoredHandoffRow & Record<string, unknown>;
 
-export function buildSessionGroupsMigration(
-  resolveTables: (
-    rawSchema: string,
-  ) => Pick<PostgresTableNames, 'sessionGroups' | 'sessionGroupMembers' | 'sessionGroupHandoffs'>,
-): PostgresMigration {
-  return {
-    version: 25,
-    name: '025_session_groups',
-    statements(rawSchema: string): readonly string[] {
-      const t = resolveTables(rawSchema);
-      return [
-        `CREATE TABLE IF NOT EXISTS ${t.sessionGroups} (
-          group_id TEXT PRIMARY KEY,
-          title TEXT,
-          active_session_id TEXT NOT NULL UNIQUE,
-          revision INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL,
-          updated_at TEXT NOT NULL
-        )`,
-        `CREATE TABLE IF NOT EXISTS ${t.sessionGroupMembers} (
-          session_id TEXT PRIMARY KEY,
-          group_id TEXT NOT NULL REFERENCES ${t.sessionGroups}(group_id) ON DELETE CASCADE,
-          joined_at TEXT NOT NULL,
-          order_index INTEGER NOT NULL
-        )`,
-        `CREATE INDEX IF NOT EXISTS pier_session_group_members_group_order_idx
-          ON ${t.sessionGroupMembers}(group_id, order_index)`,
-        `CREATE TABLE IF NOT EXISTS ${t.sessionGroupHandoffs} (
-          id TEXT PRIMARY KEY,
-          group_id TEXT NOT NULL REFERENCES ${t.sessionGroups}(group_id) ON DELETE CASCADE,
-          from_session_id TEXT NOT NULL,
-          to_session_id TEXT NOT NULL,
-          reason TEXT,
-          request_id TEXT,
-          created_at TEXT NOT NULL
-        )`,
-        `CREATE INDEX IF NOT EXISTS pier_session_group_handoffs_group_created_idx
-          ON ${t.sessionGroupHandoffs}(group_id, created_at DESC, id DESC)`,
-      ];
-    },
-  };
+function pgErrorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error && typeof error.code === 'string') {
+    return error.code;
+  }
+  return undefined;
 }
 
+/**
+ * PostgreSQL SessionGroup storage enforcing a strict global lock order across all
+ * write transactions to prevent cross-connection deadlocks (P1-7):
+ *   1. Always lock `session_groups` rows FIRST (`ORDER BY group_id ASC FOR UPDATE`).
+ *   2. Always lock/mutate `session_group_members` rows SECOND (`ORDER BY session_id ASC FOR UPDATE`).
+ */
 export class PostgresSessionGroupStorage implements SessionGroupStorage {
   private readonly runner: PgRunner;
   private readonly mutex = new AsyncMutex();
-  private readonly tables: Pick<
-    PostgresTableNames,
-    'sessionGroups' | 'sessionGroupMembers' | 'sessionGroupHandoffs'
-  >;
+  private readonly tables: PgSessionGroupTables;
 
-  constructor(
-    runner: PgRunner,
-    tables: Pick<
-      PostgresTableNames,
-      'sessionGroups' | 'sessionGroupMembers' | 'sessionGroupHandoffs'
-    >,
-  ) {
+  constructor(runner: PgRunner, tables: PgSessionGroupTables) {
     this.runner = runner;
     this.tables = tables;
   }
@@ -134,7 +107,17 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
       [groupId],
     );
     const row = res.rows[0];
-    return row ? this.hydrateRow(exec, row) : undefined;
+    if (!row) return undefined;
+    if (forUpdate) {
+      await exec.query(
+        `SELECT session_id FROM ${this.tables.sessionGroupMembers}
+         WHERE group_id = $1
+         ORDER BY session_id ASC
+         FOR UPDATE`,
+        [groupId],
+      );
+    }
+    return this.hydrateRow(exec, row);
   }
 
   private async pruneHandoffs(exec: SqlExecutor, groupId: string): Promise<void> {
@@ -187,15 +170,16 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
     },
   ): Promise<SessionGroup> {
     const norm = normalizeCreateOrJoinInput(input);
+    const requestId = normalizeGroupRequestId(input.requestId);
+    const sortedMemberIds = [...norm.orderedMemberIds].sort();
+
     return this.mutex.run(async () => {
       const preExistingGroupIds = new Set<string>();
-      for (const sid of norm.orderedMemberIds) {
-        const res = await this.runner.query<{ group_id: string }>(
-          `SELECT group_id FROM ${this.tables.sessionGroupMembers} WHERE session_id = $1`,
-          [sid],
-        );
-        if (res.rows[0]) preExistingGroupIds.add(res.rows[0].group_id);
-      }
+      const preMemberRes = await this.runner.query<{ group_id: string }>(
+        `SELECT group_id FROM ${this.tables.sessionGroupMembers} WHERE session_id = ANY($1::text[])`,
+        [sortedMemberIds],
+      );
+      for (const row of preMemberRes.rows) preExistingGroupIds.add(row.group_id);
       const preTargetGroupId = resolveCreateOrJoinTargetGroup(
         preExistingGroupIds,
         norm.requestedGroupId,
@@ -203,117 +187,50 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
       const preExistingGroup = preTargetGroupId
         ? await this.readGroup(this.runner, preTargetGroupId)
         : undefined;
-      if (
-        preExistingGroup &&
-        norm.activateSessionId &&
-        norm.activateSessionId !== preExistingGroup.activeSessionId &&
-        input.beforeCommit
-      ) {
-        await input.beforeCommit({
-          group: preExistingGroup,
-          fromSessionId: preExistingGroup.activeSessionId,
-          toSessionId: norm.activateSessionId,
-        });
+      const prospectiveGroupId = preTargetGroupId ?? normalizeSessionGroupId();
+      const plannedTransitions = collectCreateOrJoinTransitions(
+        preExistingGroup,
+        norm,
+        prospectiveGroupId,
+        new Date().toISOString(),
+      );
+      if (input.beforeCommit) {
+        for (const transition of plannedTransitions) {
+          await input.beforeCommit(transition);
+        }
       }
 
-      return this.runner.transaction(async (tx) => {
-        const existingGroupIds = new Set<string>();
-        for (const sid of norm.orderedMemberIds) {
-          const res = await tx.query<{ group_id: string }>(
-            `SELECT group_id FROM ${this.tables.sessionGroupMembers} WHERE session_id = $1 FOR UPDATE`,
-            [sid],
+      const maxAttempts = 3;
+      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+        try {
+          return await this.runner.transaction((tx) =>
+            executePostgresCreateOrJoinTx(
+              tx,
+              this.tables,
+              {
+                readGroup: (exec, gid, forUpdate) => this.readGroup(exec, gid, forUpdate),
+                pruneHandoffs: (exec, gid) => this.pruneHandoffs(exec, gid),
+              },
+              { norm, sortedMemberIds, prospectiveGroupId, requestId },
+            ),
           );
-          if (res.rows[0]) existingGroupIds.add(res.rows[0].group_id);
-        }
-        const targetGroupId = resolveCreateOrJoinTargetGroup(
-          existingGroupIds,
-          norm.requestedGroupId,
-        );
-        const existingGroup = targetGroupId
-          ? await this.readGroup(tx, targetGroupId, true)
-          : undefined;
-        const now = new Date().toISOString();
-
-        if (existingGroup && targetGroupId) {
-          const existingMembers = new Set(existingGroup.memberSessionIds);
-          let nextOrder =
-            existingGroup.members.reduce((max, m) => Math.max(max, m.orderIndex), -1) + 1;
-          let mutated = false;
-          for (const sid of norm.orderedMemberIds) {
-            if (existingMembers.has(sid)) continue;
-            await tx.query(
-              `INSERT INTO ${this.tables.sessionGroupMembers} (session_id, group_id, joined_at, order_index)
-               VALUES ($1, $2, $3, $4)`,
-              [sid, targetGroupId, now, nextOrder++],
-            );
-            mutated = true;
+        } catch (error) {
+          const code = pgErrorCode(error);
+          if (error instanceof LockDiscoveryRetryError && attempt < maxAttempts) {
+            continue;
           }
-          const nextActive = norm.activateSessionId ?? existingGroup.activeSessionId;
-          const activeChanged = nextActive !== existingGroup.activeSessionId;
-          const titleChanged = norm.title !== undefined && norm.title !== existingGroup.title;
-          if (mutated || activeChanged || titleChanged) {
-            await tx.query(
-              `UPDATE ${this.tables.sessionGroups}
-               SET active_session_id = $1, title = COALESCE($2, title), revision = revision + 1, updated_at = $3
-               WHERE group_id = $4`,
-              [nextActive, norm.title ?? null, now, targetGroupId],
+          if (code === '23505') {
+            if (attempt < maxAttempts) continue;
+            throw new PierError(
+              'session_group_member_conflict',
+              '目标会话已归属其他逻辑会话组，单会话最多归属 1 个组。',
+              409,
             );
-            if (activeChanged) {
-              await tx.query(
-                `INSERT INTO ${this.tables.sessionGroupHandoffs} (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
-                 VALUES ($1, $2, $3, $4, $5, NULL, $6)`,
-                [
-                  randomUUID(),
-                  targetGroupId,
-                  existingGroup.activeSessionId,
-                  nextActive,
-                  norm.reason ?? 'member_joined_active',
-                  now,
-                ],
-              );
-              await this.pruneHandoffs(tx, targetGroupId);
-            }
           }
-          return (await this.readGroup(tx, targetGroupId))!;
+          throw error;
         }
-
-        if (norm.orderedMemberIds.length < 2) {
-          throw new PierError(
-            'invalid_request',
-            '创建逻辑会话组至少需要 2 个不同的会话成员。',
-            400,
-          );
-        }
-        const newGroupId = targetGroupId ?? normalizeSessionGroupId();
-        const effectiveActiveId = norm.activateSessionId ?? norm.initialActiveId;
-        await tx.query(
-          `INSERT INTO ${this.tables.sessionGroups} (group_id, title, active_session_id, revision, created_at, updated_at)
-           VALUES ($1, $2, $3, 1, $4, $5)`,
-          [newGroupId, norm.title ?? null, effectiveActiveId, now, now],
-        );
-        for (let orderIndex = 0; orderIndex < norm.orderedMemberIds.length; orderIndex++) {
-          await tx.query(
-            `INSERT INTO ${this.tables.sessionGroupMembers} (session_id, group_id, joined_at, order_index)
-             VALUES ($1, $2, $3, $4)`,
-            [norm.orderedMemberIds[orderIndex], newGroupId, now, orderIndex],
-          );
-        }
-        if (effectiveActiveId !== norm.initialActiveId) {
-          await tx.query(
-            `INSERT INTO ${this.tables.sessionGroupHandoffs} (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, $6)`,
-            [
-              randomUUID(),
-              newGroupId,
-              norm.initialActiveId,
-              effectiveActiveId,
-              norm.reason ?? 'group_created_active',
-              now,
-            ],
-          );
-        }
-        return (await this.readGroup(tx, newGroupId))!;
-      });
+      }
+      throw new PierError('session_group_conflict', '逻辑会话组并发冲突，请刷新后重试。', 409);
     });
   }
 
@@ -378,6 +295,7 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
           );
         }
         const now = new Date().toISOString();
+        const handoffId = randomUUID();
         await tx.query(
           `UPDATE ${this.tables.sessionGroups}
            SET active_session_id = $1, revision = revision + 1, updated_at = $2
@@ -388,7 +306,7 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
           `INSERT INTO ${this.tables.sessionGroupHandoffs} (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
           [
-            randomUUID(),
+            handoffId,
             cleanGroupId,
             fromSessionId,
             toSessionId,
@@ -398,7 +316,22 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
           ],
         );
         await this.pruneHandoffs(tx, cleanGroupId);
-        return { group: (await this.readGroup(tx, cleanGroupId))!, changed: true, fromSessionId };
+        const nextGroup = (await this.readGroup(tx, cleanGroupId))!;
+        await insertPostgresSyncIntents(tx, this.tables.sessionGroupSyncIntents, [
+          makeSwitchedIntentRecord({
+            operationId: requestId ?? handoffId,
+            groupId: cleanGroupId,
+            fromSessionId,
+            toSessionId,
+            memberSessionIds: nextGroup.memberSessionIds,
+            previousGroup: locked,
+            nextGroup,
+            reason,
+            requestId,
+            createdAt: now,
+          }),
+        ]);
+        return { group: nextGroup, changed: true, fromSessionId };
       });
     });
   }
@@ -407,10 +340,11 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
     groupId: string,
     rawSessionId: string,
     options?: SessionGroupDetachStorageOptions,
-  ): Promise<SessionGroupDetachResult> {
+  ): Promise<SessionGroupDetachStorageResult> {
     const cleanGroupId = groupId.trim();
     const sessionId = assertValidGroupSessionId(rawSessionId);
     const reason = normalizeGroupReason(options?.reason);
+    const requestId = normalizeGroupRequestId(options?.requestId);
 
     return this.mutex.run(async () => {
       const plan = planDetachTransition(
@@ -428,6 +362,7 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
       }
 
       return this.runner.transaction(async (tx) => {
+        // Strict lock order: readGroup(..., true) locks session_groups FIRST, then session_group_members ASC.
         const locked = await this.readGroup(tx, cleanGroupId, true);
         if (!locked) throw new PierError('session_group_not_found', '逻辑会话组不存在。', 404);
         if (locked.revision !== plan.current.revision) {
@@ -445,17 +380,36 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
         }
         const now = new Date().toISOString();
         const remainingAfter = locked.members.filter((m) => m.sessionId !== sessionId);
+        const effectiveReason = reason ?? 'member_detached';
         if (remainingAfter.length <= 1) {
           await tx.query(`DELETE FROM ${this.tables.sessionGroups} WHERE group_id = $1`, [
             cleanGroupId,
           ]);
+          await insertPostgresSyncIntents(
+            tx,
+            this.tables.sessionGroupSyncIntents,
+            buildDissolveSyncIntents({
+              groupId: cleanGroupId,
+              removedSessionId: sessionId,
+              isDetachingActive: plan.isDetachingActive,
+              promotedSessionId: plan.promotedSessionId,
+              previousGroup: locked,
+              remainingMemberIds: remainingAfter.map((m) => m.sessionId),
+              reason: effectiveReason,
+              requestId,
+              createdAt: now,
+            }),
+          );
           return {
             dissolved: true,
             ...(plan.promotedSessionId && { promotedSessionId: plan.promotedSessionId }),
             removedSessionId: sessionId,
+            previousGroup: locked,
           };
         }
+        let handoffId: string | undefined;
         if (plan.isDetachingActive && plan.promotedSessionId) {
+          handoffId = randomUUID();
           await tx.query(
             `UPDATE ${this.tables.sessionGroups}
              SET active_session_id = $1, revision = revision + 1, updated_at = $2
@@ -464,13 +418,14 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
           );
           await tx.query(
             `INSERT INTO ${this.tables.sessionGroupHandoffs} (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
-             VALUES ($1, $2, $3, $4, $5, NULL, $6)`,
+             VALUES ($1, $2, $3, $4, $5, $6, $7)`,
             [
-              randomUUID(),
+              handoffId,
               cleanGroupId,
               sessionId,
               plan.promotedSessionId,
-              reason ?? 'member_detached',
+              effectiveReason,
+              requestId ?? null,
               now,
             ],
           );
@@ -485,11 +440,29 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
           `DELETE FROM ${this.tables.sessionGroupMembers} WHERE group_id = $1 AND session_id = $2`,
           [cleanGroupId, sessionId],
         );
+        const updated = (await this.readGroup(tx, cleanGroupId))!;
+        if (plan.isDetachingActive && plan.promotedSessionId) {
+          await insertPostgresSyncIntents(tx, this.tables.sessionGroupSyncIntents, [
+            makeSwitchedIntentRecord({
+              operationId: requestId ?? handoffId,
+              groupId: cleanGroupId,
+              fromSessionId: sessionId,
+              toSessionId: plan.promotedSessionId,
+              memberSessionIds: updated.memberSessionIds,
+              previousGroup: locked,
+              nextGroup: updated,
+              reason: effectiveReason,
+              requestId,
+              createdAt: now,
+            }),
+          ]);
+        }
         return {
           dissolved: false,
-          group: (await this.readGroup(tx, cleanGroupId))!,
+          group: updated,
           ...(plan.promotedSessionId && { promotedSessionId: plan.promotedSessionId }),
           removedSessionId: sessionId,
+          previousGroup: locked,
         };
       });
     });
@@ -508,6 +481,22 @@ export class PostgresSessionGroupStorage implements SessionGroupStorage {
       );
       return this.readGroup(tx, cleanGroupId);
     });
+  }
+
+  async listPendingSyncIntents(groupId?: string): Promise<SessionGroupSyncIntent[]> {
+    return listPostgresPendingSyncIntents(
+      this.runner,
+      this.tables.sessionGroupSyncIntents,
+      groupId,
+    );
+  }
+
+  async markSyncIntentCompleted(operationId: string): Promise<void> {
+    await markPostgresSyncIntentCompleted(
+      this.runner,
+      this.tables.sessionGroupSyncIntents,
+      operationId,
+    );
   }
 
   async ping(): Promise<boolean> {

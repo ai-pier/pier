@@ -18,11 +18,16 @@ import { computeQueueRequestDigest } from '../session-queue-types.ts';
 import { sessionStream } from '../stream-callback.ts';
 import type { ServerRuntime } from '../server.ts';
 import { resolveSendNowIfBusy, resolveSteerIfBusy } from './message-send-now.ts';
+import { acquireAdmittedDeliveryGate } from './message-admission.ts';
+import type { SessionGroupService } from '../session-groups/logical-target.ts';
 
 const SYSTEM_MESSAGE_SENDER_KINDS = new Set<string>(['cron', 'plugin', 'system']);
 
 export interface SystemCallbackSendOptions {
   logicalTarget?: string;
+  rawTarget?: string;
+  knownGroupId?: string;
+  skipGroupActiveCheck?: boolean;
   images?: readonly ReplyImage[];
   queueIfBusy?: boolean;
   sendNowIfBusy?: boolean;
@@ -36,6 +41,7 @@ export interface SystemCallbackSendDeps extends Pick<
   ServerRuntime,
   'service' | 'hub' | 'journal' | 'events' | 'isDraining' | 'shutdownPhases'
 > {
+  sessionGroups?: SessionGroupService;
   resolvePermissionPolicy(
     sessionId: string,
     replySelection?: ReplySettings,
@@ -61,6 +67,7 @@ export function createSystemCallbackSender({
   hub,
   journal,
   events,
+  sessionGroups,
   isDraining,
   shutdownPhases,
   resolvePermissionPolicy,
@@ -95,6 +102,17 @@ export function createSystemCallbackSender({
       }
       senderKind = rawSenderKind as 'cron' | 'plugin' | 'system';
     }
+    const acquireSystemGate = (): Promise<() => void> => {
+      if (!sessionGroups) return Promise.resolve(() => {});
+      return acquireAdmittedDeliveryGate(sessionGroups, {
+        rawTarget: options?.rawTarget ?? options?.logicalTarget ?? sessionId,
+        candidateSessionId: sessionId,
+        knownGroupId: options?.knownGroupId,
+        isLogicalTarget: Boolean(options?.logicalTarget),
+        skipGroupActiveCheck: options?.skipGroupActiveCheck === true,
+      });
+    };
+
     const policy = await resolvePermissionPolicy(sessionId, undefined);
     const effectiveSettings = policy.settings;
     await options?.beforeSend?.(effectiveSettings);
@@ -146,23 +164,28 @@ export function createSystemCallbackSender({
         imageFingerprints: preparedImages?.fingerprints,
         settings: effectiveSettings,
       });
-      const { receipt } = await activeQueue.enqueue(
-        {
-          sessionId,
-          requestId,
-          payload: {
-            logicalTarget: options?.logicalTarget,
-            text,
-            ...(images?.length && { images: [...images] }),
-            ...(effectiveSettings && { settings: effectiveSettings }),
-            sender,
-            isHumanSend: false,
-            digest,
+      const releaseEnqueueGate = await acquireSystemGate();
+      try {
+        const { receipt } = await activeQueue.enqueue(
+          {
+            sessionId,
+            requestId,
+            payload: {
+              logicalTarget: options?.logicalTarget,
+              text,
+              ...(images?.length && { images: [...images] }),
+              ...(effectiveSettings && { settings: effectiveSettings }),
+              sender,
+              isHumanSend: false,
+              digest,
+            },
           },
-        },
-        enqueueOptions,
-      );
-      return receipt;
+          enqueueOptions,
+        );
+        return receipt;
+      } finally {
+        releaseEnqueueGate();
+      }
     };
 
     // Idempotency aligned with messages.ts: if requestId already exists in daemon queue
@@ -233,6 +256,7 @@ export function createSystemCallbackSender({
     }
 
     if (isRemote && service instanceof FederatedService) {
+      const releaseRemoteGate = await acquireSystemGate();
       try {
         const result = await dispatchRemoteMessage(
           service,
@@ -249,6 +273,7 @@ export function createSystemCallbackSender({
         options?.sessionQueue?.notifySessionIdleHint(sessionId);
         return result.receipt;
       } catch (error) {
+        releaseRemoteGate();
         if (
           queue &&
           !options?.sendNowIfBusy &&
@@ -259,6 +284,8 @@ export function createSystemCallbackSender({
           return enqueueSystem();
         }
         throw error;
+      } finally {
+        releaseRemoteGate();
       }
     }
     if (await hub?.store.operationRoute(requestId)) {
@@ -272,12 +299,19 @@ export function createSystemCallbackSender({
       requestId,
       activeDelivery,
     );
+    const releaseLocalGate = await acquireSystemGate();
     try {
       const receipt = await journal.dispatch(
         sessionId,
         text,
         requestId,
-        () => deliver(sessionStream(events, { id: sessionId, cwd, agent }, requestId)),
+        async () => {
+          const deliverPromise = deliver(
+            sessionStream(events, { id: sessionId, cwd, agent }, requestId),
+          );
+          releaseLocalGate();
+          return await deliverPromise;
+        },
         {
           cwd,
           kind: 'message',
@@ -294,6 +328,7 @@ export function createSystemCallbackSender({
       options?.sessionQueue?.notifySessionIdleHint(sessionId);
       return receipt;
     } catch (error) {
+      releaseLocalGate();
       if (
         queue &&
         !options?.sendNowIfBusy &&
@@ -304,6 +339,8 @@ export function createSystemCallbackSender({
         return enqueueSystem();
       }
       throw error;
+    } finally {
+      releaseLocalGate();
     }
   }
 

@@ -1,4 +1,3 @@
-import type { Agent, TrustDomain } from './index.ts';
 import type {
   PierHostViewTarget,
   PierSidePaneCleanup,
@@ -16,20 +15,11 @@ export interface PierWebSlotMountHandle<C> {
   dispose(): void;
 }
 
-export interface CollaborationRecipeSlotSummary {
-  readonly agent?: Agent;
-  readonly provider?: string;
-  readonly model?: string;
-  readonly effort?: string;
-}
-
-export interface CollaborationRecipeOption {
-  readonly id: string;
-  readonly name: string;
-  readonly source: 'recommended' | 'custom' | 'official';
-  readonly lead?: CollaborationRecipeSlotSummary;
-  readonly worker?: CollaborationRecipeSlotSummary;
-  readonly trustDomain?: TrustDomain;
+export interface PierGenericWebSlotContext {
+  readonly isEn: boolean;
+  readonly locale: 'zh' | 'en';
+  readonly theme: 'light' | 'dark';
+  readonly payload?: Readonly<Record<string, unknown>>;
 }
 
 export interface PierQuickConfigSectionContext {
@@ -45,7 +35,7 @@ export interface PierQuickConfigSectionContext {
     container: PierWebContainer,
     options: PluginExecutionPickerOptions,
   ): PluginExecutionPickerHandle;
-  /** Mounts registered plugin slot contributions (e.g. `collaboration-recipe.footer`) inside a plugin-owned container, reacting automatically to plugin load/unload. */
+  /** Mounts registered plugin slot contributions inside a plugin-owned container, reacting automatically to plugin load/unload. */
   mountSlot?<K extends PierWebSlot>(
     name: K,
     container: PierWebContainer,
@@ -61,18 +51,6 @@ export interface PierQuickConfigBannerContext {
   openView(view: PierHostViewTarget): void;
   openWorkspaceView(viewId: string): void;
   openPluginSettings(pluginId: string): void;
-}
-
-export interface PierCollaborationRecipeFooterContext {
-  isEn: boolean;
-  locale: 'zh' | 'en';
-  theme: 'light' | 'dark';
-  activeRecipeId?: string;
-  activeRecipeName?: string;
-  activeLead?: CollaborationRecipeSlotSummary;
-  activeWorker?: CollaborationRecipeSlotSummary;
-  recipes: readonly CollaborationRecipeOption[];
-  onLinkedStandbyChange?: (standbyRecipeId: string | undefined) => void;
 }
 
 export interface PierQuickConfigSectionRegistration {

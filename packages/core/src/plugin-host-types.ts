@@ -191,6 +191,7 @@ export type PeerMessageContributor = (input: {
 export interface DispatchProfileOverrideContext {
   readonly role: string;
   readonly matterId?: string;
+  readonly recipeId?: string;
   readonly currentProfile?: {
     readonly agent?: Agent;
     readonly provider?: string;

@@ -1,6 +1,7 @@
 import { coordinatorColumns } from './store-intake.ts';
 import { createHash, randomBytes } from 'node:crypto';
 import { migrateBootstrapOpsPostgresV33 } from './store-bootstrap-ops.ts';
+import { migrateSessionGroupSyncPostgresV36 } from './store-session-group-sync.ts';
 import {
   migrateEscalationAlertPostgresV34,
   migrateEscalationAlertStatePostgresV35,
@@ -652,6 +653,7 @@ export async function migrateMattersPostgresSchema(
     await migrateBootstrapOpsPostgresV33(tx, tables, db.schema);
     await migrateEscalationAlertPostgresV34(tx, tables);
     await migrateEscalationAlertStatePostgresV35(tx, tables);
+    await migrateSessionGroupSyncPostgresV36(tx, tables, db.schema);
     await migrateSettingsPostgres(tx, tables.settings);
     await tx.query(
       `UPDATE ${tables.sessions} SET work_state = 'active', updated_at = $1 WHERE role = 'coordinator' AND work_state = 'done'`,

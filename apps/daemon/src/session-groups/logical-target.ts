@@ -14,7 +14,19 @@ import {
   type SessionGroupSwitchInput,
 } from '@ai-pier/core';
 import { annotateRedirectReceipt } from '../session-target-redirect.ts';
-import type { SessionGroupStorage } from '../storage/session-groups-types.ts';
+import { AsyncMutex, type SessionGroupStorage } from '../storage/session-groups-types.ts';
+import {
+  SessionGroupDeliveryBarrier,
+  type DeliveryAdmissionHandle,
+  type DeliveryAdmissionInput,
+} from './delivery-barrier.ts';
+import {
+  dispatchSessionGroupSyncIntent,
+  runSessionGroupBeforeSwitchHooks,
+  type RegisteredSwitchHook,
+} from './hook-runner.ts';
+
+export type { DeliveryAdmissionHandle, DeliveryAdmissionInput };
 
 export interface ResolvedLogicalTarget {
   readonly resolvedSessionId: string;
@@ -24,9 +36,18 @@ export interface ResolvedLogicalTarget {
   readonly reason?: string;
 }
 
-interface RegisteredSwitchHook {
-  readonly pluginId: string;
-  readonly hook: SessionGroupSwitchHook;
+export interface EffectiveTargetResolution {
+  readonly resolvedLogical: ResolvedLogicalTarget;
+  readonly targetSessionId: string;
+  readonly groupId?: string;
+  readonly redirected: boolean;
+  readonly redirectReason?: string;
+}
+
+export interface SessionGroupDeletedNotification {
+  readonly groupId: string;
+  readonly previousActiveSessionId: string;
+  readonly previousMemberSessionIds: readonly string[];
 }
 
 interface RegisteredLogicalResolver {
@@ -38,7 +59,7 @@ interface RegisteredLogicalResolver {
 export interface SessionGroupServiceDeps {
   readonly storage: SessionGroupStorage;
   readonly onGroupUpdated?: (group: SessionGroup) => void;
-  readonly onGroupDeleted?: (groupId: string) => void;
+  readonly onGroupDeleted?: (deleted: SessionGroupDeletedNotification) => void;
   readonly logWarn?: (fields: Record<string, unknown>, message: string) => void;
 }
 
@@ -62,10 +83,12 @@ export function annotateLogicalTargetReceipt(
 export class SessionGroupService implements SessionGroupHostService {
   private readonly storage: SessionGroupStorage;
   private readonly onGroupUpdated?: (group: SessionGroup) => void;
-  private readonly onGroupDeleted?: (groupId: string) => void;
+  private readonly onGroupDeleted?: (deleted: SessionGroupDeletedNotification) => void;
   private readonly logWarn?: (fields: Record<string, unknown>, message: string) => void;
   private readonly switchHooks: RegisteredSwitchHook[] = [];
   private readonly targetResolvers = new Map<string, RegisteredLogicalResolver>();
+  private readonly barrier = new SessionGroupDeliveryBarrier();
+  private readonly reconcileMutex = new AsyncMutex();
 
   constructor(deps: SessionGroupServiceDeps) {
     this.storage = deps.storage;
@@ -227,6 +250,102 @@ export class SessionGroupService implements SessionGroupHostService {
     };
   }
 
+  /**
+   * Resolve a target with an optional external succession redirector while enforcing that
+   * whenever a session belongs to an active logical session group, the group's current
+   * `activeSessionId` is the single source of truth and cannot be overridden by stale
+   * external redirects.
+   */
+  async resolveEffectiveTarget(
+    rawTarget: string,
+    options?: {
+      readonly allowExternalRedirect?: boolean;
+      readonly resolveExternalRedirect?: (
+        sessionId: string,
+      ) => Promise<{ readonly targetSessionId: string; readonly reason?: string } | undefined>;
+      readonly skipGroupActiveCheck?: boolean;
+    },
+  ): Promise<EffectiveTargetResolution> {
+    const resolvedLogical = await this.resolveTarget(rawTarget);
+    const baseId = resolvedLogical.resolvedSessionId;
+    const group =
+      (resolvedLogical.groupId
+        ? await this.storage.getByGroupId(resolvedLogical.groupId)
+        : undefined) ?? (await this.storage.getBySessionId(baseId));
+
+    if (group) {
+      if (resolvedLogical.isLogical) {
+        return {
+          resolvedLogical: {
+            ...resolvedLogical,
+            resolvedSessionId: group.activeSessionId,
+            groupId: group.groupId,
+          },
+          targetSessionId: group.activeSessionId,
+          groupId: group.groupId,
+          redirected: false,
+        };
+      }
+      if (group.activeSessionId !== baseId && !options?.skipGroupActiveCheck) {
+        throw new PierError(
+          'session_group_inactive_member',
+          '该会话在逻辑会话组中处于非活跃只读状态，请先无损交接切换后再发送，或改用逻辑组地址投递。',
+          409,
+          undefined,
+          {
+            groupId: group.groupId,
+            activeSessionId: group.activeSessionId,
+            sessionId: baseId,
+          },
+        );
+      }
+      // Active member (or explicitly whitelisted inactive notice) stays authoritative on its group state.
+      return {
+        resolvedLogical,
+        targetSessionId: baseId,
+        groupId: group.groupId,
+        redirected: false,
+      };
+    }
+
+    if (options?.allowExternalRedirect && options.resolveExternalRedirect) {
+      const redirected = await options.resolveExternalRedirect(baseId);
+      if (redirected && redirected.targetSessionId !== baseId) {
+        const redirectedGroup = await this.storage.getBySessionId(redirected.targetSessionId);
+        if (
+          redirectedGroup &&
+          redirectedGroup.activeSessionId !== redirected.targetSessionId &&
+          !options.skipGroupActiveCheck
+        ) {
+          throw new PierError(
+            'session_group_inactive_member',
+            '该会话在逻辑会话组中处于非活跃只读状态，请先无损交接切换后再发送，或改用逻辑组地址投递。',
+            409,
+            undefined,
+            {
+              groupId: redirectedGroup.groupId,
+              activeSessionId: redirectedGroup.activeSessionId,
+              sessionId: redirected.targetSessionId,
+            },
+          );
+        }
+        return {
+          resolvedLogical,
+          targetSessionId: redirected.targetSessionId,
+          ...(redirectedGroup && { groupId: redirectedGroup.groupId }),
+          redirected: true,
+          ...(redirected.reason && { redirectReason: redirected.reason }),
+        };
+      }
+    }
+
+    return {
+      resolvedLogical,
+      targetSessionId: baseId,
+      redirected: false,
+    };
+  }
+
   async assertWritableSessionMember(
     sessionId: string,
     options?: { skipGroupActiveCheck?: boolean },
@@ -247,74 +366,42 @@ export class SessionGroupService implements SessionGroupHostService {
     );
   }
 
-  private async runBeforeSwitchHooks(ctx: {
+  acquireDeliveryAdmission(input: DeliveryAdmissionInput): Promise<DeliveryAdmissionHandle> {
+    return this.barrier.acquireDeliveryAdmission(input, {
+      storage: this.storage,
+      resolveTarget: (raw) => this.resolveTarget(raw),
+    });
+  }
+
+  private runBeforeSwitchHooks(ctx: {
     group: SessionGroup;
     fromSessionId: string;
     toSessionId: string;
     reason?: string;
     requestId?: string;
+    authRequest?: unknown;
+    internalSystem?: boolean;
   }): Promise<void> {
-    for (const { pluginId, hook } of [...this.switchHooks]) {
-      if (typeof hook.beforeSwitch !== 'function') continue;
-      try {
-        await hook.beforeSwitch({
-          groupId: ctx.group.groupId,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-          group: ctx.group,
-          ...(ctx.reason ? { reason: ctx.reason } : {}),
-          ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
-        });
-      } catch (error) {
-        if (error instanceof PierError) throw error;
-        this.logWarn?.(
-          {
-            pluginId,
-            groupId: ctx.group.groupId,
-            error: error instanceof Error ? error.message : String(error),
-          },
-          'pier.session_groups.before_switch_hook_failed',
-        );
-        throw new PierError(
-          'session_group_switch_rejected',
-          error instanceof Error ? error.message : '会话组切换被扩展钩子拒绝。',
-          409,
-        );
-      }
-    }
+    return runSessionGroupBeforeSwitchHooks(this.switchHooks, ctx, this.logWarn);
   }
 
-  private async runOnSwitchedHooks(ctx: {
-    previousGroup: SessionGroup;
-    nextGroup: SessionGroup;
-    fromSessionId: string;
-    toSessionId: string;
-    reason?: string;
-    requestId?: string;
-  }): Promise<void> {
-    for (const { pluginId, hook } of [...this.switchHooks]) {
-      if (typeof hook.onSwitched !== 'function') continue;
-      try {
-        await hook.onSwitched({
-          groupId: ctx.nextGroup.groupId,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-          group: ctx.previousGroup,
-          nextGroup: ctx.nextGroup,
-          ...(ctx.reason ? { reason: ctx.reason } : {}),
-          ...(ctx.requestId ? { requestId: ctx.requestId } : {}),
-        });
-      } catch (error) {
-        this.logWarn?.(
-          {
-            pluginId,
-            groupId: ctx.nextGroup.groupId,
-            error: error instanceof Error ? error.message : String(error),
-          },
-          'pier.session_groups.on_switched_hook_failed',
-        );
+  /**
+   * Replay all durable pending cross-module sync intents in FIFO order.
+   * Marks an intent completed only after every registered hook succeeds cleanly.
+   */
+  async reconcilePendingSyncIntents(groupId?: string): Promise<number> {
+    return this.reconcileMutex.run(async () => {
+      const pending = await this.storage.listPendingSyncIntents(groupId);
+      let completedCount = 0;
+      for (const intent of pending) {
+        const ok = await dispatchSessionGroupSyncIntent(this.switchHooks, intent, this.logWarn);
+        if (ok) {
+          await this.storage.markSyncIntentCompleted(intent.operationId);
+          completedCount += 1;
+        }
       }
-    }
+      return completedCount;
+    });
   }
 
   async getByGroupId(groupId: string): Promise<SessionGroup | undefined> {
@@ -330,34 +417,28 @@ export class SessionGroupService implements SessionGroupHostService {
   }
 
   async createOrJoin(input: SessionGroupCreateOrJoinInput): Promise<SessionGroup> {
-    let switchInfo:
-      | { previousGroup: SessionGroup; fromSessionId: string; toSessionId: string }
-      | undefined;
-    const group = await this.storage.createOrJoin({
-      ...input,
-      beforeCommit: async (ctx) => {
-        switchInfo = {
-          previousGroup: ctx.group,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-        };
-        await this.runBeforeSwitchHooks({
-          group: ctx.group,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-          reason: input.reason,
-        });
-      },
-    });
-    if (switchInfo) {
-      await this.runOnSwitchedHooks({
-        previousGroup: switchInfo.previousGroup,
-        nextGroup: group,
-        fromSessionId: switchInfo.fromSessionId,
-        toSessionId: switchInfo.toSessionId,
-        reason: input.reason,
+    const existingGroup =
+      (input.groupId ? await this.storage.getByGroupId(input.groupId) : undefined) ??
+      (await this.storage.getBySessionId(input.activeSessionId));
+    const runCommit = () =>
+      this.storage.createOrJoin({
+        ...input,
+        beforeCommit: async (ctx) => {
+          await this.runBeforeSwitchHooks({
+            group: ctx.group,
+            fromSessionId: ctx.fromSessionId,
+            toSessionId: ctx.toSessionId,
+            reason: input.reason,
+            requestId: input.requestId,
+            authRequest: input.authRequest,
+            internalSystem: input.internalSystem,
+          });
+        },
       });
-    }
+    const group = existingGroup
+      ? await this.barrier.withGroupGate(existingGroup.groupId, runCommit)
+      : await runCommit();
+    await this.reconcilePendingSyncIntents(group.groupId);
     this.onGroupUpdated?.(group);
     return group;
   }
@@ -367,29 +448,24 @@ export class SessionGroupService implements SessionGroupHostService {
     toSessionId: string,
     options?: SessionGroupSwitchInput,
   ): Promise<SessionGroup> {
-    let previousGroup: SessionGroup | undefined;
-    const result = await this.storage.switchActive(groupId, toSessionId, {
-      ...options,
-      beforeCommit: async (ctx) => {
-        previousGroup = ctx.group;
-        await this.runBeforeSwitchHooks({
-          group: ctx.group,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-          reason: options?.reason,
-          requestId: options?.requestId,
-        });
-      },
-    });
-    if (result.changed && previousGroup) {
-      await this.runOnSwitchedHooks({
-        previousGroup,
-        nextGroup: result.group,
-        fromSessionId: result.fromSessionId,
-        toSessionId,
-        reason: options?.reason,
-        requestId: options?.requestId,
-      });
+    const result = await this.barrier.withGroupGate(groupId.trim(), () =>
+      this.storage.switchActive(groupId, toSessionId, {
+        ...options,
+        beforeCommit: async (ctx) => {
+          await this.runBeforeSwitchHooks({
+            group: ctx.group,
+            fromSessionId: ctx.fromSessionId,
+            toSessionId: ctx.toSessionId,
+            reason: options?.reason,
+            requestId: options?.requestId,
+            authRequest: options?.authRequest,
+            internalSystem: options?.internalSystem,
+          });
+        },
+      }),
+    );
+    await this.reconcilePendingSyncIntents(result.group.groupId);
+    if (result.changed) {
       this.onGroupUpdated?.(result.group);
     }
     return result.group;
@@ -400,40 +476,38 @@ export class SessionGroupService implements SessionGroupHostService {
     sessionId: string,
     options?: SessionGroupDetachInput,
   ): Promise<SessionGroupDetachResult> {
-    let promotionInfo:
-      | { previousGroup: SessionGroup; fromSessionId: string; toSessionId: string }
-      | undefined;
-    const result = await this.storage.detachMember(groupId, sessionId, {
-      ...options,
-      beforeCommit: async (ctx) => {
-        promotionInfo = {
-          previousGroup: ctx.group,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-        };
-        await this.runBeforeSwitchHooks({
-          group: ctx.group,
-          fromSessionId: ctx.fromSessionId,
-          toSessionId: ctx.toSessionId,
-          reason: options?.reason ?? 'member_detached',
-        });
-      },
-    });
-    if (promotionInfo && result.group) {
-      await this.runOnSwitchedHooks({
-        previousGroup: promotionInfo.previousGroup,
-        nextGroup: result.group,
-        fromSessionId: promotionInfo.fromSessionId,
-        toSessionId: promotionInfo.toSessionId,
-        reason: options?.reason ?? 'member_detached',
-      });
-    }
+    const result = await this.barrier.withGroupGate(groupId.trim(), () =>
+      this.storage.detachMember(groupId, sessionId, {
+        ...options,
+        beforeCommit: async (ctx) => {
+          await this.runBeforeSwitchHooks({
+            group: ctx.group,
+            fromSessionId: ctx.fromSessionId,
+            toSessionId: ctx.toSessionId,
+            reason: options?.reason ?? 'member_detached',
+            requestId: options?.requestId,
+            authRequest: options?.authRequest,
+            internalSystem: options?.internalSystem,
+          });
+        },
+      }),
+    );
+    await this.reconcilePendingSyncIntents(groupId.trim());
     if (result.dissolved) {
-      this.onGroupDeleted?.(groupId);
+      this.onGroupDeleted?.({
+        groupId: result.previousGroup.groupId,
+        previousActiveSessionId: result.previousGroup.activeSessionId,
+        previousMemberSessionIds: result.previousGroup.memberSessionIds,
+      });
     } else if (result.group) {
       this.onGroupUpdated?.(result.group);
     }
-    return result;
+    return {
+      dissolved: result.dissolved,
+      ...(result.group ? { group: result.group } : {}),
+      ...(result.promotedSessionId ? { promotedSessionId: result.promotedSessionId } : {}),
+      removedSessionId: result.removedSessionId,
+    };
   }
 
   asHostService(): SessionGroupHostService {

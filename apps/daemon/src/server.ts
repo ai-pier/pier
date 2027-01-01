@@ -295,12 +295,15 @@ function createRuntime({
         groupId: group.groupId,
         activeSessionId: group.activeSessionId,
         revision: group.revision,
+        authorizedSessionIds: group.memberSessionIds,
       });
     },
-    onGroupDeleted: (groupId) => {
+    onGroupDeleted: (deleted) => {
       publishBusMessage({
         type: 'session_group.deleted',
-        groupId,
+        groupId: deleted.groupId,
+        previousActiveSessionId: deleted.previousActiveSessionId,
+        previousMemberSessionIds: deleted.previousMemberSessionIds,
       });
     },
     logWarn: (fields, msg) => app.log.warn(fields, msg),
@@ -567,6 +570,7 @@ export function buildServer(dependencies: ServerDependencies) {
   app.addHook('onReady', async () => {
     await routingService.ensureReady();
     await onPluginsReady();
+    await context.sessionGroups.reconcilePendingSyncIntents();
     await sessionQueue.start();
     await context.uplinkManager?.start();
     context.sessionSearch.start();

@@ -40,6 +40,12 @@ import {
   upsertBootstrapOperationSqlite,
 } from './store-bootstrap-ops.ts';
 import {
+  ensureSessionGroupSyncTableSqlite,
+  listPendingSessionGroupSyncsSqlite,
+  markSessionGroupSyncCompletedSqlite,
+  recordPendingSessionGroupSyncSqlite,
+} from './store-session-group-sync.ts';
+import {
   claimDelegationEscalationAlertSqlite,
   ensureEscalationAlertColumnSqlite,
   listClaimedEscalationAlertsSqlite,
@@ -692,6 +698,7 @@ export class MattersStore {
     ensureDirectoryTablesSqlite(this.db);
     ensureGlobalMemoryTablesSqlite(this.db);
     ensureBootstrapOpsTableSqlite(this.db);
+    ensureSessionGroupSyncTableSqlite(this.db);
     this.db
       .prepare('INSERT OR IGNORE INTO matter_settings(key, value) VALUES (?, ?)')
       .run('grant_signing_key', randomBytes(32).toString('base64url'));
@@ -3220,5 +3227,24 @@ export class MattersStore {
     worktree?: import('./worktree.ts').WorktreeInfo;
   }) {
     return upsertBootstrapOperationSqlite(this.db, input);
+  }
+
+  recordPendingSessionGroupSync(input: {
+    operationId: string;
+    matterId: string;
+    matterTitle: string;
+    demotedSessionIds: readonly string[];
+    toSessionId: string;
+    reason: string;
+  }) {
+    return recordPendingSessionGroupSyncSqlite(this.db, input);
+  }
+
+  listPendingSessionGroupSyncs() {
+    return listPendingSessionGroupSyncsSqlite(this.db);
+  }
+
+  markSessionGroupSyncCompleted(operationId: string) {
+    markSessionGroupSyncCompletedSqlite(this.db, operationId);
   }
 }

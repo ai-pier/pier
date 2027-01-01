@@ -3,6 +3,7 @@ import type { SqlExecutor } from './types.ts';
 import { buildInputBindingsMigration } from './input-binding/postgres-migration.ts';
 import { buildWebSessionsMigration } from './postgres-web-sessions.ts';
 import { buildSessionGroupsMigration } from './postgres-session-groups.ts';
+import { buildSessionGroupSyncIntentsMigration } from './session-groups-sync.ts';
 
 export const VALID_POSTGRES_SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
 
@@ -45,6 +46,7 @@ export interface PostgresTableNames {
   readonly sessionGroups: string;
   readonly sessionGroupMembers: string;
   readonly sessionGroupHandoffs: string;
+  readonly sessionGroupSyncIntents: string;
 }
 
 /**
@@ -111,6 +113,7 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     sessionGroups: qualifiedTable(schema, 'pier_session_groups'),
     sessionGroupMembers: qualifiedTable(schema, 'pier_session_group_members'),
     sessionGroupHandoffs: qualifiedTable(schema, 'pier_session_group_handoffs'),
+    sessionGroupSyncIntents: qualifiedTable(schema, 'pier_session_group_sync_intents'),
   };
 }
 
@@ -537,6 +540,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
   buildWebSessionsMigration((rawSchema) => postgresTables(rawSchema).webSessions),
   buildInputBindingsMigration(),
   buildSessionGroupsMigration((rawSchema) => postgresTables(rawSchema)),
+  buildSessionGroupSyncIntentsMigration((rawSchema) => postgresTables(rawSchema)),
 ];
 
 /**

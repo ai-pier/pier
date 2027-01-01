@@ -18,6 +18,7 @@ export async function detachGroupMember(
       ...options,
       expectedRevision,
       promoteSessionId,
+      authRequest: req,
     });
   if (group.activeSessionId !== sessionId || (options.strictPromote && !options.promoteSessionId))
     return detach();

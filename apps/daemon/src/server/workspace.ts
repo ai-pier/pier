@@ -53,6 +53,7 @@ export function registerWorkspaceRoutes(
     webSessionIds,
     trustedCallers,
     isDelegatedReadOnlyOwner,
+    checkPrincipalSession,
     filterCatalogForPrincipal,
     authorizePrincipalSession,
     localCreation,
@@ -91,14 +92,11 @@ export function registerWorkspaceRoutes(
       return true;
     },
     async (req, sessionId) => {
+      const shareGrant = shareGrants.get(req);
+      if (shareGrant) return sessionId === shareGrant.sessionId;
       const principal = principals.get(req);
       if (!principal || principal.role === 'admin') return true;
-      const querySession = (req.query as { session?: string } | undefined)?.session;
-      if (typeof querySession === 'string') return sessionId === querySession;
-      return (
-        (await resolveSessionOwner(hub, sessionId)).ownerId === principal.id ||
-        (await isDelegatedReadOnlyOwner(principal.id, sessionId))
-      );
+      return checkPrincipalSession(principal, 'read', sessionId, req);
     },
     async (req, event) => {
       if (shareGrants.has(req)) return false;

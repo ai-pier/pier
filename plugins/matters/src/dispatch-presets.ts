@@ -11,7 +11,8 @@ import {
   type ReplyModels,
   type TrustDomain,
 } from '@ai-pier/core';
-import type { CollaborationRecipeSlotSummary, PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type { CollaborationRecipeSlotSummary } from './preset-tiers.ts';
 import { isQuotaWindowExhausted, quotaWindowMatchesModel } from '@ai-pier/core/routing';
 import { profileRoles, type MatterSettings, type ProfileRole } from './model.ts';
 import { activeVersion, fingerprint, type PresetLibrary, type Profiles } from './preset-store.ts';

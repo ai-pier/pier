@@ -647,6 +647,18 @@ export interface MattersStoreLike {
     coordinatorSessionId?: string;
     worktree?: import('./worktree.ts').WorktreeInfo;
   }): MaybePromise<import('./store-bootstrap-ops.ts').BootstrapOperationRecord>;
+  recordPendingSessionGroupSync?(input: {
+    operationId: string;
+    matterId: string;
+    matterTitle: string;
+    demotedSessionIds: readonly string[];
+    toSessionId: string;
+    reason: string;
+  }): MaybePromise<import('./store-session-group-sync.ts').MatterSessionGroupPendingSync>;
+  listPendingSessionGroupSyncs?(): MaybePromise<
+    import('./store-session-group-sync.ts').MatterSessionGroupPendingSync[]
+  >;
+  markSessionGroupSyncCompleted?(operationId: string): MaybePromise<void>;
   /**
    * Targeted O(k) read of focused bindings, active matters, and child delegations for a specific
    * candidate session set (used by attention filtering to avoid full workspace scans).

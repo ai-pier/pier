@@ -2,12 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import {
-  PierError,
-  type SessionGroup,
-  type SessionGroupCreateOrJoinInput,
-  type SessionGroupDetachResult,
-} from '@ai-pier/core';
+import { PierError, type SessionGroup, type SessionGroupCreateOrJoinInput } from '@ai-pier/core';
 import {
   AsyncMutex,
   SESSION_GROUP_MAX_HANDOFF_HISTORY,
@@ -16,9 +11,11 @@ import {
   normalizeSessionGroupId,
   type SessionGroupBeforeCommitContext,
   type SessionGroupDetachStorageOptions,
+  type SessionGroupDetachStorageResult,
   type SessionGroupStorage,
   type SessionGroupSwitchStorageOptions,
   type SessionGroupSwitchStorageResult,
+  type SessionGroupSyncIntent,
 } from './session-groups-types.ts';
 import {
   assertSwitchActivePreconditions,
@@ -32,6 +29,18 @@ import {
   type StoredHandoffRow,
   type StoredMemberRow,
 } from './session-groups-logic.ts';
+import {
+  buildDissolveSyncIntents,
+  collectCreateOrJoinTransitions,
+  makeSwitchedIntentRecord,
+} from './session-groups-sync.ts';
+import {
+  SQLITE_SESSION_GROUPS_SCHEMA,
+  executeSqliteCreateOrJoinTx,
+  insertSqliteSyncIntents,
+  listSqlitePendingSyncIntents,
+  markSqliteSyncIntentCompleted,
+} from './sqlite-session-groups-intents.ts';
 
 export class SqliteSessionGroupStorage implements SessionGroupStorage {
   private readonly dbPath: string;
@@ -57,35 +66,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
     db.exec('PRAGMA journal_mode = WAL;');
     db.exec('PRAGMA foreign_keys = ON;');
     db.exec('PRAGMA busy_timeout = 5000;');
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS session_groups (
-        group_id TEXT PRIMARY KEY,
-        title TEXT,
-        active_session_id TEXT NOT NULL UNIQUE,
-        revision INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS session_group_members (
-        session_id TEXT PRIMARY KEY,
-        group_id TEXT NOT NULL REFERENCES session_groups(group_id) ON DELETE CASCADE,
-        joined_at TEXT NOT NULL,
-        order_index INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS session_group_members_group_order_idx
-        ON session_group_members(group_id, order_index);
-      CREATE TABLE IF NOT EXISTS session_group_handoffs (
-        id TEXT PRIMARY KEY,
-        group_id TEXT NOT NULL REFERENCES session_groups(group_id) ON DELETE CASCADE,
-        from_session_id TEXT NOT NULL,
-        to_session_id TEXT NOT NULL,
-        reason TEXT,
-        request_id TEXT,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS session_group_handoffs_group_created_idx
-        ON session_group_handoffs(group_id, created_at DESC, id DESC);
-    `);
+    db.exec(SQLITE_SESSION_GROUPS_SCHEMA);
     this.db = db;
     return db;
   }
@@ -192,6 +173,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
     },
   ): Promise<SessionGroup> {
     const norm = normalizeCreateOrJoinInput(input);
+    const requestId = normalizeGroupRequestId(input.requestId);
     return this.mutex.run(async () => {
       const db = this.ensureOpen();
       const existingGroupIds = new Set<string>();
@@ -203,106 +185,29 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
       }
       const targetGroupId = resolveCreateOrJoinTargetGroup(existingGroupIds, norm.requestedGroupId);
       const existingGroup = targetGroupId ? this.readGroupSync(db, targetGroupId) : undefined;
-      if (
-        existingGroup &&
-        norm.activateSessionId &&
-        norm.activateSessionId !== existingGroup.activeSessionId &&
-        input.beforeCommit
-      ) {
-        await input.beforeCommit({
-          group: existingGroup,
-          fromSessionId: existingGroup.activeSessionId,
-          toSessionId: norm.activateSessionId,
-        });
+      const prospectiveGroupId = targetGroupId ?? normalizeSessionGroupId();
+      const plannedTransitions = collectCreateOrJoinTransitions(
+        existingGroup,
+        norm,
+        prospectiveGroupId,
+        new Date().toISOString(),
+      );
+      if (input.beforeCommit) {
+        for (const transition of plannedTransitions) {
+          await input.beforeCommit(transition);
+        }
       }
 
-      return this.runImmediate((tx) => {
-        const now = new Date().toISOString();
-        if (existingGroup && targetGroupId) {
-          const current = this.readGroupSync(tx, targetGroupId);
-          if (!current) throw new PierError('session_group_not_found', '逻辑会话组不存在。', 404);
-          const existingMembers = new Set(current.memberSessionIds);
-          let nextOrder = current.members.reduce((max, m) => Math.max(max, m.orderIndex), -1) + 1;
-          let mutated = false;
-          for (const sid of norm.orderedMemberIds) {
-            if (existingMembers.has(sid)) continue;
-            const conflict = tx
-              .prepare('SELECT group_id FROM session_group_members WHERE session_id = ?')
-              .get(sid) as { group_id: string } | undefined;
-            if (conflict && conflict.group_id !== targetGroupId) {
-              throw new PierError(
-                'session_group_member_conflict',
-                '目标会话已归属其他逻辑会话组，单会话最多归属 1 个组。',
-                409,
-              );
-            }
-            tx.prepare(
-              `INSERT INTO session_group_members (session_id, group_id, joined_at, order_index)
-               VALUES (?, ?, ?, ?)`,
-            ).run(sid, targetGroupId, now, nextOrder++);
-            mutated = true;
-          }
-          const nextActive = norm.activateSessionId ?? current.activeSessionId;
-          const activeChanged = nextActive !== current.activeSessionId;
-          const titleChanged = norm.title !== undefined && norm.title !== current.title;
-          if (mutated || activeChanged || titleChanged) {
-            tx.prepare(
-              `UPDATE session_groups
-               SET active_session_id = ?, title = COALESCE(?, title), revision = revision + 1, updated_at = ?
-               WHERE group_id = ?`,
-            ).run(nextActive, norm.title ?? null, now, targetGroupId);
-            if (activeChanged) {
-              tx.prepare(
-                `INSERT INTO session_group_handoffs (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
-                 VALUES (?, ?, ?, ?, ?, NULL, ?)`,
-              ).run(
-                randomUUID(),
-                targetGroupId,
-                current.activeSessionId,
-                nextActive,
-                norm.reason ?? 'member_joined_active',
-                now,
-              );
-              this.pruneHandoffsSync(tx, targetGroupId);
-            }
-          }
-          return this.readGroupSync(tx, targetGroupId)!;
-        }
-
-        if (norm.orderedMemberIds.length < 2) {
-          throw new PierError(
-            'invalid_request',
-            '创建逻辑会话组至少需要 2 个不同的会话成员。',
-            400,
-          );
-        }
-        const newGroupId = targetGroupId ?? normalizeSessionGroupId();
-        const effectiveActiveId = norm.activateSessionId ?? norm.initialActiveId;
-        tx.prepare(
-          `INSERT INTO session_groups (group_id, title, active_session_id, revision, created_at, updated_at)
-           VALUES (?, ?, ?, 1, ?, ?)`,
-        ).run(newGroupId, norm.title ?? null, effectiveActiveId, now, now);
-        norm.orderedMemberIds.forEach((sid, orderIndex) => {
-          tx.prepare(
-            `INSERT INTO session_group_members (session_id, group_id, joined_at, order_index)
-             VALUES (?, ?, ?, ?)`,
-          ).run(sid, newGroupId, now, orderIndex);
-        });
-        if (effectiveActiveId !== norm.initialActiveId) {
-          tx.prepare(
-            `INSERT INTO session_group_handoffs (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
-             VALUES (?, ?, ?, ?, ?, NULL, ?)`,
-          ).run(
-            randomUUID(),
-            newGroupId,
-            norm.initialActiveId,
-            effectiveActiveId,
-            norm.reason ?? 'group_created_active',
-            now,
-          );
-        }
-        return this.readGroupSync(tx, newGroupId)!;
-      });
+      return this.runImmediate((tx) =>
+        executeSqliteCreateOrJoinTx(
+          tx,
+          {
+            readGroupSync: (dbTx, gid) => this.readGroupSync(dbTx, gid),
+            pruneHandoffsSync: (dbTx, gid) => this.pruneHandoffsSync(dbTx, gid),
+          },
+          { existingGroup, targetGroupId, prospectiveGroupId, norm, requestId },
+        ),
+      );
     });
   }
 
@@ -368,6 +273,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
           );
         }
         const now = new Date().toISOString();
+        const handoffId = randomUUID();
         tx.prepare(
           `UPDATE session_groups SET active_session_id = ?, revision = revision + 1, updated_at = ?
            WHERE group_id = ?`,
@@ -376,7 +282,7 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
           `INSERT INTO session_group_handoffs (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         ).run(
-          randomUUID(),
+          handoffId,
           cleanGroupId,
           fromSessionId,
           toSessionId,
@@ -385,7 +291,22 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
           now,
         );
         this.pruneHandoffsSync(tx, cleanGroupId);
-        return this.readGroupSync(tx, cleanGroupId)!;
+        const nextGroup = this.readGroupSync(tx, cleanGroupId)!;
+        insertSqliteSyncIntents(tx, [
+          makeSwitchedIntentRecord({
+            operationId: requestId ?? handoffId,
+            groupId: cleanGroupId,
+            fromSessionId,
+            toSessionId,
+            memberSessionIds: nextGroup.memberSessionIds,
+            previousGroup: locked,
+            nextGroup,
+            reason,
+            requestId,
+            createdAt: now,
+          }),
+        ]);
+        return nextGroup;
       });
       return { group: updated, changed: true, fromSessionId };
     });
@@ -395,10 +316,11 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
     groupId: string,
     rawSessionId: string,
     options?: SessionGroupDetachStorageOptions,
-  ): Promise<SessionGroupDetachResult> {
+  ): Promise<SessionGroupDetachStorageResult> {
     const cleanGroupId = groupId.trim();
     const sessionId = assertValidGroupSessionId(rawSessionId);
     const reason = normalizeGroupReason(options?.reason);
+    const requestId = normalizeGroupRequestId(options?.requestId);
 
     return this.mutex.run(async () => {
       const db = this.ensureOpen();
@@ -434,28 +356,47 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
         }
         const now = new Date().toISOString();
         const remainingAfter = locked.members.filter((m) => m.sessionId !== sessionId);
+        const effectiveReason = reason ?? 'member_detached';
         if (remainingAfter.length <= 1) {
           tx.prepare('DELETE FROM session_groups WHERE group_id = ?').run(cleanGroupId);
+          insertSqliteSyncIntents(
+            tx,
+            buildDissolveSyncIntents({
+              groupId: cleanGroupId,
+              removedSessionId: sessionId,
+              isDetachingActive: plan.isDetachingActive,
+              promotedSessionId: plan.promotedSessionId,
+              previousGroup: locked,
+              remainingMemberIds: remainingAfter.map((m) => m.sessionId),
+              reason: effectiveReason,
+              requestId,
+              createdAt: now,
+            }),
+          );
           return {
             dissolved: true,
             ...(plan.promotedSessionId && { promotedSessionId: plan.promotedSessionId }),
             removedSessionId: sessionId,
+            previousGroup: locked,
           };
         }
+        let handoffId: string | undefined;
         if (plan.isDetachingActive && plan.promotedSessionId) {
+          handoffId = randomUUID();
           tx.prepare(
             `UPDATE session_groups SET active_session_id = ?, revision = revision + 1, updated_at = ?
              WHERE group_id = ?`,
           ).run(plan.promotedSessionId, now, cleanGroupId);
           tx.prepare(
             `INSERT INTO session_group_handoffs (id, group_id, from_session_id, to_session_id, reason, request_id, created_at)
-             VALUES (?, ?, ?, ?, ?, NULL, ?)`,
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
           ).run(
-            randomUUID(),
+            handoffId,
             cleanGroupId,
             sessionId,
             plan.promotedSessionId,
-            reason ?? 'member_detached',
+            effectiveReason,
+            requestId ?? null,
             now,
           );
           this.pruneHandoffsSync(tx, cleanGroupId);
@@ -468,11 +409,29 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
           cleanGroupId,
           sessionId,
         );
+        const updated = this.readGroupSync(tx, cleanGroupId)!;
+        if (plan.isDetachingActive && plan.promotedSessionId) {
+          insertSqliteSyncIntents(tx, [
+            makeSwitchedIntentRecord({
+              operationId: requestId ?? handoffId,
+              groupId: cleanGroupId,
+              fromSessionId: sessionId,
+              toSessionId: plan.promotedSessionId,
+              memberSessionIds: updated.memberSessionIds,
+              previousGroup: locked,
+              nextGroup: updated,
+              reason: effectiveReason,
+              requestId,
+              createdAt: now,
+            }),
+          ]);
+        }
         return {
           dissolved: false,
-          group: this.readGroupSync(tx, cleanGroupId)!,
+          group: updated,
           ...(plan.promotedSessionId && { promotedSessionId: plan.promotedSessionId }),
           removedSessionId: sessionId,
+          previousGroup: locked,
         };
       });
     });
@@ -491,6 +450,14 @@ export class SqliteSessionGroupStorage implements SessionGroupStorage {
         return this.readGroupSync(tx, cleanGroupId);
       }),
     );
+  }
+
+  async listPendingSyncIntents(groupId?: string): Promise<SessionGroupSyncIntent[]> {
+    return listSqlitePendingSyncIntents(this.ensureOpen(), groupId);
+  }
+
+  async markSyncIntentCompleted(operationId: string): Promise<void> {
+    markSqliteSyncIntentCompleted(this.ensureOpen(), operationId);
   }
 
   async ping(): Promise<boolean> {

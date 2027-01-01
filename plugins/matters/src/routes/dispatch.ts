@@ -386,9 +386,12 @@ export function registerDispatchRoute(
       let agent = resolvedInitial.agent;
       let explicitSettings: ReplySettings = resolvedInitial.settings;
       if (!req.body.agent && !req.body.settings?.provider && host.resolveDispatchProfileOverride) {
+        const presetLibrary = await store.getPresetLibrary();
+        const activeRecipeId = presetLibrary.lastAppliedId?.trim() || undefined;
         const override = await host.resolveDispatchProfileOverride({
           role: effectiveRole,
           matterId,
+          ...(activeRecipeId && { recipeId: activeRecipeId }),
           currentProfile: {
             ...(agent && { agent }),
             ...(explicitSettings.provider && { provider: explicitSettings.provider }),

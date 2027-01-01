@@ -9,7 +9,10 @@ import type { DeliveryReceipt } from './delivery-receipt.ts';
 import { matchesGlobalMemoryAudience, type GlobalMemoryEntry } from './global-memory-model.ts';
 import type { EffectiveMatterMemory, MatterMemoryEntry, MatterSessionBinding } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
-import { getInFlightSessionGroupSync, sessionGroupSyncKey } from './session-groups-bridge.ts';
+import {
+  precheckMatterSessionGroupHandover,
+  syncMatterHandoverToSessionGroup,
+} from './session-groups-bridge.ts';
 import {
   formatHandoverCardWithMeta,
   formatHandoverOldCoordinatorNotice,
@@ -180,6 +183,7 @@ export async function executeCoordinatorHandover(
 ): Promise<HandoverCoordinatorResult> {
   const { store, host, wake } = deps;
   const matter = await store.requireMatter(matterId);
+  await precheckMatterSessionGroupHandover(host, store, matterId, input);
   const storeResult = await store.handoverCoordinator(matterId, {
     acceptedCallbackRequests: await acceptedCallbacks(deps, matterId, input),
     toSessionId: input.toSessionId,
@@ -231,59 +235,14 @@ export async function executeCoordinatorHandover(
     }
     host.notifyWorkspaceChange();
 
-    if (host.sessionGroups) {
-      const demotedIds = storeResult.demotedCoordinatorIds.filter(
-        (id) => id !== storeResult.toSessionId,
-      );
-      if (demotedIds.length > 0) {
-        const inFlight = getInFlightSessionGroupSync(host);
-        const keys = demotedIds.map((fromId) =>
-          sessionGroupSyncKey(fromId, storeResult.toSessionId),
-        );
-        if (!keys.some((k) => inFlight.has(k))) {
-          for (const k of keys) inFlight.add(k);
-          try {
-            let existingGroup = undefined;
-            for (const fromId of demotedIds) {
-              existingGroup = await host.sessionGroups.getBySessionId(fromId);
-              if (existingGroup) break;
-            }
-            if (!existingGroup) {
-              existingGroup = await host.sessionGroups.getBySessionId(storeResult.toSessionId);
-            }
-            const memberSessionIds = existingGroup
-              ? [
-                  ...existingGroup.memberSessionIds,
-                  ...demotedIds.filter((id) => !existingGroup!.memberSessionIds.includes(id)),
-                  storeResult.toSessionId,
-                ]
-              : [...demotedIds, storeResult.toSessionId];
-            // A multi-coordinator consolidation has no unique outgoing active member.
-            const initialActive = existingGroup
-              ? existingGroup.activeSessionId
-              : demotedIds.length === 1
-                ? demotedIds[0]!
-                : storeResult.toSessionId;
-            await host.sessionGroups.createOrJoin({
-              ...(existingGroup ? { groupId: existingGroup.groupId } : {}),
-              title: matter.title,
-              activeSessionId: initialActive,
-              memberSessionIds,
-              activateSessionId: storeResult.toSessionId,
-              reason: 'matter_handover',
-            });
-          } catch (error) {
-            host.log('warn', 'pier.matters.session_group_sync_failed', {
-              matterId,
-              toSessionId: storeResult.toSessionId,
-              code: error instanceof PierError ? error.code : 'session_group_sync_failed',
-            });
-          } finally {
-            for (const k of keys) inFlight.delete(k);
-          }
-        }
-      }
-    }
+    await syncMatterHandoverToSessionGroup(host, store, {
+      matterId,
+      matterTitle: matter.title,
+      demotedSessionIds: storeResult.demotedCoordinatorIds,
+      toSessionId: storeResult.toSessionId,
+      reason: 'matter_handover',
+      ...(input.requestId ? { requestId: input.requestId } : {}),
+    });
   }
 
   const notifications: HandoverNotificationStatus[] = [];

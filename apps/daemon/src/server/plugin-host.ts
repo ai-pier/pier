@@ -14,6 +14,7 @@ import type { RoutingContext } from '../server.ts';
 import { createPluginRequests } from './plugin-requests.ts';
 import { createPluginSubscriptions } from './plugin-subscriptions.ts';
 import { buildSystemSendShuttingDownError } from './system-callback-send.ts';
+import { LogicalDeliveryRerouteError, MAX_LOGICAL_DELIVERY_REROUTES } from './message-admission.ts';
 import {
   createSessionSuccessionRegistry,
   prependSessionRedirectNotice,
@@ -356,30 +357,51 @@ export function createPluginHost(context: RoutingContext) {
       if (isDraining() || !barrier.isAdmitting()) {
         throw buildSystemSendShuttingDownError(barrier.getRetryAfterSeconds());
       }
-      const resolvedLogical = await sessionGroups.resolveTarget(sessionId);
-      const resolvedBaseId = resolvedLogical.resolvedSessionId;
-      const redirected = options?.skipTargetRedirect
-        ? undefined
-        : await successionRegistry.resolveSessionTarget(resolvedBaseId);
-      const effectiveSessionId = redirected?.targetSessionId ?? resolvedBaseId;
-      const effectiveText = redirected ? prependSessionRedirectNotice(text) : text;
-      const receipt = await sendSystemCallbackMessage(
-        effectiveSessionId,
-        effectiveText,
-        requestId,
-        {
-          ...options,
-          sessionQueue,
-          logicalTarget: resolvedLogical.logicalTarget,
-          beforeSend: (effectiveSettings) =>
-            routingService.assertSessionMessageAllowed(
-              undefined,
-              effectiveSessionId,
-              effectiveSettings,
-            ),
-        },
+      for (let attempt = 0; attempt < MAX_LOGICAL_DELIVERY_REROUTES; attempt++) {
+        const effective = await sessionGroups.resolveEffectiveTarget(sessionId, {
+          allowExternalRedirect: !options?.skipTargetRedirect,
+          resolveExternalRedirect: (sid) => successionRegistry.resolveSessionTarget(sid),
+          skipGroupActiveCheck: options?.skipTargetRedirect === true,
+        });
+        const resolvedLogical = effective.resolvedLogical;
+        const effectiveSessionId = effective.targetSessionId;
+        const effectiveText = effective.redirected ? prependSessionRedirectNotice(text) : text;
+        try {
+          const receipt = await sendSystemCallbackMessage(
+            effectiveSessionId,
+            effectiveText,
+            requestId,
+            {
+              ...options,
+              sessionQueue,
+              rawTarget: sessionId,
+              knownGroupId: effective.groupId,
+              logicalTarget: resolvedLogical.logicalTarget,
+              skipGroupActiveCheck: options?.skipTargetRedirect === true,
+              beforeSend: (effectiveSettings) =>
+                routingService.assertSessionMessageAllowed(
+                  undefined,
+                  effectiveSessionId,
+                  effectiveSettings,
+                ),
+            },
+          );
+          return annotateLogicalTargetReceipt(receipt, resolvedLogical, effectiveSessionId);
+        } catch (error) {
+          if (
+            error instanceof LogicalDeliveryRerouteError &&
+            attempt + 1 < MAX_LOGICAL_DELIVERY_REROUTES
+          ) {
+            continue;
+          }
+          throw error;
+        }
+      }
+      throw new PierError(
+        'session_group_conflict',
+        '逻辑会话组在系统投递期间连续切换，请稍后重试。',
+        409,
       );
-      return annotateLogicalTargetReceipt(receipt, resolvedLogical, effectiveSessionId);
     },
     sessionGroups: sessionGroups.asHostService(),
     log(level, msg, fields) {

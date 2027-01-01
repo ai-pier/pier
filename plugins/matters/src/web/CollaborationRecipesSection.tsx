@@ -2,8 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createRoot } from 'react-dom/client';
 import { QueryClientProvider, type QueryClient } from '@tanstack/react-query';
 import type {
-  CollaborationRecipeOption,
-  PierCollaborationRecipeFooterContext,
+  PierGenericWebSlotContext,
   PierQuickConfigSectionContext,
   PierWebPluginHost,
   PierWebSlotMountHandle,
@@ -11,7 +10,7 @@ import type {
 import { PierSelect } from '../../../../packages/react/src/primitives/PierSelect.tsx';
 import type { MattersClient } from '../client.ts';
 import type { PresetList, PresetPreview, RecommendedPresetGroup } from '../dispatch-presets.ts';
-import { summarizeTwoTierProfiles } from '../preset-tiers.ts';
+import { summarizeTwoTierProfiles, type CollaborationRecipeOption } from '../preset-tiers.ts';
 import type { MatterSettings } from '../model.ts';
 import {
   OfficialRecipesDisclosure,
@@ -64,8 +63,7 @@ export function CollaborationRecipesSection({
   const [linkedFallbackId, setLinkedFallbackId] = useState<string | undefined>();
 
   const footerSlotRef = useRef<HTMLDivElement>(null);
-  const footerHandleRef =
-    useRef<PierWebSlotMountHandle<PierCollaborationRecipeFooterContext> | null>(null);
+  const footerHandleRef = useRef<PierWebSlotMountHandle<PierGenericWebSlotContext> | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -124,17 +122,19 @@ export function CollaborationRecipesSection({
     }));
   }, [list, recommendedGroups, customPresets, officialPresets, isEn]);
 
-  const footerContext = useMemo<PierCollaborationRecipeFooterContext>(
+  const footerContext = useMemo<PierGenericWebSlotContext>(
     () => ({
       isEn,
       locale,
       theme,
-      activeRecipeId: activeRecipe?.id,
-      activeRecipeName: activeRecipe ? presetName(activeRecipe, isEn) : undefined,
-      activeLead: currentSummary.lead,
-      activeWorker: currentSummary.worker,
-      recipes: recipeOptions,
-      onLinkedStandbyChange: handleLinkedChange,
+      payload: {
+        activeRecipeId: activeRecipe?.id,
+        activeRecipeName: activeRecipe ? presetName(activeRecipe, isEn) : undefined,
+        activeLead: currentSummary.lead,
+        activeWorker: currentSummary.worker,
+        recipes: recipeOptions,
+        onLinkedRecipeChange: handleLinkedChange,
+      },
     }),
     [isEn, locale, theme, activeRecipe, currentSummary, recipeOptions, handleLinkedChange],
   );

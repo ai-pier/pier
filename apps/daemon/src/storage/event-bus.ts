@@ -24,8 +24,19 @@ export type HubEventBusMessage =
       cursors: Record<string, string>;
     }
   | { type: 'session.queue.changed'; sessionId: string; queuedCount: number }
-  | { type: 'session_group.updated'; groupId: string; activeSessionId: string; revision: number }
-  | { type: 'session_group.deleted'; groupId: string }
+  | {
+      type: 'session_group.updated';
+      groupId: string;
+      activeSessionId: string;
+      revision: number;
+      authorizedSessionIds: readonly string[];
+    }
+  | {
+      type: 'session_group.deleted';
+      groupId: string;
+      previousActiveSessionId: string;
+      previousMemberSessionIds: readonly string[];
+    }
   | {
       type: 'workspace.permission-default.changed';
       revision: number;
@@ -245,6 +256,31 @@ export function parseHubEventBusPayload(raw: string): HubEventBusEnvelope | unde
   }
   if (msgRec.type === 'web_session.revoked') {
     if (typeof msgRec.sessionId !== 'string' || !msgRec.sessionId.trim()) {
+      return undefined;
+    }
+  }
+  if (msgRec.type === 'session_group.updated') {
+    if (
+      typeof msgRec.groupId !== 'string' ||
+      !msgRec.groupId.trim() ||
+      typeof msgRec.activeSessionId !== 'string' ||
+      !msgRec.activeSessionId.trim() ||
+      !isNonNegativeSafeInt(msgRec.revision) ||
+      !Array.isArray(msgRec.authorizedSessionIds) ||
+      !msgRec.authorizedSessionIds.every((id) => typeof id === 'string' && id.trim().length > 0)
+    ) {
+      return undefined;
+    }
+  }
+  if (msgRec.type === 'session_group.deleted') {
+    if (
+      typeof msgRec.groupId !== 'string' ||
+      !msgRec.groupId.trim() ||
+      typeof msgRec.previousActiveSessionId !== 'string' ||
+      !msgRec.previousActiveSessionId.trim() ||
+      !Array.isArray(msgRec.previousMemberSessionIds) ||
+      !msgRec.previousMemberSessionIds.every((id) => typeof id === 'string' && id.trim().length > 0)
+    ) {
       return undefined;
     }
   }

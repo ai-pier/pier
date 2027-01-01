@@ -10,7 +10,7 @@ import type {
 import type { PierWebSdkClient } from './plugin-web-sdk.ts';
 import type { HostSessionMountHandle, HostSessionMountOptions } from './plugin-web-host-session.ts';
 import type {
-  PierCollaborationRecipeFooterContext,
+  PierGenericWebSlotContext,
   PierQuickConfigBannerContext,
   PierQuickConfigSectionRegistration,
 } from './plugin-web-quick-config.ts';
@@ -454,7 +454,7 @@ export interface PierWebSlotContexts {
     onClearStandalone?(): void;
   };
   'quick-config.banner': PierQuickConfigBannerContext;
-  'collaboration-recipe.footer': PierCollaborationRecipeFooterContext;
+  'collaboration-recipe.footer': PierGenericWebSlotContext;
   'session-escape-actions': SessionEscapeActionsContext;
   'scoped-share.manage': ScopedShareManagementContext;
   'workbench.sidePane': PierSidePaneContext;

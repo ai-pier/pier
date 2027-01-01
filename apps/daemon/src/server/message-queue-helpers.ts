@@ -336,6 +336,7 @@ export function createServerSessionQueue(
       await hooks.sessionGroups.assertWritableSessionMember(target.resolvedSessionId);
       return target;
     },
+    acquireDeliveryAdmission: (input) => hooks.sessionGroups.acquireDeliveryAdmission(input),
     service: hooks.service,
     hub: hooks.hub,
     journal: hooks.journal,

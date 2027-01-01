@@ -1,4 +1,5 @@
 import { detachGroupMember } from './group-promotion.ts';
+import { projectVisibleSessionGroup } from '../session-groups/visibility.ts';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
@@ -112,10 +113,15 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
     }
   }
 
-  async function canAccessGroup(req: FastifyRequest, group: SessionGroup): Promise<boolean> {
+  async function projectGroupForRequest(
+    req: FastifyRequest,
+    group: SessionGroup,
+  ): Promise<SessionGroup | undefined> {
     const principal = principals.get(req);
-    if (!principal || principal.role === 'admin') return true;
-    return checkPrincipalSession(principal, 'read', group.activeSessionId, req);
+    if (!principal || principal.role === 'admin') return group;
+    return projectVisibleSessionGroup(group, (sid) =>
+      checkPrincipalSession(principal, 'read', sid, req),
+    );
   }
 
   async function authorizeSessionForAction(
@@ -243,7 +249,8 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
     }
     const visible: SessionGroup[] = [];
     for (const group of all) {
-      if (await canAccessGroup(req, group)) visible.push(group);
+      const projected = await projectGroupForRequest(req, group);
+      if (projected) visible.push(projected);
     }
     return { groups: visible };
   });
@@ -257,10 +264,11 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
       if (!group) {
         throw new PierError('session_group_not_found', '逻辑会话组不存在。', 404);
       }
-      if (!(await canAccessGroup(req, group))) {
+      const projected = await projectGroupForRequest(req, group);
+      if (!projected) {
         throw new PierError('session_access_denied', '无权访问该逻辑会话组。', 403);
       }
-      return group;
+      return projected;
     },
   );
 
@@ -327,10 +335,11 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
         ...(title !== undefined && { title }),
         ...(activate ? { activateSessionId: secondSessionId } : {}),
         ...(reason ? { reason } : {}),
+        authRequest: req,
       });
       await events.notifyDirectoryChange();
       return {
-        group,
+        group: (await projectGroupForRequest(req, group)) ?? group,
         addedSessionId: secondSessionId,
       };
     },
@@ -387,10 +396,11 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
         memberSessionIds: [existing.activeSessionId, addedSessionId],
         ...(activate ? { activateSessionId: addedSessionId } : {}),
         ...(reason ? { reason } : {}),
+        authRequest: req,
       });
       await events.notifyDirectoryChange();
       return {
-        group,
+        group: (await projectGroupForRequest(req, group)) ?? group,
         addedSessionId,
       };
     },
@@ -435,6 +445,7 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
         }),
         ...(req.body.reason !== undefined && { reason: req.body.reason }),
         ...(req.body.requestId !== undefined && { requestId: req.body.requestId }),
+        authRequest: req,
       });
 
       let handoffContextDelivered = false;
@@ -469,7 +480,7 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
 
       await events.notifyDirectoryChange();
       return {
-        group,
+        group: (await projectGroupForRequest(req, group)) ?? group,
         fromSessionId: previousActiveId,
         handoffContextDelivered,
       };
@@ -518,7 +529,9 @@ export function registerSessionGroupRoutes(api: FastifyInstance, ctx: ServerCont
         strictPromote: req.query.strictPromote === 'true' || req.query.strictPromote === '1',
       });
       await events.notifyDirectoryChange();
-      return result;
+      if (!result.group) return result;
+      const projected = await projectGroupForRequest(req, result.group);
+      return projected ? { ...result, group: projected } : { ...result, group: undefined };
     },
   );
 }

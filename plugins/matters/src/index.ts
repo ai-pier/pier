@@ -41,7 +41,10 @@ import {
 } from './attention-provider.ts';
 import { createMatterTopologyProvider } from './topology-provider.ts';
 import { registerMatterSuccessionHooks } from './succession-adapter.ts';
-import { registerMatterSessionGroupBridge } from './session-groups-bridge.ts';
+import {
+  reconcilePendingMatterSessionGroupSyncs,
+  registerMatterSessionGroupBridge,
+} from './session-groups-bridge.ts';
 
 export * from './intake.ts';
 export { DEFAULT_ROLE_PROMPTS } from './prompts.ts';
@@ -207,7 +210,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         engine,
         context.dispatchPrompts,
       );
-      unsubscribes.push(...registerMatterSessionGroupBridge(host, store, engine));
+      unsubscribes.push(...registerMatterSessionGroupBridge(host, store, engine, { matterGrants }));
       // Register plugin attention provider & filter: surface needs-human delegations into
       // GET /api/attention and suppress historical failure remnants on settled member sessions
       // while strictly respecting multi-tenant resource isolation.
@@ -548,6 +551,7 @@ export function createMattersPlugin(options: MattersPluginOptions = {}): PierPlu
         },
       );
       if (!host.isShuttingDown?.()) {
+        await reconcilePendingMatterSessionGroupSyncs(host, store);
         await engine.recoverCallbacks();
         await grouping.recover();
       }

@@ -31,8 +31,6 @@ export {
   type SensitiveSecretMatch,
 } from './coordinator-assist.ts';
 export type {
-  CollaborationRecipeOption,
-  CollaborationRecipeSlotSummary,
   ExtensionProviderDefinition,
   HostSessionBeforeSendHandler,
   HostSessionBeforeSendImage,
@@ -48,6 +46,7 @@ export type {
   PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
   PierCoordinatorResolverContext,
+  PierGenericWebSlotContext,
   PierHostViewTarget,
   PierQuickConfigSectionContext,
   PierQuickConfigSectionRegistration,

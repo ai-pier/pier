@@ -13,8 +13,14 @@ import type { PierService } from '@ai-pier/core/service';
 import type { HumanSendLifecycleEvent } from '@ai-pier/core/plugin';
 import {
   annotateLogicalTargetReceipt,
+  type DeliveryAdmissionHandle,
+  type DeliveryAdmissionInput,
   type ResolvedLogicalTarget,
 } from './session-groups/logical-target.ts';
+import {
+  LogicalDeliveryRerouteError,
+  MAX_LOGICAL_DELIVERY_REROUTES,
+} from './server/message-admission.ts';
 import { parseRemote, type DeviceHub } from './device-hub.ts';
 import { dispatchRemoteMessage } from './federated-send.ts';
 import { FederatedService } from './federated-service.ts';
@@ -43,6 +49,7 @@ import { applyQueueCountToSession, projectSessionQueue } from './server/queue-pr
 
 export interface QueuedDispatchDeps {
   resolveQueuedTarget?(row: StoredQueuedMessageRow): Promise<ResolvedLogicalTarget>;
+  acquireDeliveryAdmission?(input: DeliveryAdmissionInput): Promise<DeliveryAdmissionHandle>;
   store: SessionQueueStore;
   service: PierService;
   hub?: DeviceHub;
@@ -205,179 +212,237 @@ export async function dispatchQueuedRow(
   };
 
   try {
-    const target = await deps.resolveQueuedTarget?.(row);
-    if (payload.logicalTarget && !target?.isLogical) {
-      throw new PierError('logical_target_not_found', '无法解析排队消息的逻辑目标。', 404);
-    }
-    if (target && target.resolvedSessionId !== sessionId) {
-      if (options?.rethrowOnFailure || delivery) {
-        throw new PierError('session_group_inactive_member', '立即发送的会话已不再活跃。', 409);
+    let target: ResolvedLogicalTarget | undefined;
+    let effectiveSettings: ReplySettings | undefined;
+    let contributed!: { text: string; onDelivered: Array<() => void | Promise<void>> };
+    let receipt!: Receipt;
+    let executedNewSend = false;
+
+    for (let rerouteAttempt = 0; rerouteAttempt < MAX_LOGICAL_DELIVERY_REROUTES; rerouteAttempt++) {
+      sessionId = row.sessionId;
+      target = await deps.resolveQueuedTarget?.(row);
+      if (payload.logicalTarget && !target?.isLogical) {
+        throw new PierError('logical_target_not_found', '无法解析排队消息的逻辑目标。', 404);
       }
-      sessionId = target.resolvedSessionId;
-      if (probedDetail?.session.id !== sessionId)
-        probedDetail = await deps.service.read(sessionId, {
-          recentTurns: 1,
-          toolBodies: 'on-demand',
-        });
-      if (!isDetailReadyForDrain(probedDetail))
-        throw new PierError('session_in_use', '目标会话忙碌。', 409);
-    }
-    if (probedDetail?.session.id !== sessionId) probedDetail = undefined;
-    const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
-    const enforced = await deps.enforceMessagePermissionCeiling(
-      sessionId,
-      payload.settings,
-      delivery,
-    );
-    let effectiveSettings = enforced.settings;
-    if (!isRemote && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
-      let boundProvider: string | undefined;
-      let fallbackModel: string | undefined;
-      try {
-        const detail =
-          probedDetail ??
-          (await deps.service.read(sessionId, {
+      if (target && target.resolvedSessionId !== sessionId) {
+        if (options?.rethrowOnFailure || delivery) {
+          throw new PierError('session_group_inactive_member', '立即发送的会话已不再活跃。', 409);
+        }
+        sessionId = target.resolvedSessionId;
+        if (probedDetail?.session.id !== sessionId)
+          probedDetail = await deps.service.read(sessionId, {
             recentTurns: 1,
             toolBodies: 'on-demand',
-          }));
-        boundProvider = detail.provider ?? detail.session.provider;
-        fallbackModel = detail.replySelection?.model;
-      } catch {
-        if (effectiveSettings.serviceTier) {
-          throw new PierError(
-            'reply_settings_unavailable',
-            '无法读取会话配置以校验速度档位，请稍后重试。',
-            409,
-          );
-        }
-        effectiveSettings = stripEffortSetting(effectiveSettings);
+          });
+        if (!isDetailReadyForDrain(probedDetail))
+          throw new PierError('session_in_use', '目标会话忙碌。', 409);
       }
-      if (boundProvider && effectiveSettings) {
-        effectiveSettings = await deps.providerStore.sanitizeProxySettings(
-          boundProvider,
-          effectiveSettings,
-          fallbackModel,
-        );
-      }
-    }
-
-    await deps.routingService.assertSessionMessageAllowed(undefined, sessionId, effectiveSettings);
-
-    const contributed = await deps.applySendPromptContributors({
-      sessionId,
-      text: payload.text,
-      requestId,
-      pierMcp: probedDetail?.session.pierMcp,
-      isHumanSend: payload.isHumanSend,
-      localAdminInput:
-        payload.localAdminInput === true &&
-        !row.ownerId &&
-        !isRemote &&
-        !deps.journal.sessionCredentials.isRestrictedSession(sessionId) &&
-        !isReadOnlyPermissionMode(effectiveSettings?.permissionMode),
-    });
-    const finalText = contributed.text;
-
-    let receipt: Receipt;
-    let executedNewSend = false;
-    if (isRemote && deps.service instanceof FederatedService) {
-      if (finalText.length > 64_000) {
-        throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
-      }
-      const existedRemoteBefore = Boolean(await deps.hub?.store.operationRoute(requestId));
-      const remoteSettings =
-        effectiveSettings && !payload.settings?.permissionMode
-          ? (() => {
-              const { permissionMode: _inherited, ...rest } = effectiveSettings;
-              return Object.keys(rest).length > 0 ? rest : undefined;
-            })()
-          : effectiveSettings;
-      beginHumanLifecycle();
-      const remoteResult = await dispatchRemoteMessage(
-        deps.service,
+      if (probedDetail?.session.id !== sessionId) probedDetail = undefined;
+      const isRemote = deps.service instanceof FederatedService && Boolean(parseRemote(sessionId));
+      const enforced = await deps.enforceMessagePermissionCeiling(
         sessionId,
-        requestId,
-        {
-          text: finalText,
-          ...(delivery && { delivery }),
-          ...(payload.images?.length && { images: payload.images }),
-          ...(remoteSettings && { settings: remoteSettings }),
-        },
-        delivery ? undefined : effectiveSettings?.permissionMode,
-        { identityText: payload.text },
-      );
-      receipt = remoteResult.receipt;
-      executedNewSend =
-        remoteResult.dispatched !== undefined ? remoteResult.dispatched : !existedRemoteBefore;
-      if (!payload.settings?.permissionMode && remoteResult.appliedPermission) {
-        await deps.journal.rememberSessionPermissionMode(
-          sessionId,
-          remoteResult.appliedPermission,
-          {
-            expectedRevision: enforced.permissionRevision,
-          },
-        );
-      }
-    } else {
-      const inputBindings = resolveJournalInputBindings(deps.journal);
-      const preparedImages = payload.images?.length
-        ? await prepareReplyImages(payload.images)
-        : undefined;
-      const { cwd, agent, deliver } = await deps.service.prepareSend(
-        sessionId,
-        finalText,
-        preparedImages?.images,
-        effectiveSettings,
-        requestId,
+        payload.settings,
         delivery,
       );
-      receipt = await deps.journal.dispatch(
-        sessionId,
-        finalText,
-        requestId,
-        async () => {
-          executedNewSend = true;
-          beginHumanLifecycle();
-          const controlledAssets = await commitControlledSendAssets({
-            store: inputBindings,
-            sessionId,
-            operationId: requestId,
-            preparedImages,
-          });
-          await stageOperationInputBinding({
-            store: inputBindings,
-            sessionId,
-            operationId: requestId,
-            assets: controlledAssets,
-            state: 'submitted',
-          });
-          if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
-            await deps.journal.savePendingOperationSecurity(requestId, {
-              humanSend: {
-                delivery: delivery?.mode ?? 'queue',
-                ...identityFields,
-              },
-            });
+      effectiveSettings = enforced.settings;
+      if (!isRemote && (effectiveSettings?.effort || effectiveSettings?.serviceTier)) {
+        let boundProvider: string | undefined;
+        let fallbackModel: string | undefined;
+        try {
+          const detail =
+            probedDetail ??
+            (await deps.service.read(sessionId, {
+              recentTurns: 1,
+              toolBodies: 'on-demand',
+            }));
+          boundProvider = detail.provider ?? detail.session.provider;
+          fallbackModel = detail.replySelection?.model;
+        } catch {
+          if (effectiveSettings.serviceTier) {
+            throw new PierError(
+              'reply_settings_unavailable',
+              '无法读取会话配置以校验速度档位，请稍后重试。',
+              409,
+            );
           }
-          const rawReceipt = await deliver(
-            sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId),
-            controlledAssets,
+          effectiveSettings = stripEffortSetting(effectiveSettings);
+        }
+        if (boundProvider && effectiveSettings) {
+          effectiveSettings = await deps.providerStore.sanitizeProxySettings(
+            boundProvider,
+            effectiveSettings,
+            fallbackModel,
           );
-          return attachReceiptAssetIds(rawReceipt, controlledAssets);
-        },
-        {
-          cwd,
-          kind: 'message',
-          identityText: payload.text,
-          images: preparedImages?.fingerprints,
-          settings: effectiveSettings,
-          identitySettings: payload.settings ?? null,
-          ...(delivery && { delivery }),
-          ...(enforced.permissionRevision !== undefined && {
-            permissionRevision: enforced.permissionRevision,
-          }),
-        },
+        }
+      }
+
+      await deps.routingService.assertSessionMessageAllowed(
+        undefined,
+        sessionId,
+        effectiveSettings,
       );
+
+      contributed = await deps.applySendPromptContributors({
+        sessionId,
+        text: payload.text,
+        requestId,
+        pierMcp: probedDetail?.session.pierMcp,
+        isHumanSend: payload.isHumanSend,
+        localAdminInput:
+          payload.localAdminInput === true &&
+          !row.ownerId &&
+          !isRemote &&
+          !deps.journal.sessionCredentials.isRestrictedSession(sessionId) &&
+          !isReadOnlyPermissionMode(effectiveSettings?.permissionMode),
+      });
+      const finalText = contributed.text;
+
+      const acquireGate = async (): Promise<() => void> => {
+        if (!deps.acquireDeliveryAdmission) return () => {};
+        const admission = await deps.acquireDeliveryAdmission({
+          rawTarget: payload.logicalTarget ?? row.sessionId,
+          candidateSessionId: sessionId,
+          knownGroupId: target?.groupId,
+          isLogicalTarget: Boolean(payload.logicalTarget),
+        });
+        if (admission.status === 'reroute') {
+          if (options?.rethrowOnFailure || delivery) {
+            throw new PierError('session_group_inactive_member', '立即发送的会话已不再活跃。', 409);
+          }
+          throw new LogicalDeliveryRerouteError(admission.nextSessionId);
+        }
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          admission.release();
+        };
+      };
+
+      try {
+        if (isRemote && deps.service instanceof FederatedService) {
+          if (finalText.length > 64_000) {
+            throw new PierError('invalid_request', '附加上下文后超出远程设备的消息长度限制。', 400);
+          }
+          const existedRemoteBefore = Boolean(await deps.hub?.store.operationRoute(requestId));
+          const remoteSettings =
+            effectiveSettings && !payload.settings?.permissionMode
+              ? (() => {
+                  const { permissionMode: _inherited, ...rest } = effectiveSettings;
+                  return Object.keys(rest).length > 0 ? rest : undefined;
+                })()
+              : effectiveSettings;
+          const releaseGate = await acquireGate();
+          try {
+            beginHumanLifecycle();
+            const remoteResult = await dispatchRemoteMessage(
+              deps.service,
+              sessionId,
+              requestId,
+              {
+                text: finalText,
+                ...(delivery && { delivery }),
+                ...(payload.images?.length && { images: payload.images }),
+                ...(remoteSettings && { settings: remoteSettings }),
+              },
+              delivery ? undefined : effectiveSettings?.permissionMode,
+              { identityText: payload.text },
+            );
+            receipt = remoteResult.receipt;
+            executedNewSend =
+              remoteResult.dispatched !== undefined
+                ? remoteResult.dispatched
+                : !existedRemoteBefore;
+            if (!payload.settings?.permissionMode && remoteResult.appliedPermission) {
+              await deps.journal.rememberSessionPermissionMode(
+                sessionId,
+                remoteResult.appliedPermission,
+                {
+                  expectedRevision: enforced.permissionRevision,
+                },
+              );
+            }
+          } finally {
+            releaseGate();
+          }
+        } else {
+          const inputBindings = resolveJournalInputBindings(deps.journal);
+          const preparedImages = payload.images?.length
+            ? await prepareReplyImages(payload.images)
+            : undefined;
+          const { cwd, agent, deliver } = await deps.service.prepareSend(
+            sessionId,
+            finalText,
+            preparedImages?.images,
+            effectiveSettings,
+            requestId,
+            delivery,
+          );
+          const releaseGate = await acquireGate();
+          try {
+            receipt = await deps.journal.dispatch(
+              sessionId,
+              finalText,
+              requestId,
+              async () => {
+                executedNewSend = true;
+                beginHumanLifecycle();
+                const controlledAssets = await commitControlledSendAssets({
+                  store: inputBindings,
+                  sessionId,
+                  operationId: requestId,
+                  preparedImages,
+                });
+                await stageOperationInputBinding({
+                  store: inputBindings,
+                  sessionId,
+                  operationId: requestId,
+                  assets: controlledAssets,
+                  state: 'submitted',
+                });
+                if (payload.isHumanSend && deps.humanSendLifecycleListeners.size) {
+                  await deps.journal.savePendingOperationSecurity(requestId, {
+                    humanSend: {
+                      delivery: delivery?.mode ?? 'queue',
+                      ...identityFields,
+                    },
+                  });
+                }
+                const deliverPromise = deliver(
+                  sessionStream(deps.events, { id: sessionId, cwd, agent }, requestId),
+                  controlledAssets,
+                );
+                releaseGate();
+                return attachReceiptAssetIds(await deliverPromise, controlledAssets);
+              },
+              {
+                cwd,
+                kind: 'message',
+                identityText: payload.text,
+                images: preparedImages?.fingerprints,
+                settings: effectiveSettings,
+                identitySettings: payload.settings ?? null,
+                ...(delivery && { delivery }),
+                ...(enforced.permissionRevision !== undefined && {
+                  permissionRevision: enforced.permissionRevision,
+                }),
+              },
+            );
+          } finally {
+            releaseGate();
+          }
+        }
+        break;
+      } catch (err) {
+        if (
+          err instanceof LogicalDeliveryRerouteError &&
+          rerouteAttempt + 1 < MAX_LOGICAL_DELIVERY_REROUTES
+        ) {
+          probedDetail = undefined;
+          continue;
+        }
+        throw err;
+      }
     }
 
     if (target) receipt = annotateLogicalTargetReceipt(receipt, target);

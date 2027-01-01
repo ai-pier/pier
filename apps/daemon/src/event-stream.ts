@@ -56,6 +56,11 @@ export interface EventStreamOptions {
 interface EphemeralItem {
   event: PierEvent;
   requiresSessionAuth: boolean;
+  groupAuthScope?: {
+    readonly groupId: string;
+    readonly activeSessionId: string;
+    readonly memberSessionIds: readonly string[];
+  };
 }
 
 function enqueueEphemeralItem(queue: EphemeralItem[], next: EphemeralItem): void {
@@ -266,8 +271,24 @@ export function eventRoutes(
           return;
         }
         if (message.type === 'session_group.updated') {
+          const authorizedSessionIds = message.authorizedSessionIds.length
+            ? message.authorizedSessionIds
+            : [message.activeSessionId];
+          if (
+            sessionFilter &&
+            sessionFilter !== message.activeSessionId &&
+            sessionFilter !== `group:${message.groupId}` &&
+            !authorizedSessionIds.includes(sessionFilter)
+          ) {
+            return;
+          }
           enqueueEphemeralItem(ephemeralQueue, {
-            requiresSessionAuth: false,
+            requiresSessionAuth: true,
+            groupAuthScope: {
+              groupId: message.groupId,
+              activeSessionId: message.activeSessionId,
+              memberSessionIds: authorizedSessionIds,
+            },
             event: {
               cursor: 0,
               type: 'session_group.updated',
@@ -286,8 +307,26 @@ export function eventRoutes(
           return;
         }
         if (message.type === 'session_group.deleted') {
+          const previousMemberSessionIds = message.previousMemberSessionIds.length
+            ? message.previousMemberSessionIds
+            : message.previousActiveSessionId
+              ? [message.previousActiveSessionId]
+              : [];
+          if (
+            sessionFilter &&
+            sessionFilter !== message.previousActiveSessionId &&
+            sessionFilter !== `group:${message.groupId}` &&
+            !previousMemberSessionIds.includes(sessionFilter)
+          ) {
+            return;
+          }
           enqueueEphemeralItem(ephemeralQueue, {
-            requiresSessionAuth: false,
+            requiresSessionAuth: true,
+            groupAuthScope: {
+              groupId: message.groupId,
+              activeSessionId: message.previousActiveSessionId,
+              memberSessionIds: previousMemberSessionIds,
+            },
             event: {
               cursor: 0,
               type: 'session_group.deleted',
@@ -479,7 +518,19 @@ export function eventRoutes(
           }
           while (ephemeralQueue.length > 0 && !signal.aborted && reply.sse.isConnected) {
             const item = ephemeralQueue.shift()!;
-            if (item.requiresSessionAuth && canReceiveEvent) {
+            if (item.groupAuthScope) {
+              if (readPrincipalId && !readPrincipalId(req)) continue;
+              if (!isAdmin()) {
+                if (!canReceiveEvent) continue;
+                const targetAuthSessionId = item.groupAuthScope.activeSessionId;
+                if (
+                  !targetAuthSessionId ||
+                  !(await canReceiveEvent(req, targetAuthSessionId, ''))
+                ) {
+                  continue;
+                }
+              }
+            } else if (item.requiresSessionAuth && canReceiveEvent) {
               if (!(await canReceiveEvent(req, item.event.sessionId, ''))) continue;
             }
             if (!(await writer.send({ event: 'pier', data: item.event }))) break;

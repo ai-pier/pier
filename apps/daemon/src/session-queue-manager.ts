@@ -60,6 +60,7 @@ const HISTORY_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 
 export interface SessionQueueManagerDeps {
   resolveQueuedTarget?: QueuedDispatchDeps['resolveQueuedTarget'];
+  acquireDeliveryAdmission?: QueuedDispatchDeps['acquireDeliveryAdmission'];
   store?: SessionQueueStore;
   service: PierService;
   hub?: DeviceHub;
@@ -330,6 +331,7 @@ export class SessionQueueManager {
       store,
       service: this.deps.service,
       resolveQueuedTarget: this.deps.resolveQueuedTarget,
+      acquireDeliveryAdmission: this.deps.acquireDeliveryAdmission,
       hub: this.deps.hub,
       journal: this.deps.journal,
       events: this.deps.events,
