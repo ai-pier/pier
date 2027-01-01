@@ -1,23 +1,36 @@
 import { randomUUID } from 'node:crypto';
-import { PierError, type Detail } from '@ai-pier/core';
-import type {
-  PierPluginServerHost,
-  PluginAgentToolDefinition,
-  PluginSubject,
-  SessionTopologyInfo,
-} from '@ai-pier/core/plugin';
+import { PierError } from '@ai-pier/core';
+import type { PluginAgentToolDefinition, PluginSubject } from '@ai-pier/core/plugin';
 import { toMcpInboxItemView, type CaptainMcpInboxItemView } from './delegate-prompt.ts';
 import { resolveTrustedMcpCaptain } from './identity.ts';
-import type { CaptainMattersClient, MattersRoutingCandidate } from './matters-client.ts';
+import {
+  assertItemReadableByCaptain,
+  assertMatterReadableByAcl,
+  createSubjectInboxAcl,
+  getFullInboxItemDetailForActor,
+} from './inbox-detail-loader.ts';
 import type { CaptainInboxItem, CaptainInboxState, CaptainInstance } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 import {
-  captainInboxListInputSchema,
-  captainInboxResolveInputSchema,
-  type CaptainInboxResolveInput,
-} from './schemas.ts';
-import { evaluateCaptainScope } from './scope.ts';
+  assertMutableInboxItem,
+  CAPTAIN_INBOX_BATCH_MAX_ITEMS,
+  captainInboxBatchMcpInputSchema,
+  captainInboxGetInputSchema,
+  captainInboxHandoffMcpInputSchema,
+  captainInboxListGovernanceInputSchema,
+  captainInboxResolveGovernanceInputSchema,
+  DEFAULT_INBOX_LIST_STATES,
+  REOPENABLE_INBOX_STATES,
+  RESOLVABLE_INBOX_STATES,
+  type CaptainInboxResolveGovernanceInput,
+  type ReopenInboxBody,
+} from './schemas-inbox-governance.ts';
 import type { CaptainService } from './service.ts';
+import {
+  executeCaptainInboxBatch,
+  formatMcpHandoffResult,
+  handoffInboxItemForActor,
+} from './tools-inbox-actions.ts';
 import { isActionableOpenDecision } from './triage-pipeline.ts';
 
 const INBOX_STATE_ENUM: readonly CaptainInboxState[] = [
@@ -30,185 +43,81 @@ const INBOX_STATE_ENUM: readonly CaptainInboxState[] = [
   'resolved_externally',
   'superseded',
 ];
-const DEFAULT_LIST_STATES: readonly CaptainInboxState[] = ['open', 'delegated', 'snoozed'];
-const RESOLVABLE_STATES = new Set<CaptainInboxState>(['open', 'delegated', 'snoozed']);
-const REOPENABLE_STATES = new Set<CaptainInboxState>(['delegated', 'snoozed']);
 
-type MatterAccessOutcome = 'ok' | 'isolated' | 'muted' | 'forbidden';
-
-interface SubjectInboxAcl {
-  checkMatterAccess(matterId: string, opts: { checkMuted: boolean }): Promise<MatterAccessOutcome>;
-  canReadSession(sessionId: string): Promise<boolean>;
-  verifyLeadUnchanged(item: CaptainInboxItem): Promise<void>;
-}
-
-async function createSubjectInboxAcl(params: {
-  host: PierPluginServerHost;
-  matters: CaptainMattersClient;
+export async function reopenInboxItemForActor(params: {
+  service: CaptainService;
   captain: CaptainInstance;
   subject: PluginSubject;
-}): Promise<SubjectInboxAcl> {
-  const { host, matters, captain, subject } = params;
-  let topologyAvailable = false;
-  let topology: ReadonlyMap<string, SessionTopologyInfo> = new Map();
-  if (typeof host.readSessionTopology === 'function') {
-    topologyAvailable = true;
-    try {
-      topology = await host.readSessionTopology({
-        principal: { id: subject.id, role: subject.role },
-      });
-    } catch (error) {
-      console.warn(
-        '[pier.captain] MCP inbox topology ACL lookup failed; failing closed:',
-        error instanceof Error ? error.message : String(error),
-      );
-      topology = new Map();
-    }
-  }
+  item: CaptainInboxItem;
+  input: ReopenInboxBody;
+  resolvedBy: 'captain_mcp' | 'user_http';
+  request?: unknown;
+}): Promise<{ item: CaptainInboxItem; note?: string }> {
+  const { service, captain, subject, item, input, resolvedBy, request } = params;
+  const acl = await createSubjectInboxAcl({
+    host: service.host,
+    matters: service.matters,
+    captain,
+    subject,
+    request,
+  });
+  await assertItemReadableByCaptain(acl, item);
+  const expectedVersion = assertMutableInboxItem(
+    item,
+    input.expectedVersion,
+    REOPENABLE_INBOX_STATES,
+    '退回待处理',
+  );
 
-  const authorizedMatterIds = new Set<string>();
-  const ancestorIdsByMatter = new Map<string, readonly string[]>();
-  for (const info of topology.values()) {
-    if (!info.groupId) continue;
-    authorizedMatterIds.add(info.groupId);
-    if (info.ancestorGroupIds?.length) {
-      ancestorIdsByMatter.set(info.groupId, info.ancestorGroupIds);
-    }
-  }
-
-  const mattersEnabled = host.workspace().sessionGroupingPluginId === 'matters';
-  const matterCandidateCache = new Map<string, Promise<MattersRoutingCandidate | null>>();
-  const loadMatterCandidate = (matterId: string): Promise<MattersRoutingCandidate | null> => {
-    const cached = matterCandidateCache.get(matterId);
-    if (cached) return cached;
-    const pending = matters
-      .queryRoutingEvidence({
-        subject,
-        scope: captain.scope,
-        matterIds: [matterId],
-        limit: 1,
-      })
-      .then((res) => res.candidates.find((c) => c.matterId === matterId) ?? null)
-      .catch((error) => {
-        console.warn(
-          '[pier.captain] MCP inbox matter ACL check failed; failing closed:',
-          error instanceof Error ? error.message : String(error),
-        );
-        return null;
-      });
-    matterCandidateCache.set(matterId, pending);
-    return pending;
-  };
-
-  const sessionReadCache = new Map<string, Promise<boolean>>();
-  const canReadSession = (sessionId: string): Promise<boolean> => {
-    const cached = sessionReadCache.get(sessionId);
-    if (cached) return cached;
-    const pending = host
-      .requestAs<Detail>(subject, {
-        origin: 'automation',
-        method: 'GET',
-        url: `/api/sessions/${encodeURIComponent(sessionId)}?turns=1`,
-      })
-      .then(() => true)
-      .catch((error) => {
-        console.warn(
-          '[pier.captain] MCP inbox session ACL check failed; failing closed:',
-          error instanceof Error ? error.message : String(error),
-        );
-        return false;
-      });
-    sessionReadCache.set(sessionId, pending);
-    return pending;
-  };
-
-  const checkMatterAccess = async (
-    matterId: string,
-    opts: { checkMuted: boolean },
-  ): Promise<MatterAccessOutcome> => {
-    const ancestors = ancestorIdsByMatter.get(matterId) ?? [];
-    const decision = evaluateCaptainScope(
-      captain.scope,
-      matterId,
-      ancestors,
-      captain.scopeCorrupted,
-    );
-    if (decision.isolated || !decision.inScope || captain.scopeCorrupted) {
-      return 'isolated';
-    }
-    if (opts.checkMuted && decision.muted) {
-      return 'muted';
-    }
-    if (topologyAvailable && !authorizedMatterIds.has(matterId)) {
-      return 'forbidden';
-    }
-    if (mattersEnabled && !(await loadMatterCandidate(matterId))) {
-      return 'forbidden';
-    }
-    return 'ok';
-  };
-
-  const verifyLeadUnchanged = async (item: CaptainInboxItem): Promise<void> => {
-    if (topologyAvailable) {
-      const currentTopo = topology.get(item.sessionId);
-      if (!currentTopo || currentTopo.groupId !== item.matterId || currentTopo.role !== 'lead') {
-        throw new PierError(
-          'lead_session_changed',
-          '原事项主控已变更或失效，请重新确认后再回复。',
-          409,
-        );
-      }
-    }
-    if (mattersEnabled) {
-      const candidate = await loadMatterCandidate(item.matterId);
-      if (
-        !candidate ||
-        candidate.status === 'unavailable' ||
-        candidate.status === 'ambiguous' ||
-        !candidate.activeCoordinatorSessionId ||
-        candidate.activeCoordinatorSessionId !== item.sessionId
-      ) {
-        throw new PierError(
-          'lead_session_changed',
-          candidate?.status === 'ambiguous'
-            ? '原事项当前存在多个活跃主控，无法唯一确定回复目标，请先人工确认后再回复。'
-            : '原事项主控已变更或当前不可用，请重新确认后再回复。',
-          409,
-        );
-      }
-    }
-  };
-
-  return { checkMatterAccess, canReadSession, verifyLeadUnchanged };
-}
-
-async function assertItemReadableByCaptain(
-  acl: SubjectInboxAcl,
-  item: CaptainInboxItem,
-): Promise<void> {
-  const matterAccess = await acl.checkMatterAccess(item.matterId, { checkMuted: false });
-  if (matterAccess === 'isolated') {
-    throw new PierError('matter_isolated', '该事项已被隔离或超出当前船长作用域。', 403);
-  }
-  if (matterAccess !== 'ok') {
-    throw new PierError('forbidden', '无权访问该原事项。', 403);
-  }
-  if (!(await acl.canReadSession(item.sessionId))) {
-    throw new PierError('session_access_denied', '无权访问该事项原会话。', 403);
-  }
+  const cleanNote = input.note ? sanitizeProjectionText(input.note, 220, '') : '';
+  const cleanQuestion = input.question ? sanitizeProjectionText(input.question, 400, '') : '';
+  const prefix = resolvedBy === 'captain_mcp' ? 'captain_reopen' : 'user_reopen';
+  const updated = await service.store.updateInboxState(item.id, captain.id, expectedVersion, {
+    state: 'open',
+    snoozeUntil: null,
+    replyRequestId: null,
+    closeReason: cleanNote ? `${prefix}:${cleanNote}` : null,
+    ...(cleanQuestion && { question: cleanQuestion }),
+  });
+  if (!updated) throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
+  await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
+    extra: { resolvedBy, reopened: true },
+  });
+  return { item: updated, ...(cleanNote && { note: cleanNote }) };
 }
 
 async function resolveInboxItemForCaptain(params: {
   service: CaptainService;
   captain: CaptainInstance;
   subject: PluginSubject;
-  input: CaptainInboxResolveInput;
+  input: CaptainInboxResolveGovernanceInput;
 }): Promise<Record<string, unknown>> {
   const { service, captain, subject, input } = params;
   const { store } = service;
   const item = await store.getInboxItem(input.itemId);
   if (!item || item.captainId !== captain.id || item.ownerId !== captain.ownerId) {
     throw new PierError('inbox_item_not_found', '未找到属于当前船长的收件箱条目。', 404);
+  }
+
+  if (input.action === 'reopen') {
+    const { item: reopened, note } = await reopenInboxItemForActor({
+      service,
+      captain,
+      subject,
+      item,
+      input: {
+        expectedVersion: input.expectedVersion,
+        note: input.note,
+        question: input.question,
+      },
+      resolvedBy: 'captain_mcp',
+    });
+    return {
+      ok: true,
+      action: 'reopen',
+      item: toMcpInboxItemView(reopened),
+      ...(note && { note }),
+    };
   }
 
   const acl = await createSubjectInboxAcl({
@@ -219,18 +128,13 @@ async function resolveInboxItemForCaptain(params: {
   });
   await assertItemReadableByCaptain(acl, item);
 
-  const expectedVersion = input.expectedVersion ?? item.version;
-  if (input.expectedVersion !== undefined && input.expectedVersion !== item.version) {
-    throw new PierError('version_conflict', '该收件箱条目版本已变更，请先重新查询。', 409);
-  }
-
   if (input.action === 'dismiss') {
-    if (!RESOLVABLE_STATES.has(item.state)) {
-      throw new PierError('invalid_inbox_state', `当前状态 ${item.state} 不支持关闭。`, 409);
-    }
-    if (item.replyRequestId) {
-      throw new PierError('version_conflict', '该条目正在向原主控投递回复，禁止直接关闭。', 409);
-    }
+    const expectedVersion = assertMutableInboxItem(
+      item,
+      input.expectedVersion,
+      RESOLVABLE_INBOX_STATES,
+      '关闭',
+    );
     const closeReason = input.reason
       ? `captain_dismiss:${sanitizeProjectionText(input.reason, 200, 'dismissed')}`
       : 'captain_dismiss:verified_no_action';
@@ -239,9 +143,7 @@ async function resolveInboxItemForCaptain(params: {
       replyRequestId: null,
       closeReason,
     });
-    if (!updated) {
-      throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
-    }
+    if (!updated) throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
     await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
       extra: { resolvedBy: 'captain_mcp' },
     });
@@ -249,12 +151,12 @@ async function resolveInboxItemForCaptain(params: {
   }
 
   if (input.action === 'archive_progress') {
-    if (!RESOLVABLE_STATES.has(item.state)) {
-      throw new PierError('invalid_inbox_state', `当前状态 ${item.state} 不支持归档进展。`, 409);
-    }
-    if (item.replyRequestId) {
-      throw new PierError('version_conflict', '该条目正在向原主控投递回复，禁止直接归档。', 409);
-    }
+    const expectedVersion = assertMutableInboxItem(
+      item,
+      input.expectedVersion,
+      RESOLVABLE_INBOX_STATES,
+      '归档进展',
+    );
     const closeReason = input.reason
       ? `captain_archive:${sanitizeProjectionText(input.reason, 200, 'archived')}`
       : 'captain_archive:progress_update';
@@ -275,37 +177,44 @@ async function resolveInboxItemForCaptain(params: {
     };
   }
 
-  if (input.action === 'reopen') {
-    if (!REOPENABLE_STATES.has(item.state)) {
-      throw new PierError('invalid_inbox_state', `当前状态 ${item.state} 不支持退回待处理。`, 409);
+  if (input.action === 'snooze') {
+    const expectedVersion = assertMutableInboxItem(
+      item,
+      input.expectedVersion,
+      RESOLVABLE_INBOX_STATES,
+      '暂缓',
+    );
+    let snoozeUntil: string;
+    if (input.until !== undefined) {
+      const untilMs = Date.parse(input.until);
+      if (!Number.isFinite(untilMs) || untilMs <= Date.now()) {
+        throw new PierError('invalid_request', 'snooze 的 until 时间必须晚于当前时间。', 400);
+      }
+      snoozeUntil = new Date(untilMs).toISOString();
+    } else {
+      snoozeUntil = new Date(Date.now() + (input.durationMinutes ?? 60) * 60_000).toISOString();
     }
-    if (item.replyRequestId) {
-      throw new PierError('version_conflict', '该条目正在向原主控投递回复，禁止退回。', 409);
-    }
-    const cleanNote = input.note ? sanitizeProjectionText(input.note, 220, '') : '';
-    const cleanQuestion = input.question ? sanitizeProjectionText(input.question, 400, '') : '';
+    const closeReason = input.reason
+      ? `captain_snooze:${sanitizeProjectionText(input.reason, 200, 'snoozed')}`
+      : undefined;
     const updated = await store.updateInboxState(item.id, captain.id, expectedVersion, {
-      state: 'open',
-      snoozeUntil: null,
+      state: 'snoozed',
+      snoozeUntil,
       replyRequestId: null,
-      closeReason: cleanNote ? `captain_reopen:${cleanNote}` : null,
-      ...(cleanQuestion && { question: cleanQuestion }),
+      ...(closeReason !== undefined && { closeReason }),
     });
-    if (!updated) {
-      throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
-    }
+    if (!updated) throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
     await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
-      extra: { resolvedBy: 'captain_mcp', reopened: true },
+      extra: { resolvedBy: 'captain_mcp', snoozed: true, snoozeUntil },
     });
-    return {
-      ok: true,
-      action: 'reopen',
-      item: toMcpInboxItemView(updated),
-      ...(cleanNote && { note: cleanNote }),
-    };
+    return { ok: true, action: 'snooze', item: toMcpInboxItemView(updated), snoozeUntil };
   }
 
-  if (!RESOLVABLE_STATES.has(item.state)) {
+  const expectedVersion = input.expectedVersion ?? item.version;
+  if (input.expectedVersion !== undefined && input.expectedVersion !== item.version) {
+    throw new PierError('version_conflict', '该收件箱条目版本已变更，请先重新查询。', 409);
+  }
+  if (!RESOLVABLE_INBOX_STATES.has(item.state)) {
     throw new PierError('invalid_inbox_state', `当前状态 ${item.state} 不支持回复原主控。`, 409);
   }
   await acl.verifyLeadUnchanged(item);
@@ -339,7 +248,7 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
     name: 'captain_inbox_list',
     title: 'List Captain Inbox Items',
     description:
-      'Read-only ACL-scoped list of this Captain’s inbox items (defaults to open, delegated, and snoozed) with metadata, sanitized question, options, summary, and context.',
+      'Read-only ACL-scoped list of this Captain’s inbox items (defaults to open, delegated, and snoozed) with optional matterId filter, sanitized question, options, summary, and context.',
     access: 'read',
     annotations: { readOnlyHint: true },
     inputSchema: {
@@ -347,6 +256,7 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
       additionalProperties: false,
       properties: {
         itemId: { type: 'string', minLength: 1, maxLength: 128 },
+        matterId: { type: 'string', minLength: 1, maxLength: 128 },
         state: { type: 'string', enum: [...INBOX_STATE_ENUM] },
         states: {
           type: 'array',
@@ -358,7 +268,7 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
       },
     },
     async handler(rawInput, ctx) {
-      const parsed = captainInboxListInputSchema.safeParse(rawInput ?? {});
+      const parsed = captainInboxListGovernanceInputSchema.safeParse(rawInput ?? {});
       if (!parsed.success) {
         throw new PierError('invalid_request', 'captain_inbox_list 参数无效。', 400);
       }
@@ -381,21 +291,31 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
           throw new PierError('inbox_item_not_found', '未找到属于当前船长的收件箱条目。', 404);
         }
         await assertItemReadableByCaptain(acl, item);
+        if (parsed.data.matterId && item.matterId !== parsed.data.matterId) {
+          return { items: [] };
+        }
         return { items: [toMcpInboxItemView(item)] };
+      }
+
+      if (parsed.data.matterId) {
+        await assertMatterReadableByAcl(acl, parsed.data.matterId);
       }
 
       const states = parsed.data.state
         ? [parsed.data.state]
-        : (parsed.data.states ?? DEFAULT_LIST_STATES);
+        : (parsed.data.states ?? DEFAULT_INBOX_LIST_STATES);
+      const limit = parsed.data.limit ?? 20;
       const rawItems = await service.store.listInboxItems({
         captainId: captain.id,
         ownerId: captain.ownerId,
         states,
-        limit: parsed.data.limit ?? 20,
+        limit: parsed.data.matterId ? 200 : limit,
       });
 
       const items: CaptainMcpInboxItemView[] = [];
       for (const item of rawItems) {
+        if (items.length >= limit) break;
+        if (parsed.data.matterId && item.matterId !== parsed.data.matterId) continue;
         if (item.state === 'open' && !isActionableOpenDecision(item)) continue;
         const matterAccess = await acl.checkMatterAccess(item.matterId, {
           checkMuted: item.state === 'open',
@@ -408,11 +328,51 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
     },
   };
 
+  const getTool: PluginAgentToolDefinition = {
+    name: 'captain_inbox_get',
+    title: 'Get Full Captain Inbox Item Detail',
+    description:
+      'Read-only ACL-scoped lookup of a single Captain inbox item returning the complete untruncated visible assistant body (thinking/reasoning stripped), full evidence, options, question, metadata, and parent/ancestor matter topology.',
+    access: 'read',
+    annotations: { readOnlyHint: true },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['itemId'],
+      properties: {
+        itemId: { type: 'string', minLength: 1, maxLength: 128 },
+      },
+    },
+    async handler(rawInput, ctx) {
+      const parsed = captainInboxGetInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        throw new PierError('invalid_request', 'captain_inbox_get 参数无效。', 400);
+      }
+      const { captain, subject } = await resolveTrustedMcpCaptain({
+        store: service.store,
+        callerSessionId: ctx.callerSessionId,
+        access: ctx.access,
+        requireWrite: false,
+      });
+      const item = await service.store.getInboxItem(parsed.data.itemId);
+      if (!item || item.captainId !== captain.id || item.ownerId !== captain.ownerId) {
+        throw new PierError('inbox_item_not_found', '未找到属于当前船长的收件箱条目。', 404);
+      }
+      const detail = await getFullInboxItemDetailForActor({
+        service,
+        captain,
+        subject,
+        item,
+      });
+      return { item: detail };
+    },
+  };
+
   const resolveTool: PluginAgentToolDefinition = {
     name: 'captain_inbox_resolve',
     title: 'Resolve Captain Inbox Item',
     description:
-      'Deterministically settle a Captain inbox item with optimistic locking: dismiss (silent close, 0 messages to lead), archive_progress (silent archive + optional triage policy, 0 messages to lead), reopen (return delegated/snoozed item to user with note), or reply (authorized controlled delivery to origin lead).',
+      'Deterministically settle a Captain inbox item with optimistic locking: dismiss (silent close, 0 messages to lead), archive_progress (silent archive + optional triage policy, 0 messages to lead), snooze (silent defer with durationMinutes or ISO-8601 until, 0 messages to lead), reopen (return delegated/snoozed item to user with note), or reply (authorized controlled delivery to origin lead).',
     access: 'read-write',
     annotations: { readOnlyHint: false },
     inputSchema: {
@@ -420,7 +380,10 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
       additionalProperties: false,
       required: ['action', 'itemId'],
       properties: {
-        action: { type: 'string', enum: ['dismiss', 'archive_progress', 'reply', 'reopen'] },
+        action: {
+          type: 'string',
+          enum: ['dismiss', 'archive_progress', 'reply', 'reopen', 'snooze'],
+        },
         itemId: { type: 'string', minLength: 1, maxLength: 128 },
         expectedVersion: { type: 'integer', minimum: 1 },
         reason: { type: 'string', minLength: 1, maxLength: 500 },
@@ -430,10 +393,12 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
         authorizationBasis: { type: 'string', minLength: 1, maxLength: 500 },
         requestId: { type: 'string', minLength: 1, maxLength: 64 },
         question: { type: 'string', minLength: 1, maxLength: 400 },
+        durationMinutes: { type: 'integer', minimum: 1, maximum: 10080 },
+        until: { type: 'string', minLength: 1, maxLength: 64 },
       },
     },
     async handler(rawInput, ctx) {
-      const parsed = captainInboxResolveInputSchema.safeParse(rawInput);
+      const parsed = captainInboxResolveGovernanceInputSchema.safeParse(rawInput);
       if (!parsed.success) {
         throw new PierError(
           'invalid_request',
@@ -447,14 +412,125 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
         access: ctx.access,
         requireWrite: true,
       });
-      return resolveInboxItemForCaptain({
+      return resolveInboxItemForCaptain({ service, captain, subject, input: parsed.data });
+    },
+  };
+
+  const batchTool: PluginAgentToolDefinition = {
+    name: 'captain_inbox_batch',
+    title: 'Batch Settle Captain Inbox Items',
+    description:
+      'Silently batch-settle up to 50 inbox items by itemIds or matterId using dismiss or archive_progress with strict ACL and optimistic-lock checks (0 messages sent to origin leads; skips items with inflight replies).',
+    access: 'read-write',
+    annotations: { readOnlyHint: false },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action'],
+      properties: {
+        action: { type: 'string', enum: ['dismiss', 'archive_progress'] },
+        itemIds: {
+          type: 'array',
+          minItems: 1,
+          maxItems: CAPTAIN_INBOX_BATCH_MAX_ITEMS,
+          items: { type: 'string', minLength: 1, maxLength: 128 },
+        },
+        matterId: { type: 'string', minLength: 1, maxLength: 128 },
+        states: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 8,
+          items: { type: 'string', enum: [...INBOX_STATE_ENUM] },
+        },
+        reason: { type: 'string', minLength: 1, maxLength: 500 },
+        learnScope: { type: 'string', enum: ['none', 'matter', 'category'] },
+        note: { type: 'string', minLength: 1, maxLength: 500 },
+      },
+    },
+    async handler(rawInput, ctx) {
+      const parsed = captainInboxBatchMcpInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        throw new PierError(
+          'invalid_request',
+          `captain_inbox_batch 参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+          400,
+        );
+      }
+      const { captain, subject } = await resolveTrustedMcpCaptain({
+        store: service.store,
+        callerSessionId: ctx.callerSessionId,
+        access: ctx.access,
+        requireWrite: true,
+      });
+      return executeCaptainInboxBatch({
         service,
-        captain,
+        ownerId: captain.ownerId,
         subject,
+        captains: [captain],
+        restrictedCaptainId: captain.id,
         input: parsed.data,
+        resolvedBy: 'captain_mcp',
       });
     },
   };
 
-  return [listTool, resolveTool];
+  const handoffTool: PluginAgentToolDefinition = {
+    name: 'captain_inbox_handoff',
+    title: 'Atomically Handoff Captain Inbox Item',
+    description:
+      'Atomically deliver full inbox context via canonical <pier-peer-message> envelope to an active parent Matter lead (target=parent) or another authorized Matter lead (target=matter), then silently dismiss this inbox card upon confirmed delivery (0 messages to origin lead; fail-closed on delivery failure).',
+    access: 'read-write',
+    annotations: { readOnlyHint: false },
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['itemId', 'target'],
+      properties: {
+        itemId: { type: 'string', minLength: 1, maxLength: 128 },
+        target: { type: 'string', enum: ['parent', 'matter'] },
+        targetMatterId: { type: 'string', minLength: 1, maxLength: 128 },
+        expectedVersion: { type: 'integer', minimum: 1 },
+        note: { type: 'string', minLength: 1, maxLength: 2000 },
+        requestId: { type: 'string', minLength: 1, maxLength: 64 },
+      },
+    },
+    async handler(rawInput, ctx) {
+      const parsed = captainInboxHandoffMcpInputSchema.safeParse(rawInput);
+      if (!parsed.success) {
+        throw new PierError(
+          'invalid_request',
+          `captain_inbox_handoff 参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+          400,
+        );
+      }
+      const { captain, subject } = await resolveTrustedMcpCaptain({
+        store: service.store,
+        callerSessionId: ctx.callerSessionId,
+        access: ctx.access,
+        requireWrite: true,
+      });
+      const item = await service.store.getInboxItem(parsed.data.itemId);
+      if (!item || item.captainId !== captain.id || item.ownerId !== captain.ownerId) {
+        throw new PierError('inbox_item_not_found', '未找到属于当前船长的收件箱条目。', 404);
+      }
+      const result = await handoffInboxItemForActor({
+        service,
+        captain,
+        subject,
+        item,
+        input: {
+          target: parsed.data.target,
+          targetMatterId: parsed.data.targetMatterId,
+          expectedVersion: parsed.data.expectedVersion,
+          note: parsed.data.note,
+          requestId: parsed.data.requestId,
+        },
+        origin: 'automation',
+        resolvedBy: 'captain_mcp',
+      });
+      return formatMcpHandoffResult(result);
+    },
+  };
+
+  return [listTool, getTool, resolveTool, batchTool, handoffTool];
 }

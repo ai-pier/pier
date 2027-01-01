@@ -65,6 +65,8 @@ export interface TriageDigestOutcome {
 
 export type TriagePipelineOutcome = TriageDecisionOutcome | TriageDigestOutcome;
 
+export const MAX_PERSISTED_INBOX_SUMMARY_CHARS = 16_000;
+
 const ESCALATION_EVENT_TYPES = new Set([
   'matter.escalated',
   'delegation.escalated',
@@ -376,7 +378,10 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
             ? `「${matterTitle}」本轮执行异常中断：${failureDetail}`
             : question
         : assistantText || question;
-    const summary = rawSummary.length > 2000 ? rawSummary.slice(0, 1999) + '…' : rawSummary;
+    const summary =
+      rawSummary.length > MAX_PERSISTED_INBOX_SUMMARY_CHARS
+        ? rawSummary.slice(0, MAX_PERSISTED_INBOX_SUMMARY_CHARS - 1) + '…'
+        : rawSummary;
     return {
       verdict: 'decision',
       bucket: 'action_needed',
@@ -482,7 +487,9 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
       '请查看原会话确认。',
     );
   const summary =
-    assistantText.length > 2000 ? assistantText.slice(0, 1999) + '…' : assistantText || question;
+    assistantText.length > MAX_PERSISTED_INBOX_SUMMARY_CHARS
+      ? assistantText.slice(0, MAX_PERSISTED_INBOX_SUMMARY_CHARS - 1) + '…'
+      : assistantText || question;
 
   return {
     verdict: 'decision',
