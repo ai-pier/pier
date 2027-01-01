@@ -1,7 +1,6 @@
 import type { InjectOptions } from 'fastify';
 import { z } from 'zod';
-import { trustDomains } from '@ai-pier/core';
-import { agentIdPattern, providerIdPattern } from '@ai-pier/core/mcp-contracts';
+import { agentIdPattern, providerIdPattern, trustDomains } from '@ai-pier/core/mcp-contracts';
 import {
   routingBudgetSchema,
   routingEffortSchema,

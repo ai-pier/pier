@@ -19,6 +19,7 @@ import {
   buildMcpToolCatalog,
   resolveCoreToolExposure,
   resolvePluginToolExposure,
+  type McpSessionScope,
   type McpToolCatalog,
   type RegisteredMcpTool,
 } from './agent-mcp-catalog.ts';
@@ -43,37 +44,23 @@ const readOnly = {
 };
 
 const mcpSendInput = agentToolInputs.session_send.extend({
-  text: z.string().max(64_000).default('').describe('发送给目标会话的文本消息；附带图片时可省略。'),
+  text: z.string().max(64_000).default(''),
   imagePaths: z
     .array(z.string().min(1).max(4096))
     .max(replyImageLimits.count)
     .optional()
-    .describe(
-      `本机图片的绝对路径列表（支持 PNG/JPEG/WebP/GIF，最多 ${replyImageLimits.count} 张），由本地 MCP 进程读取并随消息转发到目标会话（支持跨设备）。`,
-    ),
-  images: imagesSchema.describe('可选的内联 base64 图片数组，通常优先使用 imagePaths。'),
-  settings: agentToolInputs.session_send.shape.settings.describe(
-    '可选下一轮模型、思考深度或权限模式设置（切换 provider 请改用 session_fork）。',
-  ),
+    .describe('本机图片路径'),
+  images: imagesSchema,
+  settings: agentToolInputs.session_send.shape.settings,
 });
 
 const mcpForkInput = z.strictObject({
   sessionId: agentToolInputs.session_fork.shape.sessionId,
   requestId: agentToolInputs.session_fork.shape.requestId,
-  text: z
-    .string()
-    .max(64_000)
-    .optional()
-    .describe('可选首条消息（Codex 可省略实现零消息即时 Fork；Claude Code 需提供首条消息）。'),
-  imagePaths: z
-    .array(z.string().min(1).max(4096))
-    .max(replyImageLimits.count)
-    .optional()
-    .describe('可选随首条消息附带的本机图片绝对路径列表。'),
+  text: z.string().max(64_000).optional(),
+  imagePaths: z.array(z.string().min(1).max(4096)).max(replyImageLimits.count).optional(),
   images: imagesSchema,
-  settings: agentToolInputs.session_fork.shape.settings.describe(
-    '目标模型通道（provider）与可选模型（model）、思考深度（effort）、权限模式（permissionMode）。',
-  ),
+  settings: agentToolInputs.session_fork.shape.settings,
   pierMcp: agentToolInputs.session_fork.shape.pierMcp,
 });
 
@@ -179,6 +166,8 @@ export async function serveAgentMcp(
     if (credential !== undefined || (access === 'read' && !readTools.has(name))) return;
     entries.push({
       exposure: resolveCoreToolExposure(name),
+      origin: 'core',
+      access: readTools.has(name) ? 'read' : 'read-write',
       tool: {
         ...config,
         name,
@@ -202,8 +191,7 @@ export async function serveAgentMcp(
     'workspace_devices',
     {
       title: '查看工作区设备',
-      description:
-        '列出同一配对工作区的中心和采集设备，包括设备 ID、名称、在线状态与已发布会话数。按设备查看会话时，把该 ID 传给 sessions_find。重复查询可传 ifRevision。',
+      description: '列出工作区设备与在线状态。',
       inputSchema: agentToolInputs.workspace_devices,
       annotations: readOnly,
     },
@@ -213,8 +201,7 @@ export async function serveAgentMcp(
     'sessions_find',
     {
       title: '查找会话',
-      description:
-        '检索工作区各设备已发布的原生会话目录与对话正文。deviceId 取自 workspace_devices。默认（scope="meta"）按 Agent、标题、项目路径和会话 ID 检索，空查询列出最近的会话；传 scope="all" 或 scope="content" 可全文检索会话中的用户与助手对话正文消息并返回 contentMatches 片段。继续分页沿用原条件和 nextCursor。缓存了同一页结果时可传 ifRevision。用 sessions[].id 读取或续聊，条目未带 device 时来源为汇总中心。',
+      description: '检索会话（scope: meta/content/all）。',
       inputSchema: agentToolInputs.sessions_find,
       annotations: readOnly,
     },
@@ -225,8 +212,7 @@ export async function serveAgentMcp(
     'session_read',
     {
       title: '读取原会话',
-      description:
-        '读取原会话最近的对话轮次和执行状态；传上次相同窗口的 revision 可确认内容是否变化。',
+      description: '读取会话最近轮次与状态。',
       inputSchema: agentToolInputs.session_read,
       annotations: readOnly,
     },
@@ -236,9 +222,8 @@ export async function serveAgentMcp(
   registerTool(
     'session_wait',
     {
-      title: '等待会话到达目标状态',
-      description:
-        '基于服务端原生事件流等待指定会话到达目标状态（turn_end、idle、approval、any_change），无需轮询 session_read。超时返回 timedOut: true 及最新 cursor，可用于下一轮续等。',
+      title: '等待会话状态',
+      description: '等待会话到达 until 状态。',
       inputSchema: agentToolInputs.session_wait,
       annotations: readOnly,
     },
@@ -248,9 +233,8 @@ export async function serveAgentMcp(
   registerTool(
     'providers_list',
     {
-      title: '列出可用模型通道与代理网关',
-      description:
-        '列出内置原生通道、已安装插件扩展通道及本机自定义代理 API 网关（含每项的 isDefault 标记及各协议 defaults 默认映射，绝不返回明文 API Key）。可按 agent 或 wireApi 过滤。',
+      title: '列出模型通道',
+      description: '列出可用模型通道与默认网关。',
       inputSchema: agentToolInputs.providers_list,
       annotations: readOnly,
     },
@@ -284,8 +268,7 @@ export async function serveAgentMcp(
     'session_send',
     {
       title: '向原会话发送消息',
-      description:
-        '在用户授权的协作任务中，把文本或图片附件（通过 imagePaths 传本机图片绝对路径，支持跨设备转发）投递到选中的原生 Agent 会话。可传 fromSessionId 和 replyMode。需主动回传时指定 send-back，回执务必用 none。回执代表投递，使用 session_read 查看进展；投递状态不明确时，以同一 requestId 调用 operation_get 核对。',
+      description: '向会话发文本或图片（imagePaths）。',
       inputSchema: mcpSendInput,
       annotations: {
         readOnlyHint: false,
@@ -312,9 +295,8 @@ export async function serveAgentMcp(
   registerTool(
     'session_fork',
     {
-      title: 'Fork 会话并切换模型通道',
-      description:
-        '保留原会话不变，基于原上下文 Fork 出一个新会话并可选切换到目标代理网关通道（settings.provider）与模型（settings.model）。Codex 支持零消息即时 Fork；Claude Code 需传首条 text。重发沿用同一 requestId 保持幂等。',
+      title: 'Fork 会话',
+      description: 'Fork 会话并可切通道/模型。',
       inputSchema: mcpForkInput,
       annotations: {
         readOnlyHint: false,
@@ -340,9 +322,8 @@ export async function serveAgentMcp(
   registerTool(
     'workspace_session_create',
     {
-      title: '在指定设备新建协作会话',
-      description:
-        '在用户授权的编排或层级派发任务中，在指定在线设备（deviceId 取自 workspace_devices，agent 取自该设备的 creationAgents）上创建原生会话并发送首条任务消息，支持通过 settings 指定 provider 与 model。权限档位无需手动指定：省略 settings.permissionMode 时，服务端按“调用方/主控会话当前有效档位 → 通用只读插件策略 → 工作区全局默认 → 目标运行时原生默认”的顺序解析，并在目标运行时能力目录内对称映射、绝不越权；显式 settings.permissionMode 始终优先且不被降级。若已安装的编排类插件提供专用派发入口，优先使用该入口以自动绑定其上下文与回调。重发时沿用同一 requestId 保持幂等。',
+      title: '在指定设备新建会话',
+      description: '在指定设备新建会话并发首条消息。',
       inputSchema: agentToolInputs.workspace_session_create,
       annotations: {
         readOnlyHint: false,
@@ -436,8 +417,8 @@ export async function serveAgentMcp(
   registerTool(
     'operation_get',
     {
-      title: '查询发送回执',
-      description: '根据业务 requestId 查询服务已登记的操作和原生回执。',
+      title: '查询操作回执',
+      description: '按 requestId 查操作回执。',
       inputSchema: agentToolInputs.operation_get,
       annotations: readOnly,
     },
@@ -464,6 +445,48 @@ export async function serveAgentMcp(
     return run(args);
   };
 
+  const callerSessionId = caller?.sessionId?.trim() || undefined;
+  const resolveSessionScope = async (): Promise<McpSessionScope> => {
+    if (credential !== undefined || toolsMode !== 'compact' || !callerSessionId) {
+      return 'workspace';
+    }
+    try {
+      const topology = await callWithRestartBackoff(
+        () => client.readSessionTopology({ sessionIds: [callerSessionId], signal }),
+        MCP_CONNECT_RETRY_DELAYS_MS,
+        signal,
+      );
+      const info = topology.items[callerSessionId];
+      if (info && (Boolean(info.groupId) || Boolean(info.role))) {
+        return 'grouped';
+      }
+      return 'standalone';
+    } catch (error) {
+      if (signal.aborted) throw error;
+      process.stderr.write(
+        `[pier-mcp] session topology probe degraded: ${error instanceof Error ? error.name : 'unknown'}\n`,
+      );
+      return 'workspace';
+    }
+  };
+
+  let currentSessionScope: McpSessionScope = 'workspace';
+  let currentCatalog: McpToolCatalog | undefined;
+
+  const buildCatalog = (sessionScope: McpSessionScope): McpToolCatalog => {
+    currentSessionScope = sessionScope;
+    const catalog = buildMcpToolCatalog(entries, {
+      toolsMode,
+      access,
+      restricted: credential !== undefined,
+      sessionScope,
+      invokeTarget: invokeRegisteredTool,
+      formatResult: result,
+    });
+    currentCatalog = catalog;
+    return catalog;
+  };
+
   const pluginToolsReady: Promise<McpToolCatalog> = (async () => {
     const pluginTools = await callWithRestartBackoff(
       () => client.listPluginAgentTools(access),
@@ -481,6 +504,8 @@ export async function serveAgentMcp(
         throw new Error('Invalid plugin tool: ' + name);
       entries.push({
         exposure: resolvePluginToolExposure(exposure),
+        origin: 'plugin',
+        access: required,
         tool: descriptor as Tool,
       });
       calls.set(name, (args) =>
@@ -490,13 +515,8 @@ export async function serveAgentMcp(
         ),
       );
     }
-    return buildMcpToolCatalog(entries, {
-      toolsMode,
-      access,
-      restricted: credential !== undefined,
-      invokeTarget: invokeRegisteredTool,
-      formatResult: result,
-    });
+    const sessionScope = await resolveSessionScope();
+    return buildCatalog(sessionScope);
   })();
   // Handle startup failure without creating an unhandledRejection while still
   // surfacing genuine daemon/validation errors as non-zero exits.
@@ -508,11 +528,22 @@ export async function serveAgentMcp(
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const catalog = await pluginToolsReady;
+    let catalog = await pluginToolsReady;
+    if (
+      credential === undefined &&
+      toolsMode === 'compact' &&
+      callerSessionId &&
+      currentSessionScope === 'standalone'
+    ) {
+      const refreshedScope = await resolveSessionScope();
+      if (refreshedScope !== currentSessionScope) {
+        catalog = buildCatalog(refreshedScope);
+      }
+    }
     return { tools: catalog.exposedTools };
   });
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
-    const catalog = await pluginToolsReady;
+    const catalog = (await pluginToolsReady) && (currentCatalog ?? (await pluginToolsReady));
     const run = catalog.metaCalls.get(params.name) ?? calls.get(params.name);
     if (!run) return result({ error: { code: 'unknown_tool' } }, true);
     return run(params.arguments ?? {});

@@ -93,28 +93,19 @@ const matterUnassignInputSchema = z.strictObject({
 });
 
 const matterDelegationsInputSchema = z.strictObject({
-  matterId: z.string().min(1).max(128).optional().describe('可选按事项 ID 筛选托管单。'),
-  status: z
-    .array(z.enum(delegationStatuses))
-    .optional()
-    .describe('可选按托管状态列表筛选（如 ["active", "needs-human"]）。'),
-  supervisorSessionId: z.string().min(1).max(200).optional().describe('可选按主控会话 ID 筛选。'),
-  childSessionId: z.string().min(1).max(200).optional().describe('可选按子会话 ID 筛选。'),
-  onlyOpen: z
-    .boolean()
-    .optional()
-    .describe('设为 true 时仅返回未完结（非 completed / cancelled）的托管单。'),
+  matterId: z.string().min(1).max(128).optional(),
+  status: z.array(z.enum(delegationStatuses)).optional(),
+  supervisorSessionId: z.string().min(1).max(200).optional(),
+  childSessionId: z.string().min(1).max(200).optional(),
+  onlyOpen: z.boolean().optional(),
 });
 
 const matterMemoryUpsertInputSchema = z.strictObject({
-  matterId: z.string().min(1).max(128).describe('要写入记忆的事项 ID。'),
-  key: z
-    .string()
-    .regex(matterMemoryKeyPattern)
-    .describe('记忆主题键（小写字母/数字/._-，如 architecture、decisions、status）。'),
-  title: z.string().min(1).max(matterLimits.memoryTitleChars).describe('记忆标题。'),
-  content: z.string().min(1).max(matterLimits.memoryContentChars).describe('Markdown 记忆正文。'),
-  updatedBy: z.string().max(200).optional().describe('更新者标识（如当前会话 ID）。'),
+  matterId: z.string().min(1).max(128),
+  key: z.string().regex(matterMemoryKeyPattern),
+  title: z.string().min(1).max(matterLimits.memoryTitleChars),
+  content: z.string().min(1).max(matterLimits.memoryContentChars),
+  updatedBy: z.string().max(200).optional(),
 });
 
 const matterMemoryDeleteInputSchema = z.strictObject({
@@ -182,9 +173,8 @@ export const matterManagementTools: PluginAgentToolDefinition[] = [
   },
   {
     name: 'matter_delegations',
-    title: '查询事项托管单列表',
-    description:
-      '只读查询托管单列表，支持按 matterId、status、supervisorSessionId、childSessionId 或 onlyOpen（仅未完结）筛选。',
+    title: '查询事项托管单',
+    description: '只读查询事项托管单列表。',
     access: 'read',
     exposure: 'eager',
     annotations: readOnly,
@@ -208,9 +198,8 @@ export const matterManagementTools: PluginAgentToolDefinition[] = [
   },
   {
     name: 'matter_memory_upsert',
-    title: '沉淀或更新事项共享记忆',
-    description:
-      '将已确认的项目目标、仓库规范、架构决策或阶段结论按 key 写入事项共享记忆，供同组及下级子事项会话按需继承读取。',
+    title: '写入事项共享记忆',
+    description: '按 key 写入或更新事项共享记忆。',
     access: 'read-write',
     exposure: 'eager',
     annotations: {

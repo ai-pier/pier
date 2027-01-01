@@ -33,26 +33,18 @@ import {
   executeSessionShareCreateTool,
 } from './agent-tools-helpers.ts';
 
-const sessionId = z.string().min(1).max(200).describe('sessions_find 返回的完整会话 ID。');
+const sessionId = z.string().min(1).max(200);
 const mentionSchema = z.strictObject({
   sessionId,
   title: z.string().max(sessionMentionLimits.titleChars).optional(),
   agent: z.string().regex(agentIdPattern).optional(),
   deviceName: z.string().max(sessionMentionLimits.deviceNameChars).optional(),
   cwd: z.string().max(sessionMentionLimits.cwdChars).optional(),
-  mode: z
-    .enum(sessionMentionModes)
-    .optional()
-    .describe(
-      'auto（默认：本机或已开协作纯引用，跨设备无协作自动附简洁摘要）/ reference / summary',
-    ),
+  mode: z.enum(sessionMentionModes).optional(),
 });
 const mentionsSchema = z.array(mentionSchema).max(sessionMentionLimits.count).optional();
-const requestId = z.uuid().describe('调用方生成的请求 ID，核对或再提交同一操作时沿用。');
-const providerId = z
-  .string()
-  .regex(providerIdPattern)
-  .describe('模型通道 ID（native 或网关 ID）。');
+const requestId = z.uuid();
+const providerId = z.string().regex(providerIdPattern);
 const publicHeaders = z.record(z.string().min(1).max(128), z.string().max(1024)).optional();
 const revision = z
   .string()
@@ -66,37 +58,21 @@ export const agentToolInputs = {
     mentions: mentionsSchema,
     callerSessionId: z.string().min(1).max(200).optional(),
     supervisorSessionId: z.string().min(1).max(200).optional(),
-    sourceSessionId: z
-      .string()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe('被 Fork 或跨 Runtime 接续的原会话 ID，用于通用血缘继承。'),
+    sourceSessionId: z.string().min(1).max(200).optional(),
     lineageKind: z.enum(['fork', 'switch-runtime']).optional(),
     pluginData: z.record(z.string(), z.unknown()).optional(),
   }),
   sessions_find: z.strictObject({
     query: z.string().max(512).default(''),
     agent: z.string().regex(agentIdPattern).optional(),
-    deviceId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('workspace_devices 返回的完整设备 ID。'),
-    collaboration: z.enum(collaborationFilters).optional().describe('按是否接入 Pier MCP 筛选。'),
-    scope: z
-      .enum(sessionSearchScopes)
-      .optional()
-      .describe(
-        '检索范围：meta（默认，仅标题/路径/ID等元数据）、content（仅检索用户与助手对话正文）、all（合并元数据与对话正文并返回 contentMatches）。',
-      ),
+    deviceId: z.string().min(1).max(128).optional(),
+    collaboration: z.enum(collaborationFilters).optional(),
+    scope: z.enum(sessionSearchScopes).optional(),
     cursor: z
       .string()
       .max(512)
       .regex(/^[A-Za-z0-9_-]+$/)
-      .optional()
-      .describe('保持检索条件不变，传上一页返回的 nextCursor。'),
+      .optional(),
     ifRevision: revision,
     limit: z
       .number()
@@ -117,50 +93,19 @@ export const agentToolInputs = {
   }),
   session_wait: z.strictObject({
     sessionId,
-    until: z
-      .enum(sessionWaitTargets)
-      .default('turn_end')
-      .describe(
-        '等待条件：turn_end（本轮结束或转入等待）、idle（会话空闲）、approval（出现待审批）、any_change（任意新事件）。',
-      ),
-    afterCursor: z
-      .number()
-      .int()
-      .min(0)
-      .max(Number.MAX_SAFE_INTEGER)
-      .optional()
-      .describe(
-        '可选起始事件游标；传入后先检查该游标之后是否已发生目标事件，避免发消息与等待之间的竞态。',
-      ),
-    timeoutSeconds: z
-      .number()
-      .int()
-      .min(1)
-      .max(300)
-      .default(30)
-      .describe('最长等待秒数（1 至 300，默认 30）。超时返回 timedOut: true 而非报错。'),
+    until: z.enum(sessionWaitTargets).default('turn_end'),
+    afterCursor: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    timeoutSeconds: z.number().int().min(1).max(300).default(30),
   }),
   session_send: z.strictObject({
     sessionId,
-    fromSessionId: z
-      .string()
-      .regex(peerSessionIdPattern)
-      .optional()
-      .describe('发送方的完整工作区会话 ID。省略时使用已绑定的本机会话。'),
-    replyMode: z
-      .enum(peerMessageReplyModes)
-      .optional()
-      .describe(
-        'caller-waits（有来源时默认）由发送方等待并读取；send-back 需提供来源，回传一次时用 none；none 单向通知，禁止自动回传。',
-      ),
+    fromSessionId: z.string().regex(peerSessionIdPattern).optional(),
+    replyMode: z.enum(peerMessageReplyModes).optional(),
     text: z.string().max(64_000).default(''),
     images: imagesSchema,
     settings: settingsSchema.optional(),
     mentions: mentionsSchema,
-    queueIfBusy: z
-      .boolean()
-      .optional()
-      .describe('目标会话忙碌时是否自动进入持久队列等待空闲发送（默认 true）。'),
+    queueIfBusy: z.boolean().optional(),
     requestId,
   }),
   session_fork: z.strictObject({
@@ -171,11 +116,7 @@ export const agentToolInputs = {
     settings: settingsSchema.optional(),
     mentions: mentionsSchema,
     pierMcp: z.enum(pierMcpAccessModes).optional(),
-    agent: z
-      .string()
-      .regex(agentIdPattern)
-      .optional()
-      .describe('目标 Runtime/Agent ID；与源会话不同时按跨 Runtime 切换接续并继承血缘。'),
+    agent: z.string().regex(agentIdPattern).optional(),
   }),
   providers_list: z.strictObject({
     agent: z.string().regex(agentIdPattern).optional(),

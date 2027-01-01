@@ -7,13 +7,13 @@ import {
   reservedMcpMetaToolNames,
   type PluginAgentToolExposure,
 } from '@ai-pier/core/plugin';
-import { normalizeMcpInputSchema } from './agent-mcp-schema.ts';
+import { compactMcpInputSchema, normalizeMcpInputSchema } from './agent-mcp-schema.ts';
 
-export { normalizeMcpInputSchema } from './agent-mcp-schema.ts';
+export { compactMcpInputSchema, normalizeMcpInputSchema } from './agent-mcp-schema.ts';
 export { PIER_TOOLS_SEARCH_NAME, PIER_TOOL_CALL_NAME };
 export const META_TOOL_NAMES: ReadonlySet<string> = reservedMcpMetaToolNames;
 
-/** Core hot-path MCP tools always exposed in `compact` mode (subject to `access`). */
+/** Core hot-path MCP tools exposed in `compact` mode for workspace/grouped sessions. */
 export const CORE_EAGER_MCP_TOOLS: ReadonlySet<string> = new Set([
   'workspace_devices',
   'sessions_find',
@@ -25,6 +25,19 @@ export const CORE_EAGER_MCP_TOOLS: ReadonlySet<string> = new Set([
   'operation_get',
   'providers_list',
 ]);
+
+/** Lightweight core MCP tools exposed eagerly for standalone (ungrouped) sessions. */
+export const STANDALONE_CORE_EAGER_MCP_TOOLS: ReadonlySet<string> = new Set([
+  'workspace_devices',
+  'sessions_find',
+  'session_read',
+  'session_send',
+  'session_wait',
+  'operation_get',
+  'providers_list',
+]);
+
+export type McpSessionScope = 'workspace' | 'grouped' | 'standalone';
 
 export function resolveCoreToolExposure(name: string): PluginAgentToolExposure {
   return CORE_EAGER_MCP_TOOLS.has(name) ? 'eager' : 'deferred';
@@ -55,38 +68,21 @@ export function summarizeDeferredDomains(tools: readonly Tool[]): Record<string,
 }
 
 export const pierToolsSearchInput = z.strictObject({
-  query: z
-    .string()
-    .max(200)
-    .optional()
-    .describe(
-      '可选关键词（按空格分词 AND 匹配名称/标题/描述，不区分大小写）；省略时列出匹配前缀的全部延迟工具。',
-    ),
-  prefix: z
-    .string()
-    .max(64)
-    .optional()
-    .describe('可选工具名前缀过滤（如 "provider_"、"route_"、"session_"），不区分大小写。'),
-  limit: z
-    .number()
-    .int()
-    .min(1)
-    .max(50)
-    .default(20)
-    .describe('最多返回的工具数（默认 20，上限 50）。'),
+  query: z.string().max(200).optional(),
+  prefix: z.string().max(64).optional(),
+  limit: z.number().int().min(1).max(50).default(20),
 });
 
 export const pierToolCallInput = z.strictObject({
-  name: z.string().min(1).max(128).describe('目标工具名称（由 pier_tools_search 返回）。'),
-  arguments: z
-    .record(z.string(), z.unknown())
-    .optional()
-    .describe('传给目标工具的参数对象，须符合目标工具的 inputSchema。'),
+  name: z.string().min(1).max(128),
+  arguments: z.record(z.string(), z.unknown()).optional(),
 });
 
 export interface RegisteredMcpTool {
   tool: Tool;
   exposure: PluginAgentToolExposure;
+  origin?: 'core' | 'plugin';
+  access?: PierMcpAccess;
 }
 
 export interface SearchDeferredToolsResult {
@@ -140,6 +136,7 @@ export interface BuildMcpToolCatalogOptions {
   toolsMode: PierMcpToolsMode;
   access: PierMcpAccess;
   restricted: boolean;
+  sessionScope?: McpSessionScope;
   invokeTarget: (name: string, args: Record<string, unknown>) => Promise<CallToolResult>;
   formatResult: (data: object, isError?: boolean) => CallToolResult;
 }
@@ -157,32 +154,50 @@ function sanitizeTool(tool: Tool): Tool {
   };
 }
 
+function compactTool(tool: Tool): Tool {
+  const { title, ...rest } = tool;
+  return {
+    ...rest,
+    ...(!tool.description && title !== undefined && { title }),
+    inputSchema: compactMcpInputSchema(tool.inputSchema as Record<string, unknown>),
+  };
+}
+
+export function resolveEffectiveToolExposure(
+  entry: RegisteredMcpTool,
+  sessionScope: McpSessionScope = 'workspace',
+): PluginAgentToolExposure {
+  if (entry.exposure !== 'eager') return 'deferred';
+  if (sessionScope !== 'standalone') return 'eager';
+  if (entry.origin === 'core') {
+    return STANDALONE_CORE_EAGER_MCP_TOOLS.has(entry.tool.name) ? 'eager' : 'deferred';
+  }
+  const isReadOnly = entry.access === 'read' || entry.tool.annotations?.readOnlyHint === true;
+  return isReadOnly ? 'eager' : 'deferred';
+}
+
 export function buildMcpToolCatalog(
   entries: readonly RegisteredMcpTool[],
   options: BuildMcpToolCatalogOptions,
 ): McpToolCatalog {
-  const sanitizedEntries = entries.map((entry) => ({
-    exposure: entry.exposure,
-    tool: sanitizeTool(entry.tool),
-  }));
-
   const metaCalls = new Map<string, (input: Record<string, unknown>) => Promise<CallToolResult>>();
 
   if (options.restricted || options.toolsMode === 'full') {
     return {
-      exposedTools: sanitizedEntries.map((entry) => entry.tool),
+      exposedTools: entries.map((entry) => sanitizeTool(entry.tool)),
       deferredTools: [],
       metaCalls,
     };
   }
 
+  const sessionScope: McpSessionScope = options.sessionScope ?? 'workspace';
   const eagerTools: Tool[] = [];
   const deferredTools: Tool[] = [];
-  for (const entry of sanitizedEntries) {
-    if (entry.exposure === 'eager') {
-      eagerTools.push(entry.tool);
+  for (const entry of entries) {
+    if (resolveEffectiveToolExposure(entry, sessionScope) === 'eager') {
+      eagerTools.push(compactTool(entry.tool));
     } else {
-      deferredTools.push(entry.tool);
+      deferredTools.push(sanitizeTool(entry.tool));
     }
   }
 
@@ -195,35 +210,30 @@ export function buildMcpToolCatalog(
     .map(([prefix, count]) => `${prefix}(${count})`)
     .join(', ');
 
-  const searchTool: Tool = {
+  const searchTool: Tool = compactTool({
     name: PIER_TOOLS_SEARCH_NAME,
-    title: '按需搜索延迟工具',
-    description: `按需发现未默认展开的扩展/管理类工具（当前 ${deferredTools.length} 个；domains: ${domainSummary}）。传入 query 或 prefix 获取完整 inputSchema，再用 pier_tool_call 调用。`,
-    inputSchema: normalizeMcpInputSchema(
-      z.toJSONSchema(pierToolsSearchInput, { target: 'draft-7', io: 'input' }) as Record<
-        string,
-        unknown
-      >,
-    ),
+    title: '搜索延迟工具',
+    description: `发现延迟工具（${deferredTools.length}；domains: ${domainSummary}），再用 pier_tool_call 调用。`,
+    inputSchema: z.toJSONSchema(pierToolsSearchInput, {
+      target: 'draft-7',
+      io: 'input',
+    }) as Tool['inputSchema'],
     annotations: {
       readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
     },
-  };
+  });
 
-  const callTool: Tool = {
+  const callTool: Tool = compactTool({
     name: PIER_TOOL_CALL_NAME,
-    title: '按名称调用已发现工具',
-    description:
-      '调用通过 pier_tools_search 发现的延迟工具（或任意已授权工具）。传目标工具名 name 与符合其 inputSchema 的 arguments 对象。',
-    inputSchema: normalizeMcpInputSchema(
-      z.toJSONSchema(pierToolCallInput, { target: 'draft-7', io: 'input' }) as Record<
-        string,
-        unknown
-      >,
-    ),
+    title: '调用已发现工具',
+    description: '按 name 与 arguments 调用工具。',
+    inputSchema: z.toJSONSchema(pierToolCallInput, {
+      target: 'draft-7',
+      io: 'input',
+    }) as Tool['inputSchema'],
     annotations:
       options.access === 'read'
         ? {
@@ -236,7 +246,7 @@ export function buildMcpToolCatalog(
             readOnlyHint: false,
             openWorldHint: true,
           },
-  };
+  });
 
   metaCalls.set(PIER_TOOLS_SEARCH_NAME, async (rawInput) => {
     const parsed = await pierToolsSearchInput.safeParseAsync(rawInput);

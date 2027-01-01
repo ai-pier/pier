@@ -26,8 +26,8 @@ import {
   matterSessionRoles,
   matterSessionWorkStates,
 } from './model.ts';
-const sessionId = z.string().min(1).max(200).describe('sessions_find 返回的完整会话 ID。');
-const requestId = z.uuid().describe('调用方生成的请求 ID，核对或再提交同一操作时沿用。');
+const sessionId = z.string().min(1).max(200);
+const requestId = z.uuid();
 const settingsSchema = z
   .object({
     model: z.string().min(1).max(128).optional(),
@@ -83,12 +83,8 @@ const inputs = {
   }),
   matter_route: intakeRouteSchema.extend({ intakeId: z.uuid() }),
   matters_list: z.strictObject({
-    parentId: z
-      .string()
-      .max(128)
-      .optional()
-      .describe('可选父事项 ID；传 "root" 仅列出根级事项，省略列出全部活跃事项。'),
-    includeArchived: z.boolean().default(false).describe('是否包含已归档事项。'),
+    parentId: z.string().max(128).optional().describe('"root" 仅根级'),
+    includeArchived: z.boolean().default(false),
   }),
   matter_create: z.strictObject({
     title: z.string().min(1).max(matterLimits.titleChars).describe('事项标题。'),
@@ -218,18 +214,8 @@ const inputs = {
       .max(matterLimits.maxSessionTags)
       .optional(),
     workState: z.enum(matterSessionWorkStates).optional(),
-    receipt: deliveryReceiptSchema
-      .nullable()
-      .optional()
-      .describe(
-        '可选结构化交付回执（outcome/commitSha/branch/testStatus/findings/artifacts/nextAction）；传 null 清除。',
-      ),
-    delegationId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('可选目标托管单 ID：写入 receipt 时精准绑定该未终态托管单。'),
+    receipt: deliveryReceiptSchema.nullable().optional(),
+    delegationId: z.string().min(1).max(128).optional(),
     indexedSessionUpdatedAt: z.string().min(1).max(100).optional(),
     indexedBy: z.string().min(1).max(200).optional(),
   }),
@@ -237,114 +223,46 @@ const inputs = {
     query: z.string().max(512).optional(),
     onlyActive: z.boolean().optional(),
     includeDescendants: z.boolean().optional(),
-    matterId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('事项 ID（与 sessionId 二选一，优先用于直接查看某事项）。'),
-    sessionId: z
-      .string()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe('会话 ID（自动解析该会话所属事项、继承记忆及上下级托管关系）。'),
+    matterId: z.string().min(1).max(128).optional(),
+    sessionId: z.string().min(1).max(200).optional(),
   }),
   matter_assign: z.strictObject({
-    matterId: z.string().min(1).max(128).describe('目标事项（或子事项）ID。'),
+    matterId: z.string().min(1).max(128),
     sessionId,
-    role: z
-      .enum(matterSessionRoles)
-      .optional()
-      .describe(
-        '可选角色：member（普通成员，未归组会话默认）或 coordinator（主控会话，默认开启 collaborate）。不传时同事项保留原角色；跨事项移动已有主控时必须显式传入 role（保留主控传 coordinator，降级传 member）。',
-      ),
-    contextMode: z
-      .enum(matterContextModes)
-      .optional()
-      .describe(
-        '可选协作模式：organize（仅归类、零注入，member 默认）或 collaborate（参与协作、按需拉取共享记忆，coordinator 默认）。',
-      ),
+    role: z.enum(matterSessionRoles).optional(),
+    contextMode: z.enum(matterContextModes).optional(),
   }),
   matter_delegate: z.strictObject({
-    delegationId: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('更新已有托管单时传入；为已有会话新建托管关系时省略。'),
-    matterId: z.string().min(1).max(128).optional().describe('新建托管单时必填：所属事项 ID。'),
-    supervisorSessionId: z
-      .string()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe('主控会话 ID（新建必填，更新时传新值可转交负责人）。'),
-    childSessionId: z
-      .string()
-      .min(1)
-      .max(200)
-      .optional()
-      .describe('新建托管单时必填：被托管的子会话 ID。'),
-    goal: z
-      .string()
-      .min(1)
-      .max(matterLimits.goalChars)
-      .optional()
-      .describe('任务目标（新建必填）。'),
+    delegationId: z.string().min(1).max(128).optional().describe('更新时传'),
+    matterId: z.string().min(1).max(128).optional(),
+    supervisorSessionId: z.string().min(1).max(200).optional(),
+    childSessionId: z.string().min(1).max(200).optional(),
+    goal: z.string().min(1).max(matterLimits.goalChars).optional(),
     acceptanceCriteria: z.string().max(matterLimits.acceptanceChars).optional(),
-    doneWhen: doneWhenInputArraySchema
-      .nullable()
-      .optional()
-      .describe(
-        '可选结构化验收清单（字符串数组或带 id/status/evidence 的条目数组；传 null 清空）。',
-      ),
-    doneWhenUpdates: doneWhenUpdatesArraySchema
-      .optional()
-      .describe(
-        '按条目 ID 局部核销 doneWhen 清单（status: pending/passed/failed/skipped 及可选 evidence）。',
-      ),
+    doneWhen: doneWhenInputArraySchema.nullable().optional(),
+    doneWhenUpdates: doneWhenUpdatesArraySchema.optional(),
     stallTimeoutMs: z
       .number()
       .int()
       .min(0)
       .max(stallWatchdogLimits.maxTimeoutMs)
       .nullable()
-      .optional()
-      .describe(
-        '可选覆盖单条托管单无进展巡检超时（毫秒；0 显式关闭，更新时传 null 恢复继承事项默认）。',
-      ),
-    status: z
-      .enum(delegationStatuses)
-      .optional()
-      .describe('更新状态：验收通过传 completed，取消传 cancelled，恢复回调传 active。'),
-    lastSummary: z.string().max(2000).optional().describe('更新结论或当前进展摘要。'),
-    receipt: deliveryReceiptSchema
-      .nullable()
-      .optional()
-      .describe('可选结构化交付回执，传 null 清除。'),
+      .optional(),
+    status: z.enum(delegationStatuses).optional(),
+    lastSummary: z.string().max(2000).optional(),
+    receipt: deliveryReceiptSchema.nullable().optional(),
     maxAutoRounds: z.number().int().min(0).max(matterLimits.maxAutoRounds).optional(),
-    resetAutoRounds: z.boolean().optional().describe('重置自动打回计数。'),
+    resetAutoRounds: z.boolean().optional(),
   }),
   matter_escalate: z.strictObject({
-    delegationId: z.string().min(1).max(128).describe('要升级的托管任务 ID。'),
-    reason: z
-      .string()
-      .min(1)
-      .max(matterLimits.escalationReasonChars)
-      .describe('需要人工或上级处理的明确原因与卡点。'),
+    delegationId: z.string().min(1).max(128),
+    reason: z.string().min(1).max(matterLimits.escalationReasonChars),
     options: z
       .array(z.string().min(1).max(matterLimits.escalationOptionChars))
       .max(matterLimits.maxEscalationOptions)
-      .optional()
-      .describe('可选建议方案列表，方便直接拍板。'),
-    raisedBy: z.string().max(200).optional().describe('发起升级的会话 ID。'),
-    toHuman: z
-      .boolean()
-      .default(true)
-      .describe(
-        'true（默认）直接升级到工作台「待介入」交给人处理；false 先尝试上报给直接上级主控会话。',
-      ),
+      .optional(),
+    raisedBy: z.string().max(200).optional(),
+    toHuman: z.boolean().default(true).describe('true 升人工，false 报上级'),
   }),
 };
 
@@ -367,15 +285,14 @@ const metadata = {
     },
   },
   matters_list: {
-    title: '列出多级事项分组',
-    description: '列出工作区中的多级事项分组树（与独立会话平级存在，支持按 parentId 筛选）。',
+    title: '列出事项分组',
+    description: '列出事项分组树。',
 
     annotations: readOnly,
   },
   matter_context: {
-    title: '按需拉取事项上下文、继承记忆与托管进度',
-    description:
-      '按需读取指定事项（或当前会话所属事项）的父子层级、继承共享记忆、会话花名册与托管任务。按需用 query、includeDescendants 筛选。查历史会话时不要限定 onlyActive。',
+    title: '拉取事项上下文',
+    description: '按 matterId/sessionId 读事项上下文与记忆。',
 
     annotations: readOnly,
   },
@@ -405,8 +322,7 @@ const metadata = {
   },
   matter_session_note: {
     title: '更新事项会话索引',
-    description:
-      '深读或验收后回写短摘要、标签和工作状态。非空摘要默认使用当前会话更新时间，空摘要清除水位，空数组清除标签。workState="done" 仅用于已完结的成员子会话，不可用于主控会话。仅写事项库。',
+    description: '回写会话摘要、workState 与交付回执。',
 
     annotations: {
       readOnlyHint: false,
@@ -416,9 +332,8 @@ const metadata = {
     },
   },
   matter_assign: {
-    title: '归入已有会话或切换事项角色',
-    description:
-      '将已有会话归入目标事项，或在已有事项内设为主控（role="coordinator"）/切换角色与协作模式。未归组会话不传 role 默认 member / organize（零注入）；跨事项移动已有主控须显式传 role 防静默降级；新建事项并切过去当主控优先用 matter_bootstrap。续聊另用 session_send。',
+    title: '归入会话或切换角色',
+    description: '将已有会话归入事项或切换 role/contextMode。',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -427,9 +342,8 @@ const metadata = {
     },
   },
   matter_delegate: {
-    title: '管理托管关系、验收收口或转交负责人',
-    description:
-      '将已有会话纳入主控会话关注列表，或更新已有托管单（如验收通过设 status="completed"、恢复人工暂停设 status="active"、或传新的 supervisorSessionId 转交负责人）。强制 DAG 无环校验。',
+    title: '管理托管关系与验收',
+    description: '新建/更新托管单、核销 doneWhen 或转交主控。',
 
     annotations: {
       readOnlyHint: false,
@@ -439,9 +353,8 @@ const metadata = {
     },
   },
   matter_escalate: {
-    title: '升级卡点至人工「待介入」或上级主控',
-    description:
-      '当遇到需求/架构拍板、高风险外部授权或无法自主解决的卡点时，整理背景原因与建议选项并升级；toHuman=true（默认）直接浮到工作台「待介入」等待人工处理。',
+    title: '升级卡点至人工或上级',
+    description: '将托管卡点升级至人工或上级主控。',
 
     annotations: {
       readOnlyHint: false,

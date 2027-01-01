@@ -53,11 +53,7 @@ export const collaborativeCreationSchema = z.strictObject({
     .max(64_000)
     .refine((text) => text.trim().length > 0),
   requestId: z.uuid(),
-  title: z
-    .string()
-    .max(2000)
-    .optional()
-    .describe('可选短标题，最多 160 个字符；省略或留空时使用运行时生成的原始标题。'),
+  title: z.string().max(2000).optional(),
   pierMcp: z.enum(pierMcpAccessModes).optional(),
   settings: settingsSchema.optional(),
   sourceSessionId: z.string().min(1).max(200).optional(),

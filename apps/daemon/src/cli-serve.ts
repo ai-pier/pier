@@ -46,6 +46,7 @@ import { SqliteSessionOwnershipStore } from './session-ownership-store.ts';
 import { ShutdownPhases } from './shutdown-phases.ts';
 import { createHubStorage } from './storage/factory.ts';
 import { createTailscaleOriginSuggester } from './tailscale.ts';
+import { startMcpSchemaCachePruner, type McpSchemaCachePrunerHandle } from './mcp-cache-pruner.ts';
 import {
   startUpgradeSnapshotPruner,
   type UpgradeSnapshotPrunerHandle,
@@ -84,6 +85,7 @@ export async function runServeCommand({
   let quotaStore: QuotaStore | undefined;
   let startupSkillSync: StartupSkillSyncHandle | undefined;
   let upgradeSnapshotPruner: UpgradeSnapshotPrunerHandle | undefined;
+  let mcpCachePruner: McpSchemaCachePrunerHandle | undefined;
   let app: ReturnType<typeof buildServer> | undefined;
   let appCloseOnce: (() => Promise<void>) | undefined;
   try {
@@ -366,6 +368,7 @@ export async function runServeCommand({
         shuttingDown = true;
         startupSkillSync?.cancel();
         upgradeSnapshotPruner?.cancel();
+        mcpCachePruner?.cancel();
         shutdownPhases.runBegin();
         control?.close();
         builtApp.log.info(
@@ -474,6 +477,13 @@ export async function runServeCommand({
       isShuttingDown: () => shuttingDown,
       log: builtApp.log,
     });
+    mcpCachePruner = startMcpSchemaCachePruner({
+      stateDir: config.state,
+      runtimeRoots: () => service.runtimeRoots(),
+      env: process.env,
+      isShuttingDown: () => shuttingDown,
+      log: builtApp.log,
+    });
     if (!shuttingDown && pluginLoadFailures.length === 0) {
       void cleanupUnusedPluginInstallDirs(config.state, process.env).catch((cleanupError) => {
         builtApp.log.warn(
@@ -505,6 +515,7 @@ export async function runServeCommand({
       try {
         startupSkillSync?.cancel();
         upgradeSnapshotPruner?.cancel();
+        mcpCachePruner?.cancel();
         if (lanTls) {
           await lanTls.close().catch((closeErr: unknown) => {
             console.error(

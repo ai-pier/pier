@@ -16,7 +16,12 @@ export { disallowedToolNamePattern, disallowedToolsLimits } from './tool-policy.
 export const peerMessageReplyModes = ['send-back', 'caller-waits', 'none'] as const;
 export type PeerMessageReplyMode = (typeof peerMessageReplyModes)[number];
 export const peerSessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
-export { providerIdPattern, providerRemoteCompactionModes, providerWireApis } from './providers.ts';
+export {
+  providerIdPattern,
+  providerRemoteCompactionModes,
+  providerWireApis,
+  trustDomains,
+} from './providers.ts';
 export const sessionMentionModes = ['auto', 'reference', 'summary'] as const;
 export type SessionMentionMode = (typeof sessionMentionModes)[number];
 export const sessionMentionLimits = {

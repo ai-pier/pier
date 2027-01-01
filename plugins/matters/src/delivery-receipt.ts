@@ -59,57 +59,23 @@ export const deliveryReceiptArtifactInputSchema = z.union([
 ]);
 
 export const deliveryReceiptSchema = z.strictObject({
-  outcome: z
-    .enum(deliveryReceiptOutcomes)
-    .optional()
-    .describe('交付结论：ready（可验收）、blocked（阻塞）、changes_requested（需返工）或 info。'),
-  commitSha: z
-    .string()
-    .trim()
-    .min(1)
-    .max(deliveryReceiptLimits.commitShaChars)
-    .optional()
-    .describe('本次交付对应的 git commit SHA（短或长 SHA）。'),
-  branch: z
-    .string()
-    .trim()
-    .min(1)
-    .max(deliveryReceiptLimits.branchChars)
-    .optional()
-    .describe('本次交付所在分支名。'),
+  outcome: z.enum(deliveryReceiptOutcomes).optional(),
+  commitSha: z.string().trim().min(1).max(deliveryReceiptLimits.commitShaChars).optional(),
+  branch: z.string().trim().min(1).max(deliveryReceiptLimits.branchChars).optional(),
   changedFilesCount: z
     .number()
     .int()
     .min(0)
     .max(deliveryReceiptLimits.maxChangedFilesCount)
-    .optional()
-    .describe('变更文件数量。'),
-  testStatus: z
-    .enum(deliveryReceiptTestStatuses)
-    .optional()
-    .describe('测试状态：passed / failed / skipped。'),
-  testSummary: z
-    .string()
-    .trim()
-    .min(1)
-    .max(deliveryReceiptLimits.testSummaryChars)
-    .optional()
-    .describe('测试简短摘要（如 "42 passed, 0 failed"）。'),
-  findings: deliveryReceiptFindingsSchema
-    .optional()
-    .describe('评审/巡检问题计数：{ p0, p1, p2 }。'),
+    .optional(),
+  testStatus: z.enum(deliveryReceiptTestStatuses).optional(),
+  testSummary: z.string().trim().min(1).max(deliveryReceiptLimits.testSummaryChars).optional(),
+  findings: deliveryReceiptFindingsSchema.optional(),
   artifacts: z
     .array(deliveryReceiptArtifactInputSchema)
     .max(deliveryReceiptLimits.maxArtifacts)
-    .optional()
-    .describe('关键产物路径或 { path, note } 数组。'),
-  nextAction: z
-    .string()
-    .trim()
-    .min(1)
-    .max(deliveryReceiptLimits.nextActionChars)
-    .optional()
-    .describe('建议主控下一步动作。'),
+    .optional(),
+  nextAction: z.string().trim().min(1).max(deliveryReceiptLimits.nextActionChars).optional(),
 });
 
 export const deliveryReceiptJsonSchema = {

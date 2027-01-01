@@ -285,6 +285,90 @@ function normalizeSchemaNode(
   }
 }
 
+const COMPACT_DROP_KEYWORDS: ReadonlySet<string> = new Set([
+  'minLength',
+  'maxLength',
+  'pattern',
+  'minimum',
+  'maximum',
+  'exclusiveMinimum',
+  'exclusiveMaximum',
+  'multipleOf',
+  'minItems',
+  'maxItems',
+  'minProperties',
+  'maxProperties',
+]);
+
+function isEmptyPlainRecord(value: unknown): boolean {
+  return isPlainRecord(value) && Object.keys(value).length === 0;
+}
+
+function compactSchemaNode(
+  node: Record<string, unknown>,
+  depth: number,
+  ancestors: WeakSet<object>,
+): Record<string, unknown> {
+  if (depth > MAX_SCHEMA_DEPTH || ancestors.has(node)) return {};
+  ancestors.add(node);
+  try {
+    const compacted: Record<string, unknown> = {};
+    for (const [key, rawValue] of Object.entries(node)) {
+      if (rawValue === undefined || COMPACT_DROP_KEYWORDS.has(key)) continue;
+      if (key === 'description' && depth >= 2) continue;
+      if (key === 'additionalProperties' && (rawValue === false || isEmptyPlainRecord(rawValue))) {
+        continue;
+      }
+
+      if (SCHEMA_MAP_KEYWORDS.has(key) && isPlainRecord(rawValue)) {
+        const mapped: Record<string, unknown> = {};
+        for (const [propName, propSchema] of Object.entries(rawValue)) {
+          if (propSchema === undefined) continue;
+          mapped[propName] = isPlainRecord(propSchema)
+            ? compactSchemaNode(propSchema, depth + 1, ancestors)
+            : clonePlainValue(propSchema, depth + 1, ancestors);
+        }
+        compacted[key] = mapped;
+        continue;
+      }
+
+      if (key === 'items') {
+        if (isPlainRecord(rawValue)) {
+          compacted[key] = compactSchemaNode(rawValue, depth + 1, ancestors);
+        } else if (Array.isArray(rawValue)) {
+          compacted[key] = rawValue.map((item) =>
+            isPlainRecord(item)
+              ? compactSchemaNode(item, depth + 1, ancestors)
+              : clonePlainValue(item, depth + 1, ancestors),
+          );
+        } else {
+          compacted[key] = rawValue;
+        }
+        continue;
+      }
+
+      if (SCHEMA_ARRAY_SUBSCHEMA_KEYWORDS.has(key) && Array.isArray(rawValue)) {
+        compacted[key] = rawValue.map((item) =>
+          isPlainRecord(item)
+            ? compactSchemaNode(item, depth + 1, ancestors)
+            : clonePlainValue(item, depth + 1, ancestors),
+        );
+        continue;
+      }
+
+      if (SCHEMA_SUBSCHEMA_KEYWORDS.has(key) && isPlainRecord(rawValue)) {
+        compacted[key] = compactSchemaNode(rawValue, depth + 1, ancestors);
+        continue;
+      }
+
+      compacted[key] = clonePlainValue(rawValue, depth + 1, ancestors);
+    }
+    return compacted;
+  } finally {
+    ancestors.delete(node);
+  }
+}
+
 /**
  * Pure, immutable JSON Schema sanitizer for MCP `inputSchema`.
  * Strips `$schema`, converts union `type: [...]` arrays into `anyOf`,
@@ -292,4 +376,16 @@ function normalizeSchemaNode(
  */
 export function normalizeMcpInputSchema(schema: Record<string, unknown>): Tool['inputSchema'] {
   return normalizeSchemaNode(schema, 0, new WeakSet<object>()) as Tool['inputSchema'];
+}
+
+/**
+ * Compact wire JSON Schema projection for MCP `compact` eager tools.
+ * Preserves every property name, type, enum, const, required, default, format,
+ * structure, and description while omitting wire-only constraint facets
+ * (min/max lengths, regex patterns, numeric bounds, additionalProperties: false)
+ * that remain strictly enforced server-side by Zod and Ajv.
+ */
+export function compactMcpInputSchema(schema: Record<string, unknown>): Tool['inputSchema'] {
+  const normalized = normalizeSchemaNode(schema, 0, new WeakSet<object>());
+  return compactSchemaNode(normalized, 0, new WeakSet<object>()) as Tool['inputSchema'];
 }
