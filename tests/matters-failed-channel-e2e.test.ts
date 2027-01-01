@@ -301,9 +301,10 @@ test('C01-C04 & C09: real SQLite Matters plugin wakes supervisor with channel-sw
 
   await waitFor(() => fx.writes.some((w) => w.target === 'coord' && w.text.includes(removedId)));
   const removedWake = fx.writes.find((w) => w.target === 'coord' && w.text.includes(removedId))!;
-  assert.match(removedWake.text, /停止向原会话续发 session_send/);
+  assert.match(removedWake.text, /code=provider_not_found/);
+  assert.match(removedWake.text, /通道\/额度失败勿续发 session_send/);
   assert.match(removedWake.text, /matter_dispatch/);
-  assert.ok(removedWake.text.includes(`contextRefs.sessionIds=[${JSON.stringify(removedId)}]`));
+  assert.match(removedWake.text, /contextRefs\.sessionIds/);
 
   // C02: Model incompatible with native account
   const incompatFailure: SessionTurnFailure = {
@@ -325,9 +326,9 @@ test('C01-C04 & C09: real SQLite Matters plugin wakes supervisor with channel-sw
 
   await waitFor(() => fx.writes.some((w) => w.target === 'coord' && w.text.includes(incompatId)));
   const incompatWake = fx.writes.find((w) => w.target === 'coord' && w.text.includes(incompatId))!;
-  assert.match(incompatWake.text, /模型与当前通道\/账号不兼容/);
-  assert.match(incompatWake.text, /停止向原会话续发 session_send/);
-  assert.ok(incompatWake.text.includes(`contextRefs.sessionIds=[${JSON.stringify(incompatId)}]`));
+  assert.match(incompatWake.text, /code=model_not_supported/);
+  assert.match(incompatWake.text, /通道\/额度失败勿续发 session_send/);
+  assert.match(incompatWake.text, /contextRefs\.sessionIds/);
 
   // C03 & C04: Supervisor dispatches new child on healthy channel with explicit model + contextRefs.sessionIds
   const dispatchRes = (await fx.tool('matter_dispatch', {
@@ -400,12 +401,12 @@ test('C05-C08 & C10: healthy reuse, rate-limit/interrupted/approval semantics, u
     ...overrides,
   });
 
-  // C05: Healthy member callback keeps normal session_send reuse
+  // C05: Healthy member callback keeps concise pull-first hint without channel-switch warning
   const healthyEnvelope = formatMatterCallbackEnvelope([
     baseItem({ childSessionId: 'codex.src.healthy', lastChildActivity: 'idle' }),
   ]);
-  assert.ok(healthyEnvelope.includes('续聊 session_send'));
-  assert.ok(!healthyEnvelope.includes('停止向原会话续发'));
+  assert.match(healthyEnvelope, /详查用 session_read.*matter_delegate/);
+  assert.ok(!healthyEnvelope.includes('勿续发 session_send'));
 
   // C06: Rate limit, manual interrupt, and waiting-approval keep their distinct semantics
   const specialEnvelope = formatMatterCallbackEnvelope([
@@ -425,8 +426,8 @@ test('C05-C08 & C10: healthy reuse, rate-limit/interrupted/approval semantics, u
     }),
   ]);
   assert.match(specialEnvelope, /sessionId=codex\.src\.rl.*failureKind=rate_limited/);
-  assert.match(specialEnvelope, /人工中断.*勿擅自重启/);
-  assert.match(specialEnvelope, /waiting-approval.*禁止代批/);
+  assert.match(specialEnvelope, /人工中断勿擅自重启/);
+  assert.match(specialEnvelope, /waiting-approval 禁代批/);
 
   // C07: Unknown failure (even retryable: false) instructs session_read first, NOT channel switch!
   const unknownFailure: SessionTurnFailure = {
@@ -464,11 +465,13 @@ test('C05-C08 & C10: healthy reuse, rate-limit/interrupted/approval semantics, u
     }),
   ];
   const mixedEnvelope = formatMatterCallbackEnvelope(mixedItems);
+  assert.match(mixedEnvelope, /sessionId=codex\.src\.broken.*failureKind=quota_exhausted/);
   assert.match(
     mixedEnvelope,
-    /sessionId=codex\.src\.broken.*停止向原会话续发 session_send.*contextRefs\.sessionIds=\["codex\.src\.broken"\]/,
+    /通道\/额度失败勿续发 session_send.*matter_dispatch.*contextRefs\.sessionIds/,
   );
-  assert.match(mixedEnvelope, /sessionId=codex\.src\.unknown.*session_read/);
+  assert.match(mixedEnvelope, /sessionId=codex\.src\.unknown.*failureKind=unknown/);
+  assert.match(mixedEnvelope, /session_read/);
   assert.ok(!mixedEnvelope.includes('sessionId=codex.src.ok：'));
 
   const actionLine = formatCallbackActionLine(mixedItems, false);

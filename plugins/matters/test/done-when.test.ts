@@ -165,7 +165,10 @@ test('done-when normalization, validation, partial checkoff, and envelope format
     },
   ]);
   assert.match(cbText, /doneWhen=/);
-  assert.match(cbText, /doneWhen 清单/);
+  assert.match(cbText, /待核销 doneWhen：1 项/);
+  const footerLine = cbText.split('</pier-matter-events>')[1]!.trim();
+  assert.equal(footerLine.includes('\n'), false);
+  assert.ok(footerLine.length <= 100);
 });
 
 async function runSymmetricWatchdogDoneWhenContract(

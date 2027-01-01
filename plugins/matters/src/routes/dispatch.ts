@@ -490,21 +490,6 @@ export function registerDispatchRoute(
         scopeId: matterId,
         ancestorScopeIds,
       });
-      const finalText = await applyDispatchContextPreamble(ctx, req, {
-        matter,
-        ancestors,
-        role: effectiveRole,
-        text,
-        useContextPack,
-        contextRefs,
-      });
-      if (finalText.length > maxDispatchedPromptChars) {
-        throw new PierError(
-          'invalid_request',
-          `派发最终正文长度不能超过 ${maxDispatchedPromptChars} 字符。`,
-          400,
-        );
-      }
       const remote =
         !!target.deviceId &&
         !(await host.listDevices()).some((d) => d.local && d.id === target.deviceId);
@@ -555,6 +540,22 @@ export function registerDispatchRoute(
         target.deviceId,
       );
       const effectivePierMcp = readOnly && mcp ? 'read' : mcp;
+      const finalText = await applyDispatchContextPreamble(ctx, req, {
+        matter,
+        ancestors,
+        role: effectiveRole,
+        text,
+        useContextPack,
+        contextRefs,
+        targetHasMcp: Boolean(effectivePierMcp),
+      });
+      if (finalText.length > maxDispatchedPromptChars) {
+        throw new PierError(
+          'invalid_request',
+          `派发最终正文长度不能超过 ${maxDispatchedPromptChars} 字符。`,
+          400,
+        );
+      }
       const authorizeDirectory = host.authorizeDirectory?.bind(host);
       const prompt: DispatchPrompt = { matterSettings, mode, readOnly };
       if (review) {

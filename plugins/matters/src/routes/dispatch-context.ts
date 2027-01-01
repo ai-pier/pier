@@ -22,10 +22,11 @@ export async function applyDispatchContextPreamble(
     text: string;
     useContextPack?: boolean;
     contextRefs?: DispatchContextRefs;
+    targetHasMcp?: boolean;
   },
 ): Promise<string> {
   const { host, store, canAccessMatter, buildEffectiveMemoryForRequest } = ctx;
-  const { matter, ancestors, role, text, useContextPack = true, contextRefs } = input;
+  const { matter, ancestors, role, text, useContextPack = true, contextRefs, targetHasMcp } = input;
   const principal = host.getRequestPrincipal(req);
 
   let pack;
@@ -122,5 +123,10 @@ export async function applyDispatchContextPreamble(
     }
   }
 
-  return prependDispatchContextPreamble(text, { pack, memoryRefs, sessionRefs });
+  return prependDispatchContextPreamble(text, {
+    pack,
+    memoryRefs,
+    sessionRefs,
+    ...(targetHasMcp !== undefined && { targetHasMcp }),
+  });
 }

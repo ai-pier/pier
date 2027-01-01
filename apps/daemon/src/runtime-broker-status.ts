@@ -2,6 +2,7 @@ import {
   CLI_NOT_INSTALLED_CODE,
   isIncompleteCatalogIssue,
   PierError,
+  sanitizeDefaultSessionTitle,
   type BrokerBlockingDetails,
   type BrokerBlockingRuntime,
   type BrokerBlockingSession,
@@ -111,7 +112,7 @@ async function probeSingleRuntime(
 }
 
 function summarizeTitle(raw: string | undefined): string | undefined {
-  const trimmed = raw?.trim();
+  const trimmed = raw ? sanitizeDefaultSessionTitle(raw).trim() : '';
   if (!trimmed) return undefined;
   return trimmed.length > MAX_TITLE_CHARS ? trimmed.slice(0, MAX_TITLE_CHARS - 1) + '…' : trimmed;
 }

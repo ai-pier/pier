@@ -92,11 +92,8 @@ test('managed delegation callbacks append concise single-line hints for failed, 
       lastChildActivity: 'failed',
     },
   ]);
-  assert.match(
-    failedText,
-    /失败待核实（sessionId=child-1：failureKind=unknown）：失败原因不明，请先用 session_read 核实具体报错，再决定继续复用原会话或改用健康通道 matter_dispatch 新建子会话（取消回收可用 pier matter cancel <id>）。/,
-  );
-  assert.doesNotMatch(failedText, /人工中断：/);
+  assert.match(failedText, /失败请先 session_read 核实/);
+  assert.doesNotMatch(failedText, /人工中断/);
 
   const stallText = formatMatterCallbackEnvelope([
     {
@@ -117,11 +114,8 @@ test('managed delegation callbacks append concise single-line hints for failed, 
       lastChildActivity: 'running',
     },
   ]);
-  assert.match(
-    stallText,
-    /no_progress 巡检告警：.*可重试\/改派，或用 pier matter cancel <id> 取消并回收/,
-  );
-  assert.doesNotMatch(stallText, /人工中断：/);
+  assert.match(stallText, /no_progress 告警/);
+  assert.doesNotMatch(stallText, /人工中断/);
 
   const interruptedText = formatMatterCallbackEnvelope([
     {
@@ -138,10 +132,7 @@ test('managed delegation callbacks append concise single-line hints for failed, 
       lastChildActivity: 'interrupted',
     },
   ]);
-  assert.match(
-    interruptedText,
-    /人工中断：子会话已被人工中断，可静默留存或视需要与用户确认原因及关联会话处理，勿擅自重启。/,
-  );
+  assert.match(interruptedText, /人工中断勿擅自重启/);
   assert.doesNotMatch(interruptedText, /异常处置：/);
 
   const cleanText = formatMatterCallbackEnvelope([

@@ -1,3 +1,5 @@
+import { sanitizeDefaultSessionTitle } from '@ai-pier/core';
+
 /**
  * Strip inline Markdown syntax that native session titles may contain (bold
  * markers, backticks, links/images) while preserving the human-readable text.
@@ -53,7 +55,8 @@ function stripInlineSyntax(raw: string): string {
 }
 
 export function cleanSessionTitle(raw: string | null | undefined, fallback: string): string {
-  const cleaned = stripMarkdownInline(raw ?? '');
+  const sanitized = raw ? sanitizeDefaultSessionTitle(raw) : '';
+  const cleaned = stripMarkdownInline(sanitized);
   return cleaned || fallback;
 }
 

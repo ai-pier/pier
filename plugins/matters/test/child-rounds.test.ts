@@ -16,7 +16,7 @@ const running: Activity = { state: 'running' };
 const waiting: Activity = { state: 'idle', waiting: [{ kind: 'task', id: 'job' }] };
 const stamp = '2026-01-01T00:00:00.000Z';
 
-async function setup(t: TestContext, maxAutoRounds = 3) {
+async function setup(t: TestContext, maxAutoRounds = 3, options?: { supervisorHasMcp?: boolean }) {
   const dir = await mkdtemp(join(tmpdir(), 'child-rounds-'));
   let store = new MattersStore(dir);
   const { id: matterId } = store.createMatter({ title: 'Review' });
@@ -48,6 +48,11 @@ async function setup(t: TestContext, maxAutoRounds = 3) {
     async listSessions() {
       return { sessions: [parent, child], issues: [] };
     },
+    ...(options?.supervisorHasMcp === false && {
+      async creationCapabilities() {
+        return { pierMcp: false };
+      },
+    }),
     async readSession() {
       return {
         session: child,
@@ -456,7 +461,8 @@ test('ordinary send failure restores pending review, unknown delivery blocks unt
 });
 
 test('callback includes only latest final answer, even with delimiters and long Unicode output', async (t) => {
-  const f = await setup(t);
+  // Explicit non-MCP supervisor receives bounded (<= 3000 chars) latest final answer without earlier turns/commentary
+  const f = await setup(t, 3, { supervisorHasMcp: false });
   f.turns.push({ id: 'latest', status: 'completed' });
   f.messages.push(
     { id: 'question', role: 'user', turnId: 'latest', text: 'Question' },
@@ -475,9 +481,22 @@ test('callback includes only latest final answer, even with delimiters and long 
   assert.equal(parsed.items.length, 1);
   assert.equal(parsed.items[0].childSessionId, 'child');
   assert.match(parsed.body, /First part/);
-  assert.match(parsed.body, /x{29000}/);
+  assert.match(parsed.body, /x{2500}/);
   assert.match(parsed.body, /已截断/);
+  assert.ok(f.reports[0]!.length <= 8_000);
   assert.doesNotMatch(parsed.body, /Progress|Thinking|omitted/);
+
+  // MCP supervisor (default) keeps callback pull-first and never inlines the 30k finalReply
+  const mcpFixture = await setup(t);
+  mcpFixture.turns.push({ id: 'latest', status: 'completed' });
+  mcpFixture.messages.push(
+    { id: 'question', role: 'user', turnId: 'latest', text: 'Question' },
+    { id: 'final', role: 'assistant', turnId: 'latest', text: 'x'.repeat(30000) + 'omitted' },
+  );
+  await mcpFixture.event('turn.completed', 'latest');
+  await mcpFixture.flush();
+  assert.doesNotMatch(mcpFixture.reports[0]!, /子会话终稿（/);
+  assert.ok(mcpFixture.reports[0]!.length <= 4_000);
 });
 
 test('two queued messages consumed in separate one-turn snapshots are reviewed only after both finish', async (t) => {

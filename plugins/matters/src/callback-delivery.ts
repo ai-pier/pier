@@ -17,7 +17,8 @@ import {
   type ReviewTerminal,
 } from './callback-state.ts';
 import { emitTransition } from './events.ts';
-import { formatMatterCallbackEnvelope, type MatterDelegation } from './model.ts';
+import { formatMatterCallbackEnvelope, resolveSupervisorHasMcp } from './callback-envelope.ts';
+import type { MatterDelegation } from './model.ts';
 import type { MattersStoreLike } from './store-types.ts';
 
 export { fullReply, resolveAnchoredReviewReply } from './callback-reply.ts';
@@ -357,6 +358,7 @@ export class CallbackDelivery {
       });
       return false;
     }
+    const supervisorHasMcp = await resolveSupervisorHasMcp(this.host, supervisor, sessions);
     const reports = new Map(selected.map((c) => [c.delegation.id, c]));
     const formatEnvelope = (claimedSubset: readonly MatterDelegation[], reqId: string) =>
       formatMatterCallbackEnvelope(
@@ -370,7 +372,7 @@ export class CallbackDelivery {
           status: d.status,
           autoRounds: d.autoRounds,
           maxAutoRounds: d.maxAutoRounds,
-          finalReply: reports.get(d.id)?.finalReply,
+          finalReply: supervisorHasMcp ? undefined : reports.get(d.id)?.finalReply,
           digest: reports.get(d.id)?.digest ?? '（暂无法拉取子会话最新摘要，请查看会话详情）',
           receipt: d.receipt,
           lastChildActivity: d.lastChildActivity,
@@ -379,7 +381,7 @@ export class CallbackDelivery {
           escalationOptions: d.escalation?.options,
           doneWhen: d.doneWhen,
         })),
-        { requestId: reqId },
+        { requestId: reqId, supervisorHasMcp },
       );
     const batch = await this.store.claimCallbacks({
       supervisor,

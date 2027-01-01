@@ -20,34 +20,27 @@ import type {
   MatterContextPacks,
   MatterContextPacksPatch,
 } from './context-pack.ts';
-import {
-  formatCompactReceiptFields,
-  receiptNeedsDeepRead,
-  type DeliveryReceipt,
-} from './delivery-receipt.ts';
-import {
-  formatCallbackActionLine,
-  formatCallbackFailureAlerts,
-  formatCallbackFailureFields,
-  formatDelegationFailureSummary,
-  isGenericFailureDigest,
-} from './failure-format.ts';
+import type { DeliveryReceipt } from './delivery-receipt.ts';
 import type { GlobalMemoryEntry } from './global-memory-model.ts';
 import type { MemoryBudgetSummary } from './memory-budget.ts';
 import {
   doneWhenInputArraySchema,
-  formatDoneWhenCallbackField,
   formatDoneWhenEnvelopeLine,
-  hasPendingDoneWhen,
   type DoneWhenItem,
   type DoneWhenItemInput,
   type DoneWhenItemUpdate,
 } from './done-when.ts';
-import {
-  formatStallDuration,
-  stallWatchdogLimits,
-  type DelegationStallWatchdogState,
-} from './stall-watchdog-model.ts';
+import { stallWatchdogLimits, type DelegationStallWatchdogState } from './stall-watchdog-model.ts';
+
+export {
+  callbackEnvelopeLimits,
+  extractCallbackEnvelopeRequestId,
+  formatMatterCallbackEnvelope,
+  parseMatterCallbackEnvelope,
+  resolveSupervisorHasMcp,
+  type FormatMatterCallbackOptions,
+  type MatterCallbackEventItem,
+} from './callback-envelope.ts';
 
 export { resolveInheritedPermissionMode };
 
@@ -803,40 +796,9 @@ export interface ParsedMatterEnvelope {
   path?: string;
 }
 
-export interface MatterCallbackEventItem {
-  delegationId: string;
-  childSessionId: string;
-  childTitle: string;
-  matterId: string;
-  matterTitle: string;
-  goal: string;
-  status: DelegationStatus;
-  autoRounds: number;
-  maxAutoRounds: number;
-  finalReply?: string;
-  digest: string;
-  receipt?: DeliveryReceipt;
-  lastChildActivity?: Activity['state'];
-  lastFailure?: SessionTurnFailure;
-  escalationReason?: string;
-  escalationOptions?: readonly string[];
-  doneWhen?: readonly DoneWhenItem[];
-  eventType?: 'no_progress';
-  stalledMs?: number;
-  stallAlertCount?: number;
-  stallEscalationAlerts?: number;
-}
-
 const MATTER_OPEN = '<pier-matter>';
 const MATTER_CLOSE = '</pier-matter>';
 const MATTER_REGEX = /\n*<pier-matter>\n([\s\S]*?)\n<\/pier-matter>\s*$/;
-
-const CALLBACK_OPEN_PREFIX = '<pier-matter-events';
-const CALLBACK_OPEN = '<pier-matter-events>';
-const CALLBACK_CLOSE = '</pier-matter-events>';
-const CALLBACK_REGEX =
-  /^<pier-matter-events(?:\s+requestId="([^"\r\n<>]+)")?>\r?\n([\s\S]*?)\r?\n<\/pier-matter-events>/;
-const REDIRECT_NOTICE_PREFIX = /^\[自动转投：[^\r\n]+\]\r?\n+/;
 
 function cleanInline(value: string, maxChars: number): string {
   const cleaned = value
@@ -908,24 +870,21 @@ export function formatMatterEnvelope(
       ? 'matter_dispatch'
       : 'pier matter dispatch --supervisor 自身会话ID';
     lines.push(
-      '[hint] 你是主控（Coordinator）：保持轻量可响应；除速查、拍板与汇报外，写码/查日志/长排查默认委派子会话异步执行；互不依赖的多项任务直接并行派发，不串行干等。',
+      '[hint] 你是主控（Coordinator）：保持轻量可响应，写码与长排查默认委派子会话异步执行，独立任务并行派发。',
       info.hasMcp
-        ? '先用 matter_context 读记忆与花名册，按需 sessions_find / session_read 查进展。'
-        : '未挂载 MCP：先 pier matter show 读记忆与花名册，按需 pier find / pier read。',
-      `重任务/隔离/切模型默认用 ${dispatch} 派发非阻塞子会话（先查重，仅复用健康且原通道可用的会话：组内 ${send}、组外 ${assign}；旧会话因通道移除/模型不兼容/额度耗尽/鉴权失效失败时停发 ${send}，改用健康通道新派并借 contextRefs.sessionIds 接力；原因不明先 session_read）。`,
-      '需可见协作交付用事项会话（spawn_agent 对他人不可见）。默认继承主控运行时/目录/设备，切换前查 workspace_devices 或 pier doctor。',
-      `冲突感知与周知：依赖变更用 ${send} 通知受影响会话并告知用户。`,
+        ? `先用 matter_context 读记忆与花名册，按需 session_read 查进展；重任务/隔离/切模型默认用 ${dispatch}（复用健康会话：组内 ${send}、组外 ${assign}；原通道/额度/鉴权失效时停发 ${send}，改用健康通道新派并用 contextRefs.sessionIds 接力）。`
+        : `未挂载 MCP：先 pier matter show 读记忆与花名册，按需 pier read 查进展；重任务/隔离/切模型默认用 ${dispatch}（复用健康会话：组内 ${send}、组外 ${assign}；原通道失效时改用健康通道新派）。`,
       info.hasMcp
-        ? '沉淀背景记忆：matter_memory_upsert 共享决策；回调后 session_read 验收、matter_delegate(status="completed") 收口、matter_session_note 记摘要（workState="done" 勿用于主控会话）；拍板用 matter_escalate。'
-        : '用 pier matter memory 记决策，pier matter note 写摘要（--state done 勿用于主控会话）；遇阻塞说明。',
+        ? '需可见协作交付用事项会话（spawn_agent 对他人不可见）。沉淀用 matter_memory_upsert，验收后 matter_delegate(status="completed") 收口、matter_session_note 记摘要（workState="done" 勿用于主控会话），拍板用 matter_escalate。'
+        : '需可见协作交付用事项会话（spawn_agent 对他人不可见）。用 pier matter memory 记决策，pier matter note 写摘要（--state done 勿用于主控会话）。',
     );
   } else if (info.hasMcp) {
     lines.push(
-      '[hint] 你处于事项协作模式（执行成员）：需要项目背景或已定决策时调用 matter_context 按需读取继承记忆；若发现与组内约束冲突或遇到无法自主决定的阻塞问题，明确说明卡点与选项等待主控或用户决策。',
+      '[hint] 事项协作（执行成员）：背景/决策按需调 matter_context；遇冲突或阻塞说明卡点与选项。',
     );
   } else {
     lines.push(
-      `[hint] 你处于事项协作模式（执行成员，当前未挂载 Pier MCP）：需要项目背景或已定决策时可用 \`pier matter show ${info.matterId}\` 按需读取继承记忆；推进当前目标时如发现与既有背景冲突或遇到阻塞/需拍板问题，请明确说明卡点与建议选项。`,
+      `[hint] 事项协作（无 MCP）：背景/决策按需用 \`pier matter show ${info.matterId}\`；遇阻塞说明卡点与选项。`,
     );
   }
   if (info.role === 'coordinator' && info.coordinatorHintAddon?.trim()) {
@@ -975,216 +934,6 @@ export function parseMatterEnvelope(rawText: string): {
       ...(path && { path }),
     },
   };
-}
-
-/** Format coalesced child completion/escalation events for waking a supervisor session. */
-export function formatMatterCallbackEnvelope(
-  items: readonly MatterCallbackEventItem[],
-  options?: { requestId?: string },
-): string {
-  const lines = items.map((item) => {
-    const parts = [
-      `- child=${cleanInline(item.childTitle, 80)}`,
-      `sessionId=${item.childSessionId}`,
-      `delegationId=${item.delegationId}`,
-      `matter=${cleanInline(item.matterTitle, 60)}`,
-      `status=${item.status}`,
-      ...(item.eventType === 'no_progress'
-        ? [
-            'event=no_progress',
-            ...(item.stalledMs !== undefined
-              ? [`stalledFor=${formatStallDuration(item.stalledMs, true)}`]
-              : []),
-            ...(item.stallAlertCount !== undefined
-              ? [
-                  `stallAlert=${item.stallAlertCount}${item.stallEscalationAlerts ? `/${item.stallEscalationAlerts}` : ''}`,
-                ]
-              : []),
-            ...(item.lastChildActivity ? [`lastActivity=${item.lastChildActivity}`] : []),
-          ]
-        : []),
-      `rounds=${item.autoRounds}/${item.maxAutoRounds}`,
-      `goal=${JSON.stringify(cleanInline(item.goal, 180))}`,
-    ];
-    const doneWhenField = formatDoneWhenCallbackField(item.doneWhen);
-    if (doneWhenField) parts.push(doneWhenField);
-    const effectiveDigest =
-      item.lastFailure && isGenericFailureDigest(item.digest)
-        ? formatDelegationFailureSummary(item.lastFailure)
-        : item.digest;
-    if (item.receipt) {
-      parts.push(...formatCompactReceiptFields(item.receipt));
-      if (effectiveDigest?.trim()) {
-        parts.push(`digest=${JSON.stringify(cleanInline(effectiveDigest, 160))}`);
-      }
-    } else {
-      parts.push(`digest=${JSON.stringify(cleanInline(effectiveDigest, 260))}`);
-    }
-    if (item.lastFailure) {
-      parts.push(...formatCallbackFailureFields(item.lastFailure));
-    }
-    if (item.escalationReason) {
-      parts.push(`escalation=${JSON.stringify(cleanInline(item.escalationReason, 200))}`);
-    }
-    if (item.escalationOptions?.length) {
-      parts.push(`options=${JSON.stringify(item.escalationOptions.slice(0, 6))}`);
-    }
-    return parts.join(' | ');
-  });
-  const hasWaitingApproval = items.some((item) => item.status === 'waiting-approval');
-  const hasEscalation = items.some(
-    (item) => item.status === 'needs-human' || Boolean(item.escalationReason),
-  );
-  const hasFailure = items.some(
-    (item) => Boolean(item.lastFailure) || item.lastChildActivity === 'failed',
-  );
-  const hasInterrupted = items.some((item) => item.lastChildActivity === 'interrupted');
-  const hasNoProgress = items.some((item) => item.eventType === 'no_progress');
-  const hasUnverifiedDoneWhen = items.some((item) => hasPendingDoneWhen(item.doneWhen));
-  const allCleanReceipts =
-    !hasWaitingApproval &&
-    !hasEscalation &&
-    !hasFailure &&
-    !hasInterrupted &&
-    !hasNoProgress &&
-    !hasUnverifiedDoneWhen &&
-    items.length > 0 &&
-    items.every((item) => Boolean(item.receipt) && !receiptNeedsDeepRead(item.receipt));
-
-  const alerts: string[] = [];
-  if (hasNoProgress) {
-    alerts.push(
-      'no_progress 巡检告警：子会话已持续无实质进展，可重试/改派，或用 pier matter cancel <id> 取消并回收；若下一窗口仍无进展将自动升级至人工待介入。',
-    );
-  }
-  if (hasInterrupted) {
-    alerts.push(
-      '人工中断：子会话已被人工中断，可静默留存或视需要与用户确认原因及关联会话处理，勿擅自重启。',
-    );
-  }
-  if (hasUnverifiedDoneWhen) {
-    alerts.push(
-      'doneWhen 清单：存在待核销或未通过验收项，请逐条核对后用 matter_delegate(delegationId, doneWhenUpdates=[...]) / pier matter delegation <id> --check <itemId=passed::evidence> 留证再收口。',
-    );
-  }
-  if (hasWaitingApproval) {
-    alerts.push('waiting-approval 仅通知用户处理原生审批，禁止代批或提前验收。');
-  }
-  if (hasEscalation) {
-    alerts.push('escalation / needs-human 请优先评估卡点，决定继续推进或升级人工拍板。');
-  }
-  alerts.push(...formatCallbackFailureAlerts(items));
-  const actionLine = formatCallbackActionLine(items, allCleanReceipts);
-
-  const metadata = lines.join('\n');
-  const safeRequestId = options?.requestId?.replace(/["<>\r\n\t]/g, '').trim();
-  const openTag = safeRequestId
-    ? `<pier-matter-events requestId="${safeRequestId}">`
-    : CALLBACK_OPEN;
-  const header = [
-    openTag,
-    ...(metadata.length < 56_000
-      ? lines
-      : items.map((item) => {
-          const compactFailure = item.lastFailure
-            ? ' | ' + formatCallbackFailureFields(item.lastFailure).slice(0, 3).join(' | ')
-            : '';
-          const compactDigest =
-            item.lastFailure && isGenericFailureDigest(item.digest)
-              ? formatDelegationFailureSummary(item.lastFailure)
-              : item.digest;
-          return `- sessionId=${item.childSessionId} | delegationId=${item.delegationId} | status=${item.status}${compactFailure} | digest=${JSON.stringify(cleanInline(compactDigest, 100))}`;
-        })),
-    CALLBACK_CLOSE,
-    '',
-  ].join('\n');
-  const footer = [...alerts, actionLine].join('\n');
-  const finals = items.filter(
-    (item): item is MatterCallbackEventItem & { finalReply: string } => !!item.finalReply,
-  );
-  if (!finals.length) return header + '\n' + footer;
-  const budget = Math.min(56_000, 63_999 - header.length - footer.length - 1);
-  const share = Math.floor(budget / finals.length);
-  const replies = finals.map(({ delegationId, finalReply }) => {
-    const label = `子会话终稿（${delegationId}）\n`;
-    const suffix = '\n（终稿已截断）';
-    const limit = Math.min(30_000, share - label.length - suffix.length - 2);
-    if (limit <= 0) return '';
-    const text =
-      finalReply.length > limit
-        ? finalReply.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '') + suffix
-        : finalReply;
-    return label + text + '\n\n';
-  });
-  return header + '\n' + replies.join('') + footer;
-}
-
-export function parseMatterCallbackEnvelope(rawText: string): {
-  isCallback: boolean;
-  requestId?: string;
-  items: Array<{
-    childTitle: string;
-    childSessionId: string;
-    delegationId: string;
-    matterTitle: string;
-    status: string;
-    rounds?: string;
-  }>;
-  body: string;
-} {
-  if (!rawText || !rawText.startsWith(CALLBACK_OPEN_PREFIX)) {
-    return { isCallback: false, items: [], body: rawText };
-  }
-  const match = CALLBACK_REGEX.exec(rawText);
-  if (!match) return { isCallback: false, items: [], body: rawText };
-  const requestId = match[1]?.trim() || undefined;
-  const items: Array<{
-    childTitle: string;
-    childSessionId: string;
-    delegationId: string;
-    matterTitle: string;
-    status: string;
-    rounds?: string;
-  }> = [];
-  for (const rawLine of match[2]!.split('\n')) {
-    const line = rawLine.trim();
-    if (!line.startsWith('- ')) continue;
-    let childTitle = '';
-    let childSessionId = '';
-    let delegationId = '';
-    let matterTitle = '';
-    let status = '';
-    let rounds: string | undefined;
-    for (const seg of line.slice(2).split(' | ')) {
-      if (seg.startsWith('child=')) childTitle = seg.slice(6);
-      else if (seg.startsWith('sessionId=')) childSessionId = seg.slice(10);
-      else if (seg.startsWith('delegationId=')) delegationId = seg.slice(13);
-      else if (seg.startsWith('matter=')) matterTitle = seg.slice(7);
-      else if (seg.startsWith('status=')) status = seg.slice(7);
-      else if (seg.startsWith('rounds=')) rounds = seg.slice(7);
-    }
-    if (childSessionId) {
-      items.push({ childTitle, childSessionId, delegationId, matterTitle, status, rounds });
-    }
-  }
-  return {
-    isCallback: items.length > 0,
-    ...(requestId && { requestId }),
-    items,
-    body: rawText.slice(match[0].length).trim(),
-  };
-}
-
-/**
- * Extract the deterministic `requestId` embedded in a leading `<pier-matter-events requestId="...">`
- * envelope (also tolerating an optional leading automatic-redirect notice line).
- */
-export function extractCallbackEnvelopeRequestId(rawText: string): string | undefined {
-  if (!rawText) return undefined;
-  const normalized = rawText.replace(REDIRECT_NOTICE_PREFIX, '');
-  if (!normalized.startsWith(CALLBACK_OPEN_PREFIX)) return undefined;
-  const match = CALLBACK_REGEX.exec(normalized);
-  return match?.[1]?.trim() || undefined;
 }
 
 const matterContextSchema = z

@@ -1,5 +1,6 @@
 import {
   normalizeSourceIssueSeverity,
+  sanitizeDefaultSessionTitle,
   type Agent,
   type Session,
   type SessionList,
@@ -28,8 +29,12 @@ export function decorateRemoteSession(
             issue.agent === session.agent &&
             normalizeSourceIssueSeverity(issue.code, issue.severity) === 'error',
         ));
+  const sanitizedTitle = session.customTitle
+    ? session.title
+    : sanitizeDefaultSessionTitle(session.title);
   return {
     ...session,
+    title: sanitizedTitle,
     id: remoteSession(device.id, session.id),
     activity: online && !sourceUnavailable ? session.activity : { state: 'unknown' },
     device: {

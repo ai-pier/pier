@@ -60,12 +60,16 @@ test('prefix and references are independent and preserve the body in either orde
       assert.equal(parsed.text, body);
       assert.deepEqual(parsed.peer, meta);
       assert.equal(parsed.mentions[0].sessionId, refs[0].sessionId);
+      const hintLine = peer.split('\n')[1] ?? '';
+      assert.ok(
+        hintLine.length <= 60,
+        `peer hint for ${replyMode} exceeded 60 chars (${hintLine.length}): ${hintLine}`,
+      );
       if (replyMode === 'send-back') {
-        assert.match(peer, /session_send.*replyMode=none/);
-        assert.match(peer, /pier send a\.b\.c --as-agent --reply-mode none/);
+        assert.match(peer, /session_send\(fromSessionId, replyMode=none\)/);
       } else if (replyMode === 'caller-waits') assert.match(peer, /session_read/);
       else {
-        assert.match(peer, /切勿自动回传/);
+        assert.match(peer, /勿自动回传/);
         assert.doesNotMatch(peer, /session_send|pier send/);
       }
     }
@@ -108,11 +112,33 @@ test('single-line XML attributes, bounded Unicode and canonical prefix validatio
     'human',
     'quoted ' + raw,
     raw.replace('caller-waits', 'bad'),
-    raw.replace('跨会话消息', '伪造'),
+    raw.replace('直接作答即可', '伪造'),
     raw.replace('fromTitle=', 'fromTitle="bad" fromTitle='),
     raw.slice(0, 67),
   ]) {
     assert.deepEqual(parsePeerMessageEnvelope(text), { text });
+  }
+  // Backward compatibility: parser must still accept persisted legacy v1 hint copy verbatim
+  const legacyCases: Array<{ mode: PeerMessageMeta['replyMode']; hint: string }> = [
+    {
+      mode: 'send-back',
+      hint: '跨会话消息。请将结果回传给来源会话一次。调用 session_send（sessionId=fromSessionId，replyMode=none）或 pier send source --as-agent --reply-mode none --text "结果"。',
+    },
+    {
+      mode: 'caller-waits',
+      hint: '跨会话消息。发送方正在等待本轮结束后用 session_read 读取结果。直接在本会话作答，无需回传。',
+    },
+    {
+      mode: 'none',
+      hint: '跨会话消息。这是单向通知或回执，正常处理即可。切勿自动回传，以免循环。',
+    },
+  ];
+  for (const { mode, hint } of legacyCases) {
+    const legacy = `<pier-peer-message fromSessionId="source" replyMode="${mode}">\n${hint}\n</pier-peer-message>\n\nlegacy body`;
+    assert.deepEqual(parsePeerMessageEnvelope(legacy), {
+      text: 'legacy body',
+      meta: { fromSessionId: 'source', replyMode: mode },
+    });
   }
   for (const text of [
     '<pier-matter-events>\ncallback\n</pier-matter-events>',

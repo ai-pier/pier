@@ -467,13 +467,8 @@ test('Core Matter envelopes & callback parsing round-trip', () => {
   assert.match(withMatter, /path=AI Pier \/ Core Rewrite/);
   assert.match(withMatter, /memory_keys=architecture, goals/);
   assert.match(withMatter, /默认委派子会话异步执行/);
-  assert.match(withMatter, /互不依赖的多项任务直接并行派发，不串行干等/);
-  assert.match(
-    withMatter,
-    /默认用 matter_dispatch 派发非阻塞子会话（先查重，仅复用健康且原通道可用的会话/,
-  );
-  assert.match(withMatter, /冲突感知与周知/);
-  assert.match(withMatter, /沉淀背景记忆/);
+  assert.match(withMatter, /独立任务并行派发/);
+  assert.match(withMatter, /重任务\/隔离\/切模型默认用 matter_dispatch/);
   assert.match(withMatter, /matter_memory_upsert/);
 
   const cliHint = formatMatterEnvelope('', {
@@ -484,7 +479,6 @@ test('Core Matter envelopes & callback parsing round-trip', () => {
   });
   for (const hint of [cliHint, withMatter]) {
     assert.match(hint, /spawn_agent/);
-    assert.match(hint, /默认继承/);
   }
   assert.match(withMatter, /matter_session_note/);
   assert.match(cliHint, /pier matter note/);
@@ -1039,7 +1033,8 @@ test(
     await waitFor(() => workerC.received.includes('Human stepping in directly'));
     mock.setActivity(workerC.nativeId, 'idle', { assistantReply: 'Done with human turn.' });
     await waitFor(() => topRec.received.length === before + 1);
-    assert.match(parseMatterCallbackEnvelope(topRec.received.at(-1)!).body, /Done with human turn/);
+    assert.match(topRec.received.at(-1)!, /Done with human turn/);
+    assert.doesNotMatch(topRec.received.at(-1)!, /子会话终稿（/);
     await clientApi.updateDelegation(delMC.id, { status: 'completed' });
     await assert.rejects(() => clientApi.takeoverDelegation(delMC.id), { status: 409 });
     const topCountBefore = topRec.received.length;
@@ -3403,24 +3398,27 @@ test(
   'Reviewing delegation lifecycle: CLI callback hints, auto-settle after supervisor review turn (with negative guards), and archive/done delegation sync in API & Web UI',
   { timeout: 90_000 },
   async (t) => {
-    // 1. Callback envelope explicitly documents both MCP and CLI settlement / escalation commands
-    const callbackPrompt = formatMatterCallbackEnvelope([
-      {
-        delegationId: 'del-123',
-        childSessionId: 'codex.child-1',
-        childTitle: 'Worker Child',
-        matterId: 'matter-1',
-        matterTitle: 'AI Pier',
-        goal: 'Finish reviewing fix',
-        status: 'reviewing',
-        autoRounds: 1,
-        maxAutoRounds: 3,
-        digest: 'All checks passed',
-      },
-    ]);
-    assert.match(callbackPrompt, /pier matter delegation <delegationId> --status completed/);
-    assert.match(callbackPrompt, /pier matter memory/);
-    assert.match(callbackPrompt, /pier matter escalate <delegationId> --reason/);
+    // 1. Callback envelope emits compact single-line MCP and non-MCP CLI hints
+    const callbackItem = {
+      delegationId: 'del-123',
+      childSessionId: 'codex.child-1',
+      childTitle: 'Worker Child',
+      matterId: 'matter-1',
+      matterTitle: 'AI Pier',
+      goal: 'Finish reviewing fix',
+      status: 'reviewing' as const,
+      autoRounds: 1,
+      maxAutoRounds: 3,
+      digest: 'All checks passed',
+    };
+    const mcpCallbackPrompt = formatMatterCallbackEnvelope([callbackItem]);
+    assert.match(mcpCallbackPrompt, /session_read/);
+    assert.match(mcpCallbackPrompt, /matter_delegate/);
+    const cliCallbackPrompt = formatMatterCallbackEnvelope([callbackItem], {
+      supervisorHasMcp: false,
+    });
+    assert.match(cliCallbackPrompt, /pier read/);
+    assert.match(cliCallbackPrompt, /pier matter delegation/);
 
     // 2. Engine auto-settlement state machine + negative guards
     const dir = await mkdtemp(join(tmpdir(), 'pier-matters-review-settle-'));

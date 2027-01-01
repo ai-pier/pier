@@ -1,4 +1,9 @@
 import type { Session } from './index.ts';
+export {
+  extractSessionTitleFromPrompt,
+  sanitizeDefaultSessionTitle,
+  stripPierEnvelopes,
+} from './session-title.ts';
 
 /**
  * Returns true when the principal-scoped catalog row carries newer directory metadata

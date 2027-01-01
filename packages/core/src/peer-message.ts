@@ -24,7 +24,7 @@ function inline(value: string, max: number) {
   return Array.from(clean).slice(0, max).join('').trimEnd();
 }
 
-function header(meta: PeerMessageMeta): string {
+function buildAttrs(meta: PeerMessageMeta): { mode: PeerMessageReplyMode; attrs: string } {
   const mode = meta.replyMode ?? 'caller-waits';
   const attrs: string[] = [];
   for (const key of fields) {
@@ -32,6 +32,32 @@ function header(meta: PeerMessageMeta): string {
     if (value) attrs.push(`${key}="${escapeUTF8(value)}"`);
   }
   attrs.push(`replyMode="${mode}"`);
+  return { mode, attrs: attrs.join(' ') };
+}
+
+function header(meta: PeerMessageMeta): string {
+  const { mode, attrs } = buildAttrs(meta);
+  let hint: string;
+  switch (mode) {
+    case 'send-back':
+      if (!meta.fromSessionId || !peerSessionIdPattern.test(meta.fromSessionId))
+        throw new TypeError('send-back requires a valid fromSessionId');
+      hint = '完成后用 session_send(fromSessionId, replyMode=none) 回传一次。';
+      break;
+    case 'caller-waits':
+      hint = '直接作答即可，发送方将用 session_read 读取。';
+      break;
+    case 'none':
+      hint = '单向通知/回执，勿自动回传。';
+      break;
+    default:
+      throw new TypeError('Invalid replyMode');
+  }
+  return `<pier-peer-message ${attrs}>\n${hint}\n${close}`;
+}
+
+function legacyHeader(meta: PeerMessageMeta): string {
+  const { mode, attrs } = buildAttrs(meta);
   let hint: string;
   switch (mode) {
     case 'send-back':
@@ -48,7 +74,7 @@ function header(meta: PeerMessageMeta): string {
     default:
       throw new TypeError('Invalid replyMode');
   }
-  return `<pier-peer-message ${attrs.join(' ')}>\n跨会话消息。${hint}\n${close}`;
+  return `<pier-peer-message ${attrs}>\n跨会话消息。${hint}\n${close}`;
 }
 
 /** A self-contained prefix. The following prompt, including any trailing references, stays verbatim. */
@@ -74,8 +100,9 @@ export function parsePeerMessageEnvelope(raw: string): { text: string; meta?: Pe
     (meta.replyMode === 'send-back' && !peerSessionIdPattern.test(meta.fromSessionId ?? ''))
   )
     return { text: raw };
-  const prefix = header(meta);
-  if (raw === prefix) return { text: '', meta };
-  if (!raw.startsWith(prefix + '\n\n')) return { text: raw };
-  return { text: raw.slice(prefix.length + 2), meta };
+  for (const prefix of [header(meta), legacyHeader(meta)]) {
+    if (raw === prefix) return { text: '', meta };
+    if (raw.startsWith(prefix + '\n\n')) return { text: raw.slice(prefix.length + 2), meta };
+  }
+  return { text: raw };
 }

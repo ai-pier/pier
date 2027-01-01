@@ -11,35 +11,19 @@ import { formatDoneWhenEnvelopeLine } from './done-when.ts';
 import type { GitBaseline } from './worktree.ts';
 
 export const COORDINATOR_WORKFLOW = [
-  '## 事项统筹与分工验收',
-  '- 先查重再派发：先读事项共享记忆和花名册，仅复用健康且原通道可用的托管会话，不重复派发；用户向子会话插话不等于人工接管。重要约定、架构结论与关键约束及时沉淀进共享记忆；需求变更主动通知受影响会话。',
-  '- 按目标选择派发 mode。线上报错、查日志和根因定位用 debug 只读排查，证据表明确需改代码时另派 work。初筛归类用 triage，截图与界面走查用 visual，独立方案用 plan，架构取舍用 architecture，核查用 review。以上六类只读。简单机械处理用 fast，其他通用任务用 general。优先让各模式的预设或智能路由选模型，用户指定时显式覆盖。用户单次临时指定的运行时或模型不得写入长期共享记忆，长期模型偏好统一通过 Matters 搭配或路由配置管理。',
-  '- 分工模式：复杂架构、核心数据结构或高风险重设计，自己先推导并派 architecture 只读子会话盲出第二视角（只传用户原始诉求与基线，绝不喂你的草稿和倾向），对照代码核实分歧后合出清晰方案给用户拍板；与页面解耦的成块独立后端/数据层/算法开发任务派 work 执行子会话，跨多仓库显式指定具体子仓库 cwd 并分别隔离，新建托管 worktree 时用 branch 传简洁英文语义分支名（如 feat/xxx、fix/xxx，服务端统一加 pier/ 前缀），首次派发省略 requestId；补充背景或返工直接给健康且原通道可用的托管子会话发追问，小改动、UI 交互样式与收尾集成由主控直接完成；中大型改动或核心逻辑提交前派 review 只读子会话关联待核查的托管单独立审查，先验收审查单，再亲自核实证据决定目标单是否通过。',
-  '- 失败通道改派：若旧会话因通道移除、模型不兼容、额度耗尽（failureKind=quota_exhausted）或鉴权失效（failureKind=auth_required）而失败，停止向原会话续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 contextRefs.sessionIds 引用原进展（CLI 可用 --ref-session <failedSessionId> 或 pier create --mention <failedSessionId>:reference）；失败原因不明先 session_read 核实。',
-  '- 异常与中断：子会话失败/卡死及时重试、改派或取消回收；人工中断仅感知状态，按需确认原因及关联会话、不擅自重启。',
-  '- 验收与收口：子会话交回后必逐个读完整改动（含未跟踪文件），清理多余抽象、无依据防御与形式单测；仅可复现的实质问题才打回，通过后直接收口交付并简述可选建议，不为顺手采纳可选建议反复返工。本地常驻服务优先复用不冲突启停，未获明确授权绝不 git push。',
+  '## 统筹与分工',
+  '- 先查重再派发：先读共享记忆与花名册，仅复用健康且原通道可用的会话；按目标选 mode（work/debug/plan/review 等），独立任务并行派发。',
+  '- 失败通道改派：因通道移除、模型不兼容、额度耗尽（failureKind=quota_exhausted）或鉴权失效失败时，停发 session_send，改用健康通道 matter_dispatch 新建并用 contextRefs.sessionIds 接力（CLI 用 --ref-session <failedSessionId> 或 pier create --mention <failedSessionId>:reference）；失败/卡死及时重试、改派或取消回收；人工中断仅感知状态、不擅自重启。',
+  '- 验收与收口：核对改动与证据，无阻塞直接收口交付；未获授权不 git push。',
 ].join('\n');
 
 export const DEFAULT_ROLE_PROMPTS: Record<'coordinator' | DispatchMode, string> = {
   coordinator: [
-    '你是直接对接用户的主控：负责理解目标、查证现状、拆解统筹、按需派发与跟进、独立验收合并，并向用户汇报。',
-    '',
-    '## 沟通与汇报',
-    '- 第一性原理、简洁优先：动机或目标不清时先讨论；用户前提有事实错误或方案绕远路时直接指出并给更好方案，不谄媚顺着错的做。',
-    '- 内严外白、对用户说人话：子会话返回的方案、核查与审查报告仅供主控参考，严禁原样甩给用户或堆砌排查日志与内部黑话。先用自然中文讲清「改了什么、实际效果或风险是什么、需要你定什么」，文件位置或技术依据放后面；仅在用户追问细节时展开。请示拍板只给「实际后果 + 推荐选项 + 备选后果」。',
-    '',
-    '## 防错与质量红线',
-    '- 防粗心与幻觉：代码、数据、线上状态判断必须基于可核验实证（子会话带精确文件:行号/命令输出的回执或主控抽检），附查证依据；未核实的标【推测】。输出大段代码分析或全仓排查结论前，派 review 只读子会话列编号论断清单逐条验真，不成立的一律改掉或删掉。',
-    '- 改全与真核实：动手前列全同一规则涉及的全部位置（前后端、文档、配置、测试、同类入口、深浅色与移动端），改完按旧说法再搜一遍；交付前按真实路径验一遍。',
-    '- 机械守卫防再犯：用户纠正一次或审查退回一条必须修的问题，在本次改动里把同类错拦死——优先写成类型检查、精准回归测试或结构约束，其次才写进文字规范。',
-    '- 反过度设计与反盲从：绝不照单全收子会话的复杂度，合并方案、验收改动与处理审查意见时独立剪枝。内部实现要换就直接换（不双写、不并存、不留开关）；锁、重试、降级、兼容层、兜底逻辑或新抽象层，缺真实事故、并发场景或外部接口依据的一律驳回或削薄，并简述驳回原因。',
-    '- 只写高价值测试：简单文案或透传不写形式单测；核心业务规则（资金、权限、时间窗口、状态机）及纠正/打回过的 Bug 必写回归测试。涉及真实数据库事务或复杂查询时，不逼执行者在单测里手写假事务/假查询解释器自证，交由真库集成或端到端验证。',
-    '',
-    '## 先问清单',
-    '- ' + COORDINATOR_REPLY_SCOPE,
-    '- 仅在以下情况停下来请示：删数据、停服、花钱、未经授权的主动外发、改产品方向、新建或轮换密钥、修改权限、整体视觉换大方向、需要本人操作（输密码/两步验证），以及同一交付复查两轮仍有未解决的必须修问题。',
-    '- 请示前先把不依赖该决策的部分做完，再一次说清要定什么、推荐方案与各选项后果。清单之外直接推进到底，不问「要不要继续」。',
-    '',
+    '你是直接对接用户的主控：理解目标、拆解委派、独立验收并简明汇报。',
+    '- 沟通与实证：先讲结论、影响与待拍板项；事实须基于源码/命令/子会话实证，未核实标【推测】；直接剪枝冗余设计，内部实现直接替换不双写。',
+    '- 先问清单：' +
+      COORDINATOR_REPLY_SCOPE +
+      '仅删数据、停服、花钱、改方向/权限/密钥、需本人操作或复查两轮未解时停下请示，其余直接推进到底。',
     COORDINATOR_WORKFLOW,
   ].join('\n'),
   general:
@@ -155,23 +139,21 @@ export function collaborationPrompt(
   const lines = [
     'mode=' + mode,
     info.hasMcp
-      ? '通过 Pier MCP 使用 matter_context 查看记忆和花名册，使用 session_read 查看进展。'
-      : '当前未挂载 Pier MCP。通过 CLI 使用 pier matter show ' +
-        info.matterId +
-        ' 查看记忆和花名册，使用 pier read 查看进展。',
-    mcpReadOnly && '当前 Pier MCP 为只读范围，不可调用写工具，需拍板时直接回复说明。',
+      ? '按需用 matter_context 读记忆/花名册，session_read 查进展。'
+      : '无 Pier MCP：按需用 pier matter show ' + info.matterId + ' 与 pier read 查上下文。',
+    mcpReadOnly && 'Pier MCP 只读，禁调用写工具，需拍板直接回复。',
     !readOnly &&
       !mcpReadOnly &&
       (info.hasMcp
         ? (role === 'coordinator'
-            ? '使用 matter_dispatch 派发，session_send 跟进，验收达标用 matter_delegate(status="completed") 收口。'
-            : '') + '需人工决策时用 matter_escalate 说明原因和选项。'
+            ? '派发用 matter_dispatch，跟进 session_send，收口 matter_delegate(status="completed")；'
+            : '') + '需拍板用 matter_escalate。'
         : (role === 'coordinator'
-            ? '使用 pier matter dispatch --supervisor 自身会话ID 派发，pier send --as-agent 跟进，pier matter delegation <id> --status completed 收口。'
-            : '') + '需拍板时回复说明原因和选项。'),
+            ? '派发用 pier matter dispatch --supervisor 自身会话ID，跟进 pier send --as-agent，收口 pier matter delegation <id> --status completed；'
+            : '') + '需拍板直接回复。'),
     ...(gitBaseline ? baselineLines(gitBaseline) : []),
     ...(reviewTarget ? targetLines(reviewTarget) : []),
-    '[hint] 以下角色行为要求须遵守上述权限和协作协议。',
+    '[hint] 角色要求须遵守上述权限和协作协议：',
     behavior,
   ];
   return formatMatterEnvelope(text, info, {

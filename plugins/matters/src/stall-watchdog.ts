@@ -9,7 +9,8 @@ import {
 import type { PierPluginServerHost } from '@ai-pier/core/runtime';
 import { waitingOnActors } from './child-round.ts';
 import { emitTransition } from './events.ts';
-import { formatMatterCallbackEnvelope, type Matter, type MatterDelegation } from './model.ts';
+import { formatMatterCallbackEnvelope, resolveSupervisorHasMcp } from './callback-envelope.ts';
+import type { Matter, MatterDelegation } from './model.ts';
 import {
   advanceStallProgress,
   formatStallDuration,
@@ -382,29 +383,37 @@ export class StallWatchdog {
           const digest =
             rawDigest?.trim() ||
             `已持续 ${durationLabel} 无实质进展（最后观察状态：${lastActivityLabel}）`;
-          const text = formatMatterCallbackEnvelope([
-            {
-              delegationId: latestDelegation.id,
-              childSessionId: latestDelegation.childSessionId,
-              childTitle:
-                sessionsById?.get(latestDelegation.childSessionId)?.title ||
-                latestDelegation.childSessionId,
-              matterId: matter.id,
-              matterTitle: matter.title,
-              goal: latestDelegation.goal,
-              status: latestDelegation.status,
-              autoRounds: latestDelegation.autoRounds,
-              maxAutoRounds: latestDelegation.maxAutoRounds,
-              digest,
-              receipt: latestDelegation.receipt,
-              lastChildActivity: liveActivity?.state ?? latestDelegation.lastChildActivity,
-              doneWhen: latestDelegation.doneWhen,
-              eventType: 'no_progress',
-              stalledMs,
-              stallAlertCount: nextAlertCount,
-              stallEscalationAlerts: escalationAlerts,
-            },
-          ]);
+          const supervisorHasMcp = await resolveSupervisorHasMcp(
+            this.host,
+            targetSupervisor,
+            sessionsById,
+          );
+          const text = formatMatterCallbackEnvelope(
+            [
+              {
+                delegationId: latestDelegation.id,
+                childSessionId: latestDelegation.childSessionId,
+                childTitle:
+                  sessionsById?.get(latestDelegation.childSessionId)?.title ||
+                  latestDelegation.childSessionId,
+                matterId: matter.id,
+                matterTitle: matter.title,
+                goal: latestDelegation.goal,
+                status: latestDelegation.status,
+                autoRounds: latestDelegation.autoRounds,
+                maxAutoRounds: latestDelegation.maxAutoRounds,
+                digest,
+                receipt: latestDelegation.receipt,
+                lastChildActivity: liveActivity?.state ?? latestDelegation.lastChildActivity,
+                doneWhen: latestDelegation.doneWhen,
+                eventType: 'no_progress',
+                stalledMs,
+                stallAlertCount: nextAlertCount,
+                stallEscalationAlerts: escalationAlerts,
+              },
+            ],
+            { supervisorHasMcp },
+          );
           const requestId = randomUUID();
           if (this.options.stopped() || this.host.isShuttingDown?.()) continue;
           try {

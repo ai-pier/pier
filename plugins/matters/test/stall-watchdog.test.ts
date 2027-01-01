@@ -242,7 +242,7 @@ test('StallWatchdog runtime: zero-timer when disabled, deduplicated alert #1, re
     assert.match(sentMessages[0]!.text, /event=no_progress/);
     assert.match(sentMessages[0]!.text, /stallAlert=1\/2/);
     assert.match(sentMessages[0]!.text, /doneWhen=/);
-    assert.match(sentMessages[0]!.text, /no_progress 巡检告警/);
+    assert.match(sentMessages[0]!.text, /no_progress 告警/);
 
     const afterAlert1 = store1.requireDelegation(stalledDel.id);
     assert.equal(afterAlert1.status, 'active');

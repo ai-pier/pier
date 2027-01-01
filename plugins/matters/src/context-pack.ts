@@ -11,9 +11,14 @@ export const contextPackLimits = {
   maxTotalPacksChars: 12_000,
   maxRefMemoryKeys: 6,
   maxRefSessions: 6,
-  maxRefMemoryPreviewChars: 1200,
-  maxRefSessionSummaryChars: 360,
-  maxTotalContextRefsChars: 4000,
+  maxRefItemCharsMcp: 160,
+  maxTotalContextRefsCharsMcp: 1200,
+  maxRefMemoryPreviewCharsNoMcp: 600,
+  maxRefSessionSummaryCharsNoMcp: 240,
+  maxTotalContextRefsCharsNoMcp: 2400,
+  maxRefMemoryPreviewChars: 600,
+  maxRefSessionSummaryChars: 240,
+  maxTotalContextRefsChars: 2400,
 } as const;
 
 export const contextPackRolePattern = /^(default|[a-z][a-z0-9_-]{0,31})$/;
@@ -303,9 +308,17 @@ function truncateText(text: string, maxChars: number): string {
   return cleaned.slice(0, maxChars - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
 }
 
+function collapseOneLine(text: string): string {
+  return text
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 const CONTEXT_OPEN = '<pier-matter-context>\n';
 const CONTEXT_CLOSE = '\n</pier-matter-context>\n\n';
 const CONTEXT_WRAPPER_OVERHEAD = CONTEXT_OPEN.length + CONTEXT_CLOSE.length;
+const MCP_REFS_PULL_HINT = '[hint] 以上为轻量索引，全文按需调 matter_context / session_read。';
 
 function fitPackSection(pack: ResolvedContextPack, budget: number): string | undefined {
   const scopeTag = pack.inherited ? ` inherited=${pack.matterTitle}` : '';
@@ -320,18 +333,29 @@ function fitPackSection(pack: ResolvedContextPack, budget: number): string | und
 function fitMemoryRefsSection(
   memoryRefs: readonly ResolvedMemoryRef[],
   budget: number,
+  targetHasMcp: boolean,
 ): string | undefined {
   const header = '[memory_refs]';
   if (!memoryRefs.length || budget <= header.length + 24) return undefined;
   const lines: string[] = [header];
   let used = header.length;
   for (const ref of memoryRefs) {
-    const prefix = `- ${ref.key} (${ref.title}${ref.inherited ? ', inherited' : ''}): `;
-    const remaining = budget - used - 1 - prefix.length;
-    if (remaining < 12) break;
+    const remainingForLine = budget - used - 1;
+    if (remainingForLine < 20) break;
+    const lineBudget = targetHasMcp
+      ? Math.min(contextPackLimits.maxRefItemCharsMcp, remainingForLine)
+      : remainingForLine;
+    const titleLabel = targetHasMcp ? truncateText(collapseOneLine(ref.title), 40) : ref.title;
+    let prefix = `- ${ref.key} (${titleLabel}${ref.inherited ? ', inherited' : ''}): `;
+    if (targetHasMcp && lineBudget - prefix.length < 16) {
+      prefix = `- ${ref.key}: `;
+    }
+    const maxBody = lineBudget - prefix.length;
+    if (maxBody < 8) break;
+    const sourceText = targetHasMcp ? collapseOneLine(ref.content) : ref.content;
     const body = truncateText(
-      ref.content,
-      Math.min(contextPackLimits.maxRefMemoryPreviewChars, remaining),
+      sourceText,
+      targetHasMcp ? maxBody : Math.min(contextPackLimits.maxRefMemoryPreviewCharsNoMcp, maxBody),
     );
     if (!body) continue;
     const line = `${prefix}${body}`;
@@ -345,35 +369,56 @@ function fitMemoryRefsSection(
 function fitSessionRefsSection(
   sessionRefs: readonly ResolvedSessionRef[],
   budget: number,
+  targetHasMcp: boolean,
 ): string | undefined {
   const header = '[session_refs]';
   if (!sessionRefs.length || budget <= header.length + 24) return undefined;
   const lines: string[] = [header];
   let used = header.length;
   for (const ref of sessionRefs) {
+    const remainingForLine = budget - used - 1;
+    if (remainingForLine < 20) break;
+    const lineBudget = targetHasMcp
+      ? Math.min(contextPackLimits.maxRefItemCharsMcp, remainingForLine)
+      : remainingForLine;
     const baseParts = [
       `sessionId=${ref.sessionId}`,
-      ...(ref.title && ref.title !== ref.sessionId ? [`title=${truncateText(ref.title, 60)}`] : []),
+      ...(!targetHasMcp && ref.title && ref.title !== ref.sessionId
+        ? [`title=${truncateText(collapseOneLine(ref.title), 48)}`]
+        : []),
       `state=${ref.workState}`,
       ...(ref.delegationStatus ? [`delegation=${ref.delegationStatus}`] : []),
     ];
     let line = `- ${baseParts.join(' | ')}`;
+    if (line.length > lineBudget) {
+      line = truncateText(line, lineBudget);
+    }
     if (used + 1 + line.length > budget) break;
     if (ref.receipt) {
-      const candidate = `${line} | receipt=${JSON.stringify(formatCompactReceiptInline(ref.receipt, 200))}`;
-      if (used + 1 + candidate.length <= budget) {
-        line = candidate;
+      const receiptMax = targetHasMcp
+        ? Math.max(0, lineBudget - line.length - ' | receipt=""'.length)
+        : 200;
+      if (receiptMax >= 16) {
+        const candidate = `${line} | receipt=${JSON.stringify(formatCompactReceiptInline(ref.receipt, Math.min(receiptMax, 120)))}`;
+        if (candidate.length <= lineBudget && used + 1 + candidate.length <= budget) {
+          line = candidate;
+        }
       }
     }
     const noteText = ref.summary || ref.lastDigest || ref.delegationGoal;
     if (noteText) {
       const notePrefix = ' | note=';
-      const availForJson = budget - used - 1 - line.length - notePrefix.length;
-      // Reserve quotes + possible escape overhead safely by shrinking until exact fit.
-      let targetChars = Math.min(contextPackLimits.maxRefSessionSummaryChars, availForJson - 2);
-      while (targetChars >= 12) {
-        const candidate = `${line}${notePrefix}${JSON.stringify(truncateText(noteText, targetChars))}`;
-        if (used + 1 + candidate.length <= budget) {
+      const availForJson = lineBudget - line.length - notePrefix.length;
+      const cleanNote = targetHasMcp ? collapseOneLine(noteText) : noteText;
+      let targetChars = Math.min(
+        targetHasMcp
+          ? contextPackLimits.maxRefItemCharsMcp
+          : contextPackLimits.maxRefSessionSummaryCharsNoMcp,
+        availForJson - 2,
+      );
+      while (targetChars >= 10) {
+        const candidate = `${line}${notePrefix}${JSON.stringify(truncateText(cleanNote, targetChars))}`;
+        if (candidate.length <= lineBudget && used + 1 + candidate.length <= budget) {
           line = candidate;
           break;
         }
@@ -389,8 +434,10 @@ function fitSessionRefsSection(
 /**
  * Assemble a compact `<pier-matter-context>` preamble for dispatched child sessions.
  * - Always preserves the original `text` untouched.
- * - Enforces both the optional refs budget (`<= 4000` chars including headers/separators)
- *   and the hard final prompt ceiling (`<= maxTotalChars`, default `64_000`), trimming
+ * - Pull-first when `targetHasMcp !== false`: refs carry lightweight index + 1-line
+ *   summaries (`<= 160` chars/item, `<= 1,200` chars total including pull hint).
+ * - Without Pier MCP (`targetHasMcp === false`): bounded inline previews (`<= 2,400` chars).
+ * - Enforces the hard final prompt ceiling (`<= maxTotalChars`, default `64_000`), trimming
  *   refs first and context pack second when space is tight.
  * - Returns `text` verbatim (zero extra characters) when nothing is configured or fits.
  */
@@ -400,6 +447,7 @@ export function prependDispatchContextPreamble(
     pack?: ResolvedContextPack;
     memoryRefs?: readonly ResolvedMemoryRef[];
     sessionRefs?: readonly ResolvedSessionRef[];
+    targetHasMcp?: boolean;
     maxTotalChars?: number;
   },
 ): string {
@@ -414,6 +462,11 @@ export function prependDispatchContextPreamble(
   const innerBudget = maxTotalChars - text.length - CONTEXT_WRAPPER_OVERHEAD;
   if (innerBudget <= 0) return text;
 
+  const targetHasMcp = input.targetHasMcp !== false;
+  const maxRefsBudget = targetHasMcp
+    ? contextPackLimits.maxTotalContextRefsCharsMcp
+    : contextPackLimits.maxTotalContextRefsCharsNoMcp;
+
   const sections: string[] = [];
   let usedInner = 0;
 
@@ -427,27 +480,42 @@ export function prependDispatchContextPreamble(
   }
 
   const sepBeforeRefs = sections.length > 0 ? 2 : 0;
-  let refsRemaining = Math.min(
-    contextPackLimits.maxTotalContextRefsChars,
-    innerBudget - usedInner - sepBeforeRefs,
-  );
+  const totalRefsAllowance = Math.min(maxRefsBudget, innerBudget - usedInner - sepBeforeRefs);
+  const reservePullHint =
+    targetHasMcp &&
+    (Boolean(input.memoryRefs?.length) || Boolean(input.sessionRefs?.length)) &&
+    totalRefsAllowance > MCP_REFS_PULL_HINT.length + 48
+      ? MCP_REFS_PULL_HINT.length + 2
+      : 0;
+  let refsRemaining = Math.max(0, totalRefsAllowance - reservePullHint);
+  let addedAnyRef = false;
 
   if (input.memoryRefs?.length && refsRemaining > 0) {
-    const memSection = fitMemoryRefsSection(input.memoryRefs, refsRemaining);
+    const memSection = fitMemoryRefsSection(input.memoryRefs, refsRemaining, targetHasMcp);
     if (memSection) {
       sections.push(memSection);
       usedInner += (sections.length > 1 ? 2 : 0) + memSection.length;
       refsRemaining -= memSection.length;
+      addedAnyRef = true;
     }
   }
 
   if (input.sessionRefs?.length && refsRemaining > 2) {
     const sepBetweenRefs =
       input.memoryRefs?.length && sections.some((s) => s.startsWith('[memory_refs]')) ? 2 : 0;
-    const sessSection = fitSessionRefsSection(input.sessionRefs, refsRemaining - sepBetweenRefs);
+    const sessSection = fitSessionRefsSection(
+      input.sessionRefs,
+      refsRemaining - sepBetweenRefs,
+      targetHasMcp,
+    );
     if (sessSection) {
       sections.push(sessSection);
+      addedAnyRef = true;
     }
+  }
+
+  if (addedAnyRef && reservePullHint > 0) {
+    sections.push(MCP_REFS_PULL_HINT);
   }
 
   if (sections.length === 0) return text;

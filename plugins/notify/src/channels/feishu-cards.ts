@@ -1,4 +1,4 @@
-import type { Decision, PendingQuestion } from '@ai-pier/core';
+import { stripPierEnvelopes, type Decision, type PendingQuestion } from '@ai-pier/core';
 import type {
   NotifyApprovalDetail,
   NotifyEscalationDetail,
@@ -39,12 +39,7 @@ function truncate(text: string, maxLen: number): string {
 }
 
 export function stripPierSystemTags(text: string): string {
-  return text
-    .replace(
-      /<pier-(?:intake|intake-wakeup|matter)\b[^>]*>[\s\S]*?<\/pier-(?:intake|intake-wakeup|matter)>/gi,
-      '',
-    )
-    .replace(/<pier-(?:intake|intake-wakeup|matter)\b[\s\S]*$/gi, '');
+  return stripPierEnvelopes(text);
 }
 
 export function cleanSessionTitle(text: string): string {

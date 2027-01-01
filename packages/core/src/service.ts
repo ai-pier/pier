@@ -60,6 +60,7 @@ import {
   resolveAdapterBoundCwd,
   normalizeSourceIssueSeverity,
   resolveAdapterPermissionModes,
+  sanitizeDefaultSessionTitle,
 } from './index.ts';
 import {
   AROUND_TURN_MAX_LENGTH,
@@ -543,8 +544,10 @@ export class PierService {
     const label = this.labels.get(adapter.agent);
     const nativeGroups = normalizeNativeGroups(session.nativeGroups);
     const { nativeGroups: _rawGroups, ...rest } = session;
+    const sanitizedTitle = sanitizeDefaultSessionTitle(rest.title);
     return {
       ...rest,
+      title: sanitizedTitle,
       ...(nativeGroups && { nativeGroups }),
       agent: adapter.agent,
       ...(label && { agentLabel: label }),

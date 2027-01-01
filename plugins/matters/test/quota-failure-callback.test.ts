@@ -213,7 +213,7 @@ test('child quota_exhausted failure persists structured lastSummary and delivers
   assert.match(envelope, /resetsAt=2026-12-27T11:47:00\.000Z/);
   assert.match(
     envelope,
-    /失败改派（sessionId=child-1：额度耗尽（failureKind=quota_exhausted））：停止向原会话续发 session_send，改用健康通道 matter_dispatch 新建子会话并通过 contextRefs\.sessionIds=\["child-1"\] 引用原进展。/,
+    /通道\/额度失败勿续发 session_send，请健康通道 matter_dispatch（contextRefs\.sessionIds）/,
   );
   assert.doesNotMatch(envelope, /sk-secret-token-1234567890/);
   assert.doesNotMatch(envelope, /digest="\[执行失败\] 本轮执行失败"/);
@@ -244,7 +244,7 @@ test('late session.failed enriches an already-captured turn.failed without doubl
   await f.flush();
   assert.equal(f.callbacks.length, 1);
   assert.match(f.callbacks[0]!, /failureKind=rate_limited/);
-  assert.match(f.callbacks[0]!, /该通道触发限流/);
+  assert.match(f.callbacks[0]!, /限流勿重撞/);
 });
 
 test('subsequent healthy idle turn does not leak previous failure into callback', async (t) => {
@@ -311,7 +311,7 @@ test('formatMatterCallbackEnvelope emits explicit structured fields and guidance
   assert.match(text, /failureKind=auth_required/);
   assert.match(text, /code=invalid_api_key/);
   assert.match(text, /detail="API key expired"/);
-  assert.match(text, /鉴权失效（failureKind=auth_required）/);
+  assert.match(text, /通道\/额度失败勿续发 session_send.*matter_dispatch/);
   assert.doesNotMatch(text, /digest="\[执行失败\] 本轮执行失败"/);
 });
 

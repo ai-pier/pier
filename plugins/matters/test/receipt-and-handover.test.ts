@@ -61,7 +61,7 @@ test('delivery receipt normalization, anomaly classification, and compact callba
       receipt: { branch: 'feat/wip' },
     },
   ]);
-  assert.match(branchOnlyEnvelope, /缺回执或有异常\/P0-P1/);
+  assert.match(branchOnlyEnvelope, /详查用 session_read/);
   assert.doesNotMatch(branchOnlyEnvelope, /回执齐全可直接决策/);
 
   const cleanEnvelope = formatMatterCallbackEnvelope([
@@ -103,9 +103,11 @@ test('delivery receipt normalization, anomaly classification, and compact callba
       receipt: { outcome: 'blocked', findings: { p0: 1 } },
     },
   ]);
-  assert.match(urgentEnvelope, /waiting-approval 仅通知用户处理原生审批/);
-  assert.match(urgentEnvelope, /escalation \/ needs-human/);
-  assert.match(urgentEnvelope, /缺回执或有异常\/P0-P1/);
+  assert.match(urgentEnvelope, /waiting-approval 禁代批/);
+  assert.match(urgentEnvelope, /含待拍板\/升级项/);
+  const urgentBody = parseMatterCallbackEnvelope(urgentEnvelope).body;
+  assert.equal(urgentBody.split('\n').length, 1);
+  assert.ok(urgentBody.length <= 100);
 });
 
 test('CallbackDelivery includes persisted child delivery receipt in woken supervisor message', async () => {

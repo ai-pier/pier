@@ -55,6 +55,12 @@ export function fullReply(detail: Detail, anchoredReplyId?: string, afterReplyId
     .join('\n\n');
 }
 
+function clipSafe(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  return trimmed.slice(0, maxChars).replace(/[\uD800-\uDBFF]$/, '');
+}
+
 export function resolveAnchoredReviewReply(
   detail: Detail | undefined,
   delegation: MatterDelegation,
@@ -111,8 +117,11 @@ export function resolveAnchoredReviewReply(
   const fromDetail = detail ? fullReply(detail, anchoredId, afterReplyId) : undefined;
   const text = fromDetail ?? (persisted?.id === anchoredId ? persisted.text : undefined);
   if (text) {
+    const trimmedText = text.trim();
     let digest: string;
-    if (fromDetail && detail) {
+    if (trimmedText.length <= 600 && !trimmedText.includes('```')) {
+      digest = trimmedText;
+    } else if (fromDetail && detail) {
       const idx = detail.messages.findIndex((m) => m.id === anchoredId);
       const afterIdx =
         afterReplyId && afterReplyId !== anchoredId
@@ -129,9 +138,9 @@ export function resolveAnchoredReviewReply(
       const startIdx = startExclusive + 1;
       const slicedDetail: Detail =
         idx >= 0 ? { ...detail, messages: detail.messages.slice(startIdx, idx + 1) } : detail;
-      digest = extractMentionDigest(slicedDetail) ?? text.trim().slice(0, 600);
+      digest = extractMentionDigest(slicedDetail) ?? clipSafe(text, 600);
     } else {
-      digest = text.trim().slice(0, 600);
+      digest = clipSafe(text, 600);
     }
     return {
       finalReply: text,
