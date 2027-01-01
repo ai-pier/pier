@@ -1218,7 +1218,15 @@ test('upgrading or removing a server/web plugin preserves its install-* director
       join(dir, 'index.js'),
       `import { fileURLToPath } from 'node:url';\nexport default { protocolVersion: 1, id: 'hot-web', name: 'Hot Web', version: '${version}', web: { entryFile: fileURLToPath(new URL('./web/entry.js', import.meta.url)) } };\n`,
     );
-    await execFileAsync('tar', ['-czf', outTgz, '-C', dir, '--transform', 's|^\\./|package/|', '.']);
+    await execFileAsync('tar', [
+      '-czf',
+      outTgz,
+      '-C',
+      dir,
+      '--transform',
+      's|^\\./|package/|',
+      '.',
+    ]);
   };
   await writeWebPkg(pkgV1Dir, '1.0.0', tgzV1);
   await writeWebPkg(pkgV2Dir, '1.1.0', tgzV2);
