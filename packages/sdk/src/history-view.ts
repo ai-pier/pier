@@ -2,7 +2,7 @@ import {
   historyLimits,
   type Detail,
   type HistoryPage,
-  type HistoryRequest,
+  type SessionHistoryRequest,
   type TranscriptPage,
 } from '@ai-pier/core';
 import { advanceTranscript, prependTranscript } from '@ai-pier/core/timeline';
@@ -26,8 +26,10 @@ function pageHasTarget(page: TranscriptPage | undefined, targetId: string): bool
 
 /** A mounted reading view. The latest page and older page requests can update independently. */
 export function createPierHistoryView(
-  readEarlier: (id: string, request: HistoryRequest) => Promise<HistoryPage>,
-  options: Pick<HistoryRequest, 'turns' | 'toolBodies'> = { turns: historyLimits.recentTurns },
+  readEarlier: (id: string, request: SessionHistoryRequest) => Promise<HistoryPage>,
+  options: Pick<SessionHistoryRequest, 'turns' | 'toolBodies'> = {
+    turns: historyLimits.recentTurns,
+  },
 ) {
   let head: Detail | undefined;
   let snapshot: PierHistorySnapshot = { loadingEarlier: false };

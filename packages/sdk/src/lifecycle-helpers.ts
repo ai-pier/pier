@@ -1,5 +1,5 @@
 import type { QueryClient } from '@tanstack/query-core';
-import type { HistoryRequest, PierObservation, ToolBodyRef } from '@ai-pier/core';
+import type { PierObservation, SessionHistoryRequest, ToolBodyRef } from '@ai-pier/core';
 
 export function pierQueryKeys(scope: string) {
   if (!scope.trim()) throw new TypeError('A pier cache scope is required');
@@ -17,7 +17,7 @@ export function pierQueryKeys(scope: string) {
       if (toolBodies) return [...key, recentTurns ?? null, toolBodies] as const;
       return recentTurns === undefined ? key : ([...key, recentTurns] as const);
     },
-    history: (id: string, { before, aroundTurn, turns, toolBodies }: HistoryRequest) =>
+    history: (id: string, { before, aroundTurn, turns, toolBodies }: SessionHistoryRequest) =>
       [...session(id), 'history', turns, before ?? null, aroundTurn ?? null, toolBodies] as const,
     prompts: (id: string) => [...session(id), 'prompts'] as const,
     toolBody: (id: string, { turnId, itemId, revision }: ToolBodyRef) =>

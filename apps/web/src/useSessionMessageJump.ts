@@ -54,13 +54,16 @@ export function useSessionMessageJump(options: {
   selected: string;
   transcript: Pick<Detail, 'messages'> | undefined;
   earlier?: { load(): void; loading: boolean; error?: string };
+  jumping?: boolean;
   jumpAroundTurn?(targetId: string): Promise<boolean>;
   offline: boolean;
 }) {
-  const { selected, transcript, earlier, jumpAroundTurn, offline } = options;
+  const { selected, transcript, earlier, jumping = false, jumpAroundTurn, offline } = options;
   const jumpNonceRef = useRef(0);
   const jumpHistoryLoadsRef = useRef<{ nonce: number; count: number }>({ nonce: 0, count: 0 });
-  const aroundAttemptedNonceRef = useRef<number | undefined>(undefined);
+  const aroundStateRef = useRef<
+    { nonce: number; status: 'pending' | 'succeeded' | 'failed' } | undefined
+  >(undefined);
   const [jump, setJump] = useState<SessionJumpRequest | undefined>();
 
   const jumpTo = useCallback(
@@ -89,13 +92,25 @@ export function useSessionMessageJump(options: {
   useEffect(() => {
     if (!jump || jump.sessionId !== selected || !transcript || offline) return;
     if (transcript.messages.some((message) => message.id === jump.messageId)) return;
+    if (jumping) return;
 
-    // Prefer a single bounded `aroundTurn` window fetch instead of pulling dozens of pages into DOM.
-    if (jumpAroundTurn && aroundAttemptedNonceRef.current !== jump.nonce) {
-      aroundAttemptedNonceRef.current = jump.nonce;
-      const targetTurn = jump.turnId ?? jump.messageId;
-      void jumpAroundTurn(targetTurn);
-      return;
+    // Single pagination owner: while an `aroundTurn` jump is pending or succeeded for this
+    // jump nonce, never race with legacy incremental `earlier.load()` loops.
+    if (jumpAroundTurn) {
+      const state = aroundStateRef.current;
+      if (state?.nonce === jump.nonce) {
+        if (state.status === 'pending' || state.status === 'succeeded') return;
+      } else {
+        const nonce = jump.nonce;
+        aroundStateRef.current = { nonce, status: 'pending' };
+        const targetTurn = jump.turnId ?? jump.messageId;
+        void jumpAroundTurn(targetTurn).then((ok) => {
+          if (aroundStateRef.current?.nonce === nonce) {
+            aroundStateRef.current = { nonce, status: ok ? 'succeeded' : 'failed' };
+          }
+        });
+        return;
+      }
     }
 
     if (!earlier || earlier.loading || earlier.error) return;
@@ -105,7 +120,7 @@ export function useSessionMessageJump(options: {
     if (jumpHistoryLoadsRef.current.count >= MAX_JUMP_HISTORY_LOADS) return;
     jumpHistoryLoadsRef.current.count += 1;
     earlier.load();
-  }, [jump, selected, transcript, earlier, jumpAroundTurn, offline]);
+  }, [jump, selected, transcript, earlier, jumping, jumpAroundTurn, offline]);
 
   return {
     jump: jump?.sessionId === selected ? jump : undefined,

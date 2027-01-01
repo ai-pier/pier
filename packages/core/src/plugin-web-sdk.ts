@@ -8,7 +8,7 @@ import type {
   DetailReadOptions,
   ExtensionSummaryResponse,
   HistoryPage,
-  HistoryRequest,
+  SessionHistoryRequest,
   LiveConversation,
   PermissionMode,
   PierEvent,
@@ -59,7 +59,7 @@ export interface PierWebSdkClient {
   requestJson<T>(path: string, init?: RequestInit): Promise<T>;
   list(options?: { signal?: AbortSignal; includeHidden?: boolean }): Promise<SessionList>;
   read(id: string, options?: DetailReadOptions): Promise<Detail>;
-  readHistory(id: string, options: HistoryRequest): Promise<HistoryPage>;
+  readHistory(id: string, options: SessionHistoryRequest): Promise<HistoryPage>;
   readPrompts?(id: string, options?: { signal?: AbortSignal }): Promise<SessionPromptsResponse>;
   readLive(id: string, options?: { signal?: AbortSignal }): Promise<LiveConversation>;
   readToolBody(id: string, ref: ToolBodyRef, options?: { signal?: AbortSignal }): Promise<ToolBody>;

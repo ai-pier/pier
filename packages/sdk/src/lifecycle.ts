@@ -4,7 +4,7 @@ import type {
   Detail,
   DetailReadOptions,
   PierObservation,
-  HistoryRequest,
+  SessionHistoryRequest,
   SessionList,
   ToolBodyRef,
 } from '@ai-pier/core';
@@ -157,7 +157,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
       },
     );
   }
-  function historyOptions(id: string, options: HistoryRequest) {
+  function historyOptions(id: string, options: SessionHistoryRequest) {
     const read = source.readHistory?.bind(source);
     if (!read) throw new Error('This pier source has no history reader');
     return readQuery(keys.history(id, options), 'history', id, async (signal) => ({

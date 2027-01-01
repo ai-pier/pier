@@ -111,6 +111,7 @@ export type {
   StdioMcpServer,
   HistoryPage,
   HistoryRequest,
+  SessionHistoryRequest,
   LiveConversation,
   LiveMessage,
   LiveVersion,

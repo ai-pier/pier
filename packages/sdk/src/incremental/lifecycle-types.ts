@@ -4,7 +4,7 @@ import type {
   Detail,
   DetailReadOptions,
   HistoryPage,
-  HistoryRequest,
+  SessionHistoryRequest,
   LiveConversation,
   Operation,
   PierObservation,
@@ -34,7 +34,10 @@ export interface PierLifecycleSource<Snapshot = Detail, Catalog = SessionList> {
     options: LifecycleReadOptions,
   ): Promise<CatalogDeltaResponse | CatalogFullSyncResponse>;
   read(id: string, options: LifecycleReadOptions & DetailReadOptions): Promise<Snapshot>;
-  readHistory?(id: string, options: LifecycleReadOptions & HistoryRequest): Promise<HistoryPage>;
+  readHistory?(
+    id: string,
+    options: LifecycleReadOptions & SessionHistoryRequest,
+  ): Promise<HistoryPage>;
   readPrompts?(id: string, options: LifecycleReadOptions): Promise<SessionPromptsResponse>;
   readToolBody?(id: string, ref: ToolBodyRef, options: LifecycleReadOptions): Promise<ToolBody>;
   readLive?(id: string, options: LifecycleReadOptions): Promise<LiveConversation>;

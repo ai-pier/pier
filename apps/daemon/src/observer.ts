@@ -11,12 +11,6 @@ import {
 } from './observation-budget/tiered-backfill.ts';
 import { CatalogCadenceController, LiveHintDispatcher } from './observer-catalog-cadence.ts';
 import {
-  DEFAULT_BACKFILL_YIELD_MS,
-  DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
-  DEFAULT_MAX_HINTS_BUDGET_MS,
-  DEFAULT_MAX_HINTS_PER_PASS,
-  DEFAULT_MAX_PENDING_BACKFILL_MS,
-  DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
   PendingBackfillScheduler,
   SourceIssueTracker,
   computeNextScanDelay,
@@ -25,6 +19,7 @@ import {
   failureCode,
   raceWithTimeout,
   reconcileUnknownHints,
+  resolveObserverLimits,
   runBoundedHintPass,
   runBoundedPostCatalogHints,
   type NativeObserverOptions,
@@ -93,21 +88,13 @@ export class NativeObserver {
       onError: (error) => this.log.error({ code: failureCode(error) }, 'pier.events.hint_failed'),
       isClosed: () => this.closed,
     });
-    this.maxPendingPerPass = Math.max(
-      1,
-      options.maxPendingPerPass ?? DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
-    );
-    this.maxPendingBudgetMs = Math.max(
-      1,
-      options.maxPendingBudgetMs ?? DEFAULT_MAX_PENDING_BACKFILL_MS,
-    );
-    this.maxHintsPerPass = Math.max(1, options.maxHintsPerPass ?? DEFAULT_MAX_HINTS_PER_PASS);
-    this.maxHintsBudgetMs = Math.max(1, options.maxHintsBudgetMs ?? DEFAULT_MAX_HINTS_BUDGET_MS);
-    this.collectSessionTimeoutMs = Math.max(
-      1,
-      options.collectSessionTimeoutMs ?? DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
-    );
-    this.backfillYieldMs = Math.max(0, options.backfillYieldMs ?? DEFAULT_BACKFILL_YIELD_MS);
+    const limits = resolveObserverLimits(options);
+    this.maxPendingPerPass = limits.maxPendingPerPass;
+    this.maxPendingBudgetMs = limits.maxPendingBudgetMs;
+    this.maxHintsPerPass = limits.maxHintsPerPass;
+    this.maxHintsBudgetMs = limits.maxHintsBudgetMs;
+    this.collectSessionTimeoutMs = limits.collectSessionTimeoutMs;
+    this.backfillYieldMs = limits.backfillYieldMs;
     this.isShuttingDown = options.isShuttingDown;
     this.liveTextScopeGate = new LiveTextScopeGate({
       service,
@@ -559,9 +546,13 @@ export class NativeObserver {
         },
       );
       if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return fenceBlocked();
-      if (catalogReady && !(await this.store.known(id))) {
-        await this.store.upsertCatalogSession(detail.session);
+      if (catalogReady) {
+        const isKnown = await this.store.known(id);
         if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return fenceBlocked();
+        if (!isKnown) {
+          await this.store.upsertCatalogSession(detail.session);
+          if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return fenceBlocked();
+        }
       }
       await this.store.detail(detail, history, work);
       this.log.debug(
@@ -584,14 +575,17 @@ export class NativeObserver {
   }
   async close() {
     this.closed = true;
-    this.liveTextScopeGate.clear();
-    this.liveHints.clear();
-    this.backfill.clear();
-    this.tieredBackfill.clear();
-    this.sourceIssues.clear();
+    for (const c of [
+      this.liveTextScopeGate,
+      this.liveHints,
+      this.backfill,
+      this.tieredBackfill,
+      this.sourceIssues,
+    ]) {
+      c.clear();
+    }
     clearTimeout(this.timer);
-    const stop = await this.observing;
-    stop?.();
+    (await this.observing)?.();
     await this.scan;
     this.hints.clear();
     this.createdHints.clear();

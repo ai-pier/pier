@@ -110,7 +110,7 @@ export function SessionThreadPane({
     lifecycle,
     cache,
   });
-  const { page, earlier, detached, jumpAroundTurn, resetToLatest } = useTranscriptHistory(
+  const { page, earlier, detached, jumping, jumpAroundTurn, resetToLatest } = useTranscriptHistory(
     head,
     lifecycle.historyOptions,
   );
@@ -128,6 +128,7 @@ export function SessionThreadPane({
     selected,
     transcript,
     earlier,
+    jumping,
     jumpAroundTurn: offline ? undefined : jumpAroundTurn,
     offline,
   });

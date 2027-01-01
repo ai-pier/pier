@@ -379,3 +379,106 @@ test('GET /api/sessions/:id/prompts and aroundTurn history API enforce lightweig
   assert.equal(view.getSnapshot().detached, false);
   assert.ok(view.getSnapshot().page?.messages.some((m) => m.id === 'm-u-37'));
 });
+
+test('500-turn long session reaches earliest turn via aroundTurn(turns=6 and turns=1) and reuses prompt anchor index', async () => {
+  const totalTurns = 500;
+  const data = buildMultiPageConversation(totalTurns);
+  const nativeId = 'prompts-500-turn-session';
+  const sessionMeta: NativeSession = {
+    nativeId,
+    title: '500 轮超长会话',
+    cwd: '/workspace/long-session',
+    updatedAt: '2027-01-01T12:00:00Z',
+    activity: { state: 'idle' },
+  };
+
+  let historyCalls = 0;
+
+  function sliceWindow(endExclusive: number, count: number) {
+    const start = Math.max(0, endExclusive - count);
+    const turns = data.turns.slice(start, endExclusive);
+    const messages = turns.flatMap((turn) => data.messagesByTurn.get(turn.id) ?? []);
+    return {
+      turns,
+      messages,
+      history: start > 0 ? { before: `before:${start}` } : undefined,
+    };
+  }
+
+  const adapter: Adapter = {
+    agent: 'codex',
+    async list() {
+      return [sessionMeta];
+    },
+    async lookup(id) {
+      assert.equal(id, nativeId);
+      return sessionMeta;
+    },
+    async read(_id, options) {
+      const count = options?.recentTurns ?? historyLimits.recentTurns;
+      return {
+        session: sessionMeta,
+        access: { mode: 'reply' },
+        ...sliceWindow(data.turns.length, count),
+      };
+    },
+    async readHistory(_id, options) {
+      historyCalls += 1;
+      const match = /^before:(\d+)$/.exec(options.before);
+      assert.ok(match, `unexpected cursor ${options.before}`);
+      const endExclusive = Number(match[1]);
+      return {
+        source: { nativeId, cwd: sessionMeta.cwd },
+        ...sliceWindow(endExclusive, options.turns),
+      };
+    },
+    async send() {
+      throw new Error('not used');
+    },
+  };
+
+  const service = new PierService([{ adapter, source: 'long-src' }], () => true);
+  const sessionId = (await service.list()).sessions[0]!.id;
+
+  // 1. Cold aroundTurn(turns=6) WITHOUT prior /prompts MUST reach turn-1 (>306 turns deep)
+  //    and keep returned window bounded to <= 6 turns.
+  const cold6 = await service.readHistory(sessionId, {
+    aroundTurn: 'turn-1',
+    turns: 6,
+    toolBodies: 'on-demand',
+  });
+  assert.ok(cold6.messages.some((m) => m.id === 'm-u-1'));
+  assert.ok((cold6.turns?.length ?? 0) <= 6);
+  assert.equal(cold6.history?.before, undefined);
+  assert.equal(cold6.history?.after, 'latest');
+
+  // 2. Cold aroundTurn(turns=1) ALSO reaches turn-1 cleanly with a 1-turn window.
+  const cold1 = await service.readHistory(sessionId, {
+    aroundTurn: 'turn-1',
+    turns: 1,
+    toolBodies: 'on-demand',
+  });
+  assert.equal(cold1.turns?.length, 1);
+  assert.equal(cold1.turns?.[0]?.id, 'turn-1');
+  assert.ok(cold1.messages.some((m) => m.id === 'm-u-1'));
+
+  // 3. Indexing /prompts records coarse page anchors so subsequent jump to turn-1
+  //    completes in <= 4 narrow history reads instead of re-walking 500 turns.
+  const prompts = await service.readPrompts(sessionId);
+  assert.equal(prompts.total, totalTurns);
+  assert.equal(prompts.prompts[0]!.turnId, 'turn-1');
+  assert.equal(prompts.prompts[0]!.id, 'm-u-1');
+
+  historyCalls = 0;
+  const anchored = await service.readHistory(sessionId, {
+    aroundTurn: 'turn-1',
+    turns: 6,
+    toolBodies: 'on-demand',
+  });
+  assert.ok(anchored.messages.some((m) => m.id === 'm-u-1'));
+  assert.ok((anchored.turns?.length ?? 0) <= 6);
+  assert.ok(
+    historyCalls <= 4,
+    `expected anchor-indexed jump in <=4 history calls, got ${historyCalls}`,
+  );
+});

@@ -40,9 +40,41 @@ export interface SessionPromptsResponse {
 }
 
 const MAX_PREVIEW_CHARS = 140;
-const MAX_PROMPT_SCAN_PAGES = 50;
-const MAX_AROUND_TURN_SCAN_PAGES = 50;
+/** Shared scan ceiling for both `/prompts` indexing and `aroundTurn` lookup so reachability matches 1:1. */
+const MAX_HISTORY_SCAN_PAGES = 50;
+const MAX_ANCHOR_INDEX_SESSIONS = 64;
 export const AROUND_TURN_MAX_LENGTH = 256;
+
+/**
+ * Bounded per-service index mapping prompt message/turn IDs to the coarse `before` cursor
+ * discovered during `/prompts` scans (`null` = head page, `string` = older page cursor).
+ */
+export class PromptPageAnchorIndex {
+  private readonly bySession = new Map<string, Map<string, string | null>>();
+
+  replace(sessionId: string, anchors: ReadonlyMap<string, string | null>): void {
+    this.bySession.delete(sessionId);
+    if (anchors.size === 0) return;
+    if (this.bySession.size >= MAX_ANCHOR_INDEX_SESSIONS) {
+      const oldest = this.bySession.keys().next().value;
+      if (oldest !== undefined) this.bySession.delete(oldest);
+    }
+    this.bySession.set(sessionId, new Map(anchors));
+  }
+
+  lookup(sessionId: string, target: string): string | null | undefined {
+    const entry = this.bySession.get(sessionId);
+    if (!entry) return undefined;
+    // Refresh LRU order.
+    this.bySession.delete(sessionId);
+    this.bySession.set(sessionId, entry);
+    return entry.get(target);
+  }
+
+  clearTarget(sessionId: string, target: string): void {
+    this.bySession.get(sessionId)?.delete(target);
+  }
+}
 
 function clipPreview(raw: string): string {
   const normalized = raw.replace(/\s+/g, ' ').trim();
@@ -195,8 +227,10 @@ export async function collectSessionPromptsFromAdapter(params: {
   assertVisible: (source: { nativeId: string; cwd: string }) => void;
   projectMessages: (messages: readonly Message[]) => Promise<Message[]>;
   runScoped: <T>(fn: () => Promise<T>) => Promise<T>;
+  anchorIndex?: PromptPageAnchorIndex;
 }): Promise<SessionPromptsResponse> {
-  const { sessionId, nativeId, adapter, assertVisible, projectMessages, runScoped } = params;
+  const { sessionId, nativeId, adapter, assertVisible, projectMessages, runScoped, anchorIndex } =
+    params;
   if (adapter.readPrompts) {
     const native = await runScoped(() => adapter.readPrompts!(nativeId));
     assertVisible(native.source);
@@ -227,9 +261,16 @@ export async function collectSessionPromptsFromAdapter(params: {
 
   // Extract lightweight prompt metadata per page so full tool bodies and assistant markdown
   // are discarded immediately as we walk backward through history.
-  const pagesNewestToOldest: ExtractedPromptCandidate[][] = [
-    extractPromptCandidates(await projectMessages(head.messages)),
-  ];
+  const pageAnchors = new Map<string, string | null>();
+  const recordPageAnchors = (items: readonly ExtractedPromptCandidate[], cursor: string | null) => {
+    for (const item of items) {
+      if (!pageAnchors.has(item.id)) pageAnchors.set(item.id, cursor);
+      if (item.turnId && !pageAnchors.has(item.turnId)) pageAnchors.set(item.turnId, cursor);
+    }
+  };
+  const headCandidates = extractPromptCandidates(await projectMessages(head.messages));
+  recordPageAnchors(headCandidates, null);
+  const pagesNewestToOldest: ExtractedPromptCandidate[][] = [headCandidates];
 
   let before = head.history?.before;
   let scannedPages = 0;
@@ -237,7 +278,7 @@ export async function collectSessionPromptsFromAdapter(params: {
   const seenCursors = new Set<string>();
 
   while (before && adapter.readHistory) {
-    if (scannedPages >= MAX_PROMPT_SCAN_PAGES) {
+    if (scannedPages >= MAX_HISTORY_SCAN_PAGES) {
       truncated = true;
       break;
     }
@@ -253,7 +294,9 @@ export async function collectSessionPromptsFromAdapter(params: {
       }),
     );
     assertVisible(older.source);
-    pagesNewestToOldest.push(extractPromptCandidates(await projectMessages(older.messages)));
+    const pageCandidates = extractPromptCandidates(await projectMessages(older.messages));
+    recordPageAnchors(pageCandidates, cursor);
+    pagesNewestToOldest.push(pageCandidates);
     const nextBefore = older.history?.before;
     if (!nextBefore || nextBefore === cursor) {
       before = undefined;
@@ -261,6 +304,8 @@ export async function collectSessionPromptsFromAdapter(params: {
     }
     before = nextBefore;
   }
+
+  anchorIndex?.replace(sessionId, pageAnchors);
 
   const ordered: ExtractedPromptCandidate[] = [];
   const seenPromptIds = new Set<string>();
@@ -284,6 +329,7 @@ export async function readSessionHistoryAroundTurn(params: {
   assertVisible: (source: { nativeId: string; cwd: string }) => void;
   projectMessages: (messages: readonly Message[]) => Promise<Message[]>;
   runScoped: <T>(fn: () => Promise<T>) => Promise<T>;
+  anchorIndex?: PromptPageAnchorIndex;
 }): Promise<HistoryPage> {
   const {
     sessionId,
@@ -295,12 +341,69 @@ export async function readSessionHistoryAroundTurn(params: {
     assertVisible,
     projectMessages,
     runScoped,
+    anchorIndex,
   } = params;
 
-  const pageSize = Math.min(historyLimits.maxTurns, Math.max(1, turns));
+  const requestedTurns = Math.min(historyLimits.maxTurns, Math.max(1, turns));
+  const scanTurns = historyLimits.maxTurns;
+  const maxFineHops = Math.ceil(scanTurns / requestedTurns) + 2;
+
+  const narrowFromCursor = async (startCursor: string): Promise<HistoryPage | undefined> => {
+    if (!adapter.readHistory) return undefined;
+    let fineCursor: string | undefined = startCursor;
+    const seenFine = new Set<string>();
+    for (let hop = 0; hop < maxFineHops && fineCursor; hop += 1) {
+      if (seenFine.has(fineCursor)) break;
+      seenFine.add(fineCursor);
+      const cursor: string = fineCursor;
+      const page: NativeHistoryPage = await runScoped(() =>
+        adapter.readHistory!(nativeId, {
+          before: cursor,
+          turns: requestedTurns,
+          ...(toolBodies && { toolBodies }),
+        }),
+      );
+      assertVisible(page.source);
+      const projectedMessages = await projectMessages(page.messages);
+      const candidatePage: TranscriptPage = {
+        ...(page.latestPlan && { latestPlan: page.latestPlan }),
+        messages: projectedMessages,
+        ...(page.turns && { turns: page.turns }),
+        history: {
+          ...(page.history?.before && { before: page.history.before }),
+          after: 'latest',
+        },
+      };
+      if (pageContainsTurn(candidatePage, aroundTurn)) {
+        return { ...candidatePage, sessionId };
+      }
+      const nextBefore: string | undefined = page.history?.before;
+      if (!nextBefore || nextBefore === cursor) break;
+      fineCursor = nextBefore;
+    }
+    return undefined;
+  };
+
+  // Fast path: reuse the coarse page cursor already discovered during `/prompts` indexing
+  // so clicking early turns in 500+ turn sessions avoids re-walking history from head.
+  const anchorCursor = anchorIndex?.lookup(sessionId, aroundTurn);
+  if (typeof anchorCursor === 'string' && adapter.readHistory) {
+    try {
+      const hit = await narrowFromCursor(anchorCursor);
+      if (hit) return hit;
+      anchorIndex?.clearTarget(sessionId, aroundTurn);
+    } catch (error) {
+      if (error instanceof PierError && (error.status === 400 || error.status === 404)) {
+        anchorIndex?.clearTarget(sessionId, aroundTurn);
+      } else {
+        throw error;
+      }
+    }
+  }
+
   const head = await runScoped(() =>
     adapter.read(nativeId, {
-      recentTurns: pageSize,
+      recentTurns: requestedTurns,
       ...(toolBodies && { toolBodies }),
     }),
   );
@@ -321,11 +424,16 @@ export async function readSessionHistoryAroundTurn(params: {
     throw new PierError('turn_not_found', '未找到目标提问所在的对话轮次。', 404);
   }
 
+  // Coarse scan uses `historyLimits.maxTurns` (decoupled from output window `requestedTurns`)
+  // and +1 page budget so `requestedTurns + (MAX_HISTORY_SCAN_PAGES + 1) * maxTurns`
+  // strictly covers every turn reachable by `collectSessionPromptsFromAdapter`.
+  const coarseBudget =
+    requestedTurns < scanTurns ? MAX_HISTORY_SCAN_PAGES + 1 : MAX_HISTORY_SCAN_PAGES;
   let before: string | undefined = head.history.before;
   const seenCursors = new Set<string>();
   let scanned = 0;
 
-  while (before && scanned < MAX_AROUND_TURN_SCAN_PAGES) {
+  while (before && scanned < coarseBudget) {
     if (seenCursors.has(before)) break;
     seenCursors.add(before);
     scanned += 1;
@@ -333,23 +441,27 @@ export async function readSessionHistoryAroundTurn(params: {
     const older: NativeHistoryPage = await runScoped(() =>
       adapter.readHistory!(nativeId, {
         before: cursor,
-        turns: pageSize,
-        ...(toolBodies && { toolBodies }),
+        turns: scanTurns,
+        toolBodies: requestedTurns >= scanTurns ? (toolBodies ?? 'on-demand') : 'on-demand',
       }),
     );
     assertVisible(older.source);
-    const projectedMessages = await projectMessages(older.messages);
-    const candidatePage: TranscriptPage = {
-      ...(older.latestPlan && { latestPlan: older.latestPlan }),
-      messages: projectedMessages,
-      ...(older.turns && { turns: older.turns }),
-      history: {
-        ...(older.history?.before && { before: older.history.before }),
-        after: 'latest',
-      },
-    };
-    if (pageContainsTurn(candidatePage, aroundTurn)) {
-      return { ...candidatePage, sessionId };
+    if (pageContainsTurn(older, aroundTurn)) {
+      if (requestedTurns >= scanTurns) {
+        const projectedMessages = await projectMessages(older.messages);
+        return {
+          ...(older.latestPlan && { latestPlan: older.latestPlan }),
+          messages: projectedMessages,
+          ...(older.turns && { turns: older.turns }),
+          history: {
+            ...(older.history?.before && { before: older.history.before }),
+            after: 'latest',
+          },
+          sessionId,
+        };
+      }
+      const narrowed = await narrowFromCursor(cursor);
+      if (narrowed) return narrowed;
     }
     const nextBefore: string | undefined = older.history?.before;
     if (!nextBefore || nextBefore === cursor) break;

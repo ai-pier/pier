@@ -32,7 +32,7 @@ import type {
   DetailReadOptions,
   ExecutionPresetsResponse,
   HistoryPage,
-  HistoryRequest,
+  SessionHistoryRequest,
   IssueSessionGrantInput,
   IssuedSessionGrant,
   LiveConversation,
@@ -463,7 +463,7 @@ export class PierClient extends WorkspaceClient {
       { signal },
     );
   }
-  readHistory(id: string, options: HistoryRequest & { signal?: AbortSignal }) {
+  readHistory(id: string, options: SessionHistoryRequest & { signal?: AbortSignal }) {
     return readSessionHistoryRequest(this.boundRequest, id, options);
   }
   readPrompts(id: string, options: { signal?: AbortSignal } = {}) {

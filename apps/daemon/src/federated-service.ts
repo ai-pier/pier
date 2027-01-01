@@ -15,7 +15,7 @@ import {
   type DetailReadOptions,
   type PierMcpAccess,
   type HistoryPage,
-  type HistoryRequest,
+  type SessionHistoryRequest,
   type LiveConversation,
   type NativeChange,
   type Operation,
@@ -169,7 +169,7 @@ export class FederatedService extends PierService {
       throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
     return { ...data, session: this.decorate(ref.info, data.session) };
   }
-  override async readHistory(id: string, options: HistoryRequest): Promise<HistoryPage> {
+  override async readHistory(id: string, options: SessionHistoryRequest): Promise<HistoryPage> {
     if (!parseRemote(id)) return super.readHistory(id, options);
     const ref = await this.device(id);
     const page = historyPageSchema.parse(

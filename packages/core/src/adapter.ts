@@ -73,11 +73,12 @@ export interface AdapterDetailReadOptions extends DetailReadOptions {
    */
   proseOnly?: boolean;
 }
-export interface AdapterHistoryRequest extends TranscriptReadOptions {
+export interface HistoryRequest extends TranscriptReadOptions {
   turns: number;
   before: string;
 }
-export interface HistoryRequest extends TranscriptReadOptions {
+export type AdapterHistoryRequest = HistoryRequest;
+export interface SessionHistoryRequest extends TranscriptReadOptions {
   turns: number;
   before?: string;
   aroundTurn?: string;

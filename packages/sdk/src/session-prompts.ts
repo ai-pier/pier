@@ -1,11 +1,17 @@
-import type { HistoryPage, HistoryRequest, SessionPromptsResponse } from '@ai-pier/core';
+import type { HistoryPage, SessionHistoryRequest, SessionPromptsResponse } from '@ai-pier/core';
 
 type RequestFn = <T>(path: string, init: RequestInit) => Promise<T>;
 
 export function readSessionHistoryRequest(
   request: RequestFn,
   id: string,
-  { before, aroundTurn, turns, toolBodies, signal }: HistoryRequest & { signal?: AbortSignal },
+  {
+    before,
+    aroundTurn,
+    turns,
+    toolBodies,
+    signal,
+  }: SessionHistoryRequest & { signal?: AbortSignal },
 ) {
   const query = new URLSearchParams({ turns: String(turns) });
   if (before !== undefined) query.set('before', before);

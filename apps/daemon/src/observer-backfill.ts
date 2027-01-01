@@ -28,6 +28,23 @@ export interface NativeObserverOptions {
   isShuttingDown?: () => boolean;
 }
 
+export function resolveObserverLimits(options: NativeObserverOptions) {
+  return {
+    maxPendingPerPass: Math.max(
+      1,
+      options.maxPendingPerPass ?? DEFAULT_MAX_PENDING_BACKFILL_PER_PASS,
+    ),
+    maxPendingBudgetMs: Math.max(1, options.maxPendingBudgetMs ?? DEFAULT_MAX_PENDING_BACKFILL_MS),
+    maxHintsPerPass: Math.max(1, options.maxHintsPerPass ?? DEFAULT_MAX_HINTS_PER_PASS),
+    maxHintsBudgetMs: Math.max(1, options.maxHintsBudgetMs ?? DEFAULT_MAX_HINTS_BUDGET_MS),
+    collectSessionTimeoutMs: Math.max(
+      1,
+      options.collectSessionTimeoutMs ?? DEFAULT_COLLECT_SESSION_TIMEOUT_MS,
+    ),
+    backfillYieldMs: Math.max(0, options.backfillYieldMs ?? DEFAULT_BACKFILL_YIELD_MS),
+  };
+}
+
 /**
  * Drain hints in priority order (`createdHints` first) while reserving a fair
  * floor of slots for regular hints whenever both sets are non-empty so sustained

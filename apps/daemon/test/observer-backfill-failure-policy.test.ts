@@ -278,3 +278,100 @@ test('NativeObserver logs structured code and nextRetryMs on repeated backfill f
     'single failure must not emit repeated-failure warning',
   );
 });
+
+test('NativeObserver.collectSession re-checks write fence after async store.known() before upsert or detail', async () => {
+  const log = {
+    debug() {},
+    info() {},
+    warn() {},
+    error() {},
+    fatal() {},
+    trace() {},
+    child() {
+      return this;
+    },
+  } as unknown as ConstructorParameters<typeof NativeObserver>[2];
+
+  for (const knownResult of [true, false]) {
+    let generation = 1;
+    const calls: string[] = [];
+    const sessionId = 'codex.src.fence-test';
+    const fakeStore = {
+      configureSessionPublicationPolicy() {},
+      async historyWork() {
+        return {};
+      },
+      async known() {
+        calls.push('known');
+        await Promise.resolve();
+        // Ownership generation changes while async DB known() query is in flight.
+        generation = 2;
+        return knownResult;
+      },
+      async upsertCatalogSession() {
+        calls.push('upsert');
+      },
+      async detail() {
+        calls.push('detail');
+      },
+    };
+    const fakeService = {
+      get ownershipGeneration() {
+        return generation;
+      },
+      captureVisibilityFence() {
+        return { generation };
+      },
+      isVisibilityFenceValid(fence: { generation: number }) {
+        return fence.generation === generation;
+      },
+      hasPendingVisibilityExclusion() {
+        return false;
+      },
+      visibleRecord() {
+        return true;
+      },
+      async readObserved() {
+        calls.push('readObserved');
+        return {
+          detail: {
+            session: {
+              id: sessionId,
+              nativeId: 'fence-test',
+              agent: 'codex',
+              cwd: '/workspace/demo',
+              title: 'Fence Test',
+              updatedAt: '2027-01-01T10:00:00.000Z',
+              activity: { state: 'idle' },
+            },
+            access: { mode: 'reply' },
+            messages: [],
+          },
+          history: undefined,
+        };
+      },
+    };
+
+    const observer = new NativeObserver(
+      fakeStore as unknown as ConstructorParameters<typeof NativeObserver>[0],
+      fakeService as unknown as ConstructorParameters<typeof NativeObserver>[1],
+      log,
+      1000,
+    );
+    const result = await (
+      observer as unknown as {
+        collectSession(
+          id: string,
+          catalogReady?: boolean,
+        ): Promise<{ ok: true } | { ok: false; code: string }>;
+      }
+    ).collectSession(sessionId, true);
+
+    assert.deepEqual(
+      result,
+      { ok: false, code: 'visibility_fence' },
+      `known=${String(knownResult)} must fail fence check when ownershipGeneration shifts during await known()`,
+    );
+    assert.deepEqual(calls, ['readObserved', 'known']);
+  }
+});

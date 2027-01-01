@@ -22,7 +22,7 @@ import type {
   ForkAdapterOptions,
   HistoryPage,
   HistoryObservationRequest,
-  HistoryRequest,
+  SessionHistoryRequest,
   InputBindingLookup,
   InputIdentityCapability,
   Message,
@@ -62,6 +62,7 @@ import {
 } from './index.ts';
 import {
   AROUND_TURN_MAX_LENGTH,
+  PromptPageAnchorIndex,
   collectSessionPromptsFromAdapter,
   readSessionHistoryAroundTurn,
 } from './session-prompts.ts';
@@ -210,6 +211,7 @@ export class PierService {
   private readonly discoveryRoots: readonly string[];
   private readonly catalogSourceTimeoutMs?: number;
   private inputBindings?: InputBindingLookup;
+  private readonly promptAnchors = new PromptPageAnchorIndex();
   constructor(bindings: Binding[], visible: Scope, options: PierServiceOptions = {}) {
     if (typeof visible !== 'function') throw new Error('a visibility policy is required');
     this.visible = visible;
@@ -948,7 +950,7 @@ export class PierService {
     };
   }
 
-  async readHistory(id: string, options: HistoryRequest): Promise<HistoryPage> {
+  async readHistory(id: string, options: SessionHistoryRequest): Promise<HistoryPage> {
     checkHistoryTurns(options.turns);
     const hasBefore = typeof options.before === 'string' && options.before.length > 0;
     const hasAroundTurn = typeof options.aroundTurn === 'string' && options.aroundTurn.length > 0;
@@ -974,6 +976,7 @@ export class PierService {
         },
         projectMessages: (messages) => this.projectBoundMessages(id, messages),
         runScoped: (fn) => mcpScope.run({ nativeId, sessionId: id }, fn),
+        anchorIndex: this.promptAnchors,
       });
     }
     if (!adapter.readHistory)
@@ -1005,6 +1008,7 @@ export class PierService {
       },
       projectMessages: (messages) => this.projectBoundMessages(id, messages),
       runScoped: (fn) => mcpScope.run({ nativeId, sessionId: id }, fn),
+      anchorIndex: this.promptAnchors,
     });
   }
   async readToolBody(id: string, ref: ToolBodyRef) {
