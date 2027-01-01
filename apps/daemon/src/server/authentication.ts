@@ -3,7 +3,7 @@ import { type FastifyRequest } from 'fastify';
 import { pluginManagementRoutes } from '../plugin-management-routes.ts';
 import { runtimeManagementRoutes } from '../runtime-management-routes.ts';
 import { workspaceRestartRoutes } from '../workspace-restart-routes.ts';
-import { PierError } from '@ai-pier/core';
+import { PierError, isLogicalTarget } from '@ai-pier/core';
 import type { ConsumedPluginStreamTicket } from '@ai-pier/core/plugin';
 import { authorizedAsset } from '../plugin-server.ts';
 import { checkRequestOrigin, matchesServiceToken } from '../hub-policy.ts';
@@ -48,6 +48,7 @@ export function registerAuthentication(
     forbiddenWsQueryTokenKeys,
     consumePluginStreamTicket,
     publishBusMessage,
+    sessionGroups,
   }: ServerContext,
 ) {
   const trustProxyHeaders = trustForwardedPrefix === true;
@@ -284,7 +285,12 @@ export function registerAuthentication(
         req.query as Record<string, unknown> | undefined,
       );
       if (check) {
-        await authorizePrincipalSession(principal, check.action, check.sessionId, req);
+        let authSessionId = check.sessionId;
+        if (isLogicalTarget(authSessionId)) {
+          const resolved = await sessionGroups.resolveTarget(authSessionId);
+          authSessionId = resolved.resolvedSessionId;
+        }
+        await authorizePrincipalSession(principal, check.action, authSessionId, req);
       }
     }
   });

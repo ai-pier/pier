@@ -19,6 +19,12 @@ import type {
   PierWebSlot,
   PierWebState,
   PierWorkspaceViewRegistration,
+  SessionGroupMemberBadge,
+  SessionGroupMemberBadgeContext,
+  SessionGroupMemberBadgeProvider,
+  SessionGroupQuickAddContext,
+  SessionGroupQuickAddOption,
+  SessionGroupQuickAddProvider,
 } from '@ai-pier/core/plugin';
 import { createPluginScope, type PluginScope } from './web-plugin-scope.ts';
 import { createWebPluginEventHub } from './web-plugin-events.ts';
@@ -120,6 +126,8 @@ export function createPluginRegistry(
   const partitioners = new Set<Callback<'registerSidebarPartitioner'>>();
   const sessionMenuProviders = new Set<Callback<'registerSidebarSessionMenuProvider'>>();
   const messageActionProviders = new Set<MessageActionProvider>();
+  const sessionGroupBadgeProviders = new Set<SessionGroupMemberBadgeProvider>();
+  const sessionGroupQuickAddProviders = new Set<SessionGroupQuickAddProvider>();
   const coordinatorResolvers = new Set<PierCoordinatorResolver>();
   const coordinatorCandidateFilters = new Set<PierCoordinatorCandidateFilter>();
   const eventHub = createWebPluginEventHub();
@@ -472,6 +480,44 @@ export function createPluginRegistry(
             }) ?? [],
         );
       },
+      registerSessionGroupMemberBadgeProvider(provider) {
+        if (typeof provider !== 'function') {
+          throw new Error('Invalid session group member badge provider');
+        }
+        return add(sessionGroupBadgeProviders, (ctx) =>
+          scope.guard('sessionGroupBadge', () => {
+            const badge = provider(ctx);
+            if (!badge || typeof badge.label !== 'string' || !badge.label.trim()) return undefined;
+            return {
+              label: badge.label.trim(),
+              ...(badge.tone ? { tone: badge.tone } : {}),
+            };
+          }),
+        );
+      },
+      registerSessionGroupQuickAddProvider(provider) {
+        if (typeof provider !== 'function') {
+          throw new Error('Invalid session group quick-add provider');
+        }
+        return add(
+          sessionGroupQuickAddProviders,
+          (ctx) =>
+            scope.guard('sessionGroupQuickAdd', () => {
+              const items = provider(ctx);
+              if (!items?.length) return [];
+              return items.filter(
+                (item): item is SessionGroupQuickAddOption =>
+                  Boolean(item) &&
+                  typeof item.id === 'string' &&
+                  item.id.trim().length > 0 &&
+                  typeof item.label === 'string' &&
+                  item.label.trim().length > 0 &&
+                  typeof item.agent === 'string' &&
+                  item.agent.trim().length > 0,
+              );
+            }) ?? [],
+        );
+      },
       registerMentionRanker: (fn) =>
         add(
           rankers,
@@ -561,6 +607,31 @@ export function createPluginRegistry(
         collectSessionMenuItems(sessionMenuProviders, session, context),
       messageActions: (context: MessageActionContext) =>
         collectMessageActions(messageActionProviders, context),
+      sessionGroupMemberBadge(
+        context: SessionGroupMemberBadgeContext,
+      ): SessionGroupMemberBadge | undefined {
+        for (const fn of sessionGroupBadgeProviders) {
+          const badge = fn(context);
+          if (badge) return badge;
+        }
+        return undefined;
+      },
+      sessionGroupQuickAddOptions(
+        context: SessionGroupQuickAddContext,
+      ): readonly SessionGroupQuickAddOption[] {
+        const seen = new Set<string>();
+        const out: SessionGroupQuickAddOption[] = [];
+        for (const fn of sessionGroupQuickAddProviders) {
+          const items = fn(context);
+          if (!items?.length) continue;
+          for (const item of items) {
+            if (seen.has(item.id)) continue;
+            seen.add(item.id);
+            out.push(item);
+          }
+        }
+        return out;
+      },
       registerCoordinatorResolver(resolver: PierCoordinatorResolver) {
         if (typeof resolver !== 'function') throw new Error('Invalid coordinator resolver');
         coordinatorResolvers.add(resolver);

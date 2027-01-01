@@ -26,6 +26,7 @@ export interface MessageRouteBody {
   delivery?: TurnDelivery;
   queueIfBusy?: boolean;
   sendNowIfBusy?: boolean;
+  skipGroupActiveCheck?: boolean;
   mentions?: SessionMention[];
   actor?: 'agent';
   fromSessionId?: string;

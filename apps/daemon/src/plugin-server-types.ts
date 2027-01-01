@@ -22,6 +22,7 @@ import type {
   InspectSessionSuccessionResult,
   IssuedPluginStreamTicket,
   ListDevicesOptions,
+  LogicalTargetResolver,
   OpenDeviceStreamOptions,
   PierDeviceStream,
   PierPluginDeviceInfo,
@@ -52,6 +53,7 @@ import type {
   PluginWebSocketOptions,
   PluginWorkspaceRole,
   SessionCreationHook,
+  SessionGroupSwitchHook,
   SessionAutomationProtection,
   SessionProtectionProvider,
   SessionHealthProvider,
@@ -116,6 +118,8 @@ export type PluginServerHost = Omit<
   | 'inspectSessionSuccession'
   | 'registerSessionSuccessionVerifier'
   | 'verifySessionSuccession'
+  | 'registerSessionGroupSwitchHook'
+  | 'registerLogicalTargetResolver'
   | 'registerQuotaOverviewProvider'
   | 'readQuotaOverview'
   | 'registerProviderExtension'
@@ -272,6 +276,12 @@ export interface PluginHostBindings {
   verifySessionSuccession(
     input: SessionSuccessionVerifyInput,
   ): Promise<SessionSuccessionVerificationReceipt>;
+  registerSessionGroupSwitchHook(pluginId: string, hook: SessionGroupSwitchHook): () => void;
+  registerLogicalTargetResolver(
+    pluginId: string,
+    prefix: string,
+    resolver: LogicalTargetResolver,
+  ): () => void;
   emitPluginEvent(pluginId: string, event: PluginEventInput): void;
   forwardInternalAuth(req: FastifyRequest): {
     headers: Record<string, string>;

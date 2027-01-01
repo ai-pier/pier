@@ -6,6 +6,8 @@ import { createMemoryHubEventBus } from './event-bus.ts';
 import type { EventStorage, EventStoreInput } from './event-types.ts';
 import { SqliteSessionSearchIndex } from './session-search-index.ts';
 import type { SessionSearchStorage } from './session-search-types.ts';
+import { SqliteSessionGroupStorage } from './sqlite-session-groups.ts';
+import type { SessionGroupStorage } from './session-groups-types.ts';
 import { wrapSqliteUplinks } from './sqlite-uplinks.ts';
 import type {
   DevicesStorage,
@@ -484,6 +486,7 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
   let rawJournal: SendJournal | undefined;
   let rawEvents: EventStore | undefined;
   let rawSessionSearch: SqliteSessionSearchIndex | undefined;
+  let rawSessionGroups: SqliteSessionGroupStorage | undefined;
   let devicesAdapter: DevicesStorage | undefined;
   let journalAdapter: JournalStorage | undefined;
   let eventsAdapter: EventStorage | undefined;
@@ -506,6 +509,7 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
   const journalProxy = lazyProxy(() => journalAdapter);
   const eventsProxy = lazyProxy(() => eventsAdapter);
   const sessionSearchProxy = lazyProxy<SessionSearchStorage>(() => rawSessionSearch);
+  const sessionGroupsProxy = lazyProxy<SessionGroupStorage>(() => rawSessionGroups);
 
   return {
     driver: 'sqlite',
@@ -514,6 +518,7 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
     events: eventsProxy,
     eventBus,
     sessionSearch: sessionSearchProxy,
+    sessionGroups: sessionGroupsProxy,
     async init() {
       if (closed) {
         throw new Error('Cannot initialize SqliteHubStorage after close()');
@@ -524,19 +529,24 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
       let devices: DevicesStore | undefined;
       let events: EventStore | undefined;
       let sessionSearch: SqliteSessionSearchIndex | undefined;
+      let sessionGroups: SqliteSessionGroupStorage | undefined;
       try {
         devices = new DevicesStore(options.stateDir, options.name);
         events = new EventStore(options.stateDir);
         sessionSearch = new SqliteSessionSearchIndex(options.stateDir);
+        sessionGroups = new SqliteSessionGroupStorage(options.stateDir);
+        await sessionGroups.init();
         await eventBus.init();
         rawJournal = journal;
         rawDevices = devices;
         rawEvents = events;
         rawSessionSearch = sessionSearch;
+        rawSessionGroups = sessionGroups;
         journalAdapter = asJournalStorage(journal);
         devicesAdapter = asDevicesStorage(devices);
         eventsAdapter = asEventStorage(events);
       } catch (error) {
+        await sessionGroups?.close();
         await sessionSearch?.close();
         events?.close();
         devices?.close();
@@ -546,7 +556,13 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
     },
     async ping() {
       if (closed || !rawDevices || !rawJournal || !rawEvents) return false;
-      return rawDevices.ping() && rawJournal.ping() && rawEvents.ping() && (await eventBus.ping());
+      return (
+        rawDevices.ping() &&
+        rawJournal.ping() &&
+        rawEvents.ping() &&
+        (await eventBus.ping()) &&
+        (rawSessionGroups ? await rawSessionGroups.ping() : true)
+      );
     },
     async close() {
       if (closed) return;
@@ -554,6 +570,7 @@ export function createSqliteHubStorage(options: SqliteStorageOptions): PierHubSt
       const errors: unknown[] = [];
       for (const step of [
         () => eventBus.close(),
+        () => rawSessionGroups?.close(),
         () => rawSessionSearch?.close(),
         () => rawEvents?.close(),
         () => rawJournal?.close(),

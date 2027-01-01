@@ -1,7 +1,8 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { historyLimits } from '@ai-pier/core';
+import { historyLimits, type Session, type SessionGroup } from '@ai-pier/core';
 import { PierSessionSidebar, type PierSessionSidebarProps } from '@ai-pier/react/shell';
+import { consolidateSidebarSessions } from './session-groups/useSessionGroups.ts';
 import { usePaletteCommands } from './CommandPalette.tsx';
 import { useLocale } from './i18n.tsx';
 import { requestSessionMessageJump } from './message-jump-bus.ts';
@@ -13,18 +14,61 @@ import { useWorkspaceViewPartition } from './useWorkspaceViewPartition.ts';
 export interface WorkspaceSidebarProps extends PierSessionSidebarProps {
   view: string;
   onChangeView(view: string): void;
+  sessionGroupsBySession?: ReadonlyMap<string, SessionGroup>;
 }
 
 export function Sidebar({
   view,
   onChangeView,
+  sessionGroupsBySession,
   searchCommands,
   onOpenCommandBar,
   handleSearchShortcut,
   ...props
 }: WorkspaceSidebarProps) {
   const cache = useQueryClient();
-  const { locale } = useLocale();
+  const { locale, isEn } = useLocale();
+  const consolidated = useMemo(
+    () =>
+      props.sessions && sessionGroupsBySession && sessionGroupsBySession.size > 0
+        ? consolidateSidebarSessions(
+            props.sessions,
+            sessionGroupsBySession,
+            props.selectedSessionId,
+          )
+        : undefined,
+    [props.sessions, sessionGroupsBySession, props.selectedSessionId],
+  );
+  const renderSessionExtra = useMemo(() => {
+    if (!sessionGroupsBySession || sessionGroupsBySession.size === 0) {
+      return props.renderSessionExtra;
+    }
+    const baseExtra = props.renderSessionExtra;
+    return (session: Session) => {
+      const group = sessionGroupsBySession.get(session.id);
+      const badge =
+        group && group.memberSessionIds.length >= 2 ? (
+          <span
+            className="sg-sidebar-count"
+            data-testid="session-group-sidebar-count"
+            data-group-id={group.groupId}
+          >
+            {isEn
+              ? `${group.memberSessionIds.length} sessions`
+              : `${group.memberSessionIds.length} 个会话`}
+          </span>
+        ) : null;
+      const base = baseExtra?.(session);
+      if (!badge) return base;
+      if (!base) return badge;
+      return (
+        <>
+          {badge}
+          {base}
+        </>
+      );
+    };
+  }, [sessionGroupsBySession, props.renderSessionExtra, isEn]);
   const { secondaryPluginViews } = useWorkspaceViewPartition(view);
   const paletteCommands = usePaletteCommands(secondaryPluginViews, onChangeView);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -124,6 +168,9 @@ export function Sidebar({
     <div ref={containerRef} style={{ display: 'contents' }}>
       <PierSessionSidebar
         {...props}
+        sessions={consolidated ? consolidated.sessions : props.sessions}
+        selectedSessionId={consolidated ? consolidated.selectedSessionId : props.selectedSessionId}
+        renderSessionExtra={renderSessionExtra}
         className="sidebar"
         locale={locale}
         resizable

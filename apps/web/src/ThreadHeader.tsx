@@ -35,6 +35,8 @@ type HeaderProps = Omit<SessionInfoProps, 'session'> & {
   showDevice: boolean;
   onShare?(session: Session): void;
   onRename?(): void;
+  onAddGroupMember?(): void;
+  sessionGroupControl?: ReactNode;
   onCommands?(): void;
   onNewChat?(): void;
   sidePaneTriggers?: ReactNode;
@@ -60,6 +62,8 @@ export function ThreadHeader({
   showDevice,
   onShare,
   onRename,
+  onAddGroupMember,
+  sessionGroupControl,
   onCommands,
   onNewChat,
   onManageProviders,
@@ -74,12 +78,8 @@ export function ThreadHeader({
   const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
   const close = () => setMenuAnchor(null);
   const menuOpen = Boolean(menuAnchor);
-  function toggleMenu(anchor: HTMLElement) {
-    setMenuAnchor((prev) => (prev ? null : anchor));
-  }
-
+  const toggleMenu = (anchor: HTMLElement) => setMenuAnchor((prev) => (prev ? null : anchor));
   useToolsDialogOverlay(header, mobile);
-
   const title =
     titleOverride?.trim() || session?.title || (isEn ? 'Untitled session' : '未命名会话');
   const menuLabel = isEn ? 'Session menu' : '会话菜单';
@@ -130,6 +130,7 @@ export function ThreadHeader({
         />
         {session && (
           <>
+            {sessionGroupControl}
             {inline && <HeaderPlugins session={session} density="inline" />}
             <div className="thread-head-actions">
               {sidePaneTriggers}
@@ -199,6 +200,7 @@ export function ThreadHeader({
               }}
               onShare={onShare && (() => onShare(session))}
               onRename={onRename}
+              onAddGroupMember={onAddGroupMember}
               onManageProviders={onManageProviders}
               onDismiss={
                 failure && onDismissAttention ? () => onDismissAttention(session) : undefined

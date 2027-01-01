@@ -42,6 +42,7 @@ export async function resolveAndFormatMentions(params: {
   directory: SessionDirectory;
   catalog?: readonly Session[];
   authorizeMention?: (sessionId: string) => Promise<void>;
+  resolveMentionTarget?: (targetId: string) => Promise<{ resolvedSessionId: string }>;
 }): Promise<{ text: string; resolved: ResolvedSessionMention[] }> {
   const {
     text,
@@ -52,17 +53,20 @@ export async function resolveAndFormatMentions(params: {
     service,
     directory,
     authorizeMention,
+    resolveMentionTarget,
   } = params;
 
   if (!mentions?.length) {
     return { text, resolved: [] };
   }
 
-  // Deduplicate and cap mentions cleanly.
+  // Deduplicate and cap mentions cleanly, resolving logical targets to their active member.
   const unique: SessionMention[] = [];
   const seen = new Set<string>();
   for (const item of mentions) {
-    const id = item.sessionId?.trim();
+    const rawId = item.sessionId?.trim();
+    if (!rawId) continue;
+    const id = resolveMentionTarget ? (await resolveMentionTarget(rawId)).resolvedSessionId : rawId;
     if (!id || id === receiverSessionId || seen.has(id)) continue;
     seen.add(id);
     unique.push({ ...item, sessionId: id });

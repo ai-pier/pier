@@ -263,6 +263,44 @@ export function eventRoutes(
             },
           });
           wake();
+          return;
+        }
+        if (message.type === 'session_group.updated') {
+          enqueueEphemeralItem(ephemeralQueue, {
+            requiresSessionAuth: false,
+            event: {
+              cursor: 0,
+              type: 'session_group.updated',
+              sessionId: message.activeSessionId,
+              agent: 'pier',
+              source: 'snapshot',
+              observedAt: new Date().toISOString(),
+              payload: {
+                groupId: message.groupId,
+                activeSessionId: message.activeSessionId,
+                revision: message.revision,
+              },
+            },
+          });
+          wake();
+          return;
+        }
+        if (message.type === 'session_group.deleted') {
+          enqueueEphemeralItem(ephemeralQueue, {
+            requiresSessionAuth: false,
+            event: {
+              cursor: 0,
+              type: 'session_group.deleted',
+              sessionId: '',
+              agent: 'pier',
+              source: 'snapshot',
+              observedAt: new Date().toISOString(),
+              payload: {
+                groupId: message.groupId,
+              },
+            },
+          });
+          wake();
         }
       });
       maintenanceListeners?.add(announce);

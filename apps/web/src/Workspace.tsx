@@ -26,6 +26,7 @@ import { ReadingCoordinatorContext } from './workspace/reading-coordinator.ts';
 import { useWorkspaceStateSync } from './workspace/useWorkspaceStateSync.ts';
 import { useSidePaneTabs } from './useSidePaneTabs.ts';
 import { useWorkspaceNavigation } from './useWorkspaceNavigation.ts';
+import { useSessionGroups } from './session-groups/useSessionGroups.ts';
 import { useMobileOverlay } from './mobile/useMobileNavStack.ts';
 import {
   useSidePaneNavigation,
@@ -133,6 +134,7 @@ export function Workspace({
   });
   const catalogData = visiblePierData(catalog.data, catalog.error);
   const sessions = catalogData?.sessions ?? [];
+  const sessionGroups = useSessionGroups(api, eventStream, !demo && !unauthorized);
   useCatalogRevisionDeviceRefresh(
     cache,
     catalogData?.catalog?.revision,
@@ -317,6 +319,7 @@ export function Workspace({
   const sharedThreadProps = {
     ...sharedPaneProps,
     catalogSessions: sessions,
+    sessionGroupsBySession: sessionGroups.bySessionId,
     onNewChat: newChat,
     onActivatePane: () => setActivePane('main'),
     sidePanePluginMenu: {
@@ -455,6 +458,7 @@ export function Workspace({
                     onChangeView={navigateView}
                     onOpenCommandBar={palette.open}
                     sessions={sessions}
+                    sessionGroupsBySession={sessionGroups.bySessionId}
                     selectedSessionId={selected}
                     onSelectSession={navigate}
                     onPrewarmSession={prewarmSessionThreadPane}

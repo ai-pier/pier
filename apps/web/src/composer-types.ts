@@ -1,4 +1,11 @@
-import type { Agent, Detail, Session, SessionMention, TurnDelivery } from '@ai-pier/core';
+import type {
+  Agent,
+  Detail,
+  Session,
+  SessionGroup,
+  SessionMention,
+  TurnDelivery,
+} from '@ai-pier/core';
 import type { HostSessionBeforeSendHandler } from '@ai-pier/core/plugin';
 import type { FileLinkRef } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
@@ -12,6 +19,8 @@ export interface ComposerProps {
   deferRichEditor?: boolean;
   detail: Detail;
   sessions?: readonly Session[];
+  sessionGroup?: SessionGroup;
+  onSelectSession?(sessionId: string): void;
   client: PierClient;
   stale: boolean;
   offline: boolean;

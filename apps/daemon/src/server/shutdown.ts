@@ -35,6 +35,8 @@ export function registerServerShutdown(context: ServerContext): void {
     sessionSearch,
     eventBus,
     ownsEventBus,
+    sessionGroupStorage,
+    ownsSessionGroupStorage,
     storage,
     journal,
     hub,
@@ -448,6 +450,7 @@ export function registerServerShutdown(context: ServerContext): void {
         return;
       }
       if (ownsEventBus) await eventBus.close();
+      if (ownsSessionGroupStorage) await sessionGroupStorage.close();
       if (ownsEvents) await events.close();
     },
     90,

@@ -113,6 +113,12 @@ export * from './plugin-cli-error.ts';
 export * from './plugin-tools.ts';
 import type { AgentToolCallEvent, PluginAgentToolDefinition } from './plugin-tools.ts';
 import type { PierScopedShareHost } from './scoped-share.ts';
+import type {
+  LogicalTargetResolver,
+  SessionGroupHostService,
+  SessionGroupSwitchHook,
+} from './session-groups.ts';
+export type * from './session-groups.ts';
 export type * from './scoped-share.ts';
 export type * from './scoped-projection.ts';
 export type * from './scoped-runtime.ts';
@@ -472,6 +478,12 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   }): Promise<Receipt>;
   /** Optional generic host port for registering scoped share providers. */
   readonly scopedShare?: PierScopedShareHost;
+  /** Register an atomic switch hook invoked when a logical session group changes its active member. */
+  registerSessionGroupSwitchHook?(hook: SessionGroupSwitchHook): () => void;
+  /** Register a generic read-only logical target address resolver for `<prefix>:<targetId>`. */
+  registerLogicalTargetResolver?(prefix: string, resolver: LogicalTargetResolver): () => void;
+  /** Controlled host service for reading and managing logical session groups. */
+  readonly sessionGroups?: SessionGroupHostService;
   log(
     level: 'debug' | 'info' | 'warn' | 'error',
     msg: string,

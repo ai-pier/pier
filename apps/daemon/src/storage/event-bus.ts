@@ -24,6 +24,8 @@ export type HubEventBusMessage =
       cursors: Record<string, string>;
     }
   | { type: 'session.queue.changed'; sessionId: string; queuedCount: number }
+  | { type: 'session_group.updated'; groupId: string; activeSessionId: string; revision: number }
+  | { type: 'session_group.deleted'; groupId: string }
   | {
       type: 'workspace.permission-default.changed';
       revision: number;
@@ -106,6 +108,8 @@ const VALID_MESSAGE_TYPES = new Set([
   'device.status',
   'session.read_cursors.updated',
   'session.queue.changed',
+  'session_group.updated',
+  'session_group.deleted',
   'workspace.permission-default.changed',
   'web_session.revoked',
 ]);

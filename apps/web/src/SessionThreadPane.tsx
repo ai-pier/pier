@@ -19,6 +19,7 @@ import { useLocale } from './i18n.tsx';
 import { useSessionMessageJump } from './useSessionMessageJump.ts';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.tsx';
+import { useSessionGroupThreadControls } from './session-groups/useSessionGroupThreadControls.tsx';
 import { jumpToPending } from './thread-header/jumpToPending.ts';
 import { ThreadHeader, Transcript } from './Thread.tsx';
 import { ConversationNavigatorDrawer } from './navigator/ConversationNavigatorDrawer.tsx';
@@ -56,6 +57,7 @@ export function SessionThreadPane({
   toolBodyLoader,
   selected,
   catalogSessions,
+  sessionGroupsBySession,
   catalogData,
   providerLabels,
   dismissals,
@@ -179,6 +181,14 @@ export function SessionThreadPane({
     [current?.session, listed, handoffSession],
   );
   const renameDialog = useSessionRenameDialog(api, locale, theme, session);
+  const groupControls = useSessionGroupThreadControls({
+    client: api,
+    session,
+    catalogSessions,
+    sessionGroupsBySession,
+    disabled: Boolean(demo),
+    onSelectSession,
+  });
   const canReply = Boolean(current && current.access.mode === 'reply' && !stale);
   const messageActions = useThreadMessageActions({
     sessionId: selected,
@@ -235,6 +245,8 @@ export function SessionThreadPane({
         showDevice={catalogSessions.some((item) => item.device)}
         onShare={onShare}
         onRename={demo ? undefined : renameDialog.openRename}
+        onAddGroupMember={groupControls.openAdd}
+        sessionGroupControl={groupControls.switcher}
         onCommands={onCommands}
         onNewChat={onNewChat}
         sidePaneTriggers={
@@ -343,6 +355,8 @@ export function SessionThreadPane({
                     deferRichEditor={deferRichEditor}
                     detail={transcript}
                     sessions={catalogSessions}
+                    sessionGroup={groupControls.group}
+                    onSelectSession={onSelectSession}
                     photosInThread={submissionView.photosInThread}
                     canReview={current.canReview}
                     stale={stale}
@@ -394,6 +408,7 @@ export function SessionThreadPane({
         )}
       </div>
       {renameDialog.dialog}
+      {groupControls.dialog}
       {messageActions.overlay}
     </main>
   );

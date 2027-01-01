@@ -196,6 +196,12 @@ export interface Receipt {
   redirectedFromSessionId?: string;
   /** Present when the host transparently redirected a non-human message to the active successor. */
   redirectedToSessionId?: string;
+  /** Concrete native session ID resolved when addressed through a logical target. */
+  resolvedSessionId?: string;
+  /** Logical session group ID when delivery resolved through or targeted a group. */
+  groupId?: string;
+  /** Original logical target address supplied by the caller (e.g. `group:<id>`). */
+  logicalTarget?: string;
 }
 export const pierMcpAccessModes = ['read', 'read-write'] as const;
 export type PierMcpAccess = (typeof pierMcpAccessModes)[number];

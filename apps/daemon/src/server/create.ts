@@ -44,6 +44,7 @@ export function registerCreateRoutes(
     permissionDefaultResolvers,
     workspacePermissionSettings,
     routingService,
+    sessionGroups,
     app,
   }: ServerContext,
 ) {
@@ -202,6 +203,7 @@ export function registerCreateRoutes(
             receiverHasMcp: !!pierMcp && !prepared?.restrictedPluginId,
             service,
             directory,
+            resolveMentionTarget: (id) => sessionGroups.resolveTarget(id),
           })
         : undefined;
       const finalText = await applyCreatePromptContributors(

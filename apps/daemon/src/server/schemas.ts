@@ -336,6 +336,7 @@ export const messageBody = {
     },
     queueIfBusy: { type: 'boolean' },
     sendNowIfBusy: { type: 'boolean' },
+    skipGroupActiveCheck: { type: 'boolean' },
     mentions: sessionMentionsSchema,
     requestId: { type: 'string', format: 'uuid' },
   },

@@ -15,7 +15,9 @@ export { replyImageLimits, serviceTierIdPattern, type ReplyImage } from './repli
 export { disallowedToolNamePattern, disallowedToolsLimits } from './tool-policy.ts';
 export const peerMessageReplyModes = ['send-back', 'caller-waits', 'none'] as const;
 export type PeerMessageReplyMode = (typeof peerMessageReplyModes)[number];
-export const peerSessionIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
+export const peerSessionIdPattern =
+  /^(?:[A-Za-z0-9][A-Za-z0-9._-]{0,199}|[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9][A-Za-z0-9._-]{0,159})$/;
+export { logicalTargetPattern, sessionGroupIdPattern } from './session-groups.ts';
 export {
   providerIdPattern,
   providerRemoteCompactionModes,

@@ -2,7 +2,14 @@ import type { ReactNode } from 'react';
 import type { PierClient } from '@ai-pier/sdk';
 import type { createPierLifecycle } from '@ai-pier/sdk/lifecycle';
 import type { FileLinkRef, PierToolBodyLoader } from '@ai-pier/react';
-import type { Agent, Detail, Session, SessionList, TurnDelivery } from '@ai-pier/core';
+import type {
+  Agent,
+  Detail,
+  Session,
+  SessionGroup,
+  SessionList,
+  TurnDelivery,
+} from '@ai-pier/core';
 import type {
   HostSessionBeforeSendHandler,
   HostSessionTranscriptScrollMetrics,
@@ -37,6 +44,7 @@ export interface SessionThreadPaneProps {
   toolBodyLoader: PierToolBodyLoader;
   selected: string;
   catalogSessions: readonly Session[];
+  sessionGroupsBySession?: ReadonlyMap<string, SessionGroup>;
   catalogData?: SessionList;
   providerLabels?: ReadonlyMap<string, string>;
   dismissals?: Readonly<Record<string, string>>;

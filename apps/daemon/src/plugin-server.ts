@@ -364,6 +364,14 @@ export function pluginServer(
             },
             ...createPluginCapabilityHostMethods(id, bindings, (off) => subscriptions.track(off)),
             ...createPluginSuccessionHostMethods(id, bindings),
+            registerSessionGroupSwitchHook(hook) {
+              return subscriptions.track(bindings.registerSessionGroupSwitchHook(id, hook));
+            },
+            registerLogicalTargetResolver(prefix, resolver) {
+              return subscriptions.track(
+                bindings.registerLogicalTargetResolver(id, prefix, resolver),
+              );
+            },
             emitPluginEvent(event) {
               bindings.emitPluginEvent(id, event);
             },

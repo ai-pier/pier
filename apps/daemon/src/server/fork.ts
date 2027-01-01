@@ -45,6 +45,7 @@ export function registerForkRoutes(
     notifySessionCreated,
     providerStore,
     routingService,
+    sessionGroups,
   }: ServerContext,
 ) {
   api.post<{
@@ -432,6 +433,7 @@ export function registerForkRoutes(
             principal?.role === 'user'
               ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
               : undefined,
+          resolveMentionTarget: (id) => sessionGroups.resolveTarget(id),
         });
         text = resolved.text;
       }

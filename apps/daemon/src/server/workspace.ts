@@ -63,6 +63,7 @@ export function registerWorkspaceRoutes(
     permissionDefaultResolvers,
     workspacePermissionSettings,
     routingService,
+    sessionGroups,
     app,
   }: ServerContext,
 ) {
@@ -419,6 +420,7 @@ export function registerWorkspaceRoutes(
             principal?.role === 'user'
               ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
               : undefined,
+          resolveMentionTarget: (id) => sessionGroups.resolveTarget(id),
         })
       : undefined;
     const finalText = await applyCreatePromptContributors(

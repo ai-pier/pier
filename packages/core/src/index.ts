@@ -50,6 +50,7 @@ export * from './session-metadata.ts';
 export * from './session-read-state.ts';
 export * from './session-prompts.ts';
 export * from './session-search.ts';
+export * from './session-groups.ts';
 export * from './input-binding/index.ts';
 export type Agent = string;
 export { agentIdPattern } from './agent-id.ts';
@@ -435,6 +436,8 @@ export type EventKind =
   | 'tool.updated'
   | 'quota.channel_exhausted'
   | 'quota.channel_recovered'
+  | 'session_group.updated'
+  | 'session_group.deleted'
   | `plugin.${string}`;
 
 /** A source observation. Only durable observations have a replay cursor. */

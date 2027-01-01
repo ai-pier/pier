@@ -20,6 +20,7 @@ interface SessionMenuProps extends SessionInfoProps {
   onOutline(): void;
   onShare?(): void;
   onRename?(): void;
+  onAddGroupMember?(): void;
   onDismiss?(): void;
   onNewChat?(): void;
   onCommands?(): void;
@@ -36,6 +37,7 @@ export function SessionMenu({
   onOutline,
   onShare,
   onRename,
+  onAddGroupMember,
   onDismiss,
   onNewChat,
   onCommands,
@@ -114,6 +116,17 @@ export function SessionMenu({
         >
           <Icon name="pencil" />
           {isEn ? 'Rename session' : '重命名会话'}
+        </button>
+      )}
+      {onAddGroupMember && (
+        <button
+          type="button"
+          className="session-command"
+          data-testid="session-menu-add-group-member"
+          onClick={() => run(onAddGroupMember)}
+        >
+          <Icon name="plus" />
+          {isEn ? 'Add another Harness / model session' : '添加其他 Harness / 模型会话'}
         </button>
       )}
       {context && (

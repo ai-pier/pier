@@ -39,6 +39,7 @@ export async function prepareMessageEnvelope(input: {
   service: PierService;
   directory: SessionDirectory;
   authorizeMention?: (targetId: string) => Promise<void>;
+  resolveMentionTarget?: (targetId: string) => Promise<{ resolvedSessionId: string }>;
   peerMessageContributors: readonly PeerMessageContributor[];
 }): Promise<{
   envelopeText: string;
@@ -64,6 +65,7 @@ export async function prepareMessageEnvelope(input: {
     service,
     directory,
     authorizeMention,
+    resolveMentionTarget,
     peerMessageContributors,
   } = input;
 
@@ -95,6 +97,7 @@ export async function prepareMessageEnvelope(input: {
       service,
       directory,
       authorizeMention,
+      resolveMentionTarget,
     });
     envelopeText = resolved.text;
   }

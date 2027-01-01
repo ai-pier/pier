@@ -5,6 +5,9 @@ import { registerQuotaAttributionRoutes } from './server/quota-attribution.ts';
 import { registerQuotaOverviewRoutes } from './server/quota-overview.ts';
 import { registerReadCursorRoutes } from './server/read-cursors.ts';
 import { registerSessionTopologyRoutes } from './server/session-topology.ts';
+import { registerSessionGroupRoutes } from './server/session-groups.ts';
+import { SessionGroupService } from './session-groups/logical-target.ts';
+import { SqliteSessionGroupStorage } from './storage/sqlite-session-groups.ts';
 import { registerCapabilitiesRoutes } from './server/capabilities-routes.ts';
 import { registerSessionActivityDailyRoutes } from './server/session-activity-daily.ts';
 import { registerPluginStateRoutes } from './server/plugin-state.ts';
@@ -180,6 +183,9 @@ function createRuntime({
   );
   const ownsEventBus = !eventBusInput && !storage?.eventBus;
   const eventBus = eventBusInput ?? storage?.eventBus ?? createMemoryHubEventBus();
+  const ownsSessionGroupStorage = !storage?.sessionGroups;
+  const sessionGroupStorage =
+    storage?.sessionGroups ?? new SqliteSessionGroupStorage(journal.directory);
   const shutdown = new AbortController();
   const shutdownPhases = resolveServerShutdownPhases({
     log: app.log,
@@ -281,6 +287,24 @@ function createRuntime({
       }
     });
   };
+  const sessionGroups = new SessionGroupService({
+    storage: sessionGroupStorage,
+    onGroupUpdated: (group) => {
+      publishBusMessage({
+        type: 'session_group.updated',
+        groupId: group.groupId,
+        activeSessionId: group.activeSessionId,
+        revision: group.revision,
+      });
+    },
+    onGroupDeleted: (groupId) => {
+      publishBusMessage({
+        type: 'session_group.deleted',
+        groupId,
+      });
+    },
+    logWarn: (fields, msg) => app.log.warn(fields, msg),
+  });
   const unsubscribeBusEvents = events.subscribe(({ event }) => {
     publishBusMessage({
       type: 'event.appended',
@@ -315,6 +339,7 @@ function createRuntime({
   );
   app.addHook('onReady', async () => {
     if (ownsEventBus) await eventBus.init();
+    if (ownsSessionGroupStorage) await sessionGroupStorage.init();
     await events.clearTransientRestartIssues?.();
     await service.loadOwnershipLedger();
     const reclassified = await events.alignSourceAgents(service.sourceAgents);
@@ -451,6 +476,9 @@ function createRuntime({
     events,
     ownsEventBus,
     eventBus,
+    sessionGroups,
+    sessionGroupStorage,
+    ownsSessionGroupStorage,
     shutdown,
     directory,
     sessionSearch,
@@ -565,6 +593,7 @@ export function buildServer(dependencies: ServerDependencies) {
       registerReadCursorRoutes(api, context);
       registerPrincipalStateRoutes(api, context);
       registerSessionTopologyRoutes(api, context);
+      registerSessionGroupRoutes(api, context);
       registerCapabilitiesRoutes(api, context);
       registerSessionActivityDailyRoutes(api, context);
       registerPluginStateRoutes(api, context);

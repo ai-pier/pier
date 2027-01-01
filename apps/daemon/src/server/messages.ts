@@ -31,6 +31,7 @@ import {
 import { resolveSendNowIfBusy, type MessageRouteBody } from './message-send-now.ts';
 import { resolvePreClaimOwner } from './pre-claim-inflight.ts';
 import { annotateRedirectReceipt } from '../session-target-redirect.ts';
+import { annotateLogicalTargetReceipt } from '../session-groups/logical-target.ts';
 import { params, messageBody } from './schemas.ts';
 import type { FastifyInstance } from 'fastify';
 import type { ServerContext } from '../server.ts';
@@ -66,6 +67,7 @@ export function registerMessageRoutes(
     sessionQueue,
     sessionSummaryProjector,
     successionRegistry,
+    sessionGroups,
   }: ServerContext,
 ) {
   const inputBindings = resolveJournalInputBindings(journal);
@@ -87,6 +89,7 @@ export function registerMessageRoutes(
         delivery,
         queueIfBusy,
         sendNowIfBusy,
+        skipGroupActiveCheck,
         fromSessionId,
         replyMode,
       } = req.body;
@@ -96,15 +99,26 @@ export function registerMessageRoutes(
       const isAutomation = isInternalAutomationRequest(req.headers);
       const internalSender = internalSenderMeta(req.headers);
       if (req.body.actor === 'agent' || (peer && !internal && !isAutomation)) requireAdmin(req);
+      if (skipGroupActiveCheck && !internal && !isAutomation) requireAdmin(req);
       if (replyMode === 'send-back' && (!fromSessionId || fromSessionId === req.params.id))
         throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
       if (delivery?.mode === 'steer' && !delivery.turnId?.trim())
         throw new PierError('invalid_request', 'steer 模式需要提供活跃轮次 turnId。', 400);
       const principal = principals.get(req);
-      if (fromSessionId && principal?.role === 'user')
-        await authorizePrincipalSession(principal, 'mention', fromSessionId, req);
+      if (fromSessionId && principal?.role === 'user') {
+        const resolvedFrom = await sessionGroups.resolveTarget(fromSessionId);
+        await authorizePrincipalSession(principal, 'mention', resolvedFrom.resolvedSessionId, req);
+      }
       const isHumanSend = !peer && req.body.actor !== 'agent' && !internal && !isAutomation;
-      const requestedSessionId = req.params.id;
+      const rawParamId = req.params.id;
+      const resolvedLogical = await sessionGroups.resolveTarget(rawParamId);
+      const requestedSessionId = resolvedLogical.resolvedSessionId;
+      if (resolvedLogical.isLogical) {
+        if (replyMode === 'send-back' && fromSessionId === requestedSessionId)
+          throw new PierError('invalid_request', 'send-back 需要不同于目标的来源会话 ID。', 400);
+        if (principal?.role === 'user')
+          await authorizePrincipalSession(principal, 'reply', requestedSessionId, req);
+      }
       const redirectedTarget = !isHumanSend
         ? await successionRegistry.resolveSessionTarget(requestedSessionId)
         : undefined;
@@ -115,6 +129,20 @@ export function registerMessageRoutes(
         if (principal?.role === 'user')
           await authorizePrincipalSession(principal, 'reply', targetSessionId, req);
       }
+      if (!resolvedLogical.isLogical) {
+        await sessionGroups.assertWritableSessionMember(targetSessionId, {
+          skipGroupActiveCheck: skipGroupActiveCheck === true,
+        });
+      }
+      const annotateDeliveryReceipt = (receipt: Receipt): Receipt => {
+        const withRedirect = redirectedTarget
+          ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
+          : receipt;
+        return annotateLogicalTargetReceipt(withRedirect, {
+          ...resolvedLogical,
+          resolvedSessionId: targetSessionId,
+        });
+      };
       if ((delivery || queueIfBusy === true || sendNowIfBusy === true) && shareGrants.has(req))
         throw new PierError('share_scope_denied', '分享链接不支持引导、排队或打断发送。', 403);
       if (sendNowIfBusy === true && delivery?.mode === 'queue')
@@ -208,6 +236,7 @@ export function registerMessageRoutes(
             principal?.role === 'user'
               ? (targetId) => authorizePrincipalSession(principal, 'mention', targetId, req)
               : undefined,
+          resolveMentionTarget: (id) => sessionGroups.resolveTarget(id),
           peerMessageContributors,
         });
 
@@ -334,9 +363,7 @@ export function registerMessageRoutes(
             },
             'pier.queue.enqueued',
           );
-          return redirectedTarget
-            ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
-            : receipt;
+          return annotateDeliveryReceipt(receipt);
         };
 
         // Idempotency: if this requestId already lives in the daemon queue, always resolve through it.
@@ -362,7 +389,7 @@ export function registerMessageRoutes(
             sessionQueue,
             enqueueToDaemon,
           });
-          if (resolved.action === 'handled') return resolved.receipt;
+          if (resolved.action === 'handled') return annotateDeliveryReceipt(resolved.receipt);
           if (resolved.delivery !== activeDelivery) {
             activeDelivery = resolved.delivery;
             activeEnforced = await enforceMessagePermissionCeiling(
@@ -473,9 +500,7 @@ export function registerMessageRoutes(
             commitDelivered,
             notifySessionIdleHint: () => sessionQueue.notifySessionIdleHint(targetSessionId),
           });
-          return redirectedTarget
-            ? annotateRedirectReceipt(remoteReceipt, requestedSessionId, targetSessionId)
-            : remoteReceipt;
+          return annotateDeliveryReceipt(remoteReceipt);
         }
 
         if (preflight.existingRemoteRoute || (await hub?.store.operationRoute(requestId)))
@@ -574,9 +599,7 @@ export function registerMessageRoutes(
           },
           'pier.send.acknowledged',
         );
-        return redirectedTarget
-          ? annotateRedirectReceipt(receipt, requestedSessionId, targetSessionId)
-          : receipt;
+        return annotateDeliveryReceipt(receipt);
       } finally {
         preClaim.release();
       }

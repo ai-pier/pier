@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { SqlExecutor } from './types.ts';
 import { buildInputBindingsMigration } from './input-binding/postgres-migration.ts';
 import { buildWebSessionsMigration } from './postgres-web-sessions.ts';
+import { buildSessionGroupsMigration } from './postgres-session-groups.ts';
 
 export const VALID_POSTGRES_SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/i;
 
@@ -41,6 +42,9 @@ export interface PostgresTableNames {
   readonly pluginStateKv: string;
   readonly sessionSearchSessions: string;
   readonly sessionSearchMessages: string;
+  readonly sessionGroups: string;
+  readonly sessionGroupMembers: string;
+  readonly sessionGroupHandoffs: string;
 }
 
 /**
@@ -104,6 +108,9 @@ export function postgresTables(rawSchema?: string): PostgresTableNames {
     pluginStateKv: qualifiedTable(schema, 'pier_plugin_state_kv'),
     sessionSearchSessions: qualifiedTable(schema, 'pier_session_search_sessions'),
     sessionSearchMessages: qualifiedTable(schema, 'pier_session_search_messages'),
+    sessionGroups: qualifiedTable(schema, 'pier_session_groups'),
+    sessionGroupMembers: qualifiedTable(schema, 'pier_session_group_members'),
+    sessionGroupHandoffs: qualifiedTable(schema, 'pier_session_group_handoffs'),
   };
 }
 
@@ -529,6 +536,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
   },
   buildWebSessionsMigration((rawSchema) => postgresTables(rawSchema).webSessions),
   buildInputBindingsMigration(),
+  buildSessionGroupsMigration((rawSchema) => postgresTables(rawSchema)),
 ];
 
 /**

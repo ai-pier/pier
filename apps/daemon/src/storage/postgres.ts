@@ -14,6 +14,8 @@ import { POSTGRES_EVENT_MIGRATIONS, postgresEventTables } from './postgres-event
 import { PostgresEventStorage } from './postgres-events.ts';
 import { PostgresJournalStorage } from './postgres-journal.ts';
 import { PostgresSessionSearchStorage } from './session-search-postgres.ts';
+import { PostgresSessionGroupStorage } from './postgres-session-groups.ts';
+import type { SessionGroupStorage } from './session-groups-types.ts';
 import {
   POSTGRES_MIGRATIONS,
   postgresTables,
@@ -360,6 +362,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
   let eventsImpl: PostgresEventStorage | undefined;
   let eventBusImpl: HubEventBus | undefined;
   let sessionSearchImpl: PostgresSessionSearchStorage | undefined;
+  let sessionGroupsImpl: PostgresSessionGroupStorage | undefined;
   let ownsEventBus = false;
   let initPromise: Promise<void> | undefined;
   let closed = false;
@@ -385,6 +388,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
   const eventsProxy = lazyProxy(() => eventsImpl);
   const eventBusProxy = lazyProxy(() => eventBusImpl);
   const sessionSearchProxy = lazyProxy(() => sessionSearchImpl);
+  const sessionGroupsProxy = lazyProxy<SessionGroupStorage>(() => sessionGroupsImpl);
 
   const pluginDatabase: PluginPostgresDatabaseContext = {
     driver: 'postgres',
@@ -408,6 +412,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
     events: eventsProxy,
     eventBus: eventBusProxy,
     sessionSearch: sessionSearchProxy,
+    sessionGroups: sessionGroupsProxy,
     pluginDatabase,
     async init() {
       if (closed) {
@@ -484,9 +489,11 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             });
             const events = new PostgresEventStorage(createdRunner, eventTables);
             const sessionSearch = new PostgresSessionSearchStorage(createdRunner, tables);
+            const sessionGroups = new PostgresSessionGroupStorage(createdRunner, tables);
             await devices.init();
             await journal.init();
             await events.init();
+            await sessionGroups.init();
 
             if (options.eventBus) {
               createdBus = options.eventBus;
@@ -510,6 +517,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
             journalImpl = journal;
             eventsImpl = events;
             sessionSearchImpl = sessionSearch;
+            sessionGroupsImpl = sessionGroups;
             eventBusImpl = createdBus;
             ownsEventBus = createdOwnsBus;
           } catch (error) {
@@ -562,6 +570,7 @@ export function createPostgresHubStorage(options: PostgresStorageOptions): PierH
         }
       } finally {
         try {
+          await sessionGroupsImpl?.close();
           await sessionSearchImpl?.close();
           await eventsImpl?.close();
           await journalImpl?.close();

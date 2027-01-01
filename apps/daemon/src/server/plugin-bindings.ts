@@ -66,6 +66,7 @@ export function createPluginBindings({
   sessionProtectionProviders,
   registry,
   successionRegistry,
+  sessionGroups,
   archiveScopeForPrincipal,
 }: HostContext) {
   const permissionDeps = createPermissionResolutionDeps({
@@ -509,6 +510,12 @@ export function createPluginBindings({
       return capabilityProviders.readExtensionSummaries(options);
     },
     ...createSuccessionHostBindings(successionRegistry),
+    registerSessionGroupSwitchHook(pluginId, hook) {
+      return sessionGroups.registerSwitchHook(pluginId, hook);
+    },
+    registerLogicalTargetResolver(pluginId, prefix, resolver) {
+      return sessionGroups.registerLogicalTargetResolver(pluginId, prefix, resolver);
+    },
     emitPluginEvent(pluginId, event) {
       void events.publishPluginEvent(pluginId, event).catch((err) => {
         app.log.warn(
@@ -560,6 +567,7 @@ export function createPluginBindings({
         }
         capabilityProviders.unregisterPlugin(pluginId);
         successionRegistry.rollbackPlugin(pluginId);
+        sessionGroups.rollbackPlugin(pluginId);
       };
     },
     forwardInternalAuth(req) {

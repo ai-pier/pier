@@ -56,6 +56,7 @@ export function registerCatalogRoutes(
     requireAdmin,
     filterCatalogForPrincipal,
     authorizePrincipalSession,
+    sessionGroups,
   }: ServerContext,
 ) {
   bindCatalogProjectionDeps(events, { hub, journal, sessionSummaryProjector });
@@ -351,9 +352,15 @@ export function registerCatalogRoutes(
         recentTurns,
         toolBodies: req.query.toolBodies,
       };
-      const rawDetail = await events.read(req.params.id, () =>
-        service.read(req.params.id, options),
-      );
+      const resolvedTarget = await sessionGroups.resolveTarget(req.params.id);
+      const targetId = resolvedTarget.resolvedSessionId;
+      if (resolvedTarget.isLogical) {
+        reply.header('X-Pier-Resolved-Session-Id', targetId);
+        if (resolvedTarget.groupId) {
+          reply.header('X-Pier-Session-Group-Id', resolvedTarget.groupId);
+        }
+      }
+      const rawDetail = await events.read(targetId, () => service.read(targetId, options));
       if (!shareGrants.has(req)) {
         sessionSearch.observeDetail(rawDetail);
       }
@@ -410,6 +417,29 @@ export function registerCatalogRoutes(
           await resolveSessionForRename(sessionId);
         }
         const archived = await journal.setSessionArchived(sessionId, req.body.archived, scope);
+        if (archived) {
+          let preferredHealthyIds: string[] | undefined;
+          try {
+            const existingGroup = await sessionGroups.getBySessionId(sessionId);
+            if (existingGroup && existingGroup.activeSessionId === sessionId) {
+              const catalog = await directory.read();
+              const byId = new Map(catalog.sessions.map((s) => [s.id, s]));
+              preferredHealthyIds = existingGroup.memberSessionIds.filter((sid) => {
+                if (sid === sessionId) return false;
+                const meta = byId.get(sid);
+                return Boolean(
+                  meta &&
+                  !meta.archived &&
+                  (!meta.device || meta.device.online) &&
+                  meta.activity.state !== 'failed',
+                );
+              });
+            }
+          } catch {
+            /* fall back to orderIndex recency */
+          }
+          await sessionGroups.handleSessionArchived(sessionId, preferredHealthyIds);
+        }
         await events.notifyDirectoryChange();
         return { sessionId, archived };
       }

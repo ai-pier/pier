@@ -18,6 +18,7 @@ import {
   createSessionSuccessionRegistry,
   prependSessionRedirectNotice,
 } from '../session-target-redirect.ts';
+import { annotateLogicalTargetReceipt } from '../session-groups/logical-target.ts';
 import { ScopedShareRegistry } from '../scoped-share/registry.ts';
 import {
   attachScopedShareProviderHost,
@@ -36,6 +37,7 @@ export function createPluginHost(context: RoutingContext) {
     getDaemonOrigin,
     routingService,
     sessionQueue,
+    sessionGroups,
     app,
     events,
     directory,
@@ -291,10 +293,12 @@ export function createPluginHost(context: RoutingContext) {
       return directory.read();
     },
     async readSession(sessionId, recentTurns = 1) {
-      const detail = await events.read(sessionId, () =>
-        service.read(sessionId, { recentTurns, toolBodies: 'on-demand' }),
+      const resolved = await sessionGroups.resolveTarget(sessionId);
+      const targetId = resolved.resolvedSessionId;
+      const detail = await events.read(targetId, () =>
+        service.read(targetId, { recentTurns, toolBodies: 'on-demand' }),
       );
-      return withRememberedPermission(sessionId, detail);
+      return withRememberedPermission(targetId, detail);
     },
     readToolBody(sessionId, ref) {
       return service.readToolBody(sessionId, ref);
@@ -348,10 +352,12 @@ export function createPluginHost(context: RoutingContext) {
       if (isDraining() || !barrier.isAdmitting()) {
         throw buildSystemSendShuttingDownError(barrier.getRetryAfterSeconds());
       }
+      const resolvedLogical = await sessionGroups.resolveTarget(sessionId);
+      const resolvedBaseId = resolvedLogical.resolvedSessionId;
       const redirected = options?.skipTargetRedirect
         ? undefined
-        : await successionRegistry.resolveSessionTarget(sessionId);
-      const effectiveSessionId = redirected?.targetSessionId ?? sessionId;
+        : await successionRegistry.resolveSessionTarget(resolvedBaseId);
+      const effectiveSessionId = redirected?.targetSessionId ?? resolvedBaseId;
       const effectiveText = redirected ? prependSessionRedirectNotice(text) : text;
       const receipt = await sendSystemCallbackMessage(
         effectiveSessionId,
@@ -368,8 +374,15 @@ export function createPluginHost(context: RoutingContext) {
             ),
         },
       );
-      return redirected ? annotateRedirectReceipt(receipt, sessionId, effectiveSessionId) : receipt;
+      const withRedirect = redirected
+        ? annotateRedirectReceipt(receipt, resolvedBaseId, effectiveSessionId)
+        : receipt;
+      return annotateLogicalTargetReceipt(withRedirect, {
+        ...resolvedLogical,
+        resolvedSessionId: effectiveSessionId,
+      });
     },
+    sessionGroups: sessionGroups.asHostService(),
     log(level, msg, fields) {
       if (fields) app.log[level](fields, msg);
       else app.log[level](msg);

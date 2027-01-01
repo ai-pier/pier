@@ -88,6 +88,21 @@ export type {
   SessionVisibility,
 } from '@ai-pier/core';
 export * from './plugins.ts';
+export type {
+  AddSessionGroupMemberInput,
+  CreateSessionGroupInput,
+  SessionGroupMutationResponse,
+  SpawnSessionGroupMemberInput,
+  SwitchSessionGroupInput,
+  SwitchSessionGroupResponse,
+} from './session-groups.ts';
+export type {
+  SessionGroup,
+  SessionGroupDetachResult,
+  SessionGroupHandoffRecord,
+  SessionGroupListResponse,
+  SessionGroupMember,
+} from '@ai-pier/core';
 export { pierMcpServers } from './mcp-config.ts';
 export type { PierMcpConfigOptions } from './mcp-config.ts';
 export {

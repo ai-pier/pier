@@ -14,6 +14,17 @@ import {
   sendSessionQueuedMessageNow,
 } from './session-queue.ts';
 import {
+  addSessionGroupMemberRequest,
+  createSessionGroupRequest,
+  detachSessionGroupMemberRequest,
+  getSessionGroupRequest,
+  listSessionGroupsRequest,
+  switchSessionGroupRequest,
+  type AddSessionGroupMemberInput,
+  type CreateSessionGroupInput,
+  type SwitchSessionGroupInput,
+} from './session-groups.ts';
+import {
   createSessionShareRequest,
   issueSessionGrantRequest,
   listSessionGrantsRequest,
@@ -125,6 +136,47 @@ export class PierClient extends WorkspaceClient {
   /** Resolve a native session directly by nativeId or adapter hint without scanning the full catalog. */
   resolveSession(input: ResolveSessionInput, options: { signal?: AbortSignal } = {}) {
     return resolveSessionRequest(this.boundRequest, input, options);
+  }
+  /** List logical session groups visible to the current principal. */
+  listSessionGroups(options: { signal?: AbortSignal } = {}) {
+    return listSessionGroupsRequest(this.boundRequest, options);
+  }
+  /** Read a single logical session group by ID. */
+  getSessionGroup(groupId: string, options: { signal?: AbortSignal } = {}) {
+    return getSessionGroupRequest(this.boundRequest, groupId, options);
+  }
+  /** Create a logical session group by linking an existing session or spawning a new member. */
+  createSessionGroup(input: CreateSessionGroupInput, options: { signal?: AbortSignal } = {}) {
+    return createSessionGroupRequest(this.boundRequest, input, options);
+  }
+  /** Add an existing or newly spawned session member into a logical session group. */
+  addSessionGroupMember(
+    groupId: string,
+    input: AddSessionGroupMemberInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return addSessionGroupMemberRequest(this.boundRequest, groupId, input, options);
+  }
+  /** Atomically hand off and switch the unique active session in a logical session group. */
+  switchSessionGroup(
+    groupId: string,
+    input: SwitchSessionGroupInput,
+    options: { signal?: AbortSignal } = {},
+  ) {
+    return switchSessionGroupRequest(this.boundRequest, groupId, input, options);
+  }
+  /** Detach a member from a logical session group into a standalone session. */
+  detachSessionGroupMember(
+    groupId: string,
+    sessionId: string,
+    options: {
+      promoteSessionId?: string;
+      strictPromote?: boolean;
+      reason?: string;
+      signal?: AbortSignal;
+    } = {},
+  ) {
+    return detachSessionGroupMemberRequest(this.boundRequest, groupId, sessionId, options);
   }
 
   /** Reuse this transport and authorization only within the configured origin. */
@@ -562,6 +614,7 @@ export class PierClient extends WorkspaceClient {
       delivery?: TurnDelivery;
       queueIfBusy?: boolean;
       sendNowIfBusy?: boolean;
+      skipGroupActiveCheck?: boolean;
       settings?: ReplySettings;
       mentions?: readonly SessionMention[];
       actor?: 'agent';
@@ -586,6 +639,9 @@ export class PierClient extends WorkspaceClient {
         ...(options.delivery && { delivery: options.delivery }),
         ...(options.queueIfBusy !== undefined && { queueIfBusy: options.queueIfBusy }),
         ...(options.sendNowIfBusy !== undefined && { sendNowIfBusy: options.sendNowIfBusy }),
+        ...(options.skipGroupActiveCheck !== undefined && {
+          skipGroupActiveCheck: options.skipGroupActiveCheck,
+        }),
       }),
     }).catch((err: unknown) =>
       this.wrapWriteError(err, requestId, '未收到投递回执，等待确认送达状态。', options.signal),

@@ -25,6 +25,10 @@ import {
   isSendInProgressBannerRecord,
 } from './send-in-progress-details.ts';
 import { useReplyComposer, type ComposerProps } from './useReplyComposer.ts';
+import {
+  SessionGroupHandoffBanner,
+  SessionGroupReadOnlyBar,
+} from './session-groups/SessionGroupReadOnlyBar.tsx';
 import { ExternalElementSlot } from './workspace/ExternalElementSlot.tsx';
 
 const write = writeComposerDraft;
@@ -33,6 +37,9 @@ export function Composer(props: ComposerProps) {
   const {
     id,
     detail,
+    sessions,
+    sessionGroup,
+    onSelectSession,
     client,
     stale,
     offline,
@@ -41,6 +48,7 @@ export function Composer(props: ComposerProps) {
     example,
     onPreviewSession,
   } = props;
+  const isInactiveGroupMember = Boolean(sessionGroup && sessionGroup.activeSessionId !== id);
   const { queuedMessages, access } = detail;
   const composer = useReplyComposer(props);
   const {
@@ -359,7 +367,20 @@ export function Composer(props: ComposerProps) {
             className="composer-above-slot"
             testId="host-session-above-composer"
           />
-          {readOnly ? (
+          <SessionGroupHandoffBanner
+            group={sessionGroup}
+            viewingSessionId={id}
+            catalogSessions={sessions}
+          />
+          {isInactiveGroupMember && sessionGroup ? (
+            <SessionGroupReadOnlyBar
+              client={client}
+              group={sessionGroup}
+              viewingSessionId={id}
+              catalogSessions={sessions}
+              onSelectSession={onSelectSession}
+            />
+          ) : readOnly ? (
             !questions.expanded && (
               <ReadOnlyComposer
                 {...props}

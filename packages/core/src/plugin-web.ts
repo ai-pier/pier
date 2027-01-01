@@ -113,6 +113,37 @@ export interface MessageActionItem {
 export type MessageActionProvider = (
   ctx: MessageActionContext,
 ) => readonly MessageActionItem[] | undefined;
+export interface SessionGroupMemberBadgeContext {
+  readonly groupId: string;
+  readonly sessionId: string;
+  readonly isActive: boolean;
+  readonly isEn: boolean;
+}
+export interface SessionGroupMemberBadge {
+  readonly label: string;
+  readonly tone?: 'neutral' | 'active' | 'warning' | 'danger';
+}
+export type SessionGroupMemberBadgeProvider = (
+  ctx: SessionGroupMemberBadgeContext,
+) => SessionGroupMemberBadge | undefined;
+export interface SessionGroupQuickAddContext {
+  readonly groupId?: string;
+  readonly sessionId: string;
+  readonly isEn: boolean;
+}
+export interface SessionGroupQuickAddOption {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string;
+  readonly agent: Agent;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly effort?: string;
+  readonly activate?: boolean;
+}
+export type SessionGroupQuickAddProvider = (
+  ctx: SessionGroupQuickAddContext,
+) => readonly SessionGroupQuickAddOption[] | undefined;
 export interface SidebarSessionRowOptions {
   session: Session;
   selected?: boolean;
@@ -587,4 +618,8 @@ export interface PierWebPluginHost {
     ) => readonly SidebarSessionMenuItem[] | undefined,
   ): () => void;
   registerMessageActionProvider(provider: MessageActionProvider): () => void;
+  /** Register an optional read-only status badge provider for members inside a logical session group selector. */
+  registerSessionGroupMemberBadgeProvider?(provider: SessionGroupMemberBadgeProvider): () => void;
+  /** Register optional quick-add runtime/model presets shown in the session group add-member dialog. */
+  registerSessionGroupQuickAddProvider?(provider: SessionGroupQuickAddProvider): () => void;
 }
