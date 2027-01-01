@@ -34,6 +34,7 @@ import {
 
 import type { Socket } from 'node:net';
 import type { EventStorage } from './storage/event-types.ts';
+import { StreamOrderError } from './storage/stream-order.ts';
 
 export interface RuntimeBrokerClientOptions {
   stateDir: string;
@@ -422,7 +423,24 @@ export async function applyBrokerEvent(params: {
   if (event.epoch !== epoch) throw new Error('托管事件来自其他进程。');
   if (event.seq <= cursor) return cursor;
   if (event.type === 'stream_update') {
-    await events.applyBrokerStream(epoch, event.seq, event.session, event.request, event.update);
+    try {
+      await events.applyBrokerStream(epoch, event.seq, event.session, event.request, event.update);
+    } catch (error) {
+      if (!(error instanceof StreamOrderError)) throw error;
+      console.warn(
+        'pier.broker.stream_order_rejected',
+        JSON.stringify({
+          agent: event.session.agent,
+          session: event.session.id,
+          operationId: event.request,
+          seq: event.seq,
+          update: event.update.type,
+          code: error.reason,
+          state: error.state,
+        }),
+      );
+      await events.advanceBrokerCursor(epoch, event.seq);
+    }
   } else {
     // Persist durable transition/history facts BEFORE invoking observers or advancing
     // the replay cursor so a storage failure blocks cumulative ACK advancement.

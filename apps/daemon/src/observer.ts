@@ -434,12 +434,11 @@ export class NativeObserver {
         isRemote,
         collectOne: (id) => this.collectSession(id, catalogReady),
         flushNativeIfPending: flushNativePostCatalog,
-        onLongFailing: (sessionId, attempts) => {
+        onLongFailing: (session, attempts, { code, nextRetryMs }) =>
           this.log.warn(
-            { session: sessionId, attempts },
+            { session, attempts, code, nextRetryMs },
             'pier.events.pending_backfill_repeated_failure',
-          );
-        },
+          ),
       });
       this.hasRemainingBackfill = backfillResult.hasRemaining;
       this.backfillNextRetryAt = backfillResult.nextRetryAt;
@@ -535,7 +534,12 @@ export class NativeObserver {
         ),
     });
   }
-  private async collectSession(id: string, catalogReady = false): Promise<boolean> {
+  private async collectSession(
+    id: string,
+    catalogReady = false,
+  ): Promise<{ ok: true } | { ok: false; code: string }> {
+    const fenceBlocked = () =>
+      this.closed ? ({ ok: true } as const) : ({ ok: false, code: 'visibility_fence' } as const);
     try {
       const started = performance.now();
       const work = await this.store.historyWork(id);
@@ -554,14 +558,10 @@ export class NativeObserver {
           }
         },
       );
-      if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
-      if (catalogReady) {
-        const alreadyKnown = await this.store.known(id);
-        if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
-        if (!alreadyKnown) {
-          await this.store.upsertCatalogSession(detail.session);
-          if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return this.closed;
-        }
+      if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return fenceBlocked();
+      if (catalogReady && !(await this.store.known(id))) {
+        await this.store.upsertCatalogSession(detail.session);
+        if (!this.isWriteFenceValid(fence, id, detail.session.cwd)) return fenceBlocked();
       }
       await this.store.detail(detail, history, work);
       this.log.debug(
@@ -575,10 +575,11 @@ export class NativeObserver {
         },
         'pier.events.observe',
       );
-      return true;
+      return { ok: true };
     } catch (error) {
-      this.log.debug({ session: id, code: failureCode(error) }, 'pier.events.session_unavailable');
-      return false;
+      const code = failureCode(error);
+      this.log.debug({ session: id, code }, 'pier.events.session_unavailable');
+      return { ok: false, code };
     }
   }
   async close() {

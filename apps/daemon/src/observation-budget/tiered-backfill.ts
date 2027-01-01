@@ -1,15 +1,28 @@
 import type { EventStoreWave8Bridge } from '../storage/observation/pending-tiers.ts';
 import type { PendingSessionEntry, PendingObservationTier } from '../storage/event-types.ts';
+import {
+  LONG_FAILING_ATTEMPT_THRESHOLD,
+  nextBackfillDelayMs,
+  normalizeCollectOutcome,
+  shouldWarnLongFailingBackfill,
+  type CollectSessionOutcome,
+} from './backfill-failure-policy.ts';
 
-const FAILURE_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 60_000, 300_000] as const;
 const MAX_BACKOFF_ENTRIES = 2_048;
 const MAX_PAGE_LIMIT = 64;
-const LONG_FAILING_ATTEMPT_THRESHOLD = 3;
 
 interface TierFailureEntry {
   attempts: number;
   until: number;
   lastFailedAt: number;
+  code: string;
+  generation?: number;
+  contentRevision?: string;
+}
+
+export interface LongFailingBackfillDetail {
+  code: string;
+  nextRetryMs: number;
 }
 
 export interface TieredBackfillDiagnostics {
@@ -28,9 +41,9 @@ export interface TieredBackfillPassContext {
   isClosed: () => boolean;
   hasUrgentWork: () => boolean;
   isRemote: (id: string) => boolean;
-  collectOne: (id: string) => Promise<boolean>;
+  collectOne: (id: string) => Promise<CollectSessionOutcome>;
   flushNativeIfPending: () => Promise<void>;
-  onLongFailing?: (sessionId: string, attempts: number) => void;
+  onLongFailing?: (sessionId: string, attempts: number, detail: LongFailingBackfillDetail) => void;
 }
 
 export interface TieredBackfillPassResult {
@@ -62,19 +75,45 @@ export class TieredPendingBackfill {
     this.retryAfter.delete(id);
   }
 
-  recordFailure(id: string, now: number): { until: number; attempts: number } {
+  recordFailure(
+    id: string,
+    now: number,
+    options?: { code?: string; generation?: number; contentRevision?: string },
+  ): {
+    until: number;
+    delayMs: number;
+    attempts: number;
+    code: string;
+    shouldWarn: boolean;
+  } {
     const prev = this.retryAfter.get(id);
+    const code = options?.code || 'unknown';
     const attempts = (prev?.attempts ?? 0) + 1;
-    const delayMs =
-      FAILURE_BACKOFF_SCHEDULE_MS[Math.min(attempts - 1, FAILURE_BACKOFF_SCHEDULE_MS.length - 1)]!;
+    const delayMs = nextBackfillDelayMs(attempts, code);
     const until = now + delayMs;
+    const shouldWarn = shouldWarnLongFailingBackfill(attempts, prev?.code, code);
     this.retryAfter.delete(id);
-    this.retryAfter.set(id, { attempts, until, lastFailedAt: now });
+    this.retryAfter.set(id, {
+      attempts,
+      until,
+      lastFailedAt: now,
+      code,
+      ...(options?.generation !== undefined && { generation: options.generation }),
+      ...(options?.contentRevision !== undefined && { contentRevision: options.contentRevision }),
+    });
     if (this.retryAfter.size > MAX_BACKOFF_ENTRIES) {
       const oldest = this.retryAfter.keys().next().value;
       if (oldest !== undefined) this.retryAfter.delete(oldest);
     }
-    return { until, attempts };
+    return { until, delayMs, attempts, code, shouldWarn };
+  }
+
+  private hasEntryMutatedSinceFailure(entry: PendingSessionEntry, prev: TierFailureEntry): boolean {
+    if (prev.generation !== undefined && entry.generation !== prev.generation) return true;
+    if (prev.contentRevision !== undefined && entry.contentRevision !== prev.contentRevision) {
+      return true;
+    }
+    return false;
   }
 
   diagnostics(): TieredBackfillDiagnostics {
@@ -137,7 +176,9 @@ export class TieredPendingBackfill {
           continue;
         }
         const backoff = this.retryAfter.get(entry.id);
-        if (backoff && backoff.until > now) {
+        if (backoff && this.hasEntryMutatedSinceFailure(entry, backoff)) {
+          this.retryAfter.delete(entry.id);
+        } else if (backoff && backoff.until > now) {
           noteRetry(backoff.until);
           advanceCursor(entry.id);
           continue;
@@ -148,14 +189,21 @@ export class TieredPendingBackfill {
           break;
         }
         advanceCursor(entry.id);
-        const ok = await ctx.collectOne(entry.id);
-        if (ok) {
+        const outcome = normalizeCollectOutcome(await ctx.collectOne(entry.id));
+        if (outcome.ok) {
           this.recordSuccess(entry.id);
         } else {
-          const failure = this.recordFailure(entry.id, Date.now());
+          const failure = this.recordFailure(entry.id, Date.now(), {
+            code: outcome.code,
+            generation: entry.generation,
+            contentRevision: entry.contentRevision,
+          });
           noteRetry(failure.until);
-          if (failure.attempts >= LONG_FAILING_ATTEMPT_THRESHOLD) {
-            ctx.onLongFailing?.(entry.id, failure.attempts);
+          if (failure.shouldWarn) {
+            ctx.onLongFailing?.(entry.id, failure.attempts, {
+              code: failure.code,
+              nextRetryMs: failure.delayMs,
+            });
           }
         }
         processed += 1;
@@ -312,7 +360,9 @@ export class TieredPendingBackfill {
             continue;
           }
           const backoff = this.retryAfter.get(entry.id);
-          if (backoff && backoff.until > now) {
+          if (backoff && this.hasEntryMutatedSinceFailure(entry, backoff)) {
+            this.retryAfter.delete(entry.id);
+          } else if (backoff && backoff.until > now) {
             noteRetry(backoff.until);
             cursor = entry.id;
             this.backgroundCursorBySource.set(source, cursor);
@@ -332,14 +382,21 @@ export class TieredPendingBackfill {
           }
           cursor = entry.id;
           this.backgroundCursorBySource.set(source, cursor);
-          const ok = await ctx.collectOne(entry.id);
-          if (ok) {
+          const outcome = normalizeCollectOutcome(await ctx.collectOne(entry.id));
+          if (outcome.ok) {
             this.recordSuccess(entry.id);
           } else {
-            const failure = this.recordFailure(entry.id, Date.now());
+            const failure = this.recordFailure(entry.id, Date.now(), {
+              code: outcome.code,
+              generation: entry.generation,
+              contentRevision: entry.contentRevision,
+            });
             noteRetry(failure.until);
-            if (failure.attempts >= LONG_FAILING_ATTEMPT_THRESHOLD) {
-              ctx.onLongFailing?.(entry.id, failure.attempts);
+            if (failure.shouldWarn) {
+              ctx.onLongFailing?.(entry.id, failure.attempts, {
+                code: failure.code,
+                nextRetryMs: failure.delayMs,
+              });
             }
           }
           processed += 1;
@@ -392,9 +449,9 @@ export async function runObserverPendingBackfillPass(input: {
   isClosed: () => boolean;
   hasUrgentWork: () => boolean;
   isRemote: (id: string) => boolean;
-  collectOne: (id: string) => Promise<boolean>;
+  collectOne: (id: string) => Promise<CollectSessionOutcome>;
   flushNativeIfPending: () => Promise<void>;
-  onLongFailing?: (sessionId: string, attempts: number) => void;
+  onLongFailing?: (sessionId: string, attempts: number, detail: LongFailingBackfillDetail) => void;
 }): Promise<{ hasRemaining: boolean; nextRetryAt?: number }> {
   const { resolveWave8EventBridge } = await import('../storage/observation/pending-tiers.ts');
   const { runBoundedBackfillPass } = await import('../observer-backfill.ts');

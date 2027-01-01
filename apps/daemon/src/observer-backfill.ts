@@ -1,5 +1,10 @@
 import type { FastifyBaseLogger } from 'fastify';
 import { PierError, normalizeSourceIssueSeverity, type SourceIssue } from '@ai-pier/core';
+import {
+  nextBackfillDelayMs,
+  normalizeCollectOutcome,
+  type CollectSessionOutcome,
+} from './observation-budget/backfill-failure-policy.ts';
 
 export const DEFAULT_MAX_PENDING_BACKFILL_PER_PASS = 8;
 export const DEFAULT_MAX_PENDING_BACKFILL_MS = 1_500;
@@ -8,7 +13,6 @@ export const DEFAULT_MAX_HINTS_BUDGET_MS = 1_500;
 export const DEFAULT_COLLECT_SESSION_TIMEOUT_MS = 15_000;
 export const DEFAULT_BACKFILL_YIELD_MS = 250;
 
-const FAILURE_BACKOFF_SCHEDULE_MS = [5_000, 15_000, 60_000, 300_000] as const;
 const MAX_BACKOFF_ENTRIES = 2_048;
 
 export interface NativeObserverOptions {
@@ -118,7 +122,7 @@ export interface BoundedHintPassContext {
   isClosed: () => boolean;
   isRemote: (id: string) => boolean;
   isKnown: (id: string) => Promise<boolean> | boolean;
-  collectOne: (id: string) => Promise<boolean>;
+  collectOne: (id: string) => Promise<CollectSessionOutcome>;
   hasPendingExclusion: (id: string) => boolean;
   flushNativeInline: () => Promise<void>;
 }
@@ -176,7 +180,7 @@ export async function runBoundedPostCatalogHints(ctx: {
   budget: HintPassBudget;
   isClosed: () => boolean;
   isRemote: (id: string) => boolean;
-  collectOne: (id: string) => Promise<boolean>;
+  collectOne: (id: string) => Promise<CollectSessionOutcome>;
   flushNative: () => Promise<void>;
 }): Promise<boolean> {
   for (let i = 0; i < ctx.postCatalogHints.length; i += 1) {
@@ -218,7 +222,7 @@ export async function reconcileUnknownHints(ctx: {
   isKnown: (id: string) => Promise<boolean> | boolean;
   hasPendingExclusion: (id: string) => boolean;
   upsertHintedSession: (id: string) => Promise<'upserted' | 'excluded' | 'stale' | 'missing'>;
-  collectOne: (id: string) => Promise<boolean>;
+  collectOne: (id: string) => Promise<CollectSessionOutcome>;
 }): Promise<{
   aborted: boolean;
   hasUnknownHint: boolean;
@@ -371,11 +375,10 @@ export class PendingBackfillScheduler {
     this.retryAfter.delete(id);
   }
 
-  recordFailure(id: string, now: number): number {
+  recordFailure(id: string, now: number, code = 'unknown'): number {
     const prev = this.retryAfter.get(id);
     const attempts = (prev?.attempts ?? 0) + 1;
-    const delayMs =
-      FAILURE_BACKOFF_SCHEDULE_MS[Math.min(attempts - 1, FAILURE_BACKOFF_SCHEDULE_MS.length - 1)]!;
+    const delayMs = nextBackfillDelayMs(attempts, code);
     const until = now + delayMs;
     this.retryAfter.delete(id);
     this.retryAfter.set(id, { attempts, until });
@@ -513,7 +516,7 @@ export interface BackfillPassContext {
   maxBudgetMs: number;
   isClosed: () => boolean;
   hasUrgentWork: () => boolean;
-  collectOne: (id: string) => Promise<boolean>;
+  collectOne: (id: string) => Promise<CollectSessionOutcome>;
   flushNativeIfPending: () => Promise<void>;
 }
 
@@ -543,11 +546,11 @@ export async function runBoundedBackfillPass(
       break;
     }
     ctx.scheduler.advanceCursor(id);
-    const ok = await ctx.collectOne(id);
-    if (ok) {
+    const outcome = normalizeCollectOutcome(await ctx.collectOne(id));
+    if (outcome.ok) {
       ctx.scheduler.recordSuccess(id);
     } else {
-      const retryAt = ctx.scheduler.recordFailure(id, Date.now());
+      const retryAt = ctx.scheduler.recordFailure(id, Date.now(), outcome.code);
       if (nextRetryAt === undefined || retryAt < nextRetryAt) {
         nextRetryAt = retryAt;
       }
