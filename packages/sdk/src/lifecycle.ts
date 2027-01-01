@@ -164,6 +164,13 @@ export function createPierLifecycle<Snapshot, Catalog>(
       data: await read(id, { ...options, signal }),
     }));
   }
+  function promptsOptions(id: string) {
+    const read = source.readPrompts?.bind(source);
+    if (!read) throw new Error('This pier source has no prompt index reader');
+    return readQuery(keys.prompts(id), 'prompts', id, async (signal) => ({
+      data: await read(id, { signal }),
+    }));
+  }
   function toolBodyOptions(id: string, reference: ToolBodyRef) {
     const read = source.readToolBody?.bind(source);
     if (!read) throw new Error('This pier source has no tool detail reader');
@@ -579,6 +586,7 @@ export function createPierLifecycle<Snapshot, Catalog>(
     catalogOptions,
     detailOptions,
     historyOptions,
+    promptsOptions,
     toolBodyOptions,
     liveOptions,
     operationOptions,

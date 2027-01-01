@@ -65,7 +65,6 @@ test('thread header production files stay within their line budgets', () => {
   const budgets: Record<string, number> = {
     'AdaptiveSurface.tsx': 200,
     'ThreadHeader.tsx': 220,
-    'OutlineFab.tsx': 80,
     'SessionThreadPane.tsx': 420,
     'Thread.tsx': 400,
     'ShareDialog.tsx': 420,
@@ -75,7 +74,6 @@ test('thread header production files stay within their line budgets', () => {
     'thread-header/SessionHeaderIdentity.tsx': 170,
     'thread-header/SessionMenu.tsx': 300,
     'thread-header/SessionInfoList.tsx': 130,
-    'thread-header/OutlineList.tsx': 140,
     'thread-header/useHeaderDensity.ts': 90,
     'thread-header/header.css': 320,
   };

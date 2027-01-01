@@ -17,14 +17,27 @@ export function useTranscriptHistory(
       ),
     [cache, historyOptions],
   );
-  const { sessionId, page, loadingEarlier, error } = useSyncExternalStore(
+  const { sessionId, page, loadingEarlier, detached, jumping, error } = useSyncExternalStore(
     view.subscribe,
     view.getSnapshot,
   );
   useLayoutEffect(() => view.replaceHead(head), [view, head]);
-  if (sessionId !== head?.session.id) return { page: head, earlier: undefined };
+  if (sessionId !== head?.session.id) {
+    return {
+      page: head,
+      earlier: undefined,
+      detached: false,
+      jumping: false,
+      jumpAroundTurn: view.jumpAroundTurn,
+      resetToLatest: view.resetToLatest,
+    };
+  }
   return {
     page,
+    detached: Boolean(detached),
+    jumping: Boolean(jumping),
+    jumpAroundTurn: view.jumpAroundTurn,
+    resetToLatest: view.resetToLatest,
     earlier: page?.history?.before
       ? {
           load: view.loadEarlier,

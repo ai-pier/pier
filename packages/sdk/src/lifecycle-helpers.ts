@@ -17,8 +17,9 @@ export function pierQueryKeys(scope: string) {
       if (toolBodies) return [...key, recentTurns ?? null, toolBodies] as const;
       return recentTurns === undefined ? key : ([...key, recentTurns] as const);
     },
-    history: (id: string, { before, turns, toolBodies }: HistoryRequest) =>
-      [...session(id), 'history', turns, before, toolBodies] as const,
+    history: (id: string, { before, aroundTurn, turns, toolBodies }: HistoryRequest) =>
+      [...session(id), 'history', turns, before ?? null, aroundTurn ?? null, toolBodies] as const,
+    prompts: (id: string) => [...session(id), 'prompts'] as const,
     toolBody: (id: string, { turnId, itemId, revision }: ToolBodyRef) =>
       [...session(id), 'tool-body', turnId, itemId, revision] as const,
     live: (id: string) => [...session(id), 'live'] as const,

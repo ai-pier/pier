@@ -21,6 +21,7 @@ import type {
   ProviderWireApi,
 } from './index.ts';
 import type { ActivePlan } from './timeline.ts';
+import type { SessionPromptEntry } from './session-prompts.ts';
 import type { QueuedMessage, QueuedMessageSender, QueuedMessageSenderKind } from './queue.ts';
 export type { QueuedMessage, QueuedMessageSender, QueuedMessageSenderKind };
 import type {
@@ -72,23 +73,33 @@ export interface AdapterDetailReadOptions extends DetailReadOptions {
    */
   proseOnly?: boolean;
 }
-export interface HistoryRequest extends TranscriptReadOptions {
+export interface AdapterHistoryRequest extends TranscriptReadOptions {
   turns: number;
   before: string;
+}
+export interface HistoryRequest extends TranscriptReadOptions {
+  turns: number;
+  before?: string;
+  aroundTurn?: string;
 }
 export interface TranscriptPage {
   /** Latest structured checklist in the source snapshot, selected before windowing. */
   latestPlan?: ActivePlan;
   messages: Message[];
   turns?: TurnSummary[];
-  /** The next exclusive cursor toward older history, issued by the source. */
-  history?: { before?: string };
+  /** Exclusive cursor toward older history (`before`) and optional detached-window marker (`after`). */
+  history?: { before?: string; after?: string };
 }
 export interface HistoryPage extends TranscriptPage {
   sessionId: string;
 }
 export interface NativeHistoryPage extends TranscriptPage {
   source: Pick<NativeSession, 'nativeId' | 'cwd'>;
+}
+export interface NativeSessionPrompts {
+  source: Pick<NativeSession, 'nativeId' | 'cwd'>;
+  prompts: SessionPromptEntry[];
+  truncated?: boolean;
 }
 export interface TurnDelivery {
   mode: 'steer' | 'queue';
@@ -319,7 +330,9 @@ export interface Adapter {
   lookup(nativeId: string): Promise<NativeSession>;
   read(nativeId: string, options?: AdapterDetailReadOptions): Promise<NativeDetail>;
   readObserved?(nativeId: string, request: HistoryObservationRequest): Promise<NativeObservation>;
-  readHistory?(nativeId: string, options: HistoryRequest): Promise<NativeHistoryPage>;
+  readHistory?(nativeId: string, options: AdapterHistoryRequest): Promise<NativeHistoryPage>;
+  /** Optional lightweight prompt index reader avoiding full history pagination. */
+  readPrompts?(nativeId: string): Promise<NativeSessionPrompts>;
   readToolBody?(nativeId: string, ref: ToolBodyRef): Promise<NativeToolBody>;
   replyModels?(nativeId: string, options?: { refresh?: boolean }): Promise<ReplyModels>;
   send(

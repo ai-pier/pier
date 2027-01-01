@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { chromium } from 'playwright';
-import { PierError } from '../packages/core/src/index.ts';
+import { extractPromptCandidates, PierError } from '../packages/core/src/index.ts';
 import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
@@ -112,6 +112,22 @@ test(
           messages: pageShortLatest.messages,
           turns: pageShortLatest.turns,
           history: { before: 'c-page-1' },
+        };
+      },
+      async readPrompts(id) {
+        const source = id === longAId ? sessionA : id === longBId ? sessionB : sessionShort;
+        const allMessages =
+          id === longAId
+            ? [...pageA1.messages, ...pageA2.messages, ...pageA3.messages]
+            : id === longBId
+              ? [...pageB1.messages, ...pageB2.messages]
+              : [...pageShortEarlier.messages, ...pageShortLatest.messages];
+        return {
+          source,
+          prompts: extractPromptCandidates(allMessages).map((item, idx) => ({
+            ...item,
+            seq: idx + 1,
+          })),
         };
       },
       async readHistory(id, options) {

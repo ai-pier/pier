@@ -48,11 +48,11 @@
   .thread-head-meta .activity {
     font-size: 11px;
   }
-  .outline-fab,
   .transcript-shell .jump-latest {
     position: absolute;
-    height: 44px;
+    height: 40px;
     bottom: 12px;
+    right: 12px;
     padding: 0 12px;
     border: 1px solid var(--border-default);
     border-radius: var(--radius-pill);
@@ -63,19 +63,7 @@
     font-weight: 500;
     z-index: 10;
   }
-  .outline-fab {
-    right: 12px;
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-  .transcript-shell:has(.outline-fab) .jump-latest {
-    left: auto;
-    right: 118px;
-    transform: none;
-  }
-  .transcript-shell:has(.outline-fab) .transcript,
   .transcript-shell:has(.jump-latest) .transcript {
-    padding-bottom: 96px;
+    padding-bottom: 72px;
   }
 }

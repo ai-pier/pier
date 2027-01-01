@@ -1,4 +1,5 @@
 @import './session-menu.css';
+@import '../navigator/navigator.css';
 
 .thread-head {
   --pier-header-control-height: 28px;

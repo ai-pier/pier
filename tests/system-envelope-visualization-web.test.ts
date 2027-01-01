@@ -280,7 +280,6 @@ async function mountPage(
 ) {
   const fabsHtml = opts.withMobileFabs
     ? `
-      <button type="button" class="outline-fab" data-testid="outline-fab">目录</button>
       <button type="button" class="jump-latest" data-testid="jump-latest">↓ 回到最新</button>
     `
     : '';
@@ -523,13 +522,11 @@ test(
     const expandBtn = mobilePage.locator(
       '[data-message-id="m-long-2"] [data-testid="user-bubble-expand"]',
     );
-    const outlineFab = mobilePage.getByTestId('outline-fab');
     const jumpLatest = mobilePage.getByTestId('jump-latest');
     await expandBtn.waitFor();
-    await outlineFab.waitFor();
     await jumpLatest.waitFor();
 
-    // Case A: scrolled all the way to bottom — verify zero overlap with both FABs
+    // Case A: scrolled all the way to bottom — verify zero overlap with jump-latest
     await mobilePage.locator('#scroller').evaluate((el) => {
       el.scrollTop = el.scrollHeight;
     });
@@ -537,52 +534,38 @@ test(
       const expand = document
         .querySelector('[data-message-id="m-long-2"] [data-testid="user-bubble-expand"]')!
         .getBoundingClientRect();
-      const fab = document.querySelector('[data-testid="outline-fab"]')!.getBoundingClientRect();
       const jump = document.querySelector('[data-testid="jump-latest"]')!.getBoundingClientRect();
       return {
         expand: { left: expand.left, right: expand.right, top: expand.top, bottom: expand.bottom },
-        fab: { left: fab.left, right: fab.right, top: fab.top, bottom: fab.bottom },
         jump: { left: jump.left, right: jump.right, top: jump.top, bottom: jump.bottom },
       };
     });
-    assert.equal(
-      rectsOverlap(bottomRects.expand, bottomRects.fab),
-      false,
-      `bottom expand overlaps outline-fab: ${JSON.stringify(bottomRects)}`,
-    );
     assert.equal(
       rectsOverlap(bottomRects.expand, bottomRects.jump),
       false,
       `bottom expand overlaps jump-latest: ${JSON.stringify(bottomRects)}`,
     );
 
-    // Case B: mid-scroll where expandBtn shares the exact same Y band as outline-fab & jump-latest
+    // Case B: mid-scroll where expandBtn shares the exact same Y band as jump-latest
     await mobilePage.evaluate(() => {
       const scroller = document.getElementById('scroller')!;
       const btn = document.querySelector(
         '[data-message-id="m-long-2"] [data-testid="user-bubble-expand"]',
       )!;
-      const fab = document.querySelector('[data-testid="outline-fab"]')!;
-      const deltaY = btn.getBoundingClientRect().top - fab.getBoundingClientRect().top;
+      const jump = document.querySelector('[data-testid="jump-latest"]')!;
+      const deltaY = btn.getBoundingClientRect().top - jump.getBoundingClientRect().top;
       scroller.scrollTop += deltaY;
     });
     const alignedRects = await mobilePage.evaluate(() => {
       const expand = document
         .querySelector('[data-message-id="m-long-2"] [data-testid="user-bubble-expand"]')!
         .getBoundingClientRect();
-      const fab = document.querySelector('[data-testid="outline-fab"]')!.getBoundingClientRect();
       const jump = document.querySelector('[data-testid="jump-latest"]')!.getBoundingClientRect();
       return {
         expand: { left: expand.left, right: expand.right, top: expand.top, bottom: expand.bottom },
-        fab: { left: fab.left, right: fab.right, top: fab.top, bottom: fab.bottom },
         jump: { left: jump.left, right: jump.right, top: jump.top, bottom: jump.bottom },
       };
     });
-    assert.equal(
-      rectsOverlap(alignedRects.expand, alignedRects.fab),
-      false,
-      `mid-scroll expand overlaps outline-fab: ${JSON.stringify(alignedRects)}`,
-    );
     assert.equal(
       rectsOverlap(alignedRects.expand, alignedRects.jump),
       false,

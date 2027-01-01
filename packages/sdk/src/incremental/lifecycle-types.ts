@@ -9,6 +9,7 @@ import type {
   Operation,
   PierObservation,
   SessionList,
+  SessionPromptsResponse,
   ToolBody,
   ToolBodyRef,
 } from '@ai-pier/core';
@@ -20,6 +21,7 @@ export type LifecycleReadResource =
   | 'catalog'
   | 'detail'
   | 'history'
+  | 'prompts'
   | 'tool-body'
   | 'live'
   | 'conversation'
@@ -33,6 +35,7 @@ export interface PierLifecycleSource<Snapshot = Detail, Catalog = SessionList> {
   ): Promise<CatalogDeltaResponse | CatalogFullSyncResponse>;
   read(id: string, options: LifecycleReadOptions & DetailReadOptions): Promise<Snapshot>;
   readHistory?(id: string, options: LifecycleReadOptions & HistoryRequest): Promise<HistoryPage>;
+  readPrompts?(id: string, options: LifecycleReadOptions): Promise<SessionPromptsResponse>;
   readToolBody?(id: string, ref: ToolBodyRef, options: LifecycleReadOptions): Promise<ToolBody>;
   readLive?(id: string, options: LifecycleReadOptions): Promise<LiveConversation>;
   operation?(id: string, options: LifecycleReadOptions): Promise<Operation>;

@@ -638,6 +638,7 @@ test(
                 navInfo.buttons < 60,
                 `virtualized OutlineList should mount bounded buttons (got ${navInfo.buttons})`,
               );
+              await page.getByTestId('navigator-sort-toggle').click();
               await nav.locator('button').first().click();
               await page.waitForTimeout(250);
               const landedTurn1 = await page.evaluate(() =>
@@ -946,6 +947,7 @@ test(
       void events.publishHints(new Map([[fullId, 'messages']]));
     }, 20);
     try {
+      await page.getByTestId('navigator-sort-toggle').click();
       await nav.locator('button').first().click();
       await page.waitForFunction(
         () => Boolean(document.querySelector('[data-message-id="w8-u-1"]')),

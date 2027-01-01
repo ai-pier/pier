@@ -32,6 +32,7 @@ import {
   type Session,
   type SessionArtifact,
   type SessionList,
+  type SessionPromptsResponse,
   type ToolBodyRef,
 } from '@ai-pier/core';
 import { PierService, type Binding, type PierServiceOptions } from '@ai-pier/core/service';
@@ -54,6 +55,7 @@ import {
   latestPlanSchema,
   liveSchema,
   localSessionId,
+  sessionPromptsSchema,
   sessionSchema,
   type sendPolicySchema,
   toolBodySchema,
@@ -173,7 +175,8 @@ export class FederatedService extends PierService {
     const page = historyPageSchema.parse(
       await this.hub.call(ref.device, 'history', {
         id: ref.session,
-        before: options.before,
+        ...(options.before !== undefined && { before: options.before }),
+        ...(options.aroundTurn !== undefined && { aroundTurn: options.aroundTurn }),
         turns: options.turns,
         ...(this.hub.supportsLazyToolBodies(ref.device) &&
           options.toolBodies && { toolBodies: options.toolBodies }),
@@ -182,6 +185,16 @@ export class FederatedService extends PierService {
     if (page.sessionId !== ref.session)
       throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
     return { ...page, sessionId: id };
+  }
+  override async readPrompts(id: string): Promise<SessionPromptsResponse> {
+    if (!parseRemote(id)) return super.readPrompts(id);
+    const ref = await this.device(id);
+    const result = sessionPromptsSchema.parse(
+      await this.hub.call(ref.device, 'prompts', { id: ref.session }),
+    ) as SessionPromptsResponse;
+    if (result.sessionId !== ref.session)
+      throw new PierError('source_identity_mismatch', '远程设备返回了其他会话。', 502);
+    return { ...result, sessionId: id };
   }
   override async readToolBody(id: string, ref: ToolBodyRef) {
     if (!parseRemote(id)) return super.readToolBody(id, ref);

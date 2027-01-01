@@ -1,17 +1,14 @@
 import { PluginSlot, usePlugins } from './plugin-host.ts';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
-  historyLimits,
   maintenanceLabel,
   mergeCatalogSessionMetadata,
   resolveReadableSessionWatermark,
   type ParsedSessionMention,
 } from '@ai-pier/core';
 import { applyLiveConversation } from '@ai-pier/core/live';
-import { isPierAccessDenied } from '@ai-pier/sdk/lifecycle';
 import { SubmissionHandoff } from './SubmissionHandoff.tsx';
-import { useDirectSessionSend } from './useSessionSend.ts';
 import { useTranscriptHistory } from './useTranscriptHistory.ts';
 import { Approvals } from './Approvals.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
@@ -23,23 +20,22 @@ import { useSessionMessageJump } from './useSessionMessageJump.ts';
 import { useMobileViewport } from './thread-header/useHeaderDensity.ts';
 import { useSessionRenameDialog } from './thread-header/useSessionRenameDialog.tsx';
 import { jumpToPending } from './thread-header/jumpToPending.ts';
-import { ThreadHeader, Transcript, userPrompts } from './Thread.tsx';
+import { ThreadHeader, Transcript } from './Thread.tsx';
+import { ConversationNavigatorDrawer } from './navigator/ConversationNavigatorDrawer.tsx';
+import { useConversationNavigator } from './navigator/useConversationNavigator.ts';
 import { useThreadVisibility } from './thread-window/visibility-context.ts';
 import { SessionThreadFallback } from './thread-window/SessionThreadFallback.tsx';
 import { useThreadMessageActions } from './workspace/useThreadMessageActions.tsx';
 import { usePaneReadReporter } from './workspace/reading-coordinator.ts';
 import { PluginSidePaneTriggers } from './PluginSidePaneTriggers.tsx';
 import { isSessionAttentionDismissed } from './orchestration.ts';
-import { problem, isStaleNetworkFailure, isDeviceOffline } from './environment.ts';
+import { problem } from './environment.ts';
+import { useDeferredSecondaryReady } from './session-switch-scheduler.ts';
 import {
-  useCancelStaleSessionQueries,
-  useDeferredSecondaryReady,
-} from './session-switch-scheduler.ts';
-import {
-  applyOfflineDetailProjection,
-  buildHandoffSession,
-  buildMetadataDriftKey,
   countOtherAttentionSessions,
+  useThreadDirectSend,
+  useThreadHandoff,
+  useThreadSessionData,
 } from './session-thread-pane-helpers.ts';
 import type {
   DemoSource,
@@ -73,6 +69,7 @@ export function SessionThreadPane({
   onManageProviders,
   onSwitchRuntime,
   onPreviewSession,
+  onSelectSession,
   onOpenFile,
   sidePaneTriggers,
   sidePanePluginMenu,
@@ -93,69 +90,47 @@ export function SessionThreadPane({
   const hostVisible = useThreadVisibility();
   const paneVisible = visible ?? hostVisible;
 
-  const detail = useQuery({
-    ...lifecycle.detailOptions(selected, {
-      recentTurns: historyLimits.recentTurns,
-      toolBodies: 'on-demand',
-    }),
-    staleTime: 5_000,
-    enabled: !!selected && paneVisible,
-  });
-  // Strict session-id ownership guard prevents any stale cross-session bleed during rapid switches.
-  const ownedDetailData =
-    detail.data && detail.data.session.id === selected ? detail.data : undefined;
-  const liveEnabled = !!selected && paneVisible && !!ownedDetailData?.liveVersion;
-  const live = useQuery({ ...lifecycle.liveOptions(selected), enabled: liveEnabled });
-  useCancelStaleSessionQueries(cache, lifecycle, selected);
-
-  const forbidden = isPierAccessDenied(detail.error) || isPierAccessDenied(live.error);
-  const head = forbidden ? undefined : ownedDetailData;
-  const listed = !forbidden
-    ? catalogSessions.find((session) => session.id === selected)
-    : undefined;
-  const metadataDriftKey = buildMetadataDriftKey(
-    selected,
-    catalogData?.catalog?.revision,
-    listed,
+  const {
+    detail,
+    live,
+    forbidden,
     head,
+    listed,
+    offline,
+    current,
+    stale,
+    transportError,
+    suppressNetworkError,
+  } = useThreadSessionData({
+    selected,
+    paneVisible,
+    disconnected,
+    catalogSessions,
+    catalogRevision: catalogData?.catalog?.revision,
+    lifecycle,
+    cache,
+  });
+  const { page, earlier, detached, jumpAroundTurn, resetToLatest } = useTranscriptHistory(
+    head,
+    lifecycle.historyOptions,
   );
-  const invalidatedMetadataDriftRef = useRef<string | undefined>(undefined);
-  useEffect(() => {
-    if (
-      !paneVisible ||
-      !metadataDriftKey ||
-      invalidatedMetadataDriftRef.current === metadataDriftKey
-    )
-      return;
-    invalidatedMetadataDriftRef.current = metadataDriftKey;
-    void cache.invalidateQueries({ queryKey: lifecycle.keys.detail(selected) });
-  }, [cache, lifecycle.keys, metadataDriftKey, paneVisible, selected]);
-  const offline = !!(
-    listed?.device?.online === false ||
-    isDeviceOffline(detail.error) ||
-    isDeviceOffline(live.error)
-  );
-  const current = useMemo(() => applyOfflineDetailProjection(head, offline), [head, offline]);
-  const stale = !!detail.error || offline;
-  const transportError = detail.error ?? live.error;
-  const suppressNetworkError = isStaleNetworkFailure(disconnected, !!current, transportError);
-  const { page, earlier } = useTranscriptHistory(head, lifecycle.historyOptions);
   const transcript = useMemo(
     () =>
       current &&
       page &&
       applyLiveConversation(
-        {
-          ...current,
-          messages: page.messages,
-          turns: page.turns,
-          history: page.history,
-        },
-        live.data,
+        { ...current, messages: page.messages, turns: page.turns, history: page.history },
+        detached ? undefined : live.data,
       ),
-    [current, page, live.data],
+    [current, page, detached, live.data],
   );
-  const { jump, jumpTo } = useSessionMessageJump({ selected, transcript, earlier, offline });
+  const { jump, jumpTo } = useSessionMessageJump({
+    selected,
+    transcript,
+    earlier,
+    jumpAroundTurn: offline ? undefined : jumpAroundTurn,
+    offline,
+  });
   const plugins = usePlugins();
   const pane = useRef<HTMLElement>(null);
   const [forkRequestSeq, setForkRequestSeq] = useState(0);
@@ -169,20 +144,32 @@ export function SessionThreadPane({
           ),
     [catalogSessions, dismissals, selected, plugins, onOpenSidebar, mobile],
   );
-  const prompts = useMemo(
-    () => (page ? userPrompts(page.messages, plugins.transform) : []),
-    [page?.messages, plugins],
-  );
-  const activeHandoff = initialHandoff?.sessionId === selected ? initialHandoff : undefined;
-  const handoffSession = useMemo(
-    () => (!current && !listed ? buildHandoffSession(selected, activeHandoff, isEn) : undefined),
-    [current, listed, activeHandoff, selected, isEn],
-  );
-  useEffect(() => {
-    if (activeHandoff && transcript?.messages.some((m) => m.role === 'user')) {
-      onClearHandoff?.();
-    }
-  }, [activeHandoff, transcript, onClearHandoff]);
+  const isThreadActive = Boolean(paneVisible && paneActive && current && transcript && !forbidden);
+  const secondaryReady = useDeferredSecondaryReady(selected, Boolean(current && transcript));
+  const navigator = useConversationNavigator({
+    sessionId: selected,
+    lifecycle,
+    messages: page?.messages,
+    hasEarlierHistory: Boolean(head?.history?.before),
+    secondaryReady,
+    paneVisible,
+    paneActive,
+    shortcutsActive,
+    mobile,
+    offline,
+    demo: Boolean(demo),
+    transform: plugins.transform,
+    jumpTo,
+  });
+  const { activeHandoff, handoffSession } = useThreadHandoff({
+    selected,
+    initialHandoff,
+    current,
+    listed,
+    transcript,
+    isEn,
+    onClearHandoff,
+  });
   const session = useMemo(
     () =>
       current?.session
@@ -202,34 +189,19 @@ export function SessionThreadPane({
     locale,
     isEn,
   });
-  const isThreadActive = Boolean(paneVisible && paneActive && current && transcript && !forbidden);
-  const secondaryReady = useDeferredSecondaryReady(selected, Boolean(current && transcript));
   useEffect(() => {
     if (secondaryReady && editorMarkdown && !deferRichEditor) prewarmMarkdownEditor();
   }, [secondaryReady, editorMarkdown, deferRichEditor]);
-  const readableWatermark =
-    resolveReadableSessionWatermark(current?.session) ??
-    resolveReadableSessionWatermark(listed) ??
-    '';
   usePaneReadReporter(readPaneId, {
     sessionId: selected,
-    watermark: readableWatermark,
+    watermark:
+      resolveReadableSessionWatermark(current?.session) ??
+      resolveReadableSessionWatermark(listed) ??
+      '',
     active: isThreadActive,
     priority: readPriority,
   });
-  const directSend = useDirectSessionSend(selected, api);
-  const sendDirectMessage = directSend.mutateAsync;
-  const sendThreadMessage = useCallback(
-    async (text: string) => {
-      if (!selected || !canReply) {
-        throw new Error(
-          isEn ? 'This session cannot accept replies right now.' : '当前会话暂不可回复。',
-        );
-      }
-      await sendDirectMessage({ requestId: crypto.randomUUID(), text });
-    },
-    [selected, canReply, isEn, sendDirectMessage],
-  );
+  const sendThreadMessage = useThreadDirectSend(selected, api, canReply, isEn);
 
   return (
     <main
@@ -248,18 +220,17 @@ export function SessionThreadPane({
         </p>
       )}
       <ThreadHeader
-        prompts={prompts}
         key={selected}
         client={api}
         session={session}
         detail={current}
         providerLabels={providerLabels}
+        {...navigator.headerProps}
         attentionDismissed={session ? isSessionAttentionDismissed(session, dismissals) : false}
         onDismissAttention={onDismissAttention ? (s) => onDismissAttention([s]) : undefined}
         attentionCount={attentionCount}
         onJumpToPending={() => jumpToPending(pane.current)}
         onManageProviders={onManageProviders}
-        onJump={jumpTo}
         showDevice={catalogSessions.some((item) => item.device)}
         onShare={onShare}
         onRename={demo ? undefined : renameDialog.openRename}
@@ -313,101 +284,113 @@ export function SessionThreadPane({
           }}
         />
       )}
-      {current && transcript ? (
-        <SubmissionHandoff
-          detail={transcript}
-          detailUpdatedAt={detail.dataUpdatedAt}
-          key={'submission-' + selected}
-        >
-          {(submissionView) => (
-            <>
-              <SessionCards
-                detail={transcript}
-                client={api}
-                catalog={catalogData}
-                canReply={current.access.mode === 'reply' && !stale}
-              >
-                <Transcript
-                  prompts={prompts}
-                  detail={transcript}
-                  submissionView={submissionView}
-                  initialSubmission={activeHandoff}
-                  canInterrupt={!stale && Boolean(transcript.interruptibleTurnId)}
-                  earlier={offline ? undefined : earlier}
-                  toolBodyLoader={toolBodyLoader}
-                  client={api}
-                  jump={jump}
-                  onJump={jumpTo}
-                  visible={paneVisible}
-                  onOpenMention={
-                    onPreviewSession
-                      ? (mention: ParsedSessionMention) => onPreviewSession(mention.sessionId)
-                      : undefined
-                  }
-                  onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
-                  messageActions={messageActions.flowProps}
-                  onTranscriptScroll={hostBridge?.onTranscriptScroll}
-                  registerScrollToBottom={hostBridge?.registerScrollToBottom}
-                />
-              </SessionCards>
-              {(current.canReview || !!current.approvals?.length) && !stale && (
-                <Approvals
-                  session={current.session}
-                  client={api}
-                  disabled={disconnected}
-                  cards={current.approvals}
-                  canFork={current.canFork === true && !(current.session.device && offline)}
-                  onFork={() => setForkRequestSeq((seq) => seq + 1)}
-                />
+      <div className="thread-body-split">
+        <div className="thread-body-main">
+          {current && transcript ? (
+            <SubmissionHandoff
+              detail={transcript}
+              detailUpdatedAt={detail.dataUpdatedAt}
+              key={'submission-' + selected}
+            >
+              {(submissionView) => (
+                <>
+                  <SessionCards
+                    detail={transcript}
+                    client={api}
+                    catalog={catalogData}
+                    canReply={current.access.mode === 'reply' && !stale}
+                  >
+                    <Transcript
+                      detail={transcript}
+                      submissionView={submissionView}
+                      initialSubmission={activeHandoff}
+                      canInterrupt={!stale && Boolean(transcript.interruptibleTurnId)}
+                      earlier={offline ? undefined : earlier}
+                      detached={detached}
+                      onResetToLatest={resetToLatest}
+                      {...navigator.railProps}
+                      toolBodyLoader={toolBodyLoader}
+                      client={api}
+                      jump={jump}
+                      visible={paneVisible}
+                      onOpenMention={
+                        onPreviewSession
+                          ? (mention: ParsedSessionMention) => onPreviewSession(mention.sessionId)
+                          : undefined
+                      }
+                      onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
+                      messageActions={messageActions.flowProps}
+                      onTranscriptScroll={hostBridge?.onTranscriptScroll}
+                      registerScrollToBottom={hostBridge?.registerScrollToBottom}
+                    />
+                  </SessionCards>
+                  {(current.canReview || !!current.approvals?.length) && !stale && (
+                    <Approvals
+                      session={current.session}
+                      client={api}
+                      disabled={disconnected}
+                      cards={current.approvals}
+                      canFork={current.canFork === true && !(current.session.device && offline)}
+                      onFork={() => setForkRequestSeq((seq) => seq + 1)}
+                    />
+                  )}
+                  <Composer
+                    id={selected}
+                    sendMode={sendMode}
+                    onChangeSendMode={onChangeSendMode}
+                    editorMarkdown={editorMarkdown}
+                    deferRichEditor={deferRichEditor}
+                    detail={transcript}
+                    sessions={catalogSessions}
+                    photosInThread={submissionView.photosInThread}
+                    canReview={current.canReview}
+                    stale={stale}
+                    offline={offline}
+                    connectionDisconnected={disconnected}
+                    externalForkRequestSeq={forkRequestSeq}
+                    operationOptions={lifecycle.operationOptions}
+                    client={api}
+                    shortcutsActive={shortcutsActive}
+                    onManageProviders={onManageProviders}
+                    onSwitchRuntime={onSwitchRuntime}
+                    onPreviewSession={onPreviewSession}
+                    onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
+                    aboveComposerContainer={hostBridge?.aboveComposerContainer}
+                    composerPlaceholder={hostBridge?.composerPlaceholder}
+                    onBeforeSend={hostBridge?.onBeforeSend}
+                    registerFocusComposer={hostBridge?.registerFocusComposer}
+                    example={
+                      demo && selected === demo.primarySessionId
+                        ? { text: demo.scenario.task, label: demo.scenario.action }
+                        : undefined
+                    }
+                  />
+                  {messageActions.bottomBar}
+                </>
               )}
-              <Composer
-                id={selected}
-                sendMode={sendMode}
-                onChangeSendMode={onChangeSendMode}
-                editorMarkdown={editorMarkdown}
-                deferRichEditor={deferRichEditor}
-                detail={transcript}
-                sessions={catalogSessions}
-                photosInThread={submissionView.photosInThread}
-                canReview={current.canReview}
-                stale={stale}
-                offline={offline}
-                connectionDisconnected={disconnected}
-                externalForkRequestSeq={forkRequestSeq}
-                operationOptions={lifecycle.operationOptions}
-                client={api}
-                shortcutsActive={shortcutsActive}
-                onManageProviders={onManageProviders}
-                onSwitchRuntime={onSwitchRuntime}
-                onPreviewSession={onPreviewSession}
-                onOpenFile={onOpenFile ? (ref) => onOpenFile(selected, ref) : undefined}
-                aboveComposerContainer={hostBridge?.aboveComposerContainer}
-                composerPlaceholder={hostBridge?.composerPlaceholder}
-                onBeforeSend={hostBridge?.onBeforeSend}
-                registerFocusComposer={hostBridge?.registerFocusComposer}
-                example={
-                  demo && selected === demo.primarySessionId
-                    ? { text: demo.scenario.task, label: demo.scenario.action }
-                    : undefined
-                }
-              />
-              {messageActions.bottomBar}
-            </>
+            </SubmissionHandoff>
+          ) : (
+            <SessionThreadFallback
+              activeHandoff={activeHandoff}
+              selected={selected}
+              isPending={detail.isPending}
+              offline={offline}
+              listed={listed}
+              locale={locale}
+              isEn={isEn}
+              onPreviewSession={onPreviewSession}
+              aboveComposerContainer={hostBridge?.aboveComposerContainer}
+            />
           )}
-        </SubmissionHandoff>
-      ) : (
-        <SessionThreadFallback
-          activeHandoff={activeHandoff}
-          selected={selected}
-          isPending={detail.isPending}
-          offline={offline}
-          listed={listed}
-          locale={locale}
-          isEn={isEn}
-          onPreviewSession={onPreviewSession}
-          aboveComposerContainer={hostBridge?.aboveComposerContainer}
-        />
-      )}
+        </div>
+        {session && (
+          <ConversationNavigatorDrawer
+            {...navigator.drawerProps}
+            catalogSessions={catalogSessions}
+            onSelectSession={onSelectSession}
+          />
+        )}
+      </div>
       {renameDialog.dialog}
       {messageActions.overlay}
     </main>

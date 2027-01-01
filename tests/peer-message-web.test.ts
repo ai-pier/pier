@@ -166,10 +166,18 @@ test(
                 assert.equal(await outlineFirst.textContent(), '请核对 @Reference');
                 if (width === 1280) {
                   await page.keyboard.press('Escape');
+                  await page
+                    .getByTestId('conversation-navigator-drawer')
+                    .waitFor({ state: 'hidden' });
                 } else {
-                  await page.getByTestId('thread-surface').getByTestId('pier-sheet-close').click();
+                  await page
+                    .getByTestId('conversation-navigator-sheet')
+                    .getByTestId('pier-sheet-close')
+                    .click();
+                  await page
+                    .getByTestId('conversation-navigator-sheet')
+                    .waitFor({ state: 'hidden' });
                 }
-                await page.getByTestId('thread-surface').waitFor({ state: 'hidden' });
               }
               const metrics = await checkBubble(page, f.source, f.ref);
               colors.add(metrics.fill);

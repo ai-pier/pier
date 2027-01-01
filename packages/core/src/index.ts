@@ -48,6 +48,7 @@ export * from './activity-transient-notice.ts';
 export * from './session-activity.ts';
 export * from './session-metadata.ts';
 export * from './session-read-state.ts';
+export * from './session-prompts.ts';
 export * from './session-search.ts';
 export * from './input-binding/index.ts';
 export type Agent = string;

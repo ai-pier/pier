@@ -28,6 +28,7 @@ import type {
   SessionDailyActivityResponse,
   SessionList,
   SessionMention,
+  SessionPromptsResponse,
   SessionTopologyResponse,
   ToolBody,
   ToolBodyRef,
@@ -59,6 +60,7 @@ export interface PierWebSdkClient {
   list(options?: { signal?: AbortSignal; includeHidden?: boolean }): Promise<SessionList>;
   read(id: string, options?: DetailReadOptions): Promise<Detail>;
   readHistory(id: string, options: HistoryRequest): Promise<HistoryPage>;
+  readPrompts?(id: string, options?: { signal?: AbortSignal }): Promise<SessionPromptsResponse>;
   readLive(id: string, options?: { signal?: AbortSignal }): Promise<LiveConversation>;
   readToolBody(id: string, ref: ToolBodyRef, options?: { signal?: AbortSignal }): Promise<ToolBody>;
   readArtifact?(

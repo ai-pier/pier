@@ -146,7 +146,28 @@ export const toolBodySchema = z.object({
 });
 export const historyTurns = z.number().int().min(1).max(historyLimits.maxTurns);
 export const historyCursor = z.string().min(1).max(historyLimits.cursorLength);
-export const historyMetadata = z.object({ before: historyCursor.optional() });
+export const historyAroundTurn = z.string().min(1).max(256);
+export const historyMetadata = z.object({
+  before: historyCursor.optional(),
+  after: historyCursor.optional(),
+});
+export const sessionPromptEntrySchema = z.object({
+  id: z.string().min(1).max(256),
+  turnId: z.string().min(1).max(256).optional(),
+  seq: z.number().int().positive(),
+  at: z.string().max(100).optional(),
+  preview: z.string().max(512),
+  imageCount: z.number().int().nonnegative(),
+  isSynthetic: z.boolean(),
+});
+export const sessionPromptsSchema = z.object({
+  sessionId: localSessionId,
+  total: z.number().int().nonnegative(),
+  humanCount: z.number().int().nonnegative(),
+  syntheticCount: z.number().int().nonnegative(),
+  prompts: z.array(sessionPromptEntrySchema).max(50000),
+  truncated: z.boolean().optional(),
+});
 export const latestPlanSchema = z.object({
   messageId: z.string().min(1),
   exchangeId: z.string().min(1),

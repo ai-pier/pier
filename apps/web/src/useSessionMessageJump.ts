@@ -7,7 +7,7 @@ import {
 } from './message-jump-bus.ts';
 
 const MAX_JUMP_HISTORY_LOADS = 25;
-const JUMP_HIGHLIGHT_DURATION_MS = 2400;
+const JUMP_HIGHLIGHT_DURATION_MS = 1600;
 
 export function useMessageJumpHighlight() {
   const highlightedElRef = useRef<HTMLElement | null>(null);
@@ -45,21 +45,35 @@ export function useMessageJumpHighlight() {
   return { clearHighlight, flashHighlight };
 }
 
+export interface SessionJumpRequest extends SessionMessageJumpTarget {
+  turnId?: string;
+  align?: 'start' | 'center';
+}
+
 export function useSessionMessageJump(options: {
   selected: string;
   transcript: Pick<Detail, 'messages'> | undefined;
   earlier?: { load(): void; loading: boolean; error?: string };
+  jumpAroundTurn?(targetId: string): Promise<boolean>;
   offline: boolean;
 }) {
-  const { selected, transcript, earlier, offline } = options;
+  const { selected, transcript, earlier, jumpAroundTurn, offline } = options;
   const jumpNonceRef = useRef(0);
   const jumpHistoryLoadsRef = useRef<{ nonce: number; count: number }>({ nonce: 0, count: 0 });
-  const [jump, setJump] = useState<
-    (SessionMessageJumpTarget & { align?: 'start' | 'center' }) | undefined
-  >();
+  const aroundAttemptedNonceRef = useRef<number | undefined>(undefined);
+  const [jump, setJump] = useState<SessionJumpRequest | undefined>();
 
-  const jumpTo = (messageId: string) =>
-    setJump({ sessionId: selected, messageId, nonce: --jumpNonceRef.current, align: 'start' });
+  const jumpTo = useCallback(
+    (messageId: string, opts?: { turnId?: string; align?: 'start' | 'center' }) =>
+      setJump({
+        sessionId: selected,
+        messageId,
+        ...(opts?.turnId && { turnId: opts.turnId }),
+        nonce: --jumpNonceRef.current,
+        align: opts?.align ?? 'start',
+      }),
+    [selected],
+  );
 
   useEffect(() => {
     const pending = consumePendingMessageJump(selected);
@@ -73,16 +87,25 @@ export function useSessionMessageJump(options: {
   }, [selected]);
 
   useEffect(() => {
-    if (!jump || jump.sessionId !== selected || !transcript || !earlier || offline) return;
+    if (!jump || jump.sessionId !== selected || !transcript || offline) return;
     if (transcript.messages.some((message) => message.id === jump.messageId)) return;
-    if (earlier.loading || earlier.error) return;
+
+    // Prefer a single bounded `aroundTurn` window fetch instead of pulling dozens of pages into DOM.
+    if (jumpAroundTurn && aroundAttemptedNonceRef.current !== jump.nonce) {
+      aroundAttemptedNonceRef.current = jump.nonce;
+      const targetTurn = jump.turnId ?? jump.messageId;
+      void jumpAroundTurn(targetTurn);
+      return;
+    }
+
+    if (!earlier || earlier.loading || earlier.error) return;
     if (jumpHistoryLoadsRef.current.nonce !== jump.nonce) {
       jumpHistoryLoadsRef.current = { nonce: jump.nonce, count: 0 };
     }
     if (jumpHistoryLoadsRef.current.count >= MAX_JUMP_HISTORY_LOADS) return;
     jumpHistoryLoadsRef.current.count += 1;
     earlier.load();
-  }, [jump, selected, transcript, earlier, offline]);
+  }, [jump, selected, transcript, earlier, jumpAroundTurn, offline]);
 
   return {
     jump: jump?.sessionId === selected ? jump : undefined,

@@ -1,6 +1,10 @@
 import { useCallback, useLayoutEffect } from 'react';
-import { OutlineFab } from './OutlineFab.tsx';
-import type { Detail, ParsedSessionMention, SessionMention } from '@ai-pier/core';
+import type {
+  Detail,
+  ParsedSessionMention,
+  SessionMention,
+  SessionPromptEntry,
+} from '@ai-pier/core';
 import type { HostSessionTranscriptScrollMetrics } from '@ai-pier/core/plugin';
 import { appBase } from './environment.ts';
 import { useLocale } from './i18n.tsx';
@@ -13,6 +17,8 @@ import {
   type MessageRenderers,
 } from '@ai-pier/react';
 import type { PierClient } from '@ai-pier/sdk';
+import { PromptTimelineRail } from './navigator/PromptTimelineRail.tsx';
+import type { PromptJumpTarget } from './navigator/PromptNavigatorList.tsx';
 import { TranscriptHistoryBanner } from './TranscriptHistoryBanner.tsx';
 import { TranscriptSubmissions } from './TranscriptSubmissions.tsx';
 import { userPrompts } from './transcript-prompts.ts';
@@ -31,7 +37,6 @@ const transcriptRenderers: MessageRenderers = {
   work: ({ exchange, steps, preset }) => (exchange.live && !steps.length ? null : preset),
 };
 
-type Prompts = ReturnType<typeof userPrompts>;
 type Jump = TranscriptJump;
 
 export interface InitialSubmissionPreview {
@@ -42,12 +47,17 @@ export interface InitialSubmissionPreview {
 }
 
 export function Transcript({
-  prompts,
-  onJump,
   detail,
   client,
   jump,
   earlier,
+  detached = false,
+  onResetToLatest,
+  timelinePrompts,
+  loadedPromptIds,
+  activePromptId,
+  onActivePromptChange,
+  onJumpPrompt,
   toolBodyLoader,
   submissionView,
   initialSubmission,
@@ -59,12 +69,17 @@ export function Transcript({
   onTranscriptScroll,
   registerScrollToBottom,
 }: {
-  prompts: Prompts;
   detail: Detail;
   client: PierClient;
   jump?: Jump;
-  onJump(id: string): void;
   earlier?: { load(): void; loading: boolean; error?: string };
+  detached?: boolean;
+  onResetToLatest?(): void;
+  timelinePrompts?: readonly SessionPromptEntry[];
+  loadedPromptIds?: ReadonlySet<string>;
+  activePromptId?: string;
+  onActivePromptChange?(id: string | undefined): void;
+  onJumpPrompt?(target: PromptJumpTarget): void;
   toolBodyLoader?: PierToolBodyLoader;
   submissionView: ReturnType<typeof useSubmissionPreviews>;
   initialSubmission?: InitialSubmissionPreview;
@@ -105,11 +120,19 @@ export function Transcript({
     visible,
   });
 
+  const handleJumpLatest = useCallback(
+    (behavior: 'auto' | 'smooth' = 'auto') => {
+      if (detached) onResetToLatest?.();
+      jumpToLatest(behavior);
+    },
+    [detached, onResetToLatest, jumpToLatest],
+  );
+
   useLayoutEffect(() => {
     if (!registerScrollToBottom) return;
-    registerScrollToBottom((behavior = 'auto') => jumpToLatest(behavior));
+    registerScrollToBottom((behavior = 'auto') => handleJumpLatest(behavior));
     return () => registerScrollToBottom(null);
-  }, [registerScrollToBottom, jumpToLatest]);
+  }, [registerScrollToBottom, handleJumpLatest]);
 
   const handleViewportScroll = useCallback(() => {
     handleScroll();
@@ -204,9 +227,18 @@ export function Transcript({
           />
         </div>
       </div>
-      {showLatest && <OutlineFab prompts={prompts} onJump={onJump} />}
-      {showLatest && (
-        <button className="jump-latest" type="button" onClick={() => jumpToLatest('auto')}>
+      {timelinePrompts && loadedPromptIds && onJumpPrompt && (
+        <PromptTimelineRail
+          prompts={timelinePrompts}
+          loadedMessageIds={loadedPromptIds}
+          viewportRef={viewport}
+          activePromptId={activePromptId}
+          onActivePromptChange={onActivePromptChange}
+          onJump={onJumpPrompt}
+        />
+      )}
+      {(showLatest || detached) && (
+        <button className="jump-latest" type="button" onClick={() => handleJumpLatest('auto')}>
           ↓ {isEn ? 'Jump to latest' : '回到最新'}
         </button>
       )}

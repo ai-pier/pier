@@ -209,6 +209,7 @@ function SharedSessionReader({
         {
           read: client.read.bind(client),
           readHistory: client.readHistory.bind(client),
+          readPrompts: client.readPrompts.bind(client),
           readToolBody: client.readToolBody.bind(client),
           readLive: client.readLive.bind(client),
           operation: client.operation.bind(client),
@@ -425,7 +426,6 @@ function SharedSessionReader({
                     canReply={grant.mode === 'reply' && head.access.mode === 'reply' && !stale}
                   >
                     <Transcript
-                      prompts={prompts}
                       detail={transcript}
                       submissionView={submissionView}
                       canInterrupt={
@@ -435,7 +435,6 @@ function SharedSessionReader({
                       toolBodyLoader={toolBodyLoader}
                       client={client}
                       jump={jump?.sessionId === grant.sessionId ? jump : undefined}
-                      onJump={jumpTo}
                     />
                   </SessionCards>
                   {grant.mode === 'reply' ? (

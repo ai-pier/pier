@@ -29,6 +29,7 @@ import { newSessionStream, sessionStream } from './stream-callback.ts';
 import { answerNativeQuestion, parseQuestionSubmission } from './questions.ts';
 import {
   connection,
+  historyAroundTurn,
   historyCursor,
   historyTurns,
   imagesSchema,
@@ -202,20 +203,30 @@ export function registerDeviceSessionHandlers(
   );
   serve(
     'history',
-    session.extend({
-      turns: historyTurns,
-      before: historyCursor,
-      toolBodies: toolBodies.optional(),
-    }),
+    session
+      .extend({
+        turns: historyTurns,
+        before: historyCursor.optional(),
+        aroundTurn: historyAroundTurn.optional(),
+        toolBodies: toolBodies.optional(),
+      })
+      .refine((v) => Boolean(v.before) !== Boolean(v.aroundTurn), {
+        message: 'Expected exactly one of before or aroundTurn',
+      }),
     async (p) => {
       await assertReadSession(p.id);
       return node.service.readHistory(p.id, {
-        before: p.before,
+        ...(p.before !== undefined && { before: p.before }),
+        ...(p.aroundTurn !== undefined && { aroundTurn: p.aroundTurn }),
         turns: p.turns,
         toolBodies: p.toolBodies,
       });
     },
   );
+  serve('prompts', session, async (p) => {
+    await assertReadSession(p.id);
+    return node.service.readPrompts(p.id);
+  });
   serve('toolBody', session.extend({ ref: toolBodyRef }), async (p) => {
     await assertReadSession(p.id);
     return node.service.readToolBody(p.id, p.ref);

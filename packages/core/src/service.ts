@@ -40,6 +40,7 @@ import type {
   SessionArtifact,
   SessionList,
   SessionMcpScope,
+  SessionPromptsResponse,
   SourceIssue,
   ToolBodyRef,
 } from './index.ts';
@@ -59,6 +60,11 @@ import {
   normalizeSourceIssueSeverity,
   resolveAdapterPermissionModes,
 } from './index.ts';
+import {
+  AROUND_TURN_MAX_LENGTH,
+  collectSessionPromptsFromAdapter,
+  readSessionHistoryAroundTurn,
+} from './session-prompts.ts';
 import { selectLatestPlan } from './timeline.ts';
 import {
   extractSessionArtifactReferences,
@@ -944,19 +950,62 @@ export class PierService {
 
   async readHistory(id: string, options: HistoryRequest): Promise<HistoryPage> {
     checkHistoryTurns(options.turns);
-    if (!options.before || options.before.length > historyLimits.cursorLength)
+    const hasBefore = typeof options.before === 'string' && options.before.length > 0;
+    const hasAroundTurn = typeof options.aroundTurn === 'string' && options.aroundTurn.length > 0;
+    if (hasBefore === hasAroundTurn)
+      throw new PierError('invalid_request', '请提供单一的历史游标或目标轮次。', 400);
+    if (hasBefore && options.before!.length > historyLimits.cursorLength)
       throw new PierError('invalid_request', '历史游标无效。', 400);
+    if (hasAroundTurn && options.aroundTurn!.length > AROUND_TURN_MAX_LENGTH)
+      throw new PierError('invalid_request', '目标轮次标识无效。', 400);
     const { adapter, nativeId } = await this.authorize(id);
+    if (hasAroundTurn) {
+      return readSessionHistoryAroundTurn({
+        sessionId: id,
+        nativeId,
+        adapter,
+        aroundTurn: options.aroundTurn!,
+        turns: options.turns,
+        toolBodies: options.toolBodies,
+        assertVisible: (source) => {
+          if (source.nativeId !== nativeId)
+            throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+          if (!this.visible(source)) return notFound();
+        },
+        projectMessages: (messages) => this.projectBoundMessages(id, messages),
+        runScoped: (fn) => mcpScope.run({ nativeId, sessionId: id }, fn),
+      });
+    }
     if (!adapter.readHistory)
       throw new PierError('history_unavailable', '此来源不提供历史分页。', 409);
     const { source, ...page } = await mcpScope.run({ nativeId, sessionId: id }, () =>
-      adapter.readHistory!(nativeId, options),
+      adapter.readHistory!(nativeId, {
+        before: options.before!,
+        turns: options.turns,
+        ...(options.toolBodies && { toolBodies: options.toolBodies }),
+      }),
     );
     if (source.nativeId !== nativeId)
       throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
     if (!this.visible(source)) return notFound();
     const projectedMessages = await this.projectBoundMessages(id, page.messages);
     return { ...page, messages: projectedMessages, sessionId: id };
+  }
+
+  async readPrompts(id: string): Promise<SessionPromptsResponse> {
+    const { adapter, nativeId } = await this.authorize(id);
+    return collectSessionPromptsFromAdapter({
+      sessionId: id,
+      nativeId,
+      adapter,
+      assertVisible: (source) => {
+        if (source.nativeId !== nativeId)
+          throw new PierError('source_identity_mismatch', '原生会话身份不一致', 502);
+        if (!this.visible(source)) return notFound();
+      },
+      projectMessages: (messages) => this.projectBoundMessages(id, messages),
+      runScoped: (fn) => mcpScope.run({ nativeId, sessionId: id }, fn),
+    });
   }
   async readToolBody(id: string, ref: ToolBodyRef) {
     const { adapter, nativeId } = await this.authorize(id);

@@ -527,9 +527,9 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     );
     assert.ok(layout.titleRight <= layout.buttons[mobile ? 1 : 0].left, detail);
     if (mobile) {
-      assert.equal(layout.buttons.length, 3, detail);
+      assert.equal(layout.buttons.length, 4, detail);
       assert.ok(
-        layout.buttons.every(({ width, height }) => width >= 40 && height >= 40),
+        layout.buttons.every(({ width, height }) => width >= 40 && height >= 34),
         detail,
       );
       assert.equal(await head.locator('.back').isVisible(), true);
@@ -581,7 +581,7 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
   if (!mobile) await checkContext('inline');
   await checkHeader(
     mobile ? 'stacked' : 'full',
-    mobile ? (viewport.width === 390 ? 200 : 180) : 240,
+    mobile ? (viewport.width === 390 ? 150 : 120) : 240,
   );
   await checkMessages(page, mobile, false);
   await shot(mobile ? `${viewport.width}-${theme}` : `1440-full-${theme}`);
@@ -592,7 +592,8 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
   await surface.getByRole('button', { name: '分享会话' }).waitFor();
   await surface.getByRole('button', { name: '复制 ID' }).waitFor();
   await surface.getByTestId('thread-provider-badge').waitFor();
-  const outline = surface.getByRole('button', { name: '对话目录 16' });
+  // 16 total user exchanges minus 1 synthetic <pier-*-events> envelope => 15 human prompts.
+  const outline = surface.getByRole('button', { name: '对话目录 15' });
   const commands = surface.getByRole('button', { name: '搜索与命令' });
   await outline.waitFor();
   if (mobile) {
@@ -627,7 +628,13 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
   await title.click();
   await outline.click();
   await page.locator('.thread-outline').waitFor();
-  await checkPopup('thread-surface');
+  if (mobile) {
+    await checkPopup('conversation-navigator-sheet');
+  } else {
+    await page.getByTestId('conversation-navigator-drawer').waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('conversation-navigator-drawer').waitFor({ state: 'hidden' });
+  }
   if (mobile) {
     const safe = await page
       .locator('.compose-context-cwd')
@@ -637,15 +644,10 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     await list.evaluate((el) => {
       el.scrollTop = el.scrollHeight / 2;
     });
-    const fab = page.getByTestId('outline-fab');
-    await fab.waitFor();
-    const fabBox = await fab.boundingBox();
-    assert.equal(fabBox?.height, 44);
-    const jumpBox = await page.locator('.jump-latest').boundingBox();
-    assert.ok(
-      fabBox && jumpBox && jumpBox.x + jumpBox.width + 8 <= fabBox.x,
-      JSON.stringify({ jumpBox, fabBox }),
-    );
+    // Mobile floating OutlineFab is permanently removed to guarantee zero bottom obstruction.
+    assert.equal(await page.getByTestId('outline-fab').count(), 0);
+    const navTrigger = page.getByTestId('conversation-nav-trigger');
+    await navTrigger.waitFor();
     const callbackGeometry = await page
       .locator('[data-message-id="m30"] .flow-user-meta')
       .evaluate((meta) => {
@@ -687,9 +689,9 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     assert.notEqual(callbackGeometry.chipTextAlign, 'center', JSON.stringify(callbackGeometry));
     assert.equal(callbackGeometry.chipEllipsized, true, JSON.stringify(callbackGeometry));
     assert.equal(callbackGeometry.withinMeta, true, JSON.stringify(callbackGeometry));
-    await fab.click();
-    await checkPopup('turn-outline');
-    await fab.click();
+    await navTrigger.click();
+    await checkPopup('conversation-navigator-sheet');
+    await navTrigger.click();
     await page.locator('.thread-outline').getByText('请整理第 5 轮反馈。', { exact: true }).click();
     await waitForOverlayHistorySettled(page);
     const offset = await page
@@ -707,8 +709,10 @@ async function checkSession(page: Page, mobile: boolean, name: string) {
     await page.getByTestId('side-pane-back').click();
     await waitForOverlayHistorySettled(page);
   } else {
-    await head.getByRole('button', { name: '对话目录' }).click();
-    await checkPopup('thread-surface');
+    await head.getByTestId('conversation-nav-trigger').click();
+    await page.getByTestId('conversation-navigator-drawer').waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('conversation-navigator-drawer').waitFor({ state: 'hidden' });
     await page.setViewportSize({ width: 900, height: 900 });
     await checkHeader('stacked', 240);
     await head.click({ position: { x: 12, y: 8 } });

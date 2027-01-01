@@ -314,6 +314,7 @@ export function Workspace({
     onCommands: palette.open,
     onManageProviders: () => modals.setShowProviders(true),
     onPreviewSession: openSessionSideTab,
+    onSelectSession: openInConsole,
     onOpenFile: openArtifactTab,
     onSwitchRuntime: openSwitchRuntimeSeed,
   };

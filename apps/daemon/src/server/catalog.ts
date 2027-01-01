@@ -1,7 +1,9 @@
 import { hostname } from 'node:os';
 import { buildDiscoveryResponse, writeDiscovery } from '../agent-routes.ts';
 import { AdminCatalogCache, writeCachedAdminDiscovery } from './admin-catalog-cache.ts';
+import { SessionPromptsCache } from './session-prompts-cache.ts';
 import {
+  AROUND_TURN_MAX_LENGTH,
   PierError,
   canArchiveSession,
   historyLimits,
@@ -57,7 +59,9 @@ export function registerCatalogRoutes(
   }: ServerContext,
 ) {
   bindCatalogProjectionDeps(events, { hub, journal, sessionSummaryProjector });
+  const promptsCache = new SessionPromptsCache(events);
   api.addHook('onClose', async () => {
+    promptsCache.close();
     unbindCatalogProjectionDeps(events, sessionSummaryProjector);
   });
   const adminSessionsCache = new AdminCatalogCache({
@@ -426,7 +430,7 @@ export function registerCatalogRoutes(
   );
   api.get<{
     Params: { id: string };
-    Querystring: TranscriptReadOptions & { before: string; turns: string };
+    Querystring: TranscriptReadOptions & { before?: string; aroundTurn?: string; turns: string };
   }>(
     '/sessions/:id/history',
     {
@@ -435,18 +439,21 @@ export function registerCatalogRoutes(
         querystring: {
           type: 'object',
           additionalProperties: false,
-          required: ['before', 'turns'],
+          required: ['turns'],
+          oneOf: [{ required: ['before'] }, { required: ['aroundTurn'] }],
           properties: {
             turns: historyTurnCounts,
             toolBodies: toolBodyMode,
             before: { type: 'string', minLength: 1, maxLength: historyLimits.cursorLength },
+            aroundTurn: { type: 'string', minLength: 1, maxLength: AROUND_TURN_MAX_LENGTH },
           },
         },
       },
     },
     async (req) => {
       const page = await service.readHistory(req.params.id, {
-        before: req.query.before,
+        ...(req.query.before !== undefined && { before: req.query.before }),
+        ...(req.query.aroundTurn !== undefined && { aroundTurn: req.query.aroundTurn }),
         turns: Number(req.query.turns),
         toolBodies: req.query.toolBodies,
       });
@@ -455,10 +462,31 @@ export function registerCatalogRoutes(
           messages: page.messages.length,
           turns: page.turns?.length,
           hasEarlier: !!page.history?.before,
+          aroundTurn: Boolean(req.query.aroundTurn),
         },
         'pier.history.read',
       );
       return page;
+    },
+  );
+  api.get<{ Params: { id: string } }>(
+    '/sessions/:id/prompts',
+    { schema: { params } },
+    async (req, reply) => {
+      reply.header('Cache-Control', 'private, no-store');
+      const { data, cached } = await promptsCache.getOrLoad(req.params.id, () =>
+        service.readPrompts(req.params.id),
+      );
+      req.log.debug(
+        {
+          total: data.total,
+          human: data.humanCount,
+          synthetic: data.syntheticCount,
+          cached,
+        },
+        'pier.prompts.read',
+      );
+      return data;
     },
   );
   api.get<{ Params: { id: string }; Querystring: ToolBodyRef }>(

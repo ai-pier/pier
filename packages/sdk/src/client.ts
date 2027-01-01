@@ -1,4 +1,5 @@
 import { readQuotaAttribution } from './quota-attribution.ts';
+import { readSessionHistoryRequest, readSessionPromptsRequest } from './session-prompts.ts';
 import {
   readPluginStateRequest,
   readQuotaOverviewRequest,
@@ -462,16 +463,11 @@ export class PierClient extends WorkspaceClient {
       { signal },
     );
   }
-  readHistory(
-    id: string,
-    { before, turns, toolBodies, signal }: HistoryRequest & { signal?: AbortSignal },
-  ) {
-    const query = new URLSearchParams({ before, turns: String(turns) });
-    if (toolBodies) query.set('toolBodies', toolBodies);
-    return this.request<HistoryPage>(
-      '/api/sessions/' + encodeURIComponent(id) + '/history?' + query,
-      { signal },
-    );
+  readHistory(id: string, options: HistoryRequest & { signal?: AbortSignal }) {
+    return readSessionHistoryRequest(this.boundRequest, id, options);
+  }
+  readPrompts(id: string, options: { signal?: AbortSignal } = {}) {
+    return readSessionPromptsRequest(this.boundRequest, id, options);
   }
   readToolBody(
     id: string,

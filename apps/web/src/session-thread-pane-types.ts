@@ -56,6 +56,7 @@ export interface SessionThreadPaneProps {
     permissionMode?: string;
   }): void;
   onPreviewSession?(sessionId: string): void;
+  onSelectSession?(sessionId: string): void;
   onOpenFile?(sessionId: string, ref: FileLinkRef): void;
   sidePaneTriggers?: ReactNode;
   sidePanePluginMenu?: SidePanePluginMenuProps;

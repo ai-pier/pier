@@ -13,7 +13,6 @@ import { AdaptiveSurface } from './AdaptiveSurface.tsx';
 import { Icon } from './Icon.tsx';
 import { useLocale } from './i18n.tsx';
 import { HeaderPlugins } from './thread-header/HeaderPlugins.tsx';
-import { OutlineList, type OutlineProps } from './thread-header/OutlineList.tsx';
 import { SessionHeaderIdentity } from './thread-header/SessionHeaderIdentity.tsx';
 import type { SessionInfoProps } from './thread-header/SessionInfoList.tsx';
 import { SessionMenu } from './thread-header/SessionMenu.tsx';
@@ -22,38 +21,41 @@ import { useHeaderDensity } from './thread-header/useHeaderDensity.ts';
 import { useToolsDialogOverlay } from './thread-header/useToolsDialogOverlay.ts';
 import { ExternalElementSlot } from './workspace/ExternalElementSlot.tsx';
 
-type HeaderProps = OutlineProps &
-  Omit<SessionInfoProps, 'session'> & {
-    client?: PierClient;
-    session?: Session;
-    attentionDismissed: boolean;
-    attentionCount: number;
-    onDismissAttention?(session: Session): void;
-    onJumpToPending(): void;
-    showDevice: boolean;
-    onShare?(session: Session): void;
-    onRename?(): void;
-    onCommands?(): void;
-    onNewChat?(): void;
-    sidePaneTriggers?: ReactNode;
-    headerExtraContainer?: HTMLElement | null;
-    titleOverride?: string;
-    onOpenSidebar?(): void;
-    connectionDegraded: boolean;
-  };
-
-type Surface = { anchor: HTMLElement; view: 'session' | 'outline' };
+type HeaderProps = Omit<SessionInfoProps, 'session'> & {
+  client?: PierClient;
+  session?: Session;
+  promptCount: number;
+  navigatorOpen: boolean;
+  onToggleNavigator(): void;
+  onOpenNavigator(): void;
+  attentionDismissed: boolean;
+  attentionCount: number;
+  onDismissAttention?(session: Session): void;
+  onJumpToPending(): void;
+  showDevice: boolean;
+  onShare?(session: Session): void;
+  onRename?(): void;
+  onCommands?(): void;
+  onNewChat?(): void;
+  sidePaneTriggers?: ReactNode;
+  headerExtraContainer?: HTMLElement | null;
+  titleOverride?: string;
+  onOpenSidebar?(): void;
+  connectionDegraded: boolean;
+};
 
 export function ThreadHeader({
   client,
   session,
   detail,
   providerLabels,
+  promptCount,
+  navigatorOpen,
+  onToggleNavigator,
+  onOpenNavigator,
   attentionCount,
   attentionDismissed,
   onDismissAttention,
-  prompts,
-  onJump,
   onJumpToPending,
   showDevice,
   onShare,
@@ -69,12 +71,11 @@ export function ThreadHeader({
 }: HeaderProps) {
   const { isEn } = useLocale();
   const { header, density, mobile } = useHeaderDensity();
-  const [surface, setSurface] = useState<Surface>();
-  const close = () => setSurface(undefined);
-  const menuOpen = surface?.view === 'session';
-  const outlineOpen = surface?.view === 'outline';
-  function toggle(anchor: HTMLElement, view: Surface['view']) {
-    setSurface((prev) => (prev?.view === view ? undefined : { anchor, view }));
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
+  const close = () => setMenuAnchor(null);
+  const menuOpen = Boolean(menuAnchor);
+  function toggleMenu(anchor: HTMLElement) {
+    setMenuAnchor((prev) => (prev ? null : anchor));
   }
 
   useToolsDialogOverlay(header, mobile);
@@ -119,7 +120,7 @@ export function ThreadHeader({
           alert={alert}
           menuOpen={menuOpen}
           onBack={onOpenSidebar}
-          onMenu={(anchor) => toggle(anchor, 'session')}
+          onMenu={toggleMenu}
           onJumpToPending={onJumpToPending}
         />
         <ExternalElementSlot
@@ -132,20 +133,31 @@ export function ThreadHeader({
             {inline && <HeaderPlugins session={session} density="inline" />}
             <div className="thread-head-actions">
               {sidePaneTriggers}
-              {!mobile && (
-                <button
-                  className="icon-button"
-                  type="button"
-                  title={outlineLabel}
-                  aria-label={outlineLabel}
-                  aria-expanded={outlineOpen}
-                  aria-haspopup="dialog"
-                  disabled={!prompts.length}
-                  onClick={(event) => toggle(event.currentTarget, 'outline')}
-                >
-                  <Icon name="list" size={17} />
-                </button>
-              )}
+              <button
+                className="cnav-header-trigger"
+                type="button"
+                data-testid="conversation-nav-trigger"
+                title={isEn ? `${outlineLabel} (⌘J)` : `${outlineLabel} (⌘J)`}
+                aria-label={outlineLabel}
+                aria-expanded={navigatorOpen}
+                aria-haspopup="dialog"
+                disabled={promptCount === 0}
+                onClick={() => {
+                  close();
+                  onToggleNavigator();
+                }}
+              >
+                <Icon name="list" size={15} />
+                {!mobile && (
+                  <span className="cnav-header-trigger-label">{isEn ? 'Prompts' : '提问记录'}</span>
+                )}
+                {promptCount > 0 && (
+                  <span className="cnav-header-trigger-count" data-testid="conversation-nav-count">
+                    {promptCount}
+                  </span>
+                )}
+                {!mobile && <span className="cnav-header-trigger-kbd">⌘J</span>}
+              </button>
               <button
                 className="icon-button"
                 type="button"
@@ -155,7 +167,7 @@ export function ThreadHeader({
                 title={menuLabel}
                 aria-expanded={menuOpen}
                 aria-haspopup="dialog"
-                onClick={(event) => toggle(event.currentTarget, 'session')}
+                onClick={(event) => toggleMenu(event.currentTarget)}
               >
                 <Icon name="more" size={19} />
               </button>
@@ -165,43 +177,37 @@ export function ThreadHeader({
       </header>
       {session && (
         <AdaptiveSurface
-          anchor={surface?.anchor ?? null}
-          title={outlineOpen ? outlineLabel : menuLabel}
+          anchor={menuAnchor}
+          title={menuLabel}
           testId="thread-surface"
           onClose={close}
         >
-          {surface &&
-            (outlineOpen ? (
-              <OutlineList
-                prompts={prompts}
-                onJump={(id) => {
-                  close();
-                  onJump(id);
-                }}
-              />
-            ) : (
-              <SessionMenu
-                client={client}
-                session={session}
-                title={title}
-                detail={detail}
-                providerLabels={providerLabels}
-                disconnected={connectionDegraded}
-                status={status}
-                turnCount={prompts.length}
-                context={inline ? undefined : mobile ? 'sheet' : 'menu'}
-                onOutline={() => setSurface({ ...surface, view: 'outline' })}
-                onShare={onShare && (() => onShare(session))}
-                onRename={onRename}
-                onManageProviders={onManageProviders}
-                onDismiss={
-                  failure && onDismissAttention ? () => onDismissAttention(session) : undefined
-                }
-                onNewChat={onNewChat}
-                onCommands={onCommands}
-                onClose={close}
-              />
-            ))}
+          {menuAnchor && (
+            <SessionMenu
+              client={client}
+              session={session}
+              title={title}
+              detail={detail}
+              providerLabels={providerLabels}
+              disconnected={connectionDegraded}
+              status={status}
+              turnCount={promptCount}
+              context={inline ? undefined : mobile ? 'sheet' : 'menu'}
+              onOutline={() => {
+                close();
+                onOpenNavigator();
+              }}
+              onShare={onShare && (() => onShare(session))}
+              onRename={onRename}
+              onManageProviders={onManageProviders}
+              onDismiss={
+                failure && onDismissAttention ? () => onDismissAttention(session) : undefined
+              }
+              onNewChat={onNewChat}
+              onCommands={onCommands}
+              onClose={close}
+            />
+          )}
         </AdaptiveSurface>
       )}
     </>
