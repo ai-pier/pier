@@ -8,6 +8,8 @@ import type {
   PierCoordinatorAssistRequest,
   PierCoordinatorCandidateFilter,
   PierCoordinatorResolver,
+  PierQuickConfigSectionContext,
+  PierQuickConfigSectionRegistration,
   PierRegisteredCommand,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
@@ -59,6 +61,12 @@ export interface RegisteredWorkspaceView {
   view: PierWorkspaceViewRegistration;
   sequence: number;
 }
+export interface RegisteredQuickConfigSection {
+  key: string;
+  pluginId: string;
+  section: PierQuickConfigSectionRegistration;
+  sequence: number;
+}
 export interface PierWebPluginFailure {
   pluginId: string;
   phase: string;
@@ -77,6 +85,7 @@ type Bridge = Pick<
   | 'openWorkspaceView'
   | 'openPlugins'
   | 'openView'
+  | 'openPluginSettings'
   | 'invalidate'
 > &
   Required<Pick<PierWebPluginHost, 'configureWithCoordinator'>> & {
@@ -104,6 +113,7 @@ export function createPluginRegistry(
   const slots = new Set<RegisteredWebSlot>();
   const sidePaneTabs = new Set<RegisteredSidePaneTab>();
   const workspaceViews = new Set<RegisteredWorkspaceView>();
+  const quickConfigSections = new Set<RegisteredQuickConfigSection>();
   const commands = new Set<PierRegisteredCommand>();
   const transformers = new Set<Callback<'registerBubbleTransformer'>>();
   const rankers = new Set<Callback<'registerMentionRanker'>>();
@@ -380,6 +390,35 @@ export function createPluginRegistry(
         );
         bridge.openWorkspaceView(direct?.key ?? viewId);
       },
+      registerQuickConfigSection(section) {
+        const sectionId = section?.id?.trim();
+        if (!sectionId || typeof section.mount !== 'function')
+          throw new Error('Invalid quick config section');
+        const key = `${id}:${sectionId}`;
+        if ([...quickConfigSections].some((entry) => entry.key === key))
+          throw new Error('Duplicate plugin quick config section');
+        const wrappedMount = scope.mount(
+          (node, ctx: PierQuickConfigSectionContext) => section.mount(node, ctx) as never,
+        );
+        return add(quickConfigSections, {
+          key,
+          pluginId: id,
+          sequence: ++sequence,
+          section: {
+            ...section,
+            id: sectionId,
+            mount: wrappedMount,
+            ...(section.isVisible && {
+              isVisible: () => scope.guard('isVisible', () => section.isVisible!()) === true,
+            }),
+            ...(section.onOpenFullSettings && {
+              onOpenFullSettings: (ctx) => {
+                scope.guard('onOpenFullSettings', () => section.onOpenFullSettings!(ctx));
+              },
+            }),
+          },
+        });
+      },
       openPlugins() {
         scope.assertActive();
         bridge.openPlugins?.();
@@ -387,6 +426,12 @@ export function createPluginRegistry(
       openView(view) {
         scope.assertActive();
         bridge.openView?.(view);
+      },
+      openPluginSettings(pluginId) {
+        scope.assertActive();
+        const normalized = pluginId?.trim();
+        if (!normalized) return;
+        bridge.openPluginSettings?.(normalized);
       },
       registerCommand(command) {
         scope.assertActive();
@@ -470,6 +515,7 @@ export function createPluginRegistry(
     slots,
     sidePaneTabs,
     workspaceViews,
+    quickConfigSections,
     commands,
     methods: {
       onEvent: eventHub.onEvent,
@@ -490,6 +536,11 @@ export function createPluginRegistry(
       },
       getWorkspaceView(key: string) {
         return [...workspaceViews].find((entry) => entry.key === key || entry.view.id === key);
+      },
+      listQuickConfigSections() {
+        return [...quickConfigSections].sort(
+          (a, b) => (a.section.order ?? 300) - (b.section.order ?? 300) || a.sequence - b.sequence,
+        );
       },
       visibleSidePaneTabs(ctx: PierSidePaneVisibilityContext) {
         return [...sidePaneTabs]

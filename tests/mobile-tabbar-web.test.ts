@@ -119,7 +119,7 @@ async function newPhonePage(width: number, theme: 'light' | 'dark', height = 844
 async function openMatrixPage(page: Page, primaryCount: number): Promise<void> {
   await page.goto(`${base}/?n=${primaryCount}#token=${encodeURIComponent(token)}`);
   await page.getByTestId('mobile-tabbar').waitFor();
-  const expectedCells = 2 + Math.min(primaryCount, 3);
+  const expectedCells = 3 + Math.min(primaryCount, 2);
   await page.waitForFunction(
     (expected) =>
       document.querySelectorAll('[data-testid="mobile-tabbar"] .mobile-tab').length === expected,
@@ -135,7 +135,7 @@ function overflowPx(page: Page): Promise<number> {
   });
 }
 
-test('WP2 tab bar cell matrix: 0/1/2/3/4 primary views yield 2/3/4/5/5 cells without search tab', async () => {
+test('WP2 tab bar cell matrix: 0/1/2/3/4 primary views yield 3/4/5/5/5 cells with native Quick Config and no search tab', async () => {
   const page = await newPhonePage(390, 'light');
   try {
     for (const n of [0, 1, 2, 3, 4]) {
@@ -146,14 +146,14 @@ test('WP2 tab bar cell matrix: 0/1/2/3/4 primary views yield 2/3/4/5/5 cells wit
         `n=${n} must not render bottom search tab`,
       );
       const cells = page.getByTestId('mobile-tabbar').locator('.mobile-tab');
-      const expected = 2 + Math.min(n, 3);
+      const expected = 3 + Math.min(n, 2);
       assert.equal(await cells.count(), expected, `n=${n} cell count`);
       const labels = await cells.locator('.mobile-tab-label').allInnerTexts();
       assert.equal(labels[0], '会话', `n=${n} first cell`);
+      assert.equal(labels.at(-2), '常用', `n=${n} quick-config cell`);
       assert.equal(labels.at(-1), '更多', `n=${n} more cell`);
       if (n >= 1) assert.equal(labels[1], '视图1', `n=${n} first primary`);
       if (n >= 2) assert.equal(labels[2], '视图2', `n=${n} second primary`);
-      if (n >= 3) assert.equal(labels[3], '视图3', `n=${n} third primary`);
 
       const boxes = await cells.evaluateAll((els) =>
         els.map((el) => {

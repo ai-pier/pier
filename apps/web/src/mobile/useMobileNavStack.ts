@@ -22,7 +22,7 @@ interface NavState {
 /** The workspace view named by `?view=`; unknown values fall back to the console. */
 export function workspaceViewOf(search: string): string {
   const param = new URLSearchParams(search).get('view');
-  if (param === 'settings' || param === 'plugins') return param;
+  if (param === 'settings' || param === 'plugins' || param === 'quick-config') return param;
   if (param && VIEW_PATTERN.test(param)) return param;
   return 'console';
 }
@@ -54,6 +54,7 @@ function readNavState(raw: unknown): NavState {
     typeof pierReturnView === 'string' &&
     (pierReturnView === 'settings' ||
       pierReturnView === 'plugins' ||
+      pierReturnView === 'quick-config' ||
       VIEW_PATTERN.test(pierReturnView))
       ? pierReturnView
       : undefined;

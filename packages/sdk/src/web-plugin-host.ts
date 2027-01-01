@@ -1,29 +1,16 @@
-import type { Session } from '@ai-pier/core';
 import type {
-  HostSessionMountHandle,
-  HostSessionMountOptions,
   PierComposerContextPayload,
   PierCoordinatorAssistRequest,
   PierCoordinatorAssistResult,
-  PierRegisteredCommand,
   PierSidePaneClient,
   PierSidePaneVisibilityContext,
-  PierWebPluginHost,
-  PierWebSdkClient,
   PierWebState,
 } from '@ai-pier/core/plugin';
-import type { PierClient, SharedEventStream } from './index.ts';
 import {
   detectSensitiveSecretInRequest,
   executeDefaultCoordinatorAssist,
 } from './coordinator-assist.ts';
-import {
-  createPluginRegistry,
-  type PierWebPluginFailure,
-  type RegisteredSidePaneTab,
-  type RegisteredWebSlot,
-  type RegisteredWorkspaceView,
-} from './web-plugin-registry.ts';
+import { createPluginRegistry, type PierWebPluginFailure } from './web-plugin-registry.ts';
 import {
   createRetryFailedPlugins,
   DEFERRED_BUNDLE_BYTES_THRESHOLD,
@@ -32,81 +19,26 @@ import {
   readActiveViewTarget,
   viewTargetsPlugin,
   yieldToMain,
-  type LoadableWebPluginModule,
   type RemoteWebPluginEntry,
   type RemoteWaveLoaderContext,
 } from './web-plugin-loader.ts';
+import type {
+  BuiltinWebPlugin,
+  PierWebPluginActions,
+  PierWebPluginClient,
+  PierWebPluginHostOptions,
+  PierWebPluginSnapshot,
+} from './web-plugin-host-types.ts';
 
-export interface PierWebPluginClient extends Pick<
-  PierClient,
-  'baseUrl' | 'plugins' | 'requestJson' | 'readArtifact'
-> {
-  withBaseUrl(baseUrl: string): PierWebPluginClient;
-  /** Optional factory creating a full authenticated SDK client reusing the host transport. */
-  createSdkClient?(): PierWebSdkClient;
-}
-export type PierWebPluginActions = Partial<
-  Pick<
-    PierWebPluginHost,
-    | 'selectSession'
-    | 'previewSession'
-    | 'openNewSession'
-    | 'refreshCatalog'
-    | 'openSidePaneTab'
-    | 'openWorkspaceView'
-    | 'openPlugins'
-    | 'openView'
-    | 'getState'
-    | 'subscribe'
-  >
-> & {
-  appendComposerContext?(payload: PierComposerContextPayload): void | Promise<void>;
-  mountHostSession?(
-    options: HostSessionMountOptions,
-    context?: { pluginId: string },
-  ): HostSessionMountHandle;
-  configureWithCoordinator?(
-    request: PierCoordinatorAssistRequest,
-    context: {
-      resolveCoordinatorCandidates(request: PierCoordinatorAssistRequest): readonly string[];
-      filterCoordinatorCandidate(session: Session): boolean;
-    },
-  ): PierCoordinatorAssistResult | Promise<PierCoordinatorAssistResult>;
-};
+export type {
+  BuiltinWebPlugin,
+  PierWebPluginActions,
+  PierWebPluginClient,
+  PierWebPluginHostOptions,
+  PierWebPluginSnapshot,
+} from './web-plugin-host-types.ts';
+
 type Registration = (() => void) | void;
-export interface BuiltinWebPlugin {
-  id: string;
-  register(host: PierWebPluginHost): Registration | Promise<Registration>;
-}
-export interface PierWebPluginHostOptions {
-  baseUrl?: string;
-  eventStream?: Pick<SharedEventStream, 'subscribe'>;
-  allowPlugins?: readonly string[];
-  denyPlugins?: readonly string[];
-  builtinPlugins?: readonly BuiltinWebPlugin[];
-  actions?: PierWebPluginActions;
-  /** Optional initial active workspace view key (e.g. from `?view=<plugin>:<view>`). */
-  initialView?: string;
-  /** Optional module loader override for deterministic unit testing. */
-  loadRemoteModule?: (entryUrl: string) => Promise<LoadableWebPluginModule>;
-  /** For framework render phases. Call start() on mount. */
-  autoStart?: boolean;
-}
-
-export interface PierWebPluginSnapshot {
-  version: number;
-  /** Increments only on plugin load/failure/invalidation, not host state-only publishes. */
-  pluginVersion?: number;
-  pluginIds: readonly string[];
-  failures: readonly PierWebPluginFailure[];
-  slots: readonly RegisteredWebSlot[];
-  sidePaneTabs: readonly RegisteredSidePaneTab[];
-  workspaceViews: readonly RegisteredWorkspaceView[];
-  commands: readonly PierRegisteredCommand[];
-  openTabIds: readonly string[];
-  activeTabId?: string;
-  sidePaneContext?: PierSidePaneVisibilityContext;
-}
 
 export type PierWebPluginRuntime = ReturnType<typeof createPierWebPluginHost>;
 
@@ -305,6 +237,10 @@ export function createPierWebPluginHost(
         actions.openView
           ? actions.openView(view)
           : actions.openWorkspaceView?.(view === 'sessions' ? 'console' : view),
+      openPluginSettings: (pluginId) =>
+        actions.openPluginSettings
+          ? actions.openPluginSettings(pluginId)
+          : actions.openWorkspaceView?.('plugins'),
     },
     report,
     closeSidePaneTab,
@@ -319,6 +255,7 @@ export function createPierWebPluginHost(
       slots: [...registry.slots],
       sidePaneTabs: [...registry.sidePaneTabs],
       workspaceViews: registry.methods.listWorkspaceViews(),
+      quickConfigSections: registry.methods.listQuickConfigSections(),
       commands: [...registry.commands],
       activeTabId,
       openTabIds,
@@ -565,6 +502,9 @@ export function createPierWebPluginHost(
     },
     get workspaceViews() {
       return getSnapshot().workspaceViews;
+    },
+    get quickConfigSections() {
+      return getSnapshot().quickConfigSections;
     },
     subscribe(listener: () => void) {
       listeners.add(listener);

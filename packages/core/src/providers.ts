@@ -7,6 +7,13 @@ import type {
 } from './quota.ts';
 import type { Agent } from './index.ts';
 import type { ReplyModels } from './replies.ts';
+export type {
+  ProviderExtensionQuickConfigMeta,
+  ProviderExtensionRecommendationGroup,
+  ProviderQuotaSummary,
+  ProviderRecommendedRecipe,
+  ProviderRecommendedRecipeSlot,
+} from './plugin-provider.ts';
 export const providerWireApis = ['anthropic-messages', 'openai-responses', 'openai-chat'] as const;
 export type ProviderWireApi = (typeof providerWireApis)[number];
 export const providerRemoteCompactionModes = ['v2'] as const;

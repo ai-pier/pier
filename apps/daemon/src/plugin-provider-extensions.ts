@@ -24,6 +24,7 @@ import {
   hasResolvedExtensionCredentialsAsync,
 } from './provider-credentials.ts';
 import { toPublicProviderProfile, type RegisteredExtensionProvider } from './provider-probe.ts';
+import type { RegisteredExtensionQuickConfig } from './provider-recommendations.ts';
 
 const tierModel = z
   .string()
@@ -232,6 +233,7 @@ export async function projectExtensionProfileAsync(
 
 export interface DynamicProviderRegistrationTarget {
   readonly extensionProviders: Map<string, RegisteredExtensionProvider>;
+  readonly extensionQuickConfigs: RegisteredExtensionQuickConfig[];
   readonly translators: ProviderTranslator[];
   hasStoredProvider(id: string): boolean;
   invalidateModelCache(providerId: string): void;
@@ -256,6 +258,7 @@ export function registerDynamicProviderExtension(
   const extensionId = contribution.id?.trim() ? `${ownerId}:${contribution.id.trim()}` : ownerId;
   const addedProviderIds: string[] = [];
   const addedTranslators: ProviderTranslator[] = [];
+  let addedQuickConfig: RegisteredExtensionQuickConfig | undefined;
   const revision = target.nextDynamicRevision();
 
   try {
@@ -290,6 +293,16 @@ export function registerDynamicProviderExtension(
       target.translators.push(translator);
       addedTranslators.push(translator);
     }
+    if (contribution.quickConfig) {
+      addedQuickConfig = {
+        extensionId,
+        ownerId,
+        registrationToken: token,
+        providerIds: [...addedProviderIds],
+        quickConfig: contribution.quickConfig,
+      };
+      target.extensionQuickConfigs.push(addedQuickConfig);
+    }
   } catch (error) {
     for (const id of addedProviderIds) {
       const existing = target.extensionProviders.get(id);
@@ -301,6 +314,10 @@ export function registerDynamicProviderExtension(
     for (const translator of addedTranslators) {
       const idx = target.translators.indexOf(translator);
       if (idx >= 0) target.translators.splice(idx, 1);
+    }
+    if (addedQuickConfig) {
+      const idx = target.extensionQuickConfigs.indexOf(addedQuickConfig);
+      if (idx >= 0) target.extensionQuickConfigs.splice(idx, 1);
     }
     throw error;
   }
@@ -319,6 +336,10 @@ export function registerDynamicProviderExtension(
     for (const translator of addedTranslators) {
       const idx = target.translators.indexOf(translator);
       if (idx >= 0) target.translators.splice(idx, 1);
+    }
+    if (addedQuickConfig) {
+      const idx = target.extensionQuickConfigs.indexOf(addedQuickConfig);
+      if (idx >= 0) target.extensionQuickConfigs.splice(idx, 1);
     }
     if (contribution.close) {
       try {

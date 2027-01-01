@@ -40,12 +40,26 @@ test('createPierWebPluginHost wires openPlugins() and openView() through explici
     actions: {
       openPlugins: () => explicitEvents.push('openPlugins'),
       openView: (view: PierHostViewTarget) => explicitEvents.push(`openView:${view}`),
+      openPluginSettings: (pluginId: string) =>
+        explicitEvents.push(`openPluginSettings:${pluginId}`),
     },
     builtinPlugins: [
       {
         id: 'nav-probe',
         register(host) {
           capturedHost = host;
+          host.registerQuickConfigSection?.({
+            id: 'second',
+            title: 'Second',
+            order: 350,
+            mount() {},
+          });
+          host.registerQuickConfigSection?.({
+            id: 'first',
+            title: 'First',
+            order: 200,
+            mount() {},
+          });
         },
       },
     ],
@@ -53,15 +67,24 @@ test('createPierWebPluginHost wires openPlugins() and openView() through explici
   await hostWithActions.start();
   assert.ok(capturedHost?.openPlugins);
   assert.ok(capturedHost?.openView);
+  assert.ok(capturedHost?.openPluginSettings);
+  assert.deepEqual(
+    hostWithActions.quickConfigSections.map((s) => s.section.id),
+    ['first', 'second'],
+  );
   capturedHost.openPlugins!();
   capturedHost.openView!('sessions');
+  capturedHost.openView!('quick-config');
   capturedHost.openView!('plugins');
   capturedHost.openView!('settings');
+  capturedHost.openPluginSettings!('sample-ext');
   assert.deepEqual(explicitEvents, [
     'openPlugins',
     'openView:sessions',
+    'openView:quick-config',
     'openView:plugins',
     'openView:settings',
+    'openPluginSettings:sample-ext',
   ]);
   hostWithActions.dispose();
 
@@ -85,9 +108,18 @@ test('createPierWebPluginHost wires openPlugins() and openView() through explici
   await hostWithFallback.start();
   fallbackHost!.openPlugins!();
   fallbackHost!.openView!('sessions');
+  fallbackHost!.openView!('quick-config');
   fallbackHost!.openView!('plugins');
   fallbackHost!.openView!('settings');
-  assert.deepEqual(fallbackViews, ['plugins', 'console', 'plugins', 'settings']);
+  fallbackHost!.openPluginSettings!('sample-ext');
+  assert.deepEqual(fallbackViews, [
+    'plugins',
+    'console',
+    'quick-config',
+    'plugins',
+    'settings',
+    'plugins',
+  ]);
   hostWithFallback.dispose();
 });
 

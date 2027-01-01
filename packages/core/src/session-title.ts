@@ -25,10 +25,10 @@ export function stripPierEnvelopes(raw: string): string {
 
 /**
  * Extract the first meaningful non-empty user/task line after stripping all Pier
- * `<pier-*>` system envelopes (`<pier-matter-context>`, `<pier-matter>`,
- * `<pier-matter-events>`, `<pier-route>`, `<pier-peer-message>`, `<pier-mentions>`,
- * `<pier-intake>`, etc.). Returns an empty string when the input contains only
- * system envelopes with no human instruction body.
+ * `<pier-*>` system envelopes (`<pier-context>`, `<pier-events>`, `<pier-route>`,
+ * `<pier-peer-message>`, `<pier-mentions>`, `<pier-intake>`, etc.). Returns an
+ * empty string when the input contains only system envelopes with no human
+ * instruction body.
  */
 export function extractSessionTitleFromPrompt(raw: string, maxChars?: number): string {
   const stripped = stripPierEnvelopes(raw);

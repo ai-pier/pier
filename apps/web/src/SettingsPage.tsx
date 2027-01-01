@@ -1,5 +1,7 @@
-import { useState, type ReactNode } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { PierAssistBar, type PierAssistPreset } from '@ai-pier/react';
+import { usePierPluginHost } from '@ai-pier/react/shell';
 import type { PierClient } from '@ai-pier/sdk';
 import { AutoUpdateSettings } from './AutoUpdateSettings.tsx';
 import { DiagnosticCopyButton } from './DiagnosticCopyButton.tsx';
@@ -64,6 +66,7 @@ export function SettingsPage({
   onToggleTheme,
   onBack,
   onOpenPlugins,
+  onOpenPluginSettings,
   workspacePermission,
   isAdmin = true,
   showAutoUpdate = true,
@@ -76,18 +79,48 @@ export function SettingsPage({
   onToggleTheme(): void;
   onBack(): void;
   onOpenPlugins?: () => void;
+  onOpenPluginSettings?: (pluginId: string) => void;
   workspacePermission?: ReturnType<typeof useWorkspacePermissionDefault>;
   isAdmin?: boolean;
   showAutoUpdate?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
+  const pluginHost = usePierPluginHost(true);
+  const pluginSnapshotVersion = pluginHost?.getSnapshot().version;
   const bridgeAssist = useCoordinatorAssistBridge();
   const handleAssist = onAssist ?? bridgeAssist;
   const [section, setSection] = useState('general');
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
   const matches = (text: string) => !query || text.toLowerCase().includes(query);
+  const settingsSlotPluginIds = useMemo(
+    () =>
+      pluginHost
+        ? [
+            ...new Set(
+              pluginHost.slots
+                .filter((slot) => slot.name === 'settings.plugin')
+                .map((slot) => slot.id),
+            ),
+          ]
+        : [],
+    [pluginHost, pluginSnapshotVersion],
+  );
+  const pluginsInventoryQuery = useQuery({
+    queryKey: ['plugins'],
+    queryFn: ({ signal }) => client!.plugins({ signal }),
+    enabled: Boolean(client && onOpenPluginSettings && settingsSlotPluginIds.length > 0),
+    staleTime: 60_000,
+    retry: false,
+  });
+  const pluginShortcuts = useMemo(() => {
+    if (!onOpenPluginSettings || settingsSlotPluginIds.length === 0) return [];
+    const byId = new Map((pluginsInventoryQuery.data ?? []).map((p) => [p.id, p.name]));
+    return settingsSlotPluginIds
+      .map((id) => ({ id, name: byId.get(id) ?? id }))
+      .filter((item) => matches(`${item.id} ${item.name} 插件 配置 settings plugin`));
+  }, [onOpenPluginSettings, settingsSlotPluginIds, pluginsInventoryQuery.data, query]);
 
   const categories: readonly SettingCategory[] = [
     {
@@ -379,13 +412,26 @@ export function SettingsPage({
               {item.name}
             </button>
           ))}
-          {showPlugins && (
+          {(showPlugins || pluginShortcuts.length > 0) && (
             <>
               <span>{pick('集成', 'Integrations')}</span>
-              <button type="button" onClick={onOpenPlugins}>
-                <Icon name="plugins" />
-                {plugins}
-              </button>
+              {showPlugins && (
+                <button type="button" onClick={onOpenPlugins}>
+                  <Icon name="plugins" />
+                  {plugins}
+                </button>
+              )}
+              {pluginShortcuts.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`settings-plugin-shortcut-${item.id}`}
+                  onClick={() => onOpenPluginSettings?.(item.id)}
+                >
+                  <Icon name="sliders" />
+                  {item.name}
+                </button>
+              ))}
             </>
           )}
         </div>

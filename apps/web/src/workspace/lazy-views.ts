@@ -37,6 +37,9 @@ export const SidePaneHost = lazyWithChunkRecovery(() =>
 export const SettingsPage = lazyWithChunkRecovery(() =>
   import('../SettingsPage.tsx').then((mod) => ({ default: mod.SettingsPage })),
 );
+export const QuickConfigPage = lazyWithChunkRecovery(() =>
+  import('../QuickConfigPage.tsx').then((mod) => ({ default: mod.QuickConfigPage })),
+);
 export const ShowcaseGuide = lazyWithChunkRecovery(() =>
   import('../ShowcaseGuide.tsx').then((mod) => ({ default: mod.ShowcaseGuide })),
 );

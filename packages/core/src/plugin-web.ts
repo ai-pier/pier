@@ -9,8 +9,14 @@ import type {
 } from './index.ts';
 import type { PierWebSdkClient } from './plugin-web-sdk.ts';
 import type { HostSessionMountHandle, HostSessionMountOptions } from './plugin-web-host-session.ts';
+import type {
+  PierCollaborationRecipeFooterContext,
+  PierQuickConfigBannerContext,
+  PierQuickConfigSectionRegistration,
+} from './plugin-web-quick-config.ts';
 export type * from './plugin-web-sdk.ts';
 export type * from './plugin-web-host-session.ts';
+export type * from './plugin-web-quick-config.ts';
 export type { ScopedShareWorkbenchPresentation } from './scoped-share.ts';
 export interface PierWebState {
   sessions: readonly Session[];
@@ -259,7 +265,7 @@ export interface PierWorkspaceViewSelectSessionOptions {
   returnToCurrentView?: boolean;
 }
 
-export type PierHostViewTarget = 'sessions' | 'plugins' | 'settings';
+export type PierHostViewTarget = 'sessions' | 'quick-config' | 'plugins' | 'settings';
 
 /** Optional host editor. The embedding view owns its draft, attachments and delivery. */
 export interface PierComposerEditor {
@@ -297,8 +303,10 @@ export interface PierWorkspaceViewContext {
   navigateView(viewId: string): void;
   /** Open the host extension management view without hardcoding a URL. */
   openPlugins?: () => void;
-  /** Navigate to a built-in host view (`sessions`, `plugins`, or `settings`) without hardcoding a URL. */
+  /** Navigate to a built-in host view (`sessions`, `quick-config`, `plugins`, or `settings`) without hardcoding a URL. */
   openView?: (view: PierHostViewTarget) => void;
+  /** Open the host plugin manager focused on a specific plugin's `settings.plugin` panel without hardcoding a URL. */
+  openPluginSettings?(pluginId: string): void;
   /** Create an authenticated SDK client backed by the host's active session transport. */
   createSdkClient?(): PierWebSdkClient;
   /**
@@ -414,6 +422,8 @@ export interface PierWebSlotContexts {
     /** Clear a caller-requested standalone flag when the user explicitly selects a non-standalone scope. */
     onClearStandalone?(): void;
   };
+  'quick-config.banner': PierQuickConfigBannerContext;
+  'collaboration-recipe.footer': PierCollaborationRecipeFooterContext;
   'session-escape-actions': SessionEscapeActionsContext;
   'scoped-share.manage': ScopedShareManagementContext;
   'workbench.sidePane': PierSidePaneContext;
@@ -514,10 +524,14 @@ export interface PierWebPluginHost {
   openSidePaneTab(tabId: string): void;
   registerWorkspaceView(view: PierWorkspaceViewRegistration): () => void;
   openWorkspaceView(viewId: string): void;
+  /** Register a high-frequency section card rendered inside the native Quick Config view. */
+  registerQuickConfigSection?(section: PierQuickConfigSectionRegistration): () => void;
   /** Open the host extension management view without hardcoding a URL. */
   openPlugins?: () => void;
-  /** Navigate to a built-in host view (`sessions`, `plugins`, or `settings`) without hardcoding a URL. */
+  /** Navigate to a built-in host view (`sessions`, `quick-config`, `plugins`, or `settings`) without hardcoding a URL. */
   openView?: (view: PierHostViewTarget) => void;
+  /** Open the host plugin manager focused on a specific plugin's `settings.plugin` panel without hardcoding a URL. */
+  openPluginSettings?(pluginId: string): void;
   /** Safely append draft text/markdown or draft image attachments to the session composer and focus it. Never auto-sends. */
   appendComposerContext(payload: PierComposerContextPayload): Promise<void>;
   /**

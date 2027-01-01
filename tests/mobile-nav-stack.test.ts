@@ -86,9 +86,11 @@ test('mobile layer and workspace view are derived from the URL alone', () => {
   assert.equal(layer('#compose=1'), 'compose');
   assert.equal(layer('#more=1'), 'more');
   assert.equal(layer('?view=settings#session=abc'), 'view');
+  assert.equal(layer('?view=quick-config'), 'view');
   assert.equal(layer('?view=cron:jobs'), 'view');
   assert.equal(layer('?view=console#session=abc'), 'detail');
   assert.equal(layer('?view=Not%20Valid'), 'list');
+  assert.equal(nav.workspaceViewOf('?view=quick-config'), 'quick-config');
   assert.equal(nav.workspaceViewOf('?view=plugins'), 'plugins');
   assert.equal(nav.workspaceViewOf('?view=bad'), 'console');
 });

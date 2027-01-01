@@ -180,6 +180,20 @@ export function CommandBar({
           );
         })}
 
+        <button
+          type="button"
+          role="tab"
+          className="rail-btn"
+          aria-selected={view === 'quick-config'}
+          aria-label={isEn ? 'Quick Config' : '常用配置'}
+          title={isEn ? 'Quick Config' : '常用配置'}
+          data-testid="nav-quick-config-btn"
+          onClick={() => onChangeView('quick-config')}
+        >
+          <Icon name="sliders" size={16} />
+          <span className="rail-label">{isEn ? 'Quick' : '常用'}</span>
+        </button>
+
         {plugins.api && (
           <button
             type="button"

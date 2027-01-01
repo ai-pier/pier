@@ -1,6 +1,7 @@
 import type {
   Agent,
   ProviderDefaults,
+  ProviderExtensionRecommendationGroup,
   ProviderProfile,
   RuntimeSource,
   TrustDomain,
@@ -150,6 +151,7 @@ export interface CreateCatalogSnapshot {
   defaults: ProviderDefaults;
   exhaustions: ChannelQuotaExhaustion[];
   channels: CreateCatalogChannel[];
+  providerExtensions?: readonly ProviderExtensionRecommendationGroup[];
 }
 
 /** Unified read-only quota overview entry across local and federated devices. */

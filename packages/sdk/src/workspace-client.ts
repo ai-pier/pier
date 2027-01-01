@@ -22,6 +22,7 @@ import type {
   DirectoryListing,
   ProbeProviderDraftInput,
   ProviderDefaults,
+  ProviderExtensionRecommendationGroup,
   ProviderProbeResult,
   ProviderProfile,
   ProviderWireApi,
@@ -398,6 +399,13 @@ export class WorkspaceClient extends WorkspaceDeviceClient {
     return this.request<ProviderProfile[]>('/api/providers' + (query.size ? '?' + query : ''), {
       signal: options.signal,
     });
+  }
+  providerRecommendations(options: { deviceId?: string; signal?: AbortSignal } = {}) {
+    const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';
+    return this.request<{ extensions: ProviderExtensionRecommendationGroup[] }>(
+      '/api/providers/recommendations' + query,
+      { signal: options.signal },
+    );
   }
   providerDefaults(options: { deviceId?: string; signal?: AbortSignal } = {}) {
     const query = options.deviceId ? '?deviceId=' + encodeURIComponent(options.deviceId) : '';

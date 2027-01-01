@@ -228,9 +228,7 @@ async function checkTabBar(page: Page, name: string, hasExtra = false) {
   await bar.waitFor();
   assert.equal(await bar.getByTestId('mobile-tab-search').count(), 0);
   const cells = bar.locator('.mobile-tab');
-  const expectedLabels = hasExtra
-    ? ['会话', '通讯', '定时任务', '日程', '更多']
-    : ['会话', '通讯', '定时任务', '更多'];
+  const expectedLabels = ['会话', '通讯', '定时任务', '常用', '更多'];
   await cells.nth(expectedLabels.length - 1).waitFor();
   // Wait for the separately bundled cron plugin (order: 40) to finish registering
   // before asserting the ordered primary tab labels, even when `?extra` loads a
@@ -238,6 +236,9 @@ async function checkTabBar(page: Page, name: string, hasExtra = false) {
   await bar.locator('.mobile-tab-label', { hasText: '定时任务' }).waitFor();
   assert.equal(await cells.count(), expectedLabels.length);
   assert.deepEqual(await cells.locator('.mobile-tab-label').allInnerTexts(), expectedLabels);
+  if (hasExtra) {
+    assert.equal(await bar.locator('.mobile-tab-label', { hasText: '日程' }).count(), 0);
+  }
   const boxes = await cells.evaluateAll((els) =>
     els.map((el) => {
       const rect = el.getBoundingClientRect();

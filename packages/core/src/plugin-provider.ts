@@ -96,9 +96,55 @@ export interface ExtensionProviderDefinition {
   probe?(ctx?: ProviderExtensionCallContext): Promise<ProviderProbeResult>;
 }
 
+export interface ProviderRecommendedRecipeSlot {
+  readonly useLocalNativeLead?: boolean;
+  readonly agent?: Agent;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly modelTier?: 'flagship' | 'balanced' | 'fast';
+  readonly effort?: string;
+}
+
+export interface ProviderRecommendedRecipe {
+  readonly id: string;
+  readonly name: string | { readonly zh: string; readonly en: string };
+  readonly description?: string | { readonly zh: string; readonly en: string };
+  readonly lead: ProviderRecommendedRecipeSlot;
+  readonly worker: ProviderRecommendedRecipeSlot;
+  readonly order?: number;
+}
+
+export interface ProviderQuotaSummary {
+  readonly label: string | { readonly zh: string; readonly en: string };
+  readonly tone?: 'normal' | 'warning' | 'danger';
+  readonly resetsAt?: string;
+  readonly detailUrl?: string;
+}
+
+export interface ProviderExtensionQuickConfigMeta {
+  readonly label: string | { readonly zh: string; readonly en: string };
+  readonly settingsPluginId?: string;
+  readonly settingsViewId?: string;
+  readonly recommendedRecipes?: readonly ProviderRecommendedRecipe[];
+  readQuotaSummary?(
+    ctx?: ProviderExtensionCallContext,
+  ): Promise<ProviderQuotaSummary | undefined> | ProviderQuotaSummary | undefined;
+}
+
+export interface ProviderExtensionRecommendationGroup {
+  readonly extensionId: string;
+  readonly label: string | { readonly zh: string; readonly en: string };
+  readonly providerIds: readonly string[];
+  readonly settingsPluginId?: string;
+  readonly settingsViewId?: string;
+  readonly recommendedRecipes: readonly ProviderRecommendedRecipe[];
+  readonly quotaSummary?: ProviderQuotaSummary;
+}
+
 export interface ProviderExtensionContribution {
   providers?: readonly ExtensionProviderDefinition[];
   translators?: readonly ProviderTranslator[];
+  readonly quickConfig?: ProviderExtensionQuickConfigMeta;
   close?(): Promise<void> | void;
 }
 

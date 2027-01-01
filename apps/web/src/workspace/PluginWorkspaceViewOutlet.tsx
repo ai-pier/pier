@@ -253,6 +253,7 @@ export function PluginWorkspaceViewOutlet({
   onPreviewSession,
   onOpenSidePaneTab,
   onNavigateView,
+  onOpenPluginSettings,
   sidePaneElement,
   hostSessionRegistry,
   sharedThreadProps,
@@ -266,6 +267,7 @@ export function PluginWorkspaceViewOutlet({
   onPreviewSession?(sessionId: string): void;
   onOpenSidePaneTab(tabId: string): void;
   onNavigateView(next: string): void;
+  onOpenPluginSettings?(pluginId: string): void;
   sidePaneElement: ReactNode;
   hostSessionRegistry?: HostSessionPortalRegistry;
   sharedThreadProps?: HostSessionSharedPaneProps;
@@ -305,8 +307,15 @@ export function PluginWorkspaceViewOutlet({
     onPreviewSession,
     onOpenSidePaneTab,
     onNavigateView,
+    onOpenPluginSettings,
   });
-  actionsRef.current = { onSelectSession, onPreviewSession, onOpenSidePaneTab, onNavigateView };
+  actionsRef.current = {
+    onSelectSession,
+    onPreviewSession,
+    onOpenSidePaneTab,
+    onNavigateView,
+    onOpenPluginSettings,
+  };
 
   const createSdkClient = useCallback(() => {
     const sdkClient = plugins.createSdkClient();
@@ -346,6 +355,13 @@ export function PluginWorkspaceViewOutlet({
       actionsRef.current.onNavigateView(target === 'sessions' ? 'console' : target),
     [],
   );
+  const openPluginSettings = useCallback((pluginId: string) => {
+    if (actionsRef.current.onOpenPluginSettings) {
+      actionsRef.current.onOpenPluginSettings(pluginId);
+    } else {
+      actionsRef.current.onNavigateView('plugins');
+    }
+  }, []);
 
   const sidePaneClient = plugins.getSidePaneClient();
   const baseContext = useMemo(
@@ -361,6 +377,7 @@ export function PluginWorkspaceViewOutlet({
       navigateView,
       openPlugins,
       openView,
+      openPluginSettings,
       createSdkClient,
     }),
     [
@@ -375,6 +392,7 @@ export function PluginWorkspaceViewOutlet({
       navigateView,
       openPlugins,
       openView,
+      openPluginSettings,
       createSdkClient,
     ],
   );

@@ -46,10 +46,14 @@ const isInstalled = (p: PluginEntry) => p.installed || (p.active && !p.managed) 
 function PluginManagerPanel({
   api,
   isAdmin = true,
+  initialPluginId,
+  onClearInitialPluginId,
   onAssist,
 }: {
   api: PierClient;
   isAdmin?: boolean;
+  initialPluginId?: string;
+  onClearInitialPluginId?: () => void;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { locale, isEn, pick } = useLocale();
@@ -61,7 +65,14 @@ function PluginManagerPanel({
     createPluginExecutionPickerMount({ client: api, queryClient: cache, locale }),
     [api, cache, locale],
   );
-  const [editing, setEditing] = useState('');
+  const [editing, setEditing] = useState(initialPluginId ?? '');
+  useEffect(() => {
+    setEditing(initialPluginId ?? '');
+  }, [initialPluginId]);
+  const exitEditing = () => {
+    setEditing('');
+    onClearInitialPluginId?.();
+  };
   const busy = useIsMutating({ mutationKey: queryKey }) > 0;
   const inventory = useQuery({
     queryKey,
@@ -144,28 +155,32 @@ function PluginManagerPanel({
     const accessible = visiblePlugins.data ?? [];
     const configurableVisible = accessible.filter((p) => host.hasSlot('settings.plugin', p.id));
     const selectedVisible = configurableVisible.find((p) => p.id === editing);
-    if (selectedVisible) {
+    const directVisibleId =
+      !selectedVisible && editing && host.hasSlot('settings.plugin', editing) ? editing : '';
+    if (selectedVisible || directVisibleId) {
+      const targetId = selectedVisible?.id ?? directVisibleId;
+      const targetName = selectedVisible?.name ?? targetId;
       return (
-        <>
+        <div data-testid="plugin-settings-panel" data-plugin-id={targetId}>
           <div className="plugin-config-heading">
             <button
               type="button"
               className="icon-button"
               aria-label={isEn ? 'Back to plugins' : '返回插件列表'}
-              onClick={() => setEditing('')}
+              onClick={exitEditing}
             >
               <Icon name="chevronLeft" size={16} />
             </button>
             <h2>
-              {selectedVisible.name} {isEn ? 'settings' : '配置'}
+              {targetName} {isEn ? 'settings' : '配置'}
             </h2>
           </div>
           <PluginSlot
             name="settings.plugin"
-            pluginId={selectedVisible.id}
+            pluginId={targetId}
             context={{ isEn, mountExecutionPicker }}
           />
-        </>
+        </div>
       );
     }
     if (configurableVisible.length > 0) {
@@ -224,26 +239,31 @@ function PluginManagerPanel({
   const configurable = (p: PluginEntry) =>
     p.active && isInstalled(p) && !p.issue && host.hasSlot('settings.plugin', p.id);
   const selected = plugins.find((p) => p.id === editing && isInstalled(p));
-  if (selected) {
+  const directSlotPluginId =
+    !selected && editing && host.hasSlot('settings.plugin', editing) ? editing : '';
+  if (selected || directSlotPluginId) {
+    const targetId = selected?.id ?? directSlotPluginId;
+    const targetName = selected ? (selected.display?.name ?? selected.name) : targetId;
+    const hasPanel = selected ? configurable(selected) : true;
     return (
-      <>
+      <div data-testid="plugin-settings-panel" data-plugin-id={targetId}>
         <div className="plugin-config-heading">
           <button
             type="button"
             className="icon-button"
             aria-label={isEn ? 'Back to plugins' : '返回插件列表'}
-            onClick={() => setEditing('')}
+            onClick={exitEditing}
           >
             <Icon name="chevronLeft" size={16} />
           </button>
           <h2>
-            {selected.display?.name ?? selected.name} {isEn ? 'settings' : '配置'}
+            {targetName} {isEn ? 'settings' : '配置'}
           </h2>
         </div>
-        {configurable(selected) ? (
+        {hasPanel ? (
           <PluginSlot
             name="settings.plugin"
-            pluginId={selected.id}
+            pluginId={targetId}
             context={{ isEn, mountExecutionPicker }}
           />
         ) : (
@@ -254,10 +274,10 @@ function PluginManagerPanel({
                 'No settings panel is active. Edit this plugin’s options in plugins.json on the host.',
               )}
             </p>
-            <code>{selected.id}</code>
+            <code>{targetId}</code>
           </div>
         )}
-      </>
+      </div>
     );
   }
 
@@ -385,19 +405,23 @@ export type ManagerTab = 'plugins' | 'runtimes';
 export function PluginManager({
   api,
   initialTab = 'plugins',
+  initialPluginId,
+  onClearInitialPluginId,
   isAdmin = true,
   onAssist,
 }: {
   api: PierClient;
   initialTab?: ManagerTab;
+  initialPluginId?: string;
+  onClearInitialPluginId?: () => void;
   isAdmin?: boolean;
   onAssist?: CoordinatorAssistHandler;
 }) {
   const { isEn } = useLocale();
-  const [tab, setTab] = useState<ManagerTab>(initialTab);
+  const [tab, setTab] = useState<ManagerTab>(initialPluginId ? 'plugins' : initialTab);
   useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
+    setTab(initialPluginId ? 'plugins' : initialTab);
+  }, [initialTab, initialPluginId]);
   const runtimeInventory = useRuntimeInventory(api);
   // Gentle catalog warnings (e.g. optional CLI missing) must not raise the
   // tab dot; only real load failures and pending restarts deserve attention.
@@ -442,7 +466,13 @@ export function PluginManager({
         </button>
       </div>
       {tab === 'plugins' ? (
-        <PluginManagerPanel api={api} isAdmin={isAdmin} onAssist={onAssist} />
+        <PluginManagerPanel
+          api={api}
+          isAdmin={isAdmin}
+          initialPluginId={initialPluginId}
+          onClearInitialPluginId={onClearInitialPluginId}
+          onAssist={onAssist}
+        />
       ) : (
         <RuntimeManager api={api} />
       )}

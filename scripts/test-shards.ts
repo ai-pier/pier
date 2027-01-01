@@ -254,6 +254,7 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/coordinator-assist-protocol.test.ts': 17,
     'tests/lan-https-exposure.test.ts': 16,
     'tests/mobile-tabbar-web.test.ts': 16,
+    'tests/quick-config-web-e2e.test.ts': 16,
     'tests/mobile-pwa-web.test.ts': 16,
     'tests/sdk-primitives.test.ts': 16,
     'tests/questions-web.test.ts': 15,

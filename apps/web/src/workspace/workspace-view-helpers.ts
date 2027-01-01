@@ -28,6 +28,39 @@ export function resolveWorkspaceViewNavigation(
   return { view: next };
 }
 
+export function useWorkspaceManagerNavigation(selectView: (next: string) => void) {
+  const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
+  const [focusedPluginId, setFocusedPluginId] = useState<string | undefined>(undefined);
+  const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
+    const resolved = resolveWorkspaceViewNavigation(next, tab);
+    if (resolved.managerTab) setManagerTab(resolved.managerTab);
+    if (next === 'plugins') setFocusedPluginId(undefined);
+    selectView(resolved.view);
+  };
+  const openPluginSettings = (pluginId: string) => {
+    const normalized = pluginId.trim();
+    setManagerTab('plugins');
+    setFocusedPluginId(normalized || undefined);
+    selectView('plugins');
+  };
+  const clearFocusedPluginId = () => setFocusedPluginId(undefined);
+  const backToConsole = () =>
+    history.state?.fromWorkspace || history.state?.pierBelow === 'list'
+      ? history.back()
+      : selectView('console');
+  const openHostView = (target: 'sessions' | 'quick-config' | 'plugins' | 'settings') =>
+    navigateView(target === 'sessions' ? 'console' : target);
+  return {
+    managerTab,
+    focusedPluginId,
+    navigateView,
+    openPluginSettings,
+    clearFocusedPluginId,
+    backToConsole,
+    openHostView,
+  };
+}
+
 export function useWorkspaceDocumentTitle({
   demo,
   isEn,
@@ -41,6 +74,10 @@ export function useWorkspaceDocumentTitle({
 }) {
   useEffect(() => {
     if (demo) return;
+    if (view === 'quick-config') {
+      document.title = isEn ? 'Quick Config · AI Pier' : '常用配置 · AI Pier';
+      return;
+    }
     if (view === 'settings') {
       document.title = isEn ? 'Settings · AI Pier' : '设置 · AI Pier';
       return;

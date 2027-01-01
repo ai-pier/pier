@@ -90,9 +90,19 @@ export function usePaletteCommands(
   const { isEn } = useLocale();
   const registeredCommands = usePlugins().getRegisteredCommands();
   return useMemo<readonly PierRegisteredCommand[]>(() => {
-    if (!secondaryPluginViews.length) return registeredCommands;
+    const quickConfigCommand: PierRegisteredCommand = {
+      id: 'open-quick-config',
+      key: 'host:open-quick-config',
+      pluginId: 'host',
+      title: isEn ? 'Quick Config' : '常用配置',
+      subtitle: isEn
+        ? 'Default channels for new sessions and frequent plugin controls'
+        : '新建会话默认通道与已装插件的高频开关',
+      group: isEn ? 'Views' : '工作区',
+      run: () => onChangeView('quick-config'),
+    };
     const existingKeys = new Set(registeredCommands.map((cmd) => cmd.key));
-    const viewCommands: PierRegisteredCommand[] = [];
+    const viewCommands: PierRegisteredCommand[] = [quickConfigCommand];
     for (const entry of secondaryPluginViews) {
       const key = `${entry.pluginId}:open-workspace-view:${entry.view.id}`;
       if (existingKeys.has(key)) continue;

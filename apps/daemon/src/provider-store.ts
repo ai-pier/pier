@@ -7,10 +7,10 @@ import {
   providerIdPattern,
   providerWireApis,
   type Agent,
-  type LocalQuotaScope,
   type ModelCatalogRead,
   type ProbeProviderDraftInput,
   type ProviderDefaults,
+  type ProviderExtensionRecommendationGroup,
   type ProviderProbeResult,
   type ProviderProfile,
   type ProviderTranslator,
@@ -63,26 +63,14 @@ import {
   type RegisteredExtensionProvider,
 } from './provider-probe.ts';
 import { createProviderQuotaReader } from './provider-quota.ts';
+import {
+  collectExtensionRecommendations,
+  nativeProfile,
+  type RegisteredExtensionQuickConfig,
+  type SessionProviderBindings,
+} from './provider-recommendations.ts';
 
-export type { ExtensionRegistrationMetadata };
-
-export interface SessionProviderBindings {
-  assigned(nativeId: string): string | undefined;
-  /** Await before returning a successful launch receipt; durable backends may be asynchronous. */
-  remember(nativeId: string, providerId: string, scope?: LocalQuotaScope): void | Promise<void>;
-  scope?(nativeId: string): LocalQuotaScope | undefined;
-}
-
-const nativeProfile: ProviderProfile = Object.freeze({
-  id: nativeProviderId,
-  label: '原生（默认）',
-  mode: 'native',
-  source: 'native',
-  modelTiers: {
-    claude: { flagship: 'opus', balanced: 'sonnet', fast: 'haiku' },
-  },
-  hasCredentials: true,
-});
+export type { ExtensionRegistrationMetadata, SessionProviderBindings };
 
 const MODEL_CACHE_TTL_MS = 60_000;
 
@@ -92,6 +80,7 @@ export class ProviderStore {
   private readonly env: Readonly<NodeJS.ProcessEnv>;
   private readonly translators: ProviderTranslator[] = [];
   private readonly extensionProviders = new Map<string, RegisteredExtensionProvider>();
+  private readonly extensionQuickConfigs: RegisteredExtensionQuickConfig[] = [];
   private readonly extensionClosers: Array<() => Promise<void> | void> = [];
   private readonly modelCache = new FencedProviderModelCache<DiscoveredProviderModel>();
   private daemonOriginProvider?: () => string | undefined;
@@ -127,6 +116,7 @@ export class ProviderStore {
   ) {
     if (contribution.close) this.extensionClosers.push(contribution.close);
     for (const translator of contribution.translators ?? []) this.registerTranslator(translator);
+    const providerIds: string[] = [];
     for (const definition of contribution.providers ?? []) {
       const normalized = normalizeExtensionProviderDefinition(definition);
       if (this.extensionProviders.has(normalized.id)) {
@@ -137,6 +127,14 @@ export class ProviderStore {
         normalized,
         definition,
         ...(metadata && { metadata }),
+      });
+      providerIds.push(normalized.id);
+    }
+    if (contribution.quickConfig) {
+      this.extensionQuickConfigs.push({
+        extensionId,
+        providerIds,
+        quickConfig: contribution.quickConfig,
       });
     }
   }
@@ -150,6 +148,7 @@ export class ProviderStore {
     return registerDynamicProviderExtension(
       {
         extensionProviders: this.extensionProviders,
+        extensionQuickConfigs: this.extensionQuickConfigs,
         translators: this.translators,
         hasStoredProvider: (id) => this.readAll().some((entry) => entry.id === id),
         invalidateModelCache: (id) => this.modelCache.invalidate(id),
@@ -159,6 +158,17 @@ export class ProviderStore {
       },
       ownerId,
       contribution,
+    );
+  }
+
+  async listExtensionRecommendations(options?: {
+    principal?: PluginPrincipal;
+    timeoutMs?: number;
+  }): Promise<ProviderExtensionRecommendationGroup[]> {
+    return collectExtensionRecommendations(
+      this.extensionQuickConfigs,
+      this.buildCallContext(options?.principal),
+      options,
     );
   }
 
@@ -349,7 +359,6 @@ export class ProviderStore {
       .map((ext) => projectExtensionProfileSync(ext, defaults, ctx));
     return [nativeProfile, ...extProfiles, ...this.customProfiles(defaults, filter)];
   }
-
   async listAsync(filter?: {
     agent?: Agent;
     wireApis?: readonly ProviderWireApi[];

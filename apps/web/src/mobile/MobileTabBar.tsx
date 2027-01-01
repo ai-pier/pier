@@ -9,8 +9,8 @@ import { localizedText } from '../useWorkspaceViewPartition.ts';
 import { useMobileOverlayActive } from './overlay-presence.ts';
 import type { MobileLayer } from './useMobileNavStack.ts';
 
-/** Phone tab bar keeps at most three plugin views alongside Console and More. */
-export const MOBILE_TAB_PRIMARY_LIMIT = 3;
+/** Phone tab bar keeps at most two plugin views alongside Console, Quick Config, and More. */
+export const MOBILE_TAB_PRIMARY_LIMIT = 2;
 
 export interface MobileTabBarProps {
   layer: MobileLayer;
@@ -75,6 +75,7 @@ export function MobileTabBar({
   if (layer === 'detail' || layer === 'compose' || overlayActive) return null;
 
   const consoleLabel = isEn ? 'Console' : '会话';
+  const quickLabel = isEn ? 'Quick' : '常用';
   const moreLabel = isEn ? 'More' : '更多';
 
   return (
@@ -140,6 +141,20 @@ export function MobileTabBar({
           </button>
         );
       })}
+
+      <button
+        type="button"
+        className={'mobile-tab' + (view === 'quick-config' ? ' is-active' : '')}
+        data-testid="mobile-tab-quick-config"
+        aria-current={view === 'quick-config' ? 'page' : undefined}
+        aria-label={quickLabel}
+        onClick={() => onViewTap('quick-config')}
+      >
+        <span className="mobile-tab-icon">
+          <Icon name="sliders" size={22} />
+        </span>
+        <span className="mobile-tab-label">{quickLabel}</span>
+      </button>
 
       <button
         type="button"

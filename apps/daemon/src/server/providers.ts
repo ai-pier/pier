@@ -10,6 +10,7 @@ import {
   type CreateCatalogSnapshot,
   type ProbeProviderDraftInput,
   type ProviderDefaults,
+  type ProviderExtensionRecommendationGroup,
   type ProviderProfile,
   type ProviderWireApi,
   type RuntimeSource,
@@ -59,6 +60,7 @@ export function registerProviderRoutes(
       let runtimes: RuntimeSource[];
       let providers: ProviderProfile[];
       let defaults: ProviderDefaults;
+      let providerExtensions: ProviderExtensionRecommendationGroup[] = [];
       let targetDeviceId: string;
       if (remote && requestedDeviceId) {
         await assertDeviceOwner(req, requestedDeviceId);
@@ -75,7 +77,11 @@ export function registerProviderRoutes(
         targetDeviceId = localDeviceId;
         runtimes = service.runtimeSources();
         const principal = principals.get(req);
-        providers = await providerStore.listAsync({ ...(principal && { principal }) });
+        const principalOpts = principal ? { principal } : undefined;
+        [providers, providerExtensions] = await Promise.all([
+          providerStore.listAsync(principalOpts),
+          providerStore.listExtensionRecommendations(principalOpts),
+        ]);
         defaults = providerStore.getDefaults();
       }
       const exhaustions = remote ? [] : quotaExhaustions.listActive();
@@ -122,7 +128,43 @@ export function registerProviderRoutes(
           });
         }
       }
-      return { deviceId: targetDeviceId, runtimes, providers, defaults, exhaustions, channels };
+      return {
+        deviceId: targetDeviceId,
+        runtimes,
+        providers,
+        defaults,
+        exhaustions,
+        channels,
+        ...(providerExtensions.length > 0 && { providerExtensions }),
+      };
+    },
+  );
+  api.get<{ Querystring: { deviceId?: string } }>(
+    '/providers/recommendations',
+    {
+      schema: {
+        querystring: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            deviceId: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+        },
+      },
+    },
+    async (req): Promise<{ extensions: ProviderExtensionRecommendationGroup[] }> => {
+      if (isRemoteDevice(req.query.deviceId)) {
+        await assertDeviceOwner(req, req.query.deviceId!);
+        if (!(service instanceof FederatedService))
+          throw new PierError('device_not_found', '设备不存在。', 404);
+        return { extensions: [] };
+      }
+      requireAdmin(req);
+      const principal = principals.get(req);
+      const extensions = await providerStore.listExtensionRecommendations(
+        principal ? { principal } : undefined,
+      );
+      return { extensions };
     },
   );
   api.get<{ Querystring: { deviceId?: string } }>(

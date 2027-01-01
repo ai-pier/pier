@@ -9,6 +9,11 @@ export type {
   ProviderCatalogModel,
   ProviderExtensionCallContext,
   ProviderExtensionContribution,
+  ProviderExtensionQuickConfigMeta,
+  ProviderExtensionRecommendationGroup,
+  ProviderQuotaSummary,
+  ProviderRecommendedRecipe,
+  ProviderRecommendedRecipeSlot,
 } from './plugin-provider.ts';
 export {
   normalizeProviderCapabilities,

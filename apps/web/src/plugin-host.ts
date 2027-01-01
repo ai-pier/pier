@@ -26,7 +26,12 @@ export {
 
 type Actions = Pick<
   PierWebPluginHost,
-  'selectSession' | 'openNewSession' | 'refreshCatalog' | 'openSidePaneTab' | 'openWorkspaceView'
+  | 'selectSession'
+  | 'openNewSession'
+  | 'refreshCatalog'
+  | 'openSidePaneTab'
+  | 'openWorkspaceView'
+  | 'openPluginSettings'
 > &
   Required<Pick<PierWebPluginHost, 'previewSession'>> &
   Pick<PierWebPluginActions, 'configureWithCoordinator' | 'mountHostSession'>;
@@ -244,6 +249,10 @@ export function PluginProvider({
         ...actions,
         openPlugins: () => actions.openWorkspaceView('plugins'),
         openView: (target) => actions.openWorkspaceView(target === 'sessions' ? 'console' : target),
+        openPluginSettings: (pluginId) =>
+          actions.openPluginSettings
+            ? actions.openPluginSettings(pluginId)
+            : actions.openWorkspaceView('plugins'),
         getState,
         appendComposerContext: (payload) => appendComposerDraft(payload.sessionId!, payload),
       },

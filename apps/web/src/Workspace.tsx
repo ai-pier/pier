@@ -8,7 +8,6 @@ import { createPierLifecycle, visiblePierData } from '@ai-pier/sdk/lifecycle';
 import { usePierEvents } from './usePierEvents.ts';
 import { pierCacheScope } from './pier-cache.ts';
 import { AccessGate } from './AccessGate.tsx';
-import type { ManagerTab } from './PluginManager.tsx';
 import { CommandBar } from './CommandBar.tsx';
 import { useWorkspacePalette } from './CommandPalette.tsx';
 import { Sidebar } from './Sidebar.tsx';
@@ -54,10 +53,10 @@ import { buildNewSessionHomeProps } from './thread-window/workspace-pane-props.t
 import {
   buildOpenNewSessionSeed,
   newSessionKey,
-  resolveWorkspaceViewNavigation,
   useWorkspaceAuthCleanup,
   useWorkspaceComposeVisible,
   useWorkspaceDocumentTitle,
+  useWorkspaceManagerNavigation,
   useWorkspacePwaInstallDialog,
   type OpenNewSessionInput,
 } from './workspace/workspace-view-helpers.ts';
@@ -162,7 +161,6 @@ export function Workspace({
     sidePaneOpen,
     mainShortcutsActive,
   } = useSidePaneTabs(sessions);
-  const [managerTab, setManagerTab] = useState<ManagerTab>('plugins');
   const [sidebarScrollEl, setSidebarScrollEl] = useState<HTMLDivElement | null>(null);
   const [manualRefreshEpoch, setManualRefreshEpoch] = useState(0);
   const [homeResetKey, setHomeResetKey] = useState(0);
@@ -196,11 +194,8 @@ export function Workspace({
     canPrompt: !demo && catalog.isSuccess && !unauthorized && !modals.anyModalOpen,
   });
   useMobileOverlay(Boolean(installDialog), 'install', closeInstallDialog);
-  const navigateView = (next: string, tab: ManagerTab = 'plugins') => {
-    const resolved = resolveWorkspaceViewNavigation(next, tab);
-    if (resolved.managerTab) setManagerTab(resolved.managerTab);
-    selectView(resolved.view);
-  };
+  const nav = useWorkspaceManagerNavigation(selectView);
+  const { navigateView, openPluginSettings } = nav;
   const attentionTriage = useAttentionTriage(sessions, dismissals, selectView);
   const { pushDrawerSheetOverlay } = useSidePaneNavigation({
     open: sidePaneOpen,
@@ -243,7 +238,8 @@ export function Workspace({
     );
   };
   const hostSessionRegistry = useHostSessionPortalRegistry();
-  const isPluginView = view !== 'console' && view !== 'plugins' && view !== 'settings';
+  const isPluginView =
+    view !== 'console' && view !== 'quick-config' && view !== 'plugins' && view !== 'settings';
   const catalogLoaded = catalog.data !== undefined;
   useIdleThreadPrewarm(catalogLoaded);
   const inSessionThread =
@@ -377,6 +373,7 @@ export function Workspace({
             refreshCatalog: refresh,
             openSidePaneTab: openPluginSideTab,
             openWorkspaceView: navigateView,
+            openPluginSettings,
             openNewSession,
             mountHostSession: hostSessionRegistry.mount,
             configureWithCoordinator: coordinatorAssist.configureWithCoordinator,
@@ -430,7 +427,9 @@ export function Workspace({
               <WorkspaceBuiltinPages
                 view={view}
                 api={api}
-                managerTab={managerTab}
+                managerTab={nav.managerTab}
+                focusedPluginId={nav.focusedPluginId}
+                onClearFocusedPluginId={nav.clearFocusedPluginId}
                 isAdmin={isAdmin}
                 isEn={isEn}
                 demo={Boolean(demo)}
@@ -439,12 +438,12 @@ export function Workspace({
                 sendMode={sendMode}
                 editorMarkdown={editorMarkdown}
                 workspacePermission={workspacePermission}
-                onBackToConsole={() =>
-                  history.state?.fromWorkspace || history.state?.pierBelow === 'list'
-                    ? history.back()
-                    : selectView('console')
-                }
+                onBackToConsole={nav.backToConsole}
                 onOpenPlugins={() => navigateView('plugins')}
+                onOpenPluginSettings={openPluginSettings}
+                onOpenProviders={() => modals.setShowProviders(true)}
+                onOpenView={nav.openHostView}
+                onOpenWorkspaceView={navigateView}
               />
               <Activity mode={view === 'console' ? 'visible' : 'hidden'}>
                 <div
@@ -543,6 +542,7 @@ export function Workspace({
                 onPreviewSession={openSessionSideTab}
                 onOpenSidePaneTab={openPluginSideTab}
                 onNavigateView={navigateView}
+                onOpenPluginSettings={openPluginSettings}
                 sidePaneElement={sidePaneElement}
                 hostSessionRegistry={hostSessionRegistry}
                 sharedThreadProps={sharedThreadProps}

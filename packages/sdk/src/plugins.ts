@@ -9,6 +9,7 @@ export {
 } from './web-plugin-host.ts';
 export type {
   PierWebPluginFailure,
+  RegisteredQuickConfigSection,
   RegisteredSidePaneTab,
   RegisteredWebSlot,
   RegisteredWorkspaceView,
@@ -30,6 +31,8 @@ export {
   type SensitiveSecretMatch,
 } from './coordinator-assist.ts';
 export type {
+  CollaborationRecipeOption,
+  CollaborationRecipeSlotSummary,
   ExtensionProviderDefinition,
   HostSessionBeforeSendHandler,
   HostSessionBeforeSendImage,
@@ -46,6 +49,8 @@ export type {
   PierCoordinatorResolver,
   PierCoordinatorResolverContext,
   PierHostViewTarget,
+  PierQuickConfigSectionContext,
+  PierQuickConfigSectionRegistration,
   PierSidePaneContext,
   PierSidePaneTabRegistration,
   PierSidePaneVisibilityContext,
@@ -57,5 +62,10 @@ export type {
   ProviderCatalogModel,
   ProviderExtensionCallContext,
   ProviderExtensionContribution,
+  ProviderExtensionQuickConfigMeta,
+  ProviderExtensionRecommendationGroup,
+  ProviderQuotaSummary,
+  ProviderRecommendedRecipe,
+  ProviderRecommendedRecipeSlot,
   WebPluginMountContext,
 } from '@ai-pier/core/plugin';
