@@ -134,6 +134,15 @@ export class ShutdownBarrier {
     return this.retryAfterSec;
   }
 
+  getDrainTimeoutMs(): number {
+    return this.defaultDrainTimeoutMs;
+  }
+
+  /** Wait up to `timeoutMs` for all active finite leases to release without triggering cancel. */
+  waitForIdle(timeoutMs: number): Promise<boolean> {
+    return this.waitUntilEmpty(Math.max(0, Math.trunc(timeoutMs)));
+  }
+
   /** Returns the active in-process lease bound to the current async execution context. */
   currentLease(): ShutdownLease | undefined {
     const candidate = this.als.getStore();

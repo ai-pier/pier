@@ -2,8 +2,10 @@ import type { Socket } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { PierError } from '@ai-pier/core';
 import {
+  BrokerPreDeliveryDetachedError,
   deserializePierError,
   serializePierError,
+  writeMethods,
   type BrokerHostRequest,
   type BrokerMessage,
   type BrokerRequest,
@@ -74,7 +76,7 @@ export class BrokerPeer {
   private nextId = 0;
   private readonly pending = new Map<
     number,
-    { resolve(value: unknown): void; reject(error: unknown): void }
+    { resolve(value: unknown): void; reject(error: unknown): void; isWrite: boolean }
   >();
   private readonly maxFrameBytes: number;
   private readonly maxQueuedBytes: number;
@@ -87,6 +89,7 @@ export class BrokerPeer {
   private rejectedBackpressureFrames = 0;
   private maxFrameBytesObserved = 0;
   private closed?: Error;
+  private closedRead?: Error;
   readonly socket: Socket;
 
   get isClosed(): boolean {
@@ -328,9 +331,9 @@ export class BrokerPeer {
 
   request<T>(
     request: BrokerRequest | BrokerHostRequest,
-    options?: { timeoutMs?: number; signal?: AbortSignal },
+    options?: { timeoutMs?: number; signal?: AbortSignal; isWrite?: boolean },
   ): Promise<T> {
-    if (this.closed) return Promise.reject(this.closed);
+    if (this.closed) return Promise.reject(this.closedRead ?? this.closed);
     if (options?.signal?.aborted) {
       return Promise.reject(
         options.signal.reason ?? new PierError('aborted', '运行时调用已取消。', 499),
@@ -338,8 +341,11 @@ export class BrokerPeer {
     }
     if (!this.socket.writable || this.socket.destroyed) {
       this.disconnect();
-      return Promise.reject(this.closed);
+      return Promise.reject(this.closedRead ?? this.closed);
     }
+    const isWrite =
+      options?.isWrite ??
+      (request.method === 'broker.call' && writeMethods.has(request.call.method));
     const id = ++this.nextId;
     let encoded: { payload: string; bytes: number };
     try {
@@ -375,6 +381,7 @@ export class BrokerPeer {
         }
       };
       this.pending.set(id, {
+        isWrite,
         resolve: (value) => {
           clear();
           resolve(value as T);
@@ -409,7 +416,7 @@ export class BrokerPeer {
         this.pending.delete(id);
         clear();
         if (this.closed) {
-          reject(this.closed);
+          reject(this.closedRead ?? this.closed);
         } else {
           reject(
             new PierError('ipc_backpressure', '运行时 IPC 发送队列背压超限，请稍后重试。', 503),
@@ -420,15 +427,29 @@ export class BrokerPeer {
   }
 
   disconnect(
-    error: Error = new PierError('delivery_unknown', '运行时托管连接已中断，请核对原会话。', 502),
-    options?: { immediate?: boolean },
+    writeError?: Error,
+    readErrorOrOptions?: Error | { immediate?: boolean },
+    maybeOptions?: { immediate?: boolean },
   ) {
     if (this.closed) return;
-    this.closed = error;
+    const hasExplicitWriteError = writeError !== undefined;
+    const effectiveWriteError =
+      writeError ?? new PierError('delivery_unknown', '运行时托管连接已中断，请核对原会话。', 502);
+    const hasExplicitReadError = readErrorOrOptions instanceof Error;
+    const effectiveReadError = hasExplicitReadError
+      ? readErrorOrOptions
+      : hasExplicitWriteError
+        ? effectiveWriteError
+        : new BrokerPreDeliveryDetachedError('运行时托管连接已中断，请稍后重试。');
+    const options = hasExplicitReadError ? maybeOptions : readErrorOrOptions;
+    this.closed = effectiveWriteError;
+    this.closedRead = effectiveReadError;
     this.writeQueue.length = 0;
     this.queuedBytes = 0;
     this.waitingDrain = false;
-    for (const waiter of this.pending.values()) waiter.reject(error);
+    for (const waiter of this.pending.values()) {
+      waiter.reject(waiter.isWrite ? effectiveWriteError : effectiveReadError);
+    }
     this.pending.clear();
     if (options?.immediate) this.socket.destroy();
     else this.socket.destroySoon();
