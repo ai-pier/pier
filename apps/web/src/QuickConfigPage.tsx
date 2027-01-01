@@ -6,7 +6,13 @@ import {
   type CreateCatalogSnapshot,
   type ProviderWireApi,
 } from '@ai-pier/core';
-import type { PierHostViewTarget, PierQuickConfigSectionContext } from '@ai-pier/core/plugin';
+import type {
+  PierHostViewTarget,
+  PierQuickConfigSectionContext,
+  PierWebSlot,
+  PierWebSlotContexts,
+  PierWebSlotMountHandle,
+} from '@ai-pier/core/plugin';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { RegisteredQuickConfigSection } from '@ai-pier/sdk/plugins';
 import { problem } from './environment.ts';
@@ -249,6 +255,75 @@ export function QuickConfigPage({
     [api, cache, locale],
   );
 
+  const mountSlot = useCallback(
+    <K extends PierWebSlot>(
+      name: K,
+      container: HTMLElement,
+      initialContext: PierWebSlotContexts[K],
+    ): PierWebSlotMountHandle<PierWebSlotContexts[K]> => {
+      let currentContext = initialContext;
+      let disposed = false;
+      const mounted = new Map<
+        string,
+        {
+          node: HTMLDivElement;
+          mountFn: (node: HTMLElement, ctx: unknown) => unknown;
+          handle?: { update?(ctx: unknown): void; dispose?(): void };
+        }
+      >();
+      const reconcile = () => {
+        if (disposed) return;
+        const desired = host.slots.filter((slot) => slot.name === name);
+        const desiredIds = new Set(desired.map((slot) => slot.id));
+        for (const [id, entry] of mounted) {
+          if (!desiredIds.has(id)) {
+            entry.handle?.dispose?.();
+            entry.node.remove();
+            mounted.delete(id);
+          }
+        }
+        for (const slot of desired) {
+          const existing = mounted.get(slot.id);
+          if (existing && existing.mountFn === slot.mount) {
+            existing.handle?.update?.(currentContext);
+            continue;
+          }
+          if (existing) {
+            existing.handle?.dispose?.();
+            existing.node.remove();
+            mounted.delete(slot.id);
+          }
+          const node = container.ownerDocument.createElement('div');
+          node.dataset.plugin = slot.id;
+          node.dataset.slot = name;
+          container.appendChild(node);
+          const raw = slot.mount(node, currentContext);
+          const handle = raw && typeof raw === 'object' ? raw : undefined;
+          mounted.set(slot.id, { node, mountFn: slot.mount, handle });
+        }
+      };
+      reconcile();
+      const unsub = host.subscribe(reconcile);
+      return {
+        update(nextContext) {
+          currentContext = nextContext;
+          reconcile();
+        },
+        dispose() {
+          if (disposed) return;
+          disposed = true;
+          unsub();
+          for (const entry of mounted.values()) {
+            entry.handle?.dispose?.();
+            entry.node.remove();
+          }
+          mounted.clear();
+        },
+      };
+    },
+    [host],
+  );
+
   const bannerContext = useMemo(
     () => ({
       isEn,
@@ -274,6 +349,7 @@ export function QuickConfigPage({
       openWorkspaceView: onOpenWorkspaceView,
       openPluginSettings: onOpenPluginSettings,
       mountExecutionPicker,
+      mountSlot,
     }),
     [
       isEn,
@@ -285,6 +361,7 @@ export function QuickConfigPage({
       onOpenWorkspaceView,
       onOpenPluginSettings,
       mountExecutionPicker,
+      mountSlot,
     ],
   );
 

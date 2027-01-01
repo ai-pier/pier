@@ -2,12 +2,19 @@ import type { Agent, TrustDomain } from './index.ts';
 import type {
   PierHostViewTarget,
   PierSidePaneCleanup,
+  PierWebSlot,
+  PierWebSlotContexts,
   PierWebState,
   PluginExecutionPickerHandle,
   PluginExecutionPickerOptions,
 } from './plugin-web.ts';
 
 type PierWebContainer = InstanceType<typeof globalThis.HTMLElement>;
+
+export interface PierWebSlotMountHandle<C> {
+  update(context: C): void;
+  dispose(): void;
+}
 
 export interface CollaborationRecipeSlotSummary {
   readonly agent?: Agent;
@@ -38,6 +45,12 @@ export interface PierQuickConfigSectionContext {
     container: PierWebContainer,
     options: PluginExecutionPickerOptions,
   ): PluginExecutionPickerHandle;
+  /** Mounts registered plugin slot contributions (e.g. `collaboration-recipe.footer`) inside a plugin-owned container, reacting automatically to plugin load/unload. */
+  mountSlot?<K extends PierWebSlot>(
+    name: K,
+    container: PierWebContainer,
+    context: PierWebSlotContexts[K],
+  ): PierWebSlotMountHandle<PierWebSlotContexts[K]>;
 }
 
 export interface PierQuickConfigBannerContext {
