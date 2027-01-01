@@ -237,6 +237,7 @@ export function createCapabilityProviderRegistry({
         available: succeeded > 0,
         hasProvider: true,
         providerCount,
+        ...(succeeded < providerCount && { degraded: true }),
         items: merged,
       };
     },

@@ -181,6 +181,7 @@ function makeMinimalBindings(): PluginHostBindings {
     executeSessionSuccession: async () => {
       throw new PierError('not_implemented', 'unused', 501);
     },
+    inspectSessionSuccession: async () => ({ status: 'not_found' }),
     registerSessionSuccessionVerifier() {},
     verifySessionSuccession: async () => ({
       fromSessionId: '',

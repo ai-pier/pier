@@ -1,12 +1,17 @@
 import type {
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
+  InspectSessionSuccessionInput,
+  InspectSessionSuccessionResult,
   PierPluginServerHost,
   SessionSuccessionCandidate,
   SessionSuccessionVerificationCheck,
 } from '@ai-pier/core/plugin';
 import type { CaptainEventPublisher } from './events.ts';
-import { evaluateCaptainQuietWindow } from './self-handover-helpers.ts';
+import {
+  deriveCaptainGenerationCreateOperationId,
+  evaluateCaptainQuietWindow,
+} from './self-handover-helpers.ts';
 import { executeCaptainSelfHandover } from './service-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
 
@@ -103,6 +108,74 @@ export function registerCaptainSuccessionAdapter(
         transferredWorkCount: 0,
         ...(outcome.replayed && { alreadyCompleted: true }),
       };
+    },
+    async inspect(
+      input: InspectSessionSuccessionInput,
+    ): Promise<InspectSessionSuccessionResult | undefined> {
+      const gen = await store.getGenerationByRequestId(input.requestId);
+      if (gen) {
+        const captain = await store.getCaptainById(gen.captainId);
+        if (!captain) return undefined;
+        if (input.groupId && captain.id !== input.groupId) return undefined;
+
+        if (
+          captain.generation >= gen.generation &&
+          (gen.state === 'active' || gen.state === 'retired') &&
+          gen.sessionId
+        ) {
+          const targetSessionId =
+            gen.state === 'active' ? gen.sessionId : (captain.sessionId ?? gen.sessionId);
+          return { status: 'completed', toSessionId: targetSessionId, groupId: captain.id };
+        }
+
+        const createOpId = deriveCaptainGenerationCreateOperationId(
+          captain.id,
+          gen.generation,
+          gen.createRequestId,
+        );
+        const restrictedCreated = host.readCreatedSessionId?.(createOpId);
+        const op =
+          typeof host.readOperation === 'function'
+            ? await host.readOperation(createOpId)
+            : undefined;
+        const confirmedSessionId =
+          (op?.state === 'completed' ? op.receipt?.sessionId : undefined) ??
+          restrictedCreated ??
+          gen.sessionId;
+        if (
+          confirmedSessionId &&
+          confirmedSessionId !== input.fromSessionId &&
+          confirmedSessionId !== captain.sessionId
+        ) {
+          return { status: 'needs_resume', toSessionId: confirmedSessionId, groupId: captain.id };
+        }
+        if (op?.state === 'submitted' || op?.state === 'unknown') {
+          return { status: 'in_flight', groupId: captain.id };
+        }
+        if (op?.state === 'failed') {
+          if (op.error?.code === 'delivery_unknown') {
+            return { status: 'in_flight', groupId: captain.id };
+          }
+          return {
+            status: 'failed',
+            reason: op.error?.code ?? 'captain_succession_failed',
+            groupId: captain.id,
+          };
+        }
+        if (gen.state === 'failed') {
+          return { status: 'failed', reason: 'captain_generation_failed', groupId: captain.id };
+        }
+        if (gen.state === 'starting') {
+          return { status: 'in_flight', groupId: captain.id };
+        }
+        return { status: 'not_found' };
+      }
+
+      const ownsTarget = Boolean(
+        (input.groupId && (await store.getCaptainById(input.groupId))) ||
+        (input.fromSessionId && (await store.getCaptainBySessionId(input.fromSessionId))),
+      );
+      return ownsTarget ? { status: 'not_found' } : undefined;
     },
   });
 

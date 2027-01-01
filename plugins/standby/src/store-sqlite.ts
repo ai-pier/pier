@@ -28,6 +28,7 @@ import type {
   ListDutiesFilter,
   StandaloneRedirectWrite,
   StandbyStoreLike,
+  UpdateDutyExpected,
   UpdateDutyPatch,
 } from './store-types.ts';
 
@@ -482,14 +483,33 @@ export class SqliteStandbyStore implements StandbyStoreLike {
     }
   }
 
-  updateDuty(id: string, patch: UpdateDutyPatch): StandbyDuty | undefined {
+  updateDuty(
+    id: string,
+    patch: UpdateDutyPatch,
+    expected?: UpdateDutyExpected,
+  ): StandbyDuty | undefined {
     const entries = collectDutyPatchColumns(patch);
     if (entries.length === 0) return this.getDuty(id);
     const sets = entries.map(([col]) => `${col} = ?`).join(', ');
-    const params = entries.map(([, val]) => val);
+    const params: Array<string | null> = entries.map(([, val]) => val);
+    const where: string[] = ['id = ?'];
     params.push(id);
+    if (expected?.status !== undefined) {
+      where.push('status = ?');
+      params.push(expected.status);
+    }
+    if (expected?.standbySessionId !== undefined) {
+      where.push('standby_session_id = ?');
+      params.push(expected.standbySessionId);
+    }
+    if (expected?.updatedAt !== undefined) {
+      where.push('updated_at = ?');
+      params.push(expected.updatedAt);
+    }
     try {
-      const res = this.db.prepare(`UPDATE standby_duties SET ${sets} WHERE id = ?`).run(...params);
+      const res = this.db
+        .prepare(`UPDATE standby_duties SET ${sets} WHERE ${where.join(' AND ')}`)
+        .run(...params);
       if (Number(res.changes) === 0) return undefined;
       return this.getDuty(id);
     } catch (err) {

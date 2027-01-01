@@ -21,6 +21,7 @@ import { readUnifiedQuotaOverview } from './quota-overview.ts';
 import { createCapabilityProviderRegistry } from './capability-providers.ts';
 import { applyCreatePermissionChain, createPermissionResolutionDeps } from './permission-chain.ts';
 import { createRemotePluginSession } from './remote-session-create.ts';
+import { createSuccessionHostBindings } from '../session-target-redirect.ts';
 import type { HostContext } from '../server.ts';
 export function createPluginBindings({
   service,
@@ -506,33 +507,7 @@ export function createPluginBindings({
     readExtensionSummaries(options) {
       return capabilityProviders.readExtensionSummaries(options);
     },
-    registerSessionTargetResolver(pluginId, item) {
-      successionRegistry.targetResolvers.push({ pluginId, item });
-    },
-    resolveSessionTarget(sessionId) {
-      return successionRegistry.resolveSessionTarget(sessionId);
-    },
-    registerSessionHealthProvider(pluginId, item) {
-      successionRegistry.healthProviders.push({ pluginId, item });
-    },
-    readSessionHealth(sessionId) {
-      return successionRegistry.readSessionHealth(sessionId);
-    },
-    registerSessionSuccessionAdapter(pluginId, item) {
-      successionRegistry.successionAdapters.push({ pluginId, item });
-    },
-    listSuccessionCandidates() {
-      return successionRegistry.listSuccessionCandidates();
-    },
-    executeSessionSuccession(input) {
-      return successionRegistry.executeSessionSuccession(input);
-    },
-    registerSessionSuccessionVerifier(pluginId, item) {
-      successionRegistry.successionVerifiers.push({ pluginId, item });
-    },
-    verifySessionSuccession(input) {
-      return successionRegistry.verifySessionSuccession(input);
-    },
+    ...createSuccessionHostBindings(successionRegistry),
     emitPluginEvent(pluginId, event) {
       void events.publishPluginEvent(pluginId, event).catch((err) => {
         app.log.warn(

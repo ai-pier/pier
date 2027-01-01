@@ -18,6 +18,8 @@ import type {
   DefaultPermissionModeResolver,
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
+  InspectSessionSuccessionInput,
+  InspectSessionSuccessionResult,
   IssuedPluginStreamTicket,
   ListDevicesOptions,
   OpenDeviceStreamOptions,
@@ -111,6 +113,7 @@ export type PluginServerHost = Omit<
   | 'registerSessionSuccessionAdapter'
   | 'listSuccessionCandidates'
   | 'executeSessionSuccession'
+  | 'inspectSessionSuccession'
   | 'registerSessionSuccessionVerifier'
   | 'verifySessionSuccession'
   | 'registerQuotaOverviewProvider'
@@ -262,6 +265,9 @@ export interface PluginHostBindings {
   executeSessionSuccession(
     input: ExecuteSessionSuccessionInput,
   ): Promise<ExecuteSessionSuccessionResult>;
+  inspectSessionSuccession(
+    input: InspectSessionSuccessionInput,
+  ): Promise<InspectSessionSuccessionResult>;
   registerSessionSuccessionVerifier(pluginId: string, verifier: SessionSuccessionVerifier): void;
   verifySessionSuccession(
     input: SessionSuccessionVerifyInput,
@@ -311,5 +317,40 @@ export function createPluginCapabilityHostMethods(
     },
     readExtensionSummaries: (options?: PluginCapabilityReadOptions) =>
       bindings.readExtensionSummaries(options),
+  };
+}
+
+export function createPluginSuccessionHostMethods(pluginId: string, bindings: PluginHostBindings) {
+  return {
+    registerSessionTargetResolver(resolver: SessionTargetResolver) {
+      bindings.registerSessionTargetResolver(pluginId, resolver);
+    },
+    resolveSessionTarget(sessionId: string) {
+      return bindings.resolveSessionTarget(sessionId);
+    },
+    registerSessionHealthProvider(provider: SessionHealthProvider) {
+      bindings.registerSessionHealthProvider(pluginId, provider);
+    },
+    readSessionHealth(sessionId: string) {
+      return bindings.readSessionHealth(sessionId);
+    },
+    registerSessionSuccessionAdapter(adapter: SessionSuccessionAdapter) {
+      bindings.registerSessionSuccessionAdapter(pluginId, adapter);
+    },
+    listSuccessionCandidates() {
+      return bindings.listSuccessionCandidates();
+    },
+    executeSessionSuccession(input: ExecuteSessionSuccessionInput) {
+      return bindings.executeSessionSuccession(input);
+    },
+    inspectSessionSuccession(input: InspectSessionSuccessionInput) {
+      return bindings.inspectSessionSuccession(input);
+    },
+    registerSessionSuccessionVerifier(verifier: SessionSuccessionVerifier) {
+      bindings.registerSessionSuccessionVerifier(pluginId, verifier);
+    },
+    verifySessionSuccession(input: SessionSuccessionVerifyInput) {
+      return bindings.verifySessionSuccession(input);
+    },
   };
 }

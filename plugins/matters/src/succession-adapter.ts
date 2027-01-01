@@ -36,6 +36,7 @@ import {
   buildSuccessorInitialPrompt,
   deterministicUuid,
   formatNextGenerationTitle,
+  inspectMatterSuccession,
   resolveSuccessorPierMcp,
   sanitizeFallbackSummaryText,
   selectDistillationPrompt,
@@ -613,6 +614,10 @@ export function registerMatterSuccessionHooks(
         reboundDirectoryCount: handoverResult.reboundDirectoryIds.length,
         alreadyCompleted: handoverResult.alreadySoleCoordinator,
       };
+    },
+
+    inspect(input) {
+      return inspectMatterSuccession(host, store, input);
     },
   });
 

@@ -11,6 +11,7 @@ import {
   commitDurableReturn,
   executeDurableSwitch,
   rollbackPendingSwitch,
+  shouldRollbackFailedSwitch,
 } from './engine-durability.ts';
 import {
   classifyTarget,
@@ -190,8 +191,7 @@ export async function executeReturnLocked(
     });
     toSessionId = handover.toSessionId;
   } catch (err) {
-    const created = ctx.host.readCreatedSessionId?.(requestId);
-    if (!created) {
+    if (await shouldRollbackFailedSwitch(ctx, claimed, requestId, duty.standbySessionId)) {
       await rollbackPendingSwitch(ctx, claimed);
     }
     throw err;
@@ -221,6 +221,47 @@ export async function executeManualSwitch(
 
   ctx.inFlightLocks.add(lockKey);
   try {
+    if (frozen.activeDuty) {
+      if (frozen.activeDuty.standbySessionId !== frozen.sessionId) {
+        throw new PierError(
+          'standby_matter_duty_conflict',
+          '当前活跃顶班记录不属于目标会话，已拒绝覆盖。',
+          409,
+        );
+      }
+    } else if (frozen.classification.matterId) {
+      const existingMatterDuty = await ctx.store.getActiveDutyByMatter(
+        frozen.classification.matterId,
+      );
+      if (existingMatterDuty) {
+        if (
+          existingMatterDuty.originSessionId !== frozen.sessionId &&
+          existingMatterDuty.standbySessionId !== frozen.sessionId
+        ) {
+          await ctx.recordEvent({
+            kind: 'conflict',
+            dutyId: existingMatterDuty.id,
+            sessionId: frozen.sessionId,
+            matterId: frozen.classification.matterId,
+            reason: 'standby_matter_duty_conflict',
+            detail: `manual_switch blocked: active duty ${existingMatterDuty.id} belongs to ${existingMatterDuty.originSessionId}->${existingMatterDuty.standbySessionId}`,
+          });
+          throw new PierError(
+            'standby_matter_duty_conflict',
+            `该事项已有另一主控会话（${existingMatterDuty.originSessionId}）正在由 ${existingMatterDuty.standbySessionId} 顶班，无法覆盖。`,
+            409,
+          );
+        }
+        if (existingMatterDuty.status === 'switching') {
+          throw new PierError(
+            'standby_switch_in_progress',
+            '该会话正在切换通道，请稍后再试。',
+            409,
+          );
+        }
+      }
+    }
+
     const cfg = await ctx.host.readSessionConfiguration(frozen.sessionId);
     const currentAgent = cfg.session.agent;
     const currentProvider = normalizeProviderId(cfg.provider ?? cfg.session.provider);

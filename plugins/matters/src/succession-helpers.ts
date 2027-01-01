@@ -6,10 +6,15 @@ import {
   type PierMcpAccess,
   type Session,
 } from '@ai-pier/core';
-import type { PierPluginServerHost } from '@ai-pier/core/plugin';
+import type {
+  InspectSessionSuccessionInput,
+  InspectSessionSuccessionResult,
+  PierPluginServerHost,
+} from '@ai-pier/core/plugin';
 import type { DeliveryReceipt } from './delivery-receipt.ts';
 import { formatHandoverCard, type HandoverMemorySummary } from './handover-types.ts';
 import type { Matter, MatterDelegation } from './model.ts';
+import type { MattersStoreLike } from './store-types.ts';
 
 const SUCCESSION_CARD_MAX_CHARS = 3_200;
 const FALLBACK_RECENT_TURNS = 6;
@@ -328,4 +333,62 @@ export function buildSuccessorInitialPrompt(params: {
   const combined = sections.join('\n\n');
   const maxPromptChars = degradedBlock ? 4_800 : 4_000;
   return combined.length <= maxPromptChars ? combined : combined.slice(0, maxPromptChars - 1) + '…';
+}
+
+/**
+ * Strictly read-only inspection of a Matters coordinator succession by outer `requestId`.
+ * Resolves the derived `succession-create:${requestId}:${fromSessionId}` operation ID
+ * so recovery callers (e.g. Standby startup recovery) never mistake a created-but-uncommitted
+ * successor for a failed switch.
+ */
+export async function inspectMatterSuccession(
+  host: PierPluginServerHost,
+  store: MattersStoreLike,
+  input: InspectSessionSuccessionInput,
+): Promise<InspectSessionSuccessionResult | undefined> {
+  if (!input.fromSessionId) return undefined;
+  const binding = await store.getBinding(input.fromSessionId);
+  if (!binding) return undefined;
+  if (input.groupId && binding.matterId !== input.groupId) return undefined;
+
+  const matter = await store.getMatter(binding.matterId);
+  if (!matter) return undefined;
+
+  if (binding.role !== 'coordinator' && binding.handedOverTo) {
+    return {
+      status: 'completed',
+      toSessionId: binding.handedOverTo,
+      groupId: matter.id,
+    };
+  }
+
+  const createReqId = deterministicUuid(
+    `succession-create:${input.requestId}:${input.fromSessionId}`,
+  );
+  const restrictedCreated = host.readCreatedSessionId?.(createReqId);
+  const op =
+    typeof host.readOperation === 'function' ? await host.readOperation(createReqId) : undefined;
+  const confirmedSessionId =
+    (op?.state === 'completed' ? op.receipt?.sessionId : undefined) ?? restrictedCreated;
+  if (confirmedSessionId && confirmedSessionId !== input.fromSessionId) {
+    return {
+      status: 'needs_resume',
+      toSessionId: confirmedSessionId,
+      groupId: matter.id,
+    };
+  }
+  if (op?.state === 'submitted' || op?.state === 'unknown') {
+    return { status: 'in_flight', groupId: matter.id };
+  }
+  if (op?.state === 'failed') {
+    if (op.error?.code === 'delivery_unknown') {
+      return { status: 'in_flight', groupId: matter.id };
+    }
+    return {
+      status: 'failed',
+      reason: op.error?.code ?? 'succession_create_failed',
+      groupId: matter.id,
+    };
+  }
+  return { status: 'not_found' };
 }

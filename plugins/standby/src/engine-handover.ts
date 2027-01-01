@@ -13,6 +13,7 @@ import type {
   SessionSuccessionCandidate,
   SessionSuccessionTargetOverride,
 } from '@ai-pier/core/plugin';
+import { readTopologySnapshot } from './engine-context.ts';
 import { normalizeProviderId, type StandbyTargetKind } from './model.ts';
 
 const execFileAsync = promisify(execFile);
@@ -34,6 +35,8 @@ export interface ClassifiedStandbyTarget {
   groupId?: string;
   /** Exact succession candidate matching `c.sessionId === sessionId`. */
   successionCandidate?: SessionSuccessionCandidate;
+  /** True when a registered topology provider failed or degraded during classification. */
+  topologyReadFailed?: boolean;
 }
 
 export interface StandbyHandoverInput {
@@ -98,11 +101,20 @@ export async function classifyTarget(
   sessionId: string,
   explicitMatterId?: string,
 ): Promise<ClassifiedStandbyTarget> {
-  const [candidates, topology] = await Promise.all([
+  const [candidates, topoSnapshot] = await Promise.all([
     host.listSuccessionCandidates?.().catch(() => [] as readonly SessionSuccessionCandidate[]) ??
       Promise.resolve([] as readonly SessionSuccessionCandidate[]),
-    host.readSessionTopology?.().catch(() => undefined) ?? Promise.resolve(undefined),
+    readTopologySnapshot(host),
   ]);
+  const topology = topoSnapshot.items;
+
+  if (topoSnapshot.failed && explicitMatterId) {
+    throw new PierError(
+      'standby_topology_unavailable',
+      '无法读取会话拓扑以核验事项归属与安全域，已拒绝本次切换。',
+      503,
+    );
+  }
 
   // Exact match by sessionId ONLY — never fall back to another session via explicitMatterId.
   const matchedCandidate = candidates.find((c) => c.sessionId === sessionId);
@@ -126,6 +138,7 @@ export async function classifyTarget(
       matterId: topo.groupId,
       groupId: topo.groupId,
       ...(exactMatterCandidate && { successionCandidate: exactMatterCandidate }),
+      ...(topoSnapshot.failed && { topologyReadFailed: true }),
     };
   }
 
@@ -135,6 +148,7 @@ export async function classifyTarget(
     return {
       targetKind: 'session',
       groupId: topo.groupId,
+      ...(topoSnapshot.failed && { topologyReadFailed: true }),
     };
   }
 
@@ -144,11 +158,13 @@ export async function classifyTarget(
       matterId: matchedCandidate.groupId,
       groupId: matchedCandidate.groupId,
       successionCandidate: matchedCandidate,
+      ...(topoSnapshot.failed && { topologyReadFailed: true }),
     };
   }
 
   return {
     targetKind: 'session',
+    ...(topoSnapshot.failed && { topologyReadFailed: true }),
   };
 }
 

@@ -4,12 +4,6 @@ import type { CaptainInstance } from './model.ts';
 import type { CaptainQuietWindowBlockDetails } from './schemas-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
 
-function trimOptional(value: string | null | undefined): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const trimmed = value.trim();
-  return trimmed || undefined;
-}
-
 export interface CaptainQuietWindowAssessment {
   blocked: boolean;
   blockedReasons: string[];
@@ -19,23 +13,6 @@ export interface CaptainQuietWindowAssessment {
   pendingApprovals: number;
   pendingQuestions: number;
   accessDenied?: boolean;
-}
-
-function isCaptainChannelQuotaExhausted(
-  host: PierPluginServerHost,
-  captain: CaptainInstance,
-): boolean {
-  const exhaustions = host.listQuotaExhaustions?.() ?? [];
-  if (exhaustions.length === 0) return false;
-  const now = Date.now();
-  const captainProvider = trimOptional(captain.provider) ?? 'native';
-  return exhaustions.some((item) => {
-    if (item.agent !== captain.agent) return false;
-    const itemProvider = trimOptional(item.providerId) ?? 'native';
-    if (itemProvider !== captainProvider) return false;
-    const expiresAtMs = Date.parse(item.expiresAt);
-    return !Number.isFinite(expiresAtMs) || expiresAtMs > now;
-  });
 }
 
 async function readCaptainSessionDetailForQuietWindow(params: {
@@ -100,7 +77,9 @@ export async function evaluateCaptainQuietWindow(params: {
       activityState = detail.session.activity?.state;
       pendingApprovals = detail.approvals?.length ?? 0;
       pendingQuestions = detail.pendingQuestions?.length ?? 0;
-      runningTurnCount = (detail.turns ?? []).filter((t) => t.status === 'running').length;
+      const turns = detail.turns ?? [];
+      runningTurnCount = turns.filter((t) => t.status === 'running').length;
+      const latestTurnStatus = turns.length > 0 ? turns[turns.length - 1]?.status : undefined;
       isRunning = activityState === 'running' || runningTurnCount > 0;
 
       if (pendingApprovals > 0 || activityState === 'waiting-approval') {
@@ -110,13 +89,11 @@ export async function evaluateCaptainQuietWindow(params: {
         blockedReasons.push('waiting_input');
       }
       if (!selfInitiated && isRunning) {
-        const hasExplicitFailure =
-          activityState === 'failed' ||
-          detail.lastFailure !== undefined ||
-          detail.session.lastFailure !== undefined;
-        runningExempted =
-          Boolean(escapeRecovery) &&
-          (hasExplicitFailure || isCaptainChannelQuotaExhausted(host, captain));
+        // P1-R4: Never exempt a healthy running Captain turn solely because another
+        // session exhausted the shared channel; only this Captain session/turn's own
+        // explicit failure fact may exempt `running` during escape recovery.
+        const hasExplicitFailure = activityState === 'failed' || latestTurnStatus === 'failed';
+        runningExempted = Boolean(escapeRecovery) && hasExplicitFailure;
         if (!runningExempted) {
           blockedReasons.push('session_running');
         }

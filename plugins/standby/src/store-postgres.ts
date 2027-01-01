@@ -25,6 +25,7 @@ import type {
   ListDutiesFilter,
   StandaloneRedirectWrite,
   StandbyStoreLike,
+  UpdateDutyExpected,
   UpdateDutyPatch,
 } from './store-types.ts';
 
@@ -487,17 +488,34 @@ export class PostgresStandbyStore implements StandbyStoreLike {
     }
   }
 
-  async updateDuty(id: string, patch: UpdateDutyPatch): Promise<StandbyDuty | undefined> {
+  async updateDuty(
+    id: string,
+    patch: UpdateDutyPatch,
+    expected?: UpdateDutyExpected,
+  ): Promise<StandbyDuty | undefined> {
     const entries = collectDutyPatchColumns(patch);
     if (entries.length === 0) return this.getDuty(id);
     const sets = entries.map(([col], idx) => `${col} = $${idx + 1}`).join(', ');
     const params: unknown[] = entries.map(([, val]) => val);
-    params.push(id);
+    const pushWhere = (col: string, val: string): string => {
+      params.push(val);
+      return `${col} = $${params.length}`;
+    };
+    const where: string[] = [pushWhere('id', id)];
+    if (expected?.status !== undefined) {
+      where.push(pushWhere('status', expected.status));
+    }
+    if (expected?.standbySessionId !== undefined) {
+      where.push(pushWhere('standby_session_id', expected.standbySessionId));
+    }
+    if (expected?.updatedAt !== undefined) {
+      where.push(pushWhere('updated_at', expected.updatedAt));
+    }
     try {
       const res = await this.db.query<DutyRow & Record<string, unknown>>(
         `UPDATE ${this.dutiesTable}
          SET ${sets}
-         WHERE id = $${params.length}
+         WHERE ${where.join(' AND ')}
          RETURNING *`,
         params,
       );

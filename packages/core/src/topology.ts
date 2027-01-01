@@ -46,6 +46,8 @@ export interface SessionTopologyOverview {
   readonly available: boolean;
   readonly hasProvider: boolean;
   readonly providerCount: number;
+  /** Present and true when one or more registered topology providers failed during this read. */
+  readonly degraded?: boolean;
   readonly items: ReadonlyMap<string, SessionTopologyInfo>;
 }
 

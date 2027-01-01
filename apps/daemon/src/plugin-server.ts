@@ -37,6 +37,7 @@ import {
 } from './plugins.ts';
 import {
   createPluginCapabilityHostMethods,
+  createPluginSuccessionHostMethods,
   type PluginHostBindings,
   type PluginServerHost,
   type PluginServerOptions,
@@ -362,33 +363,7 @@ export function pluginServer(
               return bindings.listAttention(ctx);
             },
             ...createPluginCapabilityHostMethods(id, bindings, (off) => subscriptions.track(off)),
-            registerSessionTargetResolver(resolver) {
-              bindings.registerSessionTargetResolver(id, resolver);
-            },
-            resolveSessionTarget(sessionId) {
-              return bindings.resolveSessionTarget(sessionId);
-            },
-            registerSessionHealthProvider(provider) {
-              bindings.registerSessionHealthProvider(id, provider);
-            },
-            readSessionHealth(sessionId) {
-              return bindings.readSessionHealth(sessionId);
-            },
-            registerSessionSuccessionAdapter(adapter) {
-              bindings.registerSessionSuccessionAdapter(id, adapter);
-            },
-            listSuccessionCandidates() {
-              return bindings.listSuccessionCandidates();
-            },
-            executeSessionSuccession(input) {
-              return bindings.executeSessionSuccession(input);
-            },
-            registerSessionSuccessionVerifier(verifier) {
-              bindings.registerSessionSuccessionVerifier(id, verifier);
-            },
-            verifySessionSuccession(input) {
-              return bindings.verifySessionSuccession(input);
-            },
+            ...createPluginSuccessionHostMethods(id, bindings),
             emitPluginEvent(event) {
               bindings.emitPluginEvent(id, event);
             },

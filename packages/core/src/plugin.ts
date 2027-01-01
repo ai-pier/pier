@@ -75,6 +75,8 @@ import type {
 import type {
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
+  InspectSessionSuccessionInput,
+  InspectSessionSuccessionResult,
   SessionHealthProvider,
   SessionHealthSnapshot,
   SessionSuccessionAdapter,
@@ -317,6 +319,10 @@ export interface PierPluginServerHost extends PierPluginCapabilityHost {
   executeSessionSuccession?(
     input: ExecuteSessionSuccessionInput,
   ): Promise<ExecuteSessionSuccessionResult>;
+  /** Read-only inspection of a previously requested session succession by outer requestId. */
+  inspectSessionSuccession?(
+    input: InspectSessionSuccessionInput,
+  ): Promise<InspectSessionSuccessionResult>;
   /** Register a post-succession verification check provider. */
   registerSessionSuccessionVerifier?(verifier: SessionSuccessionVerifier): void;
   /** Run all registered post-succession verifiers and return a structured verification receipt. */

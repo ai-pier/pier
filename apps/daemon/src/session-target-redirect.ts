@@ -2,6 +2,8 @@ import { PierError, type Receipt } from '@ai-pier/core';
 import type {
   ExecuteSessionSuccessionInput,
   ExecuteSessionSuccessionResult,
+  InspectSessionSuccessionInput,
+  InspectSessionSuccessionResult,
   SessionHealthLevel,
   SessionHealthProvider,
   SessionHealthSnapshot,
@@ -39,6 +41,9 @@ export interface SessionSuccessionRegistry {
   executeSessionSuccession(
     input: ExecuteSessionSuccessionInput,
   ): Promise<ExecuteSessionSuccessionResult>;
+  inspectSessionSuccession(
+    input: InspectSessionSuccessionInput,
+  ): Promise<InspectSessionSuccessionResult>;
   verifySessionSuccession(
     input: SessionSuccessionVerifyInput,
   ): Promise<SessionSuccessionVerificationReceipt>;
@@ -330,6 +335,27 @@ export function createSessionSuccessionRegistry(
       );
     },
 
+    async inspectSessionSuccession(input) {
+      let hadError = false;
+      for (const { pluginId, item: adapter } of successionAdapters) {
+        if (typeof adapter.inspect !== 'function') continue;
+        try {
+          const result = await adapter.inspect(input);
+          if (result && result.status !== 'not_found') return result;
+        } catch (error) {
+          hadError = true;
+          logWarn(
+            {
+              plugin: pluginId,
+              code: error instanceof PierError ? error.code : 'succession_inspect_failed',
+            },
+            'pier.plugin.succession_inspect_failed',
+          );
+        }
+      }
+      return hadError ? { status: 'in_flight' } : { status: 'not_found' };
+    },
+
     async verifySessionSuccession(input) {
       const checks: SessionSuccessionVerificationCheck[] = [];
       for (const { pluginId, item: verifier } of successionVerifiers) {
@@ -366,6 +392,41 @@ export function createSessionSuccessionRegistry(
       removeByPlugin(healthProviders, pluginId);
       removeByPlugin(successionAdapters, pluginId);
       removeByPlugin(successionVerifiers, pluginId);
+    },
+  };
+}
+
+export function createSuccessionHostBindings(registry: SessionSuccessionRegistry) {
+  return {
+    registerSessionTargetResolver(pluginId: string, item: SessionTargetResolver) {
+      registry.targetResolvers.push({ pluginId, item });
+    },
+    resolveSessionTarget(sessionId: string) {
+      return registry.resolveSessionTarget(sessionId);
+    },
+    registerSessionHealthProvider(pluginId: string, item: SessionHealthProvider) {
+      registry.healthProviders.push({ pluginId, item });
+    },
+    readSessionHealth(sessionId: string) {
+      return registry.readSessionHealth(sessionId);
+    },
+    registerSessionSuccessionAdapter(pluginId: string, item: SessionSuccessionAdapter) {
+      registry.successionAdapters.push({ pluginId, item });
+    },
+    listSuccessionCandidates() {
+      return registry.listSuccessionCandidates();
+    },
+    executeSessionSuccession(input: ExecuteSessionSuccessionInput) {
+      return registry.executeSessionSuccession(input);
+    },
+    inspectSessionSuccession(input: InspectSessionSuccessionInput) {
+      return registry.inspectSessionSuccession(input);
+    },
+    registerSessionSuccessionVerifier(pluginId: string, item: SessionSuccessionVerifier) {
+      registry.successionVerifiers.push({ pluginId, item });
+    },
+    verifySessionSuccession(input: SessionSuccessionVerifyInput) {
+      return registry.verifySessionSuccession(input);
     },
   };
 }

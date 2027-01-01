@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { PierError, type TrustDomain } from '@ai-pier/core';
+import { PierError, type SessionTopologyInfo, type TrustDomain } from '@ai-pier/core';
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import {
   buildActiveExhaustionMap,
@@ -167,6 +167,53 @@ export interface StandbyTrustCheckResult {
   candidateTrustDomain?: TrustDomain;
 }
 
+export interface StandbyTopologySnapshot {
+  items?: ReadonlyMap<string, SessionTopologyInfo>;
+  failed: boolean;
+}
+
+/**
+ * Single authoritative topology read helper for Standby.
+ * Prefers `host.readSessionTopologyOverview()` so a registered provider that fails
+ * (`hasProvider && (!available || degraded)`) is explicitly surfaced as `failed: true`
+ * instead of silently collapsing into an empty map.
+ */
+export async function readTopologySnapshot(
+  host: PierPluginServerHost,
+): Promise<StandbyTopologySnapshot> {
+  if (host.readSessionTopologyOverview) {
+    try {
+      const overview = await host.readSessionTopologyOverview();
+      const failed = Boolean(overview.hasProvider && (!overview.available || overview.degraded));
+      if (failed) {
+        host.log('warn', 'pier.standby.topology_overview_unavailable', {
+          hasProvider: overview.hasProvider,
+          available: overview.available,
+          providerCount: overview.providerCount,
+          ...(overview.degraded && { degraded: true }),
+        });
+      }
+      return { items: overview.items, failed };
+    } catch (err) {
+      host.log('warn', 'pier.standby.topology_lookup_failed', {
+        code: err instanceof PierError ? err.code : 'topology_lookup_failed',
+      });
+      return { failed: true };
+    }
+  }
+  if (host.readSessionTopology) {
+    try {
+      return { items: await host.readSessionTopology(), failed: false };
+    } catch (err) {
+      host.log('warn', 'pier.standby.topology_lookup_failed', {
+        code: err instanceof PierError ? err.code : 'topology_lookup_failed',
+      });
+      return { failed: true };
+    }
+  }
+  return { failed: false };
+}
+
 async function resolveAuthoritativeMatterId(
   host: PierPluginServerHost,
   sessionIds: readonly (string | undefined)[],
@@ -175,17 +222,8 @@ async function resolveAuthoritativeMatterId(
   if (knownMatterId) return { matterId: knownMatterId, topologyReadFailed: false };
   const ids = sessionIds.filter((id): id is string => Boolean(id));
   if (ids.length === 0) return { topologyReadFailed: false };
-  let topologyReadFailed = false;
-  const [topology, candidates] = await Promise.all([
-    host.readSessionTopology
-      ? host.readSessionTopology().catch((err) => {
-          topologyReadFailed = true;
-          host.log('warn', 'pier.standby.topology_lookup_failed', {
-            code: err instanceof PierError ? err.code : 'topology_lookup_failed',
-          });
-          return undefined;
-        })
-      : Promise.resolve(undefined),
+  const [topoSnapshot, candidates] = await Promise.all([
+    readTopologySnapshot(host),
     host.listSuccessionCandidates
       ? host.listSuccessionCandidates().catch((err) => {
           host.log('debug', 'pier.standby.candidates_lookup_failed', {
@@ -196,12 +234,12 @@ async function resolveAuthoritativeMatterId(
       : Promise.resolve([]),
   ]);
   for (const id of ids) {
-    const groupId = topology?.get(id)?.groupId;
-    if (groupId) return { matterId: groupId, topologyReadFailed };
+    const groupId = topoSnapshot.items?.get(id)?.groupId;
+    if (groupId) return { matterId: groupId, topologyReadFailed: topoSnapshot.failed };
     const cand = candidates.find((c) => c.sessionId === id);
-    if (cand?.groupId) return { matterId: cand.groupId, topologyReadFailed };
+    if (cand?.groupId) return { matterId: cand.groupId, topologyReadFailed: topoSnapshot.failed };
   }
-  return { topologyReadFailed };
+  return { topologyReadFailed: topoSnapshot.failed };
 }
 
 export async function evaluateStandbyTrustDomain(

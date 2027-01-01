@@ -93,6 +93,19 @@ export interface ExecuteSessionSuccessionResult {
   alreadyCompleted?: boolean;
 }
 
+export interface InspectSessionSuccessionInput {
+  requestId: string;
+  fromSessionId?: string;
+  groupId?: string;
+}
+
+export type InspectSessionSuccessionResult =
+  | { status: 'completed'; toSessionId: string; groupId?: string }
+  | { status: 'needs_resume'; toSessionId: string; groupId?: string }
+  | { status: 'in_flight'; groupId?: string }
+  | { status: 'failed'; reason?: string; groupId?: string }
+  | { status: 'not_found' };
+
 export interface SessionSuccessionAdapter {
   listCandidates():
     | readonly SessionSuccessionCandidate[]
@@ -100,6 +113,14 @@ export interface SessionSuccessionAdapter {
   execute(
     input: ExecuteSessionSuccessionInput,
   ): Promise<ExecuteSessionSuccessionResult | undefined>;
+  /**
+   * Read-only inspection of a previously requested succession by its outer `requestId`.
+   * Must never mutate persisted state or trigger side effects.
+   * Returns `undefined` when this adapter does not own the target.
+   */
+  inspect?(
+    input: InspectSessionSuccessionInput,
+  ): Promise<InspectSessionSuccessionResult | undefined>;
 }
 
 export interface SessionSuccessionVerifyInput {

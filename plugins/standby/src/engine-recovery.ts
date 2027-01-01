@@ -20,6 +20,51 @@ export interface RecoverPendingSwitchesResult {
   pending: number;
 }
 
+async function resumePendingSuccession(
+  ctx: StandbyEngineContext,
+  duty: StandbyDuty,
+  reqId: string,
+  fromSessionId: string,
+): Promise<{ status: 'completed'; toSessionId: string } | { status: 'in_flight' }> {
+  if (!ctx.host.executeSessionSuccession) {
+    return { status: 'in_flight' };
+  }
+  try {
+    const targetAgent = duty.pendingTargetAgent ?? duty.standbyAgent;
+    const targetProvider = duty.pendingTargetProvider ?? duty.standbyProvider;
+    const targetModel = duty.pendingTargetModel ?? duty.standbyModel;
+    const targetEffort = duty.pendingTargetEffort ?? duty.standbyEffort;
+    const resumed = await ctx.host.executeSessionSuccession({
+      fromSessionId,
+      ...(duty.matterId && { groupId: duty.matterId }),
+      reason: 'escape',
+      requestId: reqId,
+      distillBeforeCutover: false,
+      note:
+        duty.pendingAction === 'return'
+          ? `恢复未完成切回：原通道 ${duty.originLabel} 接力提交。`
+          : `恢复未完成顶班：接力提交至 ${duty.pendingTargetLabel ?? duty.standbyLabel}。`,
+      targetOverride: {
+        agent: targetAgent,
+        provider: targetProvider,
+        ...(targetModel && { model: targetModel }),
+        ...(targetEffort && { effort: targetEffort }),
+      },
+    });
+    if (resumed.toSessionId && resumed.toSessionId !== fromSessionId) {
+      return { status: 'completed', toSessionId: resumed.toSessionId };
+    }
+    return { status: 'in_flight' };
+  } catch (err) {
+    ctx.host.log('warn', 'pier.standby.recover_resume_succession_failed', {
+      dutyId: duty.id,
+      requestId: reqId,
+      code: err instanceof PierError ? err.code : 'resume_succession_failed',
+    });
+    return { status: 'in_flight' };
+  }
+}
+
 async function resolveCompletedHandoverSessionId(
   ctx: StandbyEngineContext,
   duty: StandbyDuty,
@@ -28,6 +73,35 @@ async function resolveCompletedHandoverSessionId(
 > {
   const reqId = duty.pendingRequestId;
   const fromSessionId = duty.pendingFromSessionId ?? duty.originSessionId;
+
+  if (reqId && duty.targetKind !== 'session' && ctx.host.inspectSessionSuccession) {
+    try {
+      const inspected = await ctx.host.inspectSessionSuccession({
+        requestId: reqId,
+        fromSessionId,
+        ...(duty.matterId && { groupId: duty.matterId }),
+      });
+      if (inspected.status === 'completed' && inspected.toSessionId !== fromSessionId) {
+        return { status: 'completed', toSessionId: inspected.toSessionId };
+      }
+      if (inspected.status === 'needs_resume') {
+        return resumePendingSuccession(ctx, duty, reqId, fromSessionId);
+      }
+      if (inspected.status === 'in_flight') {
+        return { status: 'in_flight' };
+      }
+      if (inspected.status === 'failed') {
+        return { status: 'failed' };
+      }
+    } catch (err) {
+      ctx.host.log('warn', 'pier.standby.recover_inspect_succession_failed', {
+        dutyId: duty.id,
+        requestId: reqId,
+        code: err instanceof PierError ? err.code : 'inspect_succession_failed',
+      });
+      return { status: 'in_flight' };
+    }
+  }
 
   if (reqId) {
     const created = ctx.host.readCreatedSessionId?.(reqId);
@@ -166,7 +240,8 @@ export async function readSessionIdleState(
 
 export interface EvaluateRecoveryOptions {
   remainingPercentOverride?: number;
-  confirmedByRecoveryEvent?: boolean;
+  fromRecoveryEvent?: boolean;
+  recoveryEventReason?: string;
 }
 
 export async function evaluateDutyRecovery(
@@ -177,22 +252,34 @@ export async function evaluateDutyRecovery(
 ): Promise<void> {
   if (duty.status !== 'on_duty') return;
 
+  const casExpected = {
+    status: 'on_duty' as const,
+    standbySessionId: duty.standbySessionId,
+    updatedAt: duty.updatedAt,
+  };
+
   const nowMs = ctx.now();
   const activeExhaustions = buildActiveExhaustionMap(
     ctx.host.listQuotaExhaustions?.() ?? [],
     nowMs,
   );
   const activeExhaustion = activeExhaustions.get(duty.originChannelKey);
-  if (!options.confirmedByRecoveryEvent && activeExhaustion) {
+  const bypassCooldownCheck =
+    Boolean(options.fromRecoveryEvent) && options.recoveryEventReason !== 'expired';
+  if (!bypassCooldownCheck && activeExhaustion) {
     const expMs = Date.parse(activeExhaustion.expiresAt);
     const nextCheckAt =
       Number.isFinite(expMs) && expMs > nowMs ? new Date(expMs).toISOString() : null;
     if (duty.nextRecoveryCheckAt !== nextCheckAt) {
-      await ctx.store.updateDuty(duty.id, {
-        nextRecoveryCheckAt: nextCheckAt,
-        updatedAt: ctx.nowIso(),
-      });
-      ctx.scheduleRecoveryCheck();
+      const updated = await ctx.store.updateDuty(
+        duty.id,
+        {
+          nextRecoveryCheckAt: nextCheckAt,
+          updatedAt: ctx.nowIso(),
+        },
+        casExpected,
+      );
+      if (updated) ctx.scheduleRecoveryCheck();
     }
     return;
   }
@@ -201,15 +288,23 @@ export async function evaluateDutyRecovery(
   const hysteresisMs = policy.hysteresisMinutes * 60_000;
   const dueMs = switchedMs + hysteresisMs;
   if (Number.isFinite(switchedMs) && nowMs < dueMs) {
-    await ctx.store.updateDuty(duty.id, {
-      nextRecoveryCheckAt: new Date(dueMs).toISOString(),
-      updatedAt: ctx.nowIso(),
-    });
-    ctx.scheduleRecoveryCheck();
+    const updated = await ctx.store.updateDuty(
+      duty.id,
+      {
+        nextRecoveryCheckAt: new Date(dueMs).toISOString(),
+        updatedAt: ctx.nowIso(),
+      },
+      casExpected,
+    );
+    if (updated) ctx.scheduleRecoveryCheck();
     return;
   }
 
-  let remainingPercent = options.remainingPercentOverride;
+  let remainingPercent =
+    typeof options.remainingPercentOverride === 'number' &&
+    Number.isFinite(options.remainingPercentOverride)
+      ? options.remainingPercentOverride
+      : undefined;
   let quotaReadFailed = false;
   if (remainingPercent === undefined && ctx.host.readQuotaOverview) {
     try {
@@ -225,11 +320,15 @@ export async function evaluateDutyRecovery(
   }
 
   const deferCheck = async () => {
-    await ctx.store.updateDuty(duty.id, {
-      nextRecoveryCheckAt: new Date(nowMs + RECOVERY_RETRY_DELAY_MS).toISOString(),
-      updatedAt: ctx.nowIso(),
-    });
-    ctx.scheduleRecoveryCheck();
+    const updated = await ctx.store.updateDuty(
+      duty.id,
+      {
+        nextRecoveryCheckAt: new Date(nowMs + RECOVERY_RETRY_DELAY_MS).toISOString(),
+        updatedAt: ctx.nowIso(),
+      },
+      casExpected,
+    );
+    if (updated) ctx.scheduleRecoveryCheck();
   };
 
   if (remainingPercent !== undefined && remainingPercent < policy.recoveryMinRemainPct) {
@@ -240,12 +339,14 @@ export async function evaluateDutyRecovery(
     await deferCheck();
     return;
   }
-  if (
-    policy.returnMode === 'auto_idle' &&
+  // P1-R5: When recoveryMinRemainPct > 0, an auto_idle return (or a TTL-expiry recovery event
+  // without numeric quota proof) must NEVER bypass the remaining-quota threshold.
+  const missingRequiredRemainPct =
     policy.recoveryMinRemainPct > 0 &&
     remainingPercent === undefined &&
-    !options.confirmedByRecoveryEvent
-  ) {
+    (policy.returnMode === 'auto_idle' ||
+      (Boolean(options.fromRecoveryEvent) && options.recoveryEventReason === 'expired'));
+  if (missingRequiredRemainPct) {
     await deferCheck();
     return;
   }
@@ -258,13 +359,17 @@ export async function evaluateDutyRecovery(
   }
 
   const nowIso = ctx.nowIso();
-  const updated = await ctx.store.updateDuty(duty.id, {
-    status: 'origin_recovered',
-    recoveredAt: nowIso,
-    dismissedReturnAt: null,
-    nextRecoveryCheckAt: null,
-    updatedAt: nowIso,
-  });
+  const updated = await ctx.store.updateDuty(
+    duty.id,
+    {
+      status: 'origin_recovered',
+      recoveredAt: nowIso,
+      dismissedReturnAt: null,
+      nextRecoveryCheckAt: null,
+      updatedAt: nowIso,
+    },
+    casExpected,
+  );
   if (!updated) return;
 
   await ctx.recordEvent({

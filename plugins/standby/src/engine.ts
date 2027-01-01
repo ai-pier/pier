@@ -11,6 +11,7 @@ import {
   isMatterInScope,
   pickNextCandidate,
   readSessionConfigSafe,
+  readTopologySnapshot,
   type StandbyEngineContext,
 } from './engine-context.ts';
 import { classifyTarget, type ClassifiedStandbyTarget } from './engine-handover.ts';
@@ -124,7 +125,7 @@ export class StandbyEngine {
     matterId?: string;
     limit?: number;
   }): Promise<StandbyStatusResponse> {
-    const [policy, duties, events, candidates, topology] = await Promise.all([
+    const [policy, duties, events, candidates, topoSnapshot] = await Promise.all([
       this.ctx.store.getPolicy(),
       this.ctx.store.listDuties({
         ...(filter?.sessionId && { sessionId: filter.sessionId }),
@@ -136,8 +137,9 @@ export class StandbyEngine {
         .listSuccessionCandidates?.()
         .catch(() => [] as readonly SessionSuccessionCandidate[]) ??
         Promise.resolve([] as readonly SessionSuccessionCandidate[]),
-      this.ctx.host.readSessionTopology?.().catch(() => undefined) ?? Promise.resolve(undefined),
+      readTopologySnapshot(this.ctx.host),
     ]);
+    const topology = topoSnapshot.items;
     const activeDuties = duties.filter(
       (d) => d.status === 'on_duty' || d.status === 'origin_recovered',
     );
@@ -198,7 +200,7 @@ export class StandbyEngine {
 
     if (event.type === 'quota.channel_recovered') {
       const payload = event.payload as
-        | { agent?: unknown; provider?: unknown; remainingPercent?: unknown }
+        | { agent?: unknown; provider?: unknown; remainingPercent?: unknown; reason?: unknown }
         | undefined;
       const agent = typeof payload?.agent === 'string' ? payload.agent : event.agent;
       const provider = normalizeProviderId(
@@ -208,7 +210,8 @@ export class StandbyEngine {
         typeof payload?.remainingPercent === 'number' && Number.isFinite(payload.remainingPercent)
           ? payload.remainingPercent
           : undefined;
-      void this.onChannelRecovered(agent, provider, remainingPercent).catch((err) => {
+      const reason = typeof payload?.reason === 'string' ? payload.reason : undefined;
+      void this.onChannelRecovered(agent, provider, { remainingPercent, reason }).catch((err) => {
         this.ctx.host.log('warn', 'pier.standby.channel_recovered_failed', {
           agent,
           provider,
@@ -356,6 +359,18 @@ export class StandbyEngine {
         if (existingDuty.originSessionId === params.sessionId) {
           return existingDuty;
         }
+        if (existingDuty.standbySessionId !== params.sessionId) {
+          await this.ctx.recordEvent({
+            kind: 'conflict',
+            dutyId: existingDuty.id,
+            sessionId: params.sessionId,
+            ...(dutyMatterId && { matterId: dutyMatterId }),
+            originChannelKey: currentKey,
+            reason: 'standby_matter_duty_conflict',
+            detail: `auto_switch blocked: active duty ${existingDuty.id} belongs to ${existingDuty.originSessionId}->${existingDuty.standbySessionId}`,
+          });
+          return undefined;
+        }
       }
 
       const pool = effectivePoolForMatter(params.policy, trustMatterId);
@@ -427,7 +442,7 @@ export class StandbyEngine {
   private async onChannelRecovered(
     agent: string,
     provider: string,
-    remainingPercent?: number,
+    info?: { remainingPercent?: number; reason?: string },
   ): Promise<void> {
     const channelKey = buildChannelKey(agent, provider);
     const [policy, duties] = await Promise.all([
@@ -437,8 +452,11 @@ export class StandbyEngine {
     for (const duty of duties) {
       if (duty.originChannelKey !== channelKey) continue;
       await evaluateDutyRecovery(this.ctx, duty, policy, {
-        remainingPercentOverride: remainingPercent,
-        confirmedByRecoveryEvent: true,
+        ...(info?.remainingPercent !== undefined && {
+          remainingPercentOverride: info.remainingPercent,
+        }),
+        ...(info?.reason !== undefined && { recoveryEventReason: info.reason }),
+        fromRecoveryEvent: true,
       });
     }
   }

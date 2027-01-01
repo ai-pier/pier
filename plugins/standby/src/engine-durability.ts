@@ -28,6 +28,41 @@ export interface ChannelDescriptor {
   effort?: string;
 }
 
+export async function shouldRollbackFailedSwitch(
+  ctx: StandbyEngineContext,
+  duty: StandbyDuty,
+  requestId: string,
+  fromSessionId: string,
+): Promise<boolean> {
+  if (ctx.host.readCreatedSessionId?.(requestId)) {
+    return false;
+  }
+  if (duty.targetKind !== 'session' && ctx.host.inspectSessionSuccession) {
+    try {
+      const inspected = await ctx.host.inspectSessionSuccession({
+        requestId,
+        fromSessionId,
+        ...(duty.matterId && { groupId: duty.matterId }),
+      });
+      if (
+        inspected.status === 'completed' ||
+        inspected.status === 'needs_resume' ||
+        inspected.status === 'in_flight'
+      ) {
+        return false;
+      }
+    } catch (err) {
+      ctx.host.log('warn', 'pier.standby.rollback_inspect_failed', {
+        dutyId: duty.id,
+        requestId,
+        code: err instanceof PierError ? err.code : 'succession_inspect_failed',
+      });
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function rollbackPendingSwitch(
   ctx: StandbyEngineContext,
   pendingDuty: StandbyDuty,
@@ -197,6 +232,13 @@ export async function executeDurableSwitch(
 
   let pendingDuty: StandbyDuty;
   if (params.activeDuty) {
+    if (params.activeDuty.standbySessionId !== params.fromSessionId) {
+      throw new PierError(
+        'standby_matter_duty_conflict',
+        '当前活跃顶班记录不属于目标会话，已拒绝覆盖。',
+        409,
+      );
+    }
     const claimed = await ctx.store.claimDutyForSwitch(params.activeDuty.id, {
       pendingRequestId: requestId,
       pendingAction: 'switch',
@@ -269,8 +311,7 @@ export async function executeDurableSwitch(
     });
     toSessionId = handover.toSessionId;
   } catch (err) {
-    const created = ctx.host.readCreatedSessionId?.(requestId);
-    if (!created) {
+    if (await shouldRollbackFailedSwitch(ctx, pendingDuty, requestId, params.fromSessionId)) {
       await rollbackPendingSwitch(ctx, pendingDuty);
     }
     throw err;

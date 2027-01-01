@@ -57,6 +57,12 @@ export interface ClaimDutySwitchPatch {
   updatedAt: string;
 }
 
+export interface UpdateDutyExpected {
+  status?: StandbyDutyStatus;
+  standbySessionId?: string;
+  updatedAt?: string;
+}
+
 export interface StandaloneRedirectWrite {
   fromSessionId: string;
   toSessionId: string;
@@ -99,6 +105,7 @@ export interface StandbyStoreLike {
   updateDuty(
     id: string,
     patch: UpdateDutyPatch,
+    expected?: UpdateDutyExpected,
   ): StandbyDuty | undefined | Promise<StandbyDuty | undefined>;
   deleteDuty(id: string): boolean | Promise<boolean>;
   appendEvent(

@@ -30,7 +30,23 @@ import { PierService } from '../packages/core/src/service.ts';
 import { PierClient } from '../packages/sdk/src/index.ts';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
+import { createCapabilityProviderRegistry } from '../apps/daemon/src/server/capability-providers.ts';
+import { createSessionSuccessionRegistry } from '../apps/daemon/src/session-target-redirect.ts';
+import {
+  PostgresCaptainStore,
+  SqliteCaptainStore,
+  type CaptainStore,
+} from '../plugins/captain/src/index.ts';
+import { deriveCaptainGenerationCreateOperationId } from '../plugins/captain/src/self-handover-helpers.ts';
+import { registerCaptainSuccessionAdapter } from '../plugins/captain/src/succession-adapter.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
+import {
+  deterministicUuid as mattersDeterministicUuid,
+  inspectMatterSuccession,
+} from '../plugins/matters/src/succession-helpers.ts';
+import { MattersStore } from '../plugins/matters/src/store.ts';
+import { PostgresMattersStore } from '../plugins/matters/src/store-postgres.ts';
+import type { MattersStoreLike } from '../plugins/matters/src/store-types.ts';
 import {
   classifyTarget,
   createStandbyPlugin,
@@ -1263,6 +1279,683 @@ for (const driver of ['sqlite', 'postgres'] as const) {
     assert.equal(finalDuty?.status, 'returned', 'due timer must complete auto_idle return');
     assert.equal(finalDuty?.nextRecoveryCheckAt, undefined);
     assert.equal(activeTimers.size, 0, 'no dangling timer once returned');
+  });
+
+  test(`[${driver}] R2 Contract Closing: P0-R1 topology overview fail-closed, P1-R1 dual-lead conflict, P1-R2 derived-op crash recovery (Captain + Matters), P1-R3 stale recovery CAS, P1-R5 expired TTL gate`, async (t) => {
+    const stateDir = await mkdtemp(join(tmpdir(), `pier-standby-r2-${driver}-`));
+    let pglite: PGlite | undefined;
+    const openStore = async (): Promise<StandbyStoreLike> => {
+      if (driver === 'sqlite') return new SqliteStandbyStore(stateDir);
+      if (!pglite) pglite = new PGlite();
+      const pg = new PostgresStandbyStore(createPgliteDbContext(pglite, 'public'));
+      await pg.init();
+      return pg;
+    };
+    const store = await openStore();
+    t.after(async () => {
+      await store.close();
+      await pglite?.close();
+      await rm(stateDir, { recursive: true, force: true });
+    });
+
+    let nowMs = Date.parse('2027-01-01T14:00:00.000Z');
+    const providers: ProviderProfile[] = [
+      {
+        id: 'corp-primary',
+        label: 'Internal Primary',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'corp-backup',
+        label: 'Internal Backup',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'corp-fallback',
+        label: 'Internal Fallback',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'internal',
+        hasCredentials: true,
+      },
+      {
+        id: 'ext-proxy',
+        label: 'External Proxy',
+        mode: 'proxy',
+        wireApi: 'openai-responses',
+        trustDomain: 'external',
+        hasCredentials: true,
+      },
+    ];
+    const runtimes: RuntimeSource[] = [
+      {
+        id: 'codex',
+        label: 'Codex',
+        canCreate: true,
+        supportedWireApis: ['openai-responses'],
+      },
+    ];
+
+    // =========================================================================
+    // 1. P0-R1: Real Daemon capabilityProviders.readSessionTopologyOverview()
+    //    swallows provider errors and returns { hasProvider: true, available: false }.
+    //    Standby MUST detect this and Fail-Closed on strictTrustDomain & explicitMatterId!
+    // =========================================================================
+    const harness = createMockEngineHarness({ providers, runtimes });
+    const memberSecret = 'codex.member-secret-r2';
+    harness.sessions.set(memberSecret, {
+      id: memberSecret,
+      nativeId: 'member-secret-r2',
+      agent: 'codex',
+      provider: 'ext-proxy',
+      title: 'Secret Matter Ordinary Member',
+      cwd: stateDir,
+      updatedAt: new Date(nowMs).toISOString(),
+      activity: { state: 'idle' },
+    });
+
+    const topologyProviders: Array<{
+      pluginId: string;
+      provider: () => Promise<ReadonlyMap<string, SessionTopologyInfo>>;
+    }> = [
+      {
+        pluginId: 'matters',
+        provider: async () => {
+          throw new Error('simulated matters sqlite busy');
+        },
+      },
+    ];
+    const capRegistry = createCapabilityProviderRegistry({
+      sessionTopologyProviders: topologyProviders,
+      getPrincipal: () => ({ id: 'admin', role: 'admin' }),
+      logWarn: () => {},
+    });
+    const overviewCheck = await capRegistry.readSessionTopologyOverview();
+    assert.equal(overviewCheck.hasProvider, true);
+    assert.equal(overviewCheck.available, false);
+    assert.equal(overviewCheck.degraded, true);
+    assert.equal(overviewCheck.items.size, 0);
+
+    const p0r1Host: PierPluginServerHost = {
+      ...harness.host,
+      readSessionTopology: async () => (await capRegistry.readSessionTopologyOverview()).items,
+      readSessionTopologyOverview: () => capRegistry.readSessionTopologyOverview(),
+    };
+    const p0r1Engine = new StandbyEngine(store, p0r1Host, { clock: () => nowMs });
+    t.after(() => p0r1Engine.close());
+    await p0r1Engine.updatePolicy({
+      enabled: true,
+      strictTrustDomain: true,
+      matterOverrides: { 'matter-secret': { trustDomain: 'internal' } },
+      priorityPool: [
+        {
+          id: 'codex:ext-proxy',
+          label: 'External Proxy',
+          agent: 'codex',
+          provider: 'ext-proxy',
+          trustDomain: 'external',
+        },
+        {
+          id: 'codex:corp-backup',
+          label: 'Internal Backup',
+          agent: 'codex',
+          provider: 'corp-backup',
+          trustDomain: 'internal',
+        },
+      ],
+    });
+
+    // Without explicitMatterId: member of internal matter cannot migrate to external when topology is unavailable!
+    await assert.rejects(
+      () => p0r1Engine.manualSwitch({ sessionId: memberSecret, candidateId: 'codex:ext-proxy' }),
+      (err: unknown) =>
+        err instanceof PierError && err.code === 'trust_domain_blocked' && err.status === 403,
+    );
+    // With explicitMatterId: classifyTarget fails closed with 503 standby_topology_unavailable!
+    await assert.rejects(
+      () => classifyTarget(p0r1Host, memberSecret, 'matter-secret'),
+      (err: unknown) =>
+        err instanceof PierError &&
+        err.code === 'standby_topology_unavailable' &&
+        err.status === 503,
+    );
+    await assert.rejects(
+      () =>
+        p0r1Engine.manualSwitch({
+          sessionId: memberSecret,
+          matterId: 'matter-secret',
+          candidateId: 'codex:corp-backup',
+        }),
+      (err: unknown) =>
+        err instanceof PierError &&
+        err.code === 'standby_topology_unavailable' &&
+        err.status === 503,
+    );
+
+    // =========================================================================
+    // 2. P1-R1: Same-matter dual coordinators A and B MUST NOT overwrite each other's Duty.
+    // =========================================================================
+    const dualHarness = createMockEngineHarness({ providers, runtimes });
+    const leadA = 'codex.dual-lead-a';
+    const leadB = 'codex.dual-lead-b';
+    for (const sid of [leadA, leadB]) {
+      dualHarness.sessions.set(sid, {
+        id: sid,
+        nativeId: sid,
+        agent: 'codex',
+        provider: 'corp-primary',
+        title: sid,
+        cwd: stateDir,
+        updatedAt: new Date(nowMs).toISOString(),
+        activity: { state: 'idle' },
+      });
+      dualHarness.setTopologyEntry(sid, { groupId: 'matter-dual', role: 'lead' });
+    }
+    const dualCandidates: SessionSuccessionCandidate[] = [
+      {
+        sessionId: leadA,
+        groupId: 'matter-dual',
+        groupTitle: 'Dual Lead Matter',
+        isCutoverBlocked: false,
+        openWorkCount: 0,
+      },
+      {
+        sessionId: leadB,
+        groupId: 'matter-dual',
+        groupTitle: 'Dual Lead Matter',
+        isCutoverBlocked: false,
+        openWorkCount: 0,
+      },
+    ];
+    const dualHost: PierPluginServerHost = {
+      ...dualHarness.host,
+      listSuccessionCandidates: async () => dualCandidates,
+      readSessionTopologyOverview: async () => ({
+        available: true,
+        hasProvider: true,
+        providerCount: 1,
+        items: new Map([...dualHarness.topologyExtras.entries()].map(([k, v]) => [k, v])),
+      }),
+    };
+    const dualEngine = new StandbyEngine(store, dualHost, { clock: () => nowMs });
+    t.after(() => dualEngine.close());
+    await dualEngine.updatePolicy({
+      enabled: true,
+      scope: 'all_coordinators',
+      strictTrustDomain: true,
+      priorityPool: [
+        {
+          id: 'codex:corp-backup',
+          label: 'Internal Backup',
+          agent: 'codex',
+          provider: 'corp-backup',
+          trustDomain: 'internal',
+        },
+        {
+          id: 'codex:corp-fallback',
+          label: 'Internal Fallback',
+          agent: 'codex',
+          provider: 'corp-fallback',
+          trustDomain: 'internal',
+        },
+      ],
+    });
+
+    // Lead A switches to standby C -> duty A -> C
+    const switchAC = await dualEngine.manualSwitch({
+      sessionId: leadA,
+      candidateId: 'codex:corp-backup',
+    });
+    const standbyC = switchAC.newSessionId;
+    dualHarness.setTopologyEntry(standbyC, { groupId: 'matter-dual', role: 'lead' });
+    dualCandidates[0] = { ...dualCandidates[0]!, sessionId: standbyC };
+    assert.equal(switchAC.duty.originSessionId, leadA);
+    assert.equal(switchAC.duty.standbySessionId, standbyC);
+
+    // Lead B encounters quota turn.failed -> auto path MUST NOT overwrite A->C, logs 'conflict'!
+    const succCallsBeforeB = dualHarness.successionCalls.length;
+    dualEngine.handleEvent({
+      cursor: 501,
+      source: 'native',
+      type: 'turn.failed',
+      agent: 'codex',
+      sessionId: leadB,
+      observedAt: new Date(nowMs).toISOString(),
+      lastFailure: {
+        kind: 'quota_exhausted',
+        agent: 'codex',
+        providerId: 'corp-primary',
+        code: 'quota_exhausted',
+        detail: 'exhausted',
+        retryable: false,
+        observedAt: new Date(nowMs).toISOString(),
+      },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(dualHarness.successionCalls.length, succCallsBeforeB);
+    const dutyAfterAutoB = await store.getDuty(switchAC.duty.id);
+    assert.equal(dutyAfterAutoB?.originSessionId, leadA);
+    assert.equal(dutyAfterAutoB?.standbySessionId, standbyC);
+    const conflictEventsAfterAuto = (await store.listEvents(20)).filter(
+      (e) => e.kind === 'conflict' && e.sessionId === leadB,
+    );
+    assert.ok(conflictEventsAfterAuto.length >= 1, 'auto conflict must be audited');
+
+    // Lead B manualSwitch -> MUST throw 409 standby_matter_duty_conflict!
+    await assert.rejects(
+      () =>
+        dualEngine.manualSwitch({
+          sessionId: leadB,
+          candidateId: 'codex:corp-fallback',
+        }),
+      (err: unknown) =>
+        err instanceof PierError &&
+        err.code === 'standby_matter_duty_conflict' &&
+        err.status === 409,
+    );
+    assert.equal(dualHarness.successionCalls.length, succCallsBeforeB);
+
+    // Standby C (the actual active standbySessionId) CAN still relay-upgrade C -> D!
+    const switchCD = await dualEngine.manualSwitch({
+      sessionId: standbyC,
+      candidateId: 'codex:corp-fallback',
+    });
+    assert.equal(switchCD.duty.id, switchAC.duty.id);
+    assert.equal(switchCD.duty.originSessionId, leadA);
+    assert.notEqual(switchCD.duty.standbySessionId, standbyC);
+    const standbyD = switchCD.newSessionId;
+    dualHarness.setTopologyEntry(standbyD, { groupId: 'matter-dual', role: 'lead' });
+    dualCandidates[0] = { ...dualCandidates[0]!, sessionId: standbyD };
+
+    // =========================================================================
+    // 3. P1-R3: Stale recovery evaluation CAS MUST NOT overwrite concurrent
+    //    returned / switching duty!
+    // =========================================================================
+    await dualEngine.updatePolicy({
+      enabled: true,
+      hysteresisMinutes: 0,
+      recoveryMinRemainPct: 20,
+      returnMode: 'auto_idle',
+      strictTrustDomain: true,
+      priorityPool: [
+        {
+          id: 'codex:corp-backup',
+          label: 'Internal Backup',
+          agent: 'codex',
+          provider: 'corp-backup',
+          trustDomain: 'internal',
+        },
+        {
+          id: 'codex:corp-fallback',
+          label: 'Internal Fallback',
+          agent: 'codex',
+          provider: 'corp-fallback',
+          trustDomain: 'internal',
+        },
+      ],
+    });
+    let releaseQuotaBarrier!: () => void;
+    let quotaEntered!: () => void;
+    const quotaEnteredPromise = new Promise<void>((r) => {
+      quotaEntered = r;
+    });
+    const quotaBarrier = new Promise<void>((r) => {
+      releaseQuotaBarrier = r;
+    });
+    const casHost: PierPluginServerHost = {
+      ...dualHost,
+      readQuotaOverview: async () => {
+        quotaEntered();
+        await quotaBarrier;
+        return [
+          {
+            providerId: 'corp-primary',
+            label: 'Internal Primary',
+            views: [
+              {
+                id: 'v-cas',
+                target: { owner: { kind: 'provider', providerId: 'corp-primary' } },
+                current: {
+                  kind: 'available',
+                  snapshot: {
+                    fetchedAt: new Date(nowMs).toISOString(),
+                    windows: [
+                      { id: 'w1', label: '5h', metric: { kind: 'percent', remainingPercent: 90 } },
+                    ],
+                  },
+                },
+              },
+            ],
+          } as unknown as QuotaOverviewItem,
+        ];
+      },
+    };
+    const casEngine = new StandbyEngine(store, casHost, { clock: () => nowMs });
+    t.after(() => casEngine.close());
+    const emittedBeforeCas = dualHarness.emittedEvents.length;
+    const succCallsBeforeCas = dualHarness.successionCalls.length;
+
+    // Kick off async recovery evaluation on standbyD (will pause inside readQuotaOverview)
+    casEngine.handleEvent({
+      cursor: 601,
+      source: 'native',
+      type: 'turn.completed',
+      agent: 'codex',
+      sessionId: standbyD,
+      observedAt: new Date(nowMs).toISOString(),
+    });
+    await quotaEnteredPromise;
+
+    // While evaluation is mid-flight, user manually returns duty D to origin!
+    nowMs += 5_000;
+    const manualRet = await dualEngine.returnToOrigin({ dutyId: switchCD.duty.id });
+    assert.equal(manualRet.duty.status, 'returned');
+    assert.equal(dualHarness.successionCalls.length, succCallsBeforeCas + 1);
+
+    // Release stale evaluation -> CAS MUST see 0 rows matched, MUST NOT resurrect duty or auto-return!
+    nowMs += 1_000;
+    releaseQuotaBarrier();
+    await new Promise((r) => setTimeout(r, 50));
+    const dutyAfterStale = await store.getDuty(switchCD.duty.id);
+    assert.equal(dutyAfterStale?.status, 'returned', 'stale recovery MUST NOT overwrite returned');
+    assert.equal(
+      dualHarness.successionCalls.length,
+      succCallsBeforeCas + 1,
+      'stale recovery MUST NOT trigger a second return handover',
+    );
+    const recoveredEventsAfterCas = dualHarness.emittedEvents
+      .slice(emittedBeforeCas)
+      .filter((e) => e.type === 'standby.origin_recovered');
+    assert.equal(recoveredEventsAfterCas.length, 0, 'CAS miss MUST NOT emit origin_recovered');
+
+    // =========================================================================
+    // 4. P1-R5: Cooldown TTL natural expiry event (reason='expired', no remainingPercent)
+    //    MUST NOT bypass recoveryMinRemainPct > 0 in auto_idle!
+    // =========================================================================
+    const expHarness = createMockEngineHarness({ providers, runtimes });
+    const expLead = 'codex.exp-lead';
+    expHarness.sessions.set(expLead, {
+      id: expLead,
+      nativeId: expLead,
+      agent: 'codex',
+      provider: 'corp-primary',
+      title: 'Expiry Gate Lead',
+      cwd: stateDir,
+      updatedAt: new Date(nowMs).toISOString(),
+      activity: { state: 'idle' },
+    });
+    expHarness.setCandidateSession('matter-exp', expLead, 'Expiry Gate Matter');
+    const expEngine = new StandbyEngine(store, expHarness.host, { clock: () => nowMs });
+    t.after(() => expEngine.close());
+    await expEngine.updatePolicy({
+      enabled: true,
+      hysteresisMinutes: 0,
+      recoveryMinRemainPct: 20,
+      returnMode: 'auto_idle',
+      strictTrustDomain: true,
+      priorityPool: [
+        {
+          id: 'codex:corp-backup',
+          label: 'Internal Backup',
+          agent: 'codex',
+          provider: 'corp-backup',
+          trustDomain: 'internal',
+        },
+      ],
+    });
+    const expSwitch = await expEngine.manualSwitch({
+      sessionId: expLead,
+      candidateId: 'codex:corp-backup',
+    });
+
+    // Empty quotaOverviewItems + reason='expired' (no remainingPercent) -> MUST defer, NOT auto-return!
+    expHarness.quotaOverviewItems = [];
+    nowMs += 60_000;
+    expEngine.handleEvent({
+      cursor: 701,
+      source: 'native',
+      type: 'quota.channel_recovered',
+      agent: 'codex',
+      sessionId: 'codex:corp-primary',
+      observedAt: new Date(nowMs).toISOString(),
+      payload: { agent: 'codex', provider: 'corp-primary', reason: 'expired' },
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    const dutyAfterExpired = await store.getDuty(expSwitch.duty.id);
+    assert.equal(
+      dutyAfterExpired?.status,
+      'on_duty',
+      'P1-R5: reason=expired without remainingPercent MUST NOT bypass recoveryMinRemainPct > 0',
+    );
+    assert.ok(
+      dutyAfterExpired?.nextRecoveryCheckAt,
+      'P1-R5: deferred recovery MUST persist nextRecoveryCheckAt',
+    );
+
+    // Explicit remainingPercent=75 on quota.channel_recovered -> NOW satisfies >= 20 and auto-returns!
+    nowMs += 60_000;
+    expEngine.handleEvent({
+      cursor: 702,
+      source: 'native',
+      type: 'quota.channel_recovered',
+      agent: 'codex',
+      sessionId: 'codex:corp-primary',
+      observedAt: new Date(nowMs).toISOString(),
+      payload: {
+        agent: 'codex',
+        provider: 'corp-primary',
+        reason: 'expired',
+        remainingPercent: 75,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(
+      (await store.getDuty(expSwitch.duty.id))?.status,
+      'returned',
+      'explicit finite remainingPercent >= threshold must allow auto_idle return',
+    );
+
+    // =========================================================================
+    // 5. P1-R2: End-to-end Standby startup recovery across derived createOperationId
+    //    for BOTH Captain AND Matters (SQLite + PostgreSQL)!
+    // =========================================================================
+    // 5a. Captain + Standby crash recovery
+    let capStore: CaptainStore;
+    if (driver === 'sqlite') {
+      capStore = new SqliteCaptainStore(join(stateDir, 'cap'));
+    } else {
+      const pgCap = new PostgresCaptainStore(createPgliteDbContext(pglite!, 'public'));
+      await pgCap.init();
+      capStore = pgCap;
+    }
+    t.after(() => capStore.close());
+
+    const capSessGen1 = 'codex.cap-r2-gen1';
+    const capSessGen2 = 'codex.cap-r2-gen2';
+    const capOps = new Map<string, PluginOperationRecord>();
+    let capCreateCount = 0;
+    const capSuccessionRegistry = createSessionSuccessionRegistry(() => {});
+    const capBridgeHost = {
+      ...harness.host,
+      workspace: () => ({ id: 'ws-r2', role: 'hub' as const }),
+      listRuntimeRoots: () => [{ agent: 'codex', label: 'Codex', root: stateDir }],
+      creationCapabilities: () => ({ pierMcp: true }),
+      readOperation: async (rid: string) => capOps.get(rid),
+      readCreatedSessionId: () => undefined,
+      readSession: async (sid: string) => ({
+        session: {
+          id: sid,
+          nativeId: sid,
+          agent: 'codex',
+          provider: 'corp-primary',
+          title: sid,
+          cwd: stateDir,
+          updatedAt: new Date(nowMs).toISOString(),
+          activity: { state: 'idle' as const },
+        },
+        access: { mode: 'reply' as const },
+        acceptsImages: false,
+        messages: [],
+        turns: [],
+      }),
+      createSession: async () => {
+        capCreateCount += 1;
+        return { nativeId: 'unexpected-dup', sessionId: 'unexpected-dup' };
+      },
+      registerSessionTargetResolver: (
+        r: Parameters<NonNullable<PierPluginServerHost['registerSessionTargetResolver']>>[0],
+      ) => {
+        capSuccessionRegistry.targetResolvers.push({ pluginId: 'captain', item: r });
+      },
+      resolveSessionTarget: (sid: string) => capSuccessionRegistry.resolveSessionTarget(sid),
+      registerSessionSuccessionAdapter: (
+        a: Parameters<NonNullable<PierPluginServerHost['registerSessionSuccessionAdapter']>>[0],
+      ) => {
+        capSuccessionRegistry.successionAdapters.push({ pluginId: 'captain', item: a });
+      },
+      listSuccessionCandidates: () => capSuccessionRegistry.listSuccessionCandidates(),
+      executeSessionSuccession: (input: ExecuteSessionSuccessionInput) =>
+        capSuccessionRegistry.executeSessionSuccession(input),
+      inspectSessionSuccession: (
+        input: Parameters<NonNullable<PierPluginServerHost['inspectSessionSuccession']>>[0],
+      ) => capSuccessionRegistry.inspectSessionSuccession(input),
+      registerSessionSuccessionVerifier: (
+        v: Parameters<NonNullable<PierPluginServerHost['registerSessionSuccessionVerifier']>>[0],
+      ) => {
+        capSuccessionRegistry.successionVerifiers.push({ pluginId: 'captain', item: v });
+      },
+      verifySessionSuccession: (
+        input: Parameters<NonNullable<PierPluginServerHost['verifySessionSuccession']>>[0],
+      ) => capSuccessionRegistry.verifySessionSuccession(input),
+    } as unknown as PierPluginServerHost;
+
+    registerCaptainSuccessionAdapter(capBridgeHost, capStore);
+    const createdCap = await capStore.createCaptain({
+      id: `cap-r2-${driver}`,
+      workspaceId: 'ws-r2',
+      ownerId: 'admin',
+      name: 'R2 Captain',
+      agent: 'codex',
+      provider: 'corp-primary',
+      cwd: stateDir,
+      sessionId: capSessGen1,
+      generation: 1,
+      enabled: true,
+    });
+    const capPendingReqId = randomUUID();
+    const allocCapGen2 = await capStore.allocateNextGeneration({
+      captainId: createdCap.id,
+      createRequestId: capPendingReqId,
+      channelOverride: { agent: 'codex', provider: 'corp-backup', cwd: stateDir },
+    });
+    assert.equal(allocCapGen2.status, 'allocated');
+    const capDerivedOpId = deriveCaptainGenerationCreateOperationId(
+      createdCap.id,
+      allocCapGen2.generation.generation,
+      capPendingReqId,
+    );
+    capOps.set(capDerivedOpId, {
+      requestId: capDerivedOpId,
+      sessionId: capSessGen2,
+      kind: 'message',
+      state: 'completed',
+      receipt: { nativeId: capSessGen2, sessionId: capSessGen2, turnId: 'turn-cap-2' },
+    });
+
+    const capDutyId = `duty-cap-r2-${driver}`;
+    await store.createDuty({
+      id: capDutyId,
+      matterId: createdCap.id,
+      targetKind: 'captain',
+      originSessionId: capSessGen1,
+      standbySessionId: '',
+      originChannelKey: 'codex:corp-primary',
+      originLabel: 'Primary',
+      standbyChannelKey: 'codex:corp-backup',
+      standbyLabel: 'Backup',
+      originAgent: 'codex',
+      originProvider: 'corp-primary',
+      standbyAgent: 'codex',
+      standbyProvider: 'corp-backup',
+      status: 'switching',
+      switchedAt: new Date(nowMs).toISOString(),
+      pendingRequestId: capPendingReqId,
+      pendingAction: 'switch',
+      pendingFromSessionId: capSessGen1,
+      pendingTargetChannelKey: 'codex:corp-backup',
+      pendingTargetLabel: 'Backup',
+      pendingTargetAgent: 'codex',
+      pendingTargetProvider: 'corp-backup',
+      pendingReason: 'auto_switch',
+      updatedAt: new Date(nowMs).toISOString(),
+    });
+
+    const capStandbyEngine = new StandbyEngine(store, capBridgeHost, { clock: () => nowMs });
+    t.after(() => capStandbyEngine.close());
+    const capRec = await capStandbyEngine.recoverPendingSwitches();
+    assert.equal(capRec.recovered, 1, 'P1-R2: Captain derived creation must recover & resume');
+    assert.equal(capRec.rolledBack, 0);
+    assert.equal(capCreateCount, 0, 'P1-R2: recovery resume MUST NOT duplicate createSession');
+    const recoveredCapDuty = await store.getDuty(capDutyId);
+    assert.equal(recoveredCapDuty?.status, 'on_duty');
+    assert.equal(recoveredCapDuty?.standbySessionId, capSessGen2);
+    const updatedCap = await capStore.getCaptainById(createdCap.id);
+    assert.equal(updatedCap?.generation, 2);
+    assert.equal(updatedCap?.sessionId, capSessGen2);
+
+    // 5b. Matters inspectMatterSuccession read-only verification (SQLite + PostgreSQL)
+    let mattersStore: MattersStoreLike;
+    if (driver === 'sqlite') {
+      mattersStore = new MattersStore(join(stateDir, 'matters'));
+    } else {
+      const pgMatters = new PostgresMattersStore(createPgliteDbContext(pglite!, 'public'));
+      await pgMatters.init();
+      mattersStore = pgMatters;
+    }
+    t.after(() => mattersStore.close());
+
+    const m = await mattersStore.createMatter({ title: 'P1-R2 Matter', summary: 'test' });
+    const mLead1 = 'codex.matter-r2-lead1';
+    const mLead2 = 'codex.matter-r2-lead2';
+    await mattersStore.assignSession(m.id, {
+      sessionId: mLead1,
+      role: 'coordinator',
+    });
+    const mReqId = randomUUID();
+    const mDerivedCreateId = mattersDeterministicUuid(`succession-create:${mReqId}:${mLead1}`);
+    const matterOps = new Map<string, PluginOperationRecord>([
+      [
+        mDerivedCreateId,
+        {
+          requestId: mDerivedCreateId,
+          sessionId: mLead2,
+          kind: 'message',
+          state: 'completed',
+          receipt: { nativeId: mLead2, sessionId: mLead2 },
+        },
+      ],
+    ]);
+    const matterInspectHost = {
+      ...harness.host,
+      readOperation: async (rid: string) => matterOps.get(rid),
+      readCreatedSessionId: () => undefined,
+    } as unknown as PierPluginServerHost;
+    const matterInspectRes = await inspectMatterSuccession(matterInspectHost, mattersStore, {
+      requestId: mReqId,
+      fromSessionId: mLead1,
+      groupId: m.id,
+    });
+    assert.deepEqual(matterInspectRes, {
+      status: 'needs_resume',
+      toSessionId: mLead2,
+      groupId: m.id,
+    });
   });
 }
 

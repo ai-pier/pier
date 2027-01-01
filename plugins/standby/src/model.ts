@@ -27,6 +27,7 @@ export const standbyEventKinds = [
   'manual_switch',
   'trust_domain_blocked',
   'candidate_unavailable',
+  'conflict',
   'origin_recovered',
   'return_completed',
   'return_dismissed',

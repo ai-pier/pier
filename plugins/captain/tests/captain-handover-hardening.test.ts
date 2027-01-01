@@ -154,6 +154,9 @@ function createHardeningHost(options: {
     executeSessionSuccession: (
       input: Parameters<NonNullable<PierPluginServerHost['executeSessionSuccession']>>[0],
     ) => registry.executeSessionSuccession(input),
+    inspectSessionSuccession: (
+      input: Parameters<NonNullable<PierPluginServerHost['inspectSessionSuccession']>>[0],
+    ) => registry.inspectSessionSuccession(input),
     registerSessionSuccessionVerifier: (
       verifier: Parameters<
         NonNullable<PierPluginServerHost['registerSessionSuccessionVerifier']>
@@ -649,7 +652,7 @@ async function runHardeningSymmetrySuite(
         (err: unknown) => err instanceof PierError && err.code === 'captain_quiet_window_blocked',
       );
 
-      // 4f. Quota-exhausted running turn -> exempted for escape recovery (when no dispatching/approval/input)!
+      // 4f. P1-R4: Shared channel quota exhaustion MUST NOT exempt a healthy running Captain!
       quotaExhaustions.push({
         agent: 'codex',
         providerId: 'primary-proxy',
@@ -657,6 +660,51 @@ async function runHardeningSymmetrySuite(
         expiresAt: new Date(Date.now() + 60_000).toISOString(),
         code: 'quota_exhausted',
       });
+      sessionDetails.set(
+        gen8SessionId,
+        makeDetail(gen8SessionId, 'running', {
+          turns: [
+            { id: 'turn-healthy-run', status: 'running', startedAt: new Date().toISOString() },
+          ],
+          lastFailure: {
+            kind: 'quota_exhausted',
+            agent: 'codex',
+            providerId: 'primary-proxy',
+            code: 'quota_exhausted',
+            detail: 'stale earlier failure from previous turn',
+            retryable: false,
+            observedAt: new Date().toISOString(),
+          },
+        }),
+      );
+      candidates = await registry.listSuccessionCandidates();
+      assert.equal(
+        candidates[0]!.isCutoverBlocked,
+        true,
+        'P1-R4: shared channel exhaustion must NOT exempt healthy running Captain',
+      );
+      assert.match(candidates[0]!.blockedReason ?? '', /session_running/);
+      await assert.rejects(
+        () =>
+          registry.executeSessionSuccession({
+            fromSessionId: gen8SessionId,
+            reason: 'escape',
+            requestId: randomUUID(),
+          }),
+        (err: unknown) => err instanceof PierError && err.code === 'captain_quiet_window_blocked',
+      );
+
+      // 4g. P1-R4: Only Captain's OWN explicit failure (latest turn failed or activityState=failed)
+      // exempts running during escape recovery (when no dispatching/approval/input).
+      sessionDetails.set(
+        gen8SessionId,
+        makeDetail(gen8SessionId, 'running', {
+          turns: [
+            { id: 'turn-prev', status: 'running', startedAt: new Date().toISOString() },
+            { id: 'turn-latest', status: 'failed', startedAt: new Date().toISOString() },
+          ],
+        }),
+      );
       candidates = await registry.listSuccessionCandidates();
       assert.equal(candidates[0]!.isCutoverBlocked, false);
       const escapeRes = await registry.executeSessionSuccession({
@@ -666,6 +714,99 @@ async function runHardeningSymmetrySuite(
       });
       assert.ok(escapeRes.toSessionId);
       assert.notEqual(escapeRes.toSessionId, gen8SessionId);
+
+      // =========================================================================
+      // 4h. P1-R2: Captain succession adapter inspect() resolves derived
+      //     createOperationId read-only: needs_resume / in_flight / failed / completed.
+      // =========================================================================
+      const capAtGen9 = (await store.getCaptainById(cap.id))!;
+      const gen9SessionId = capAtGen9.sessionId!;
+      sessionDetails.set(gen9SessionId, makeDetail(gen9SessionId, 'idle'));
+
+      // Simulate crash after Gen 10 starting allocation + derived createSession completed,
+      // BEFORE commitHandoverGeneration.
+      const crashReqId = randomUUID();
+      const alloc10 = await store.allocateNextGeneration({
+        captainId: cap.id,
+        createRequestId: crashReqId,
+      });
+      assert.equal(alloc10.status, 'allocated');
+      const derivedGen10OpId = deriveCaptainGenerationCreateOperationId(
+        cap.id,
+        alloc10.generation.generation,
+        crashReqId,
+      );
+
+      // Case 1: derived op still submitted -> in_flight (must NOT mutate DB)
+      operations.set(derivedGen10OpId, {
+        requestId: derivedGen10OpId,
+        sessionId: '',
+        kind: 'message',
+        state: 'submitted',
+      });
+      const inspectInFlight = await registry.inspectSessionSuccession({
+        requestId: crashReqId,
+        fromSessionId: gen9SessionId,
+        groupId: cap.id,
+      });
+      assert.equal(inspectInFlight.status, 'in_flight');
+      assert.equal((await store.getCaptainById(cap.id))?.generation, 9);
+
+      // Case 2: derived op completed -> needs_resume with created toSessionId (read-only!)
+      const gen10CreatedSid = 'codex.hardening.gen10-derived';
+      operations.set(derivedGen10OpId, {
+        requestId: derivedGen10OpId,
+        sessionId: gen10CreatedSid,
+        kind: 'message',
+        state: 'completed',
+        receipt: { nativeId: gen10CreatedSid, sessionId: gen10CreatedSid, turnId: 'turn-10' },
+      });
+      // Outer crashReqId is NOT in operations at all!
+      assert.equal(operations.get(crashReqId), undefined);
+      const inspectNeedsResume = await registry.inspectSessionSuccession({
+        requestId: crashReqId,
+        fromSessionId: gen9SessionId,
+        groupId: cap.id,
+      });
+      assert.deepEqual(inspectNeedsResume, {
+        status: 'needs_resume',
+        toSessionId: gen10CreatedSid,
+        groupId: cap.id,
+      });
+      // Strictly read-only: captain generation MUST still be 9 before execute!
+      assert.equal((await store.getCaptainById(cap.id))?.generation, 9);
+
+      // Resume with same outer requestId -> reuses gen10CreatedSid with 0 duplicate createSession
+      const createdBeforeGen10Resume = createdCalls.length;
+      const resumedGen10 = await registry.executeSessionSuccession({
+        fromSessionId: gen9SessionId,
+        groupId: cap.id,
+        reason: 'escape',
+        requestId: crashReqId,
+      });
+      assert.equal(createdCalls.length, createdBeforeGen10Resume);
+      assert.equal(resumedGen10.toSessionId, gen10CreatedSid);
+      assert.equal((await store.getCaptainById(cap.id))?.generation, 10);
+
+      // Case 3: After commit -> inspect returns completed!
+      const inspectCompleted = await registry.inspectSessionSuccession({
+        requestId: crashReqId,
+        fromSessionId: gen9SessionId,
+        groupId: cap.id,
+      });
+      assert.deepEqual(inspectCompleted, {
+        status: 'completed',
+        toSessionId: gen10CreatedSid,
+        groupId: cap.id,
+      });
+
+      // Case 4: Unknown requestId on owned captain -> not_found
+      const inspectUnknown = await registry.inspectSessionSuccession({
+        requestId: randomUUID(),
+        fromSessionId: gen10CreatedSid,
+        groupId: cap.id,
+      });
+      assert.deepEqual(inspectUnknown, { status: 'not_found' });
 
       // =========================================================================
       // 5. P1-7: handover_lead(createReplacement) binds replacement creation to

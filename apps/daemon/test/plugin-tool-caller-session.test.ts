@@ -107,6 +107,7 @@ test('POST /agent/tools/:toolName passes ctx.callerSessionId only from trusted s
     executeSessionSuccession: async () => {
       throw new PierError('not_implemented', 'unused', 501);
     },
+    inspectSessionSuccession: async () => ({ status: 'not_found' }),
     registerSessionSuccessionVerifier() {},
     verifySessionSuccession: async () => ({
       fromSessionId: '',
