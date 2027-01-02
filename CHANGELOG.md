@@ -7,6 +7,27 @@ All notable user-facing changes to open-source **AI Pier** (`@ai-pier/*`) are do
 
 ---
 
+## v0.16.59 (2027-01-02)
+
+### Added
+
+- **Native "Quick Config" Primary View & Generic Plugin Slots**: Added a built-in top-level **Quick Config** view (sidebar on desktop, bottom bar on mobile, usable with zero plugins) unifying per-runtime **New-Session Defaults** (plain channel selection with zero protocol jargon, affecting only new Pier sessions) and generic plugin slots (`quick-config.section`, `quick-config.banner`, `openPluginSettings`, and `ProviderExtensionContribution.quickConfig`).
+- **Native Logical Session Groups & Stable Logical Addressing**: Added a dual-database (SQLite + PostgreSQL) **Session Group** primitive that merges multiple native runtime/model sessions into a single sidebar entry with a strict single-active-member invariant (`409 session_group_inactive_member`), a compact top-header dropdown switcher (hidden for single sessions; bottom sheet on `390px` mobile), `group:<id>` / `matter:<id>` stable logical target addressing, and per-principal REST/SSE authorization isolation.
+- **Official Auto Standby Plugin (`@ai-pier/plugin-standby`, opt-in)**: Added an independent official plugin providing passive quota-exhaustion (`429`/`403`) failover, trust-domain isolation (`strictTrustDomain`), linked standby recipes with 3-state failover (`lead_only` / `worker_only` / `both`) driven by Core Session Groups, and automatic recovery with hysteresis and CAS protection.
+- **Matters 2-Tier Collaboration Recipes**: Simplified Matters collaboration recipe cards and editor to **Lead + Worker** 2-tier selection (with foldable 10-role fine-tuning) and dynamic provider quick-recipe recommendations.
+- **Captain Self-Handover & Lead Handover Guards (`@ai-pier/plugin-captain`, opt-in experimental plugin)**: Added lossless Captain self-handover/slimming across REST, MCP, CLI, SDK, and Web, plus quiet-window and pre-distill guards for `handover_lead`.
+
+### Changed
+
+- **Zero-Intrusion Context & MCP Payload Slimming**: Converted `<pier-matter-events>` callbacks to Pull-First compact envelopes (`-96.9%` characters on average; full transcripts loaded on demand via `session_read`), slimmed compact eager MCP tool schemas (`-60.7%` bytes overall, `-84.7%` for standalone sessions) with bounded `pier_sessions_<8hex>` cache pruning, and sanitized session titles derived from synthetic envelopes.
+
+### Fixed
+
+- **Captain Running-State SSOT & Today Digest Accuracy**: Removed the misleading `0 → 20` fallback badge in the Captain composer dock, unified running-state detection across direct turns, active child delegations, and native waits, fixed "Today Digest" to filter by local calendar day with keyset pagination for restricted principals, subscribed Captain UI to host SSE updates, and cleared stale `waiting[]` entries from exited processes in `@ai-pier/runtime-claude@0.1.34`.
+- **Hot-Upgrade Plugin Asset 404 Handling & `handover_lead` Edge Cases**: Mapped missing plugin static asset `ENOENT`/`ENOTDIR` reads during hot upgrades to `404` (`Cache-Control: no-store`) instead of `500`, and fixed `handover_lead` schema validation, `createReplacement` local/desktop defaults, and duplicate initial-turn `notify` errors.
+
+---
+
 ## v0.16.58 (2027-01-01)
 
 ### Added
