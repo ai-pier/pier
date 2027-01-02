@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { PierGenericWebSlotContext, PierWebPluginHost } from '@ai-pier/core/plugin';
 import { nativeProviderId, type Agent, type TrustDomain } from '@ai-pier/core';
 import type { StandbyLinkedRecipe, StandbyRecipeSlot } from '../model.ts';
@@ -134,6 +134,12 @@ export function RecipeStandbyFooter({
   const snap = useStandbySnapshot(store);
   const [busy, setBusy] = useState(false);
   const [errorText, setErrorText] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [highlightedIdx, setHighlightedIdx] = useState(-1);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const listboxId = useId();
+  const labelId = useId();
   const { isEn } = ctx;
   const parsed = useMemo(() => parseRecipeFooterPayload(ctx.payload), [ctx.payload]);
   const { activeRecipeId, activeRecipeName, activeLead, activeWorker, recipes } = parsed;
@@ -152,11 +158,108 @@ export function RecipeStandbyFooter({
     parsed.onLinkedRecipeChange?.(linkedStandbyId || undefined);
   }, [parsed.onLinkedRecipeChange, linkedStandbyId]);
 
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!dropdownRef.current?.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenuOpen(false);
+        triggerRef.current?.focus({ preventScroll: true });
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+    };
+  }, [menuOpen]);
+
+  const candidateRecipes = useMemo(
+    () => recipes.filter((r) => !activeRecipeId || r.id !== activeRecipeId),
+    [recipes, activeRecipeId],
+  );
+
+  const selectOptions = useMemo(() => {
+    const items: Array<{ value: string; label: string; disabled: boolean }> = [
+      { value: '', label: t('未关联（不自动顶班）', 'None (no auto standby)'), disabled: false },
+    ];
+    for (const recipe of candidateRecipes) {
+      const wouldCycle = Boolean(
+        activeRecipeId && wouldCreateRecipeCycle(links, activeRecipeId, recipe.id),
+      );
+      items.push({
+        value: recipe.id,
+        label: wouldCycle ? `${recipe.name} (${t('会形成循环', 'cycle')})` : recipe.name,
+        disabled: wouldCycle,
+      });
+    }
+    return items;
+  }, [candidateRecipes, activeRecipeId, links, isEn]);
+
   if (!policy) {
     return null;
   }
 
-  const candidateRecipes = recipes.filter((r) => !activeRecipeId || r.id !== activeRecipeId);
+  const currentValue = linkedStandbyId ?? '';
+  const selectedOption =
+    selectOptions.find((opt) => opt.value === currentValue) ?? selectOptions[0]!;
+
+  function moveHighlight(delta: number) {
+    if (!selectOptions.length) return;
+    let next = highlightedIdx >= 0 ? highlightedIdx : 0;
+    for (let step = 0; step < selectOptions.length; step++) {
+      next = (next + delta + selectOptions.length) % selectOptions.length;
+      if (!selectOptions[next]?.disabled) {
+        setHighlightedIdx(next);
+        return;
+      }
+    }
+  }
+
+  function handleTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (busy) return;
+    if (!menuOpen) {
+      if (
+        event.key === 'ArrowDown' ||
+        event.key === 'ArrowUp' ||
+        event.key === 'Enter' ||
+        event.key === ' '
+      ) {
+        event.preventDefault();
+        const activeIdx = selectOptions.findIndex(
+          (opt) => !opt.disabled && opt.value === currentValue,
+        );
+        setHighlightedIdx(
+          activeIdx >= 0 ? activeIdx : selectOptions.findIndex((opt) => !opt.disabled),
+        );
+        setMenuOpen(true);
+      }
+      return;
+    }
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      moveHighlight(1);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      moveHighlight(-1);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      const target = selectOptions[highlightedIdx];
+      if (target && !target.disabled) {
+        setMenuOpen(false);
+        void handleSelectStandby(target.value);
+      }
+    } else if (event.key === 'Tab') {
+      setMenuOpen(false);
+    }
+  }
 
   async function handleSelectStandby(nextStandbyId: string) {
     if (!policy || busy) return;
@@ -237,34 +340,97 @@ export function RecipeStandbyFooter({
   return (
     <div className="pstb-recipe-footer" data-testid="standby-recipe-footer">
       <div className="pstb-recipe-footer-main">
-        <label className="pstb-recipe-link-label" htmlFor="pstb-recipe-link-select">
+        <span className="pstb-recipe-link-label" id={labelId}>
           <span className="pstb-recipe-link-branch" aria-hidden="true">
             ↳
           </span>
           <span>{t('关联替补方案', 'Linked standby recipe')}</span>
-        </label>
+        </span>
 
-        <select
-          id="pstb-recipe-link-select"
-          className="pstb-recipe-link-select"
-          data-testid="standby-recipe-link-select"
-          aria-label={t('关联替补方案', 'Linked standby recipe')}
-          disabled={busy}
-          value={linkedStandbyId ?? ''}
-          onChange={(e) => void handleSelectStandby(e.target.value)}
-        >
-          <option value="">{t('未关联（不自动顶班）', 'None (no auto standby)')}</option>
-          {candidateRecipes.map((recipe) => {
-            const wouldCycle = Boolean(
-              activeRecipeId && wouldCreateRecipeCycle(links, activeRecipeId, recipe.id),
-            );
-            return (
-              <option key={recipe.id} value={recipe.id} disabled={wouldCycle}>
-                {wouldCycle ? `${recipe.name} (${t('会形成循环', 'cycle')})` : recipe.name}
-              </option>
-            );
-          })}
-        </select>
+        <div className="pstb-recipe-select-wrap" ref={dropdownRef} data-pier-select-root="">
+          <button
+            ref={triggerRef}
+            type="button"
+            role="combobox"
+            aria-haspopup="listbox"
+            aria-expanded={menuOpen}
+            aria-controls={menuOpen ? listboxId : undefined}
+            aria-labelledby={labelId}
+            aria-label={t('关联替补方案', 'Linked standby recipe')}
+            className={'pstb-recipe-link-select' + (menuOpen ? ' is-open' : '')}
+            data-testid="standby-recipe-link-select"
+            data-value={currentValue}
+            disabled={busy}
+            title={selectedOption.label}
+            onClick={() => {
+              if (busy) return;
+              if (!menuOpen) {
+                const activeIdx = selectOptions.findIndex(
+                  (opt) => !opt.disabled && opt.value === currentValue,
+                );
+                setHighlightedIdx(
+                  activeIdx >= 0 ? activeIdx : selectOptions.findIndex((opt) => !opt.disabled),
+                );
+              }
+              setMenuOpen((prev) => !prev);
+            }}
+            onKeyDown={handleTriggerKeyDown}
+          >
+            <span className="pstb-recipe-link-select-value">{selectedOption.label}</span>
+            <span className="pstb-recipe-link-select-chevron" aria-hidden="true">
+              ▾
+            </span>
+          </button>
+
+          {menuOpen && (
+            <div
+              id={listboxId}
+              role="listbox"
+              aria-labelledby={labelId}
+              className="pstb-recipe-link-popover"
+              data-testid="standby-recipe-link-select-popover"
+            >
+              {selectOptions.map((opt, idx) => {
+                const selected = opt.value === currentValue;
+                const highlighted = idx === highlightedIdx;
+                return (
+                  <button
+                    key={opt.value || '__none__'}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    aria-disabled={opt.disabled || undefined}
+                    disabled={opt.disabled}
+                    data-value={opt.value}
+                    className={
+                      'pstb-recipe-link-option' +
+                      (selected ? ' is-selected' : '') +
+                      (highlighted ? ' is-highlighted' : '')
+                    }
+                    onMouseEnter={() => {
+                      if (!opt.disabled) setHighlightedIdx(idx);
+                    }}
+                    onClick={() => {
+                      if (opt.disabled) return;
+                      setMenuOpen(false);
+                      if (opt.value !== currentValue) {
+                        void handleSelectStandby(opt.value);
+                      }
+                      triggerRef.current?.focus({ preventScroll: true });
+                    }}
+                  >
+                    <span className="pstb-recipe-link-option-label">{opt.label}</span>
+                    {selected && (
+                      <span className="pstb-recipe-link-option-check" aria-hidden="true">
+                        ✓
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         <div className="pstb-recipe-footer-controls">
           <label className="pstb-recipe-toggle-wrap">

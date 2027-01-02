@@ -96,7 +96,16 @@ export function registerWorkspaceRoutes(
       if (shareGrant) return sessionId === shareGrant.sessionId;
       const principal = principals.get(req);
       if (!principal || principal.role === 'admin') return true;
-      return checkPrincipalSession(principal, 'read', sessionId, req);
+      const querySession = (req.query as { session?: string } | undefined)?.session;
+      if (typeof querySession === 'string') {
+        return (
+          sessionId === querySession && checkPrincipalSession(principal, 'read', sessionId, req)
+        );
+      }
+      return (
+        (await resolveSessionOwner(hub, sessionId)).ownerId === principal.id ||
+        (await isDelegatedReadOnlyOwner(principal.id, sessionId))
+      );
     },
     async (req, event) => {
       if (shareGrants.has(req)) return false;
@@ -117,7 +126,15 @@ export function registerWorkspaceRoutes(
     maintenanceListeners,
     () => localNotice(journal.directory),
     (req) => (shareGrants.has(req) ? undefined : (principals.get(req)?.id ?? 'admin')),
-    { readWebSessionId: (req) => webSessionIds.get(req) },
+    {
+      readWebSessionId: (req) => webSessionIds.get(req),
+      canReceiveGroupEvent: async (req, sessionId) => {
+        if (shareGrants.has(req)) return false;
+        const principal = principals.get(req);
+        if (!principal || principal.role === 'admin') return true;
+        return checkPrincipalSession(principal, 'read', sessionId, req);
+      },
+    },
     async (principalId) =>
       typeof journal.attentionDismissalState === 'function'
         ? journal.attentionDismissalState(principalId)

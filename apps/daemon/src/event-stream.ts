@@ -51,6 +51,8 @@ export interface EventStreamOptions {
   isAdminRequest?: (req: FastifyRequest) => boolean;
   /** Optional resolver returning the authenticated web_session ID bound to this SSE request. */
   readWebSessionId?: (req: FastifyRequest) => string | undefined;
+  /** Optional session-group event authorization check (defaults to `canReceiveEvent`). */
+  canReceiveGroupEvent?: (req: FastifyRequest, sessionId: string) => MaybePromise<boolean>;
 }
 
 interface EphemeralItem {
@@ -521,12 +523,14 @@ export function eventRoutes(
             if (item.groupAuthScope) {
               if (readPrincipalId && !readPrincipalId(req)) continue;
               if (!isAdmin()) {
-                if (!canReceiveEvent) continue;
+                const groupAuth = options?.canReceiveGroupEvent;
+                if (!groupAuth && !canReceiveEvent) continue;
                 const targetAuthSessionId = item.groupAuthScope.activeSessionId;
-                if (
-                  !targetAuthSessionId ||
-                  !(await canReceiveEvent(req, targetAuthSessionId, ''))
-                ) {
+                if (!targetAuthSessionId) continue;
+                const allowed = groupAuth
+                  ? await groupAuth(req, targetAuthSessionId)
+                  : await canReceiveEvent!(req, targetAuthSessionId, '');
+                if (!allowed) {
                   continue;
                 }
               }

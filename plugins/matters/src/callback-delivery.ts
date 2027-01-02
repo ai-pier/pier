@@ -384,9 +384,7 @@ export class CallbackDelivery {
         })),
         { requestId: reqId, supervisorHasMcp },
       );
-    return runCallbackAttempt(this.store, requestId, () =>
-      this.deliverClaimed(supervisor, selected, requestId, formatEnvelope, replayPayloadText),
-    );
+    return this.deliverClaimed(supervisor, selected, requestId, formatEnvelope, replayPayloadText);
   }
 
   private async deliverClaimed(
@@ -448,130 +446,132 @@ export class CallbackDelivery {
       });
       return false;
     }
-    // Final boundary re-check immediately before invoking sendSystemMessage: if the
-    // supervisor was demoted, archived, or handed over between claim and send, release
-    // the sending claim cleanly without dispatching to an ineligible session.
-    const liveSupervisor = await this.store.getBinding(supervisor);
-    if (
-      !liveSupervisor ||
-      liveSupervisor.role !== 'coordinator' ||
-      liveSupervisor.workState === 'archived' ||
-      Boolean(liveSupervisor.handedOverTo)
-    ) {
-      await this.abortClaimed(claimed);
-      if (liveSupervisor?.handedOverTo) {
-        const liveTarget = await followHandoverChain(
-          this.store,
-          supervisor,
-          liveSupervisor.handedOverTo,
-        );
-        this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
-          supervisorSessionId: supervisor,
-          redirectedToSessionId: liveTarget,
-          delegationCount: claimed.length,
-        });
-        this.options.scheduleImmediate?.(liveTarget);
-      } else {
-        this.host.log('info', 'pier.matters.callback_aborted_ineligible_supervisor', {
-          supervisorSessionId: supervisor,
-          role: liveSupervisor?.role ?? 'unbound',
-          workState: liveSupervisor?.workState ?? 'unbound',
-          delegationCount: claimed.length,
-        });
-      }
-      return false;
-    }
-    const text =
-      replayPayloadText ??
-      callback(claimed[0]!).delivery?.pendingPayloadText ??
-      formatEnvelope(claimed, requestId);
-    let receipt: Receipt;
-    try {
-      receipt = await this.host.sendSystemMessage(supervisor, text, requestId);
-    } catch (error) {
-      const code = error instanceof PierError ? error.code : 'send_failed';
+    return runCallbackAttempt(this.store, requestId, async () => {
+      // Final boundary re-check immediately before invoking sendSystemMessage: if the
+      // supervisor was demoted, archived, or handed over between claim and send, release
+      // the sending claim cleanly without dispatching to an ineligible session.
+      const liveSupervisor = await this.store.getBinding(supervisor);
       if (
-        replayPayloadText !== undefined &&
-        code === 'send_in_progress' &&
-        typeof this.host.readOperation === 'function'
+        !liveSupervisor ||
+        liveSupervisor.role !== 'coordinator' ||
+        liveSupervisor.workState === 'archived' ||
+        Boolean(liveSupervisor.handedOverTo)
       ) {
-        try {
-          const existingOp = await this.host.readOperation(requestId);
-          if (
-            existingOp &&
-            existingOp.requestId === requestId &&
-            existingOp.sessionId === supervisor
-          ) {
-            if (existingOp.state === 'completed' && existingOp.receipt) {
-              for (const d of claimed) {
-                await this.record(d, { kind: 'ack', receipt: existingOp.receipt });
-              }
-              return true;
-            }
-            if (existingOp.state === 'submitted' || existingOp.state === 'unknown') {
-              await this.markBatchUnconfirmed(claimed, existingOp.state);
-              return false;
-            }
-          }
-        } catch (probeError) {
-          this.host.log('warn', 'pier.matters.callback_replay_probe_failed', {
+        await this.abortClaimed(claimed);
+        if (liveSupervisor?.handedOverTo) {
+          const liveTarget = await followHandoverChain(
+            this.store,
+            supervisor,
+            liveSupervisor.handedOverTo,
+          );
+          this.host.log('info', 'pier.matters.callback_aborted_demoted_supervisor', {
             supervisorSessionId: supervisor,
-            requestId,
-            code: probeError instanceof PierError ? probeError.code : 'operation_lookup_failed',
+            redirectedToSessionId: liveTarget,
+            delegationCount: claimed.length,
+          });
+          this.options.scheduleImmediate?.(liveTarget);
+        } else {
+          this.host.log('info', 'pier.matters.callback_aborted_ineligible_supervisor', {
+            supervisorSessionId: supervisor,
+            role: liveSupervisor?.role ?? 'unbound',
+            workState: liveSupervisor?.workState ?? 'unbound',
+            delegationCount: claimed.length,
           });
         }
-      }
-      if (code === 'delivery_unknown') {
-        await this.markBatchUnconfirmed(claimed, 'delivery_unknown');
-        this.host.log('warn', 'pier.matters.supervisor_wake_unconfirmed', {
-          supervisorSessionId: supervisor,
-          requestId,
-          code,
-          delegationCount: claimed.length,
-        });
         return false;
       }
-      let deferredRetry = false;
-      let attempt = 0;
-      for (const d of claimed) {
-        const updated = await this.record(d, {
-          kind: 'failure',
-          code,
-          busyLimit: this.options.retryLimit,
-        });
-        if (updated?.pendingCallback) {
-          deferredRetry = true;
-          attempt = Math.max(attempt, callback(updated).delivery?.attempt ?? 0);
+      const text =
+        replayPayloadText ??
+        callback(claimed[0]!).delivery?.pendingPayloadText ??
+        formatEnvelope(claimed, requestId);
+      let receipt: Receipt;
+      try {
+        receipt = await this.host.sendSystemMessage(supervisor, text, requestId);
+      } catch (error) {
+        const code = error instanceof PierError ? error.code : 'send_failed';
+        if (
+          replayPayloadText !== undefined &&
+          code === 'send_in_progress' &&
+          typeof this.host.readOperation === 'function'
+        ) {
+          try {
+            const existingOp = await this.host.readOperation(requestId);
+            if (
+              existingOp &&
+              existingOp.requestId === requestId &&
+              existingOp.sessionId === supervisor
+            ) {
+              if (existingOp.state === 'completed' && existingOp.receipt) {
+                for (const d of claimed) {
+                  await this.record(d, { kind: 'ack', receipt: existingOp.receipt });
+                }
+                return true;
+              }
+              if (existingOp.state === 'submitted' || existingOp.state === 'unknown') {
+                await this.markBatchUnconfirmed(claimed, existingOp.state);
+                return false;
+              }
+            }
+          } catch (probeError) {
+            this.host.log('warn', 'pier.matters.callback_replay_probe_failed', {
+              supervisorSessionId: supervisor,
+              requestId,
+              code: probeError instanceof PierError ? probeError.code : 'operation_lookup_failed',
+            });
+          }
         }
-      }
-      if (deferredRetry) {
-        this.host.log('warn', 'pier.matters.supervisor_wake_deferred', {
-          supervisorSessionId: supervisor,
-          requestId,
-          code,
-          attempt,
-          delegationCount: claimed.length,
-        });
-        if (!this.isShuttingDown()) {
-          this.options.schedule(supervisor, Math.max(1, attempt));
+        if (code === 'delivery_unknown') {
+          await this.markBatchUnconfirmed(claimed, 'delivery_unknown');
+          this.host.log('warn', 'pier.matters.supervisor_wake_unconfirmed', {
+            supervisorSessionId: supervisor,
+            requestId,
+            code,
+            delegationCount: claimed.length,
+          });
+          return false;
         }
-      } else {
-        this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
-          supervisorSessionId: supervisor,
-          requestId,
-          code,
-        });
+        let deferredRetry = false;
+        let attempt = 0;
+        for (const d of claimed) {
+          const updated = await this.record(d, {
+            kind: 'failure',
+            code,
+            busyLimit: this.options.retryLimit,
+          });
+          if (updated?.pendingCallback) {
+            deferredRetry = true;
+            attempt = Math.max(attempt, callback(updated).delivery?.attempt ?? 0);
+          }
+        }
+        if (deferredRetry) {
+          this.host.log('warn', 'pier.matters.supervisor_wake_deferred', {
+            supervisorSessionId: supervisor,
+            requestId,
+            code,
+            attempt,
+            delegationCount: claimed.length,
+          });
+          if (!this.isShuttingDown()) {
+            this.options.schedule(supervisor, Math.max(1, attempt));
+          }
+        } else {
+          this.host.log('warn', 'pier.matters.supervisor_wake_failed', {
+            supervisorSessionId: supervisor,
+            requestId,
+            code,
+          });
+        }
+        return false;
       }
-      return false;
-    }
-    // A storage failure after acknowledgement must leave the original claim
-    // reconcilable, never enter the native send error path.
-    for (const d of claimed) await this.record(d, { kind: 'ack', receipt });
-    this.host.log('info', 'pier.matters.supervisor_woken', {
-      supervisorSessionId: supervisor,
-      requestId,
-      delegationCount: claimed.length,
+      // A storage failure after acknowledgement must leave the original claim
+      // reconcilable, never enter the native send error path.
+      for (const d of claimed) await this.record(d, { kind: 'ack', receipt });
+      this.host.log('info', 'pier.matters.supervisor_woken', {
+        supervisorSessionId: supervisor,
+        requestId,
+        delegationCount: claimed.length,
+      });
+      return true;
     });
-    return true;
   }
 }

@@ -390,7 +390,7 @@ export function registerDispatchRoute(
         const activeRecipeId = presetLibrary.lastAppliedId?.trim() || undefined;
         const override = await host.resolveDispatchProfileOverride({
           role: effectiveRole,
-          matterId,
+          scopeId: matterId,
           ...(activeRecipeId && { recipeId: activeRecipeId }),
           currentProfile: {
             ...(agent && { agent }),

@@ -140,6 +140,7 @@ import {
   prepareUpdateMatterValues,
 } from './store-context-packs.ts';
 import { normalizeDeliveryReceipt } from './delivery-receipt.ts';
+import { callbackAttempt } from './callback-attempt.ts';
 import { handoverCoordinatorSqlite } from './store-handover.ts';
 import {
   deleteMatterIfUnusedSqlite,
@@ -2466,7 +2467,9 @@ export class MattersStore {
     matterId: string,
     input: StoreHandoverCoordinatorInput,
   ): StoreHandoverCoordinatorResult {
-    const result = handoverCoordinatorSqlite(this.db, matterId, input);
+    const result = handoverCoordinatorSqlite(this.db, matterId, input, (reqId) =>
+      Boolean(callbackAttempt(this, reqId)),
+    );
     if (!result.alreadySoleCoordinator) this.touch();
     for (const supervisor of result.releasedSupervisors) {
       this.callbackReleases.committed(supervisor);

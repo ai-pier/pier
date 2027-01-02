@@ -359,7 +359,6 @@ export function MessageFlow({
     stableOnQuote,
     stableOnForward,
     stableOnEnterMulti,
-    stableResolveActions,
   } = useStableFlowHost({
     sessionId,
     agent,
@@ -440,7 +439,7 @@ export function MessageFlow({
                 onQuote={stableOnQuote}
                 onForward={stableOnForward}
                 onEnterMultiSelect={stableOnEnterMulti}
-                resolveMessageActions={stableResolveActions}
+                resolveMessageActions={resolveMessageActions}
               />
               <TextSelectionActionPopover
                 containerRef={containerRef}
@@ -449,7 +448,7 @@ export function MessageFlow({
                 isEn={resolvedIsEn}
                 onQuote={stableOnQuote}
                 onForward={stableOnForward}
-                resolveMessageActions={stableResolveActions}
+                resolveMessageActions={resolveMessageActions}
               />
             </CardHistory>
           </ArtifactImagePreviewContext.Provider>

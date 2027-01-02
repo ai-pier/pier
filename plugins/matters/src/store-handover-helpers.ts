@@ -68,6 +68,7 @@ export function transferDelegationState(
   autoWakeSupervisors: boolean,
   now: string,
   accepted?: ReadonlySet<string>,
+  isInFlightSend?: (requestId: string) => boolean,
 ): {
   callbackJson?: string;
   status: MatterDelegation['status'];
@@ -88,33 +89,34 @@ export function transferDelegationState(
     };
   }
   const { delivery, child } = callback(d);
-  if (
-    delivery &&
-    !d.pendingCallback &&
-    (delivery.phase === 'sending' ||
+  if (delivery && !d.pendingCallback) {
+    const confirmedAccepted =
+      accepted?.has(delivery.requestId) ||
+      (delivery.phase === 'delivered' && Boolean(delivery.nativeAccepted));
+    if (confirmedAccepted) {
+      // Keep the acknowledgement across further handovers. The former supervisor's turn must
+      // never complete the successor's review, so retain only the stable request identity.
+      return {
+        status: d.status,
+        escalationJson: d.escalation ? JSON.stringify(d.escalation) : null,
+        clearClaim: false,
+        pendingCallback: false,
+        pendingSince: null,
+        callbackJson: JSON.stringify({
+          child,
+          phase: 'delivered',
+          nativeAccepted: true,
+          requestId: delivery.requestId,
+          attempt: delivery.attempt,
+        }),
+      };
+    }
+    if (
       delivery.phase === 'unconfirmed' ||
-      (delivery.phase === 'delivered' &&
-        (delivery.nativeAccepted || accepted?.has(delivery.requestId))))
-  ) {
-    if (delivery.phase !== 'delivered' && !accepted?.has(delivery.requestId)) {
+      (delivery.phase === 'sending' && Boolean(isInFlightSend?.(delivery.requestId)))
+    ) {
       throw new PierError('callback_in_flight', '主控回调尚无接收凭据，请先核对投递状态。', 409);
     }
-    // Keep the acknowledgement across further handovers. The former supervisor's turn must
-    // never complete the successor's review, so retain only the stable request identity.
-    return {
-      status: d.status,
-      escalationJson: d.escalation ? JSON.stringify(d.escalation) : null,
-      clearClaim: false,
-      pendingCallback: false,
-      pendingSince: null,
-      callbackJson: JSON.stringify({
-        child,
-        phase: 'delivered',
-        nativeAccepted: true,
-        requestId: delivery.requestId,
-        attempt: delivery.attempt,
-      }),
-    };
   }
   const pendingCallback = nextPendingCallbackOnTransfer(d, autoWakeSupervisors);
   const pendingSince = pendingCallback ? (d.pendingCallback ? (d.pendingSince ?? now) : now) : null;

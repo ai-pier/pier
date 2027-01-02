@@ -68,6 +68,7 @@ import {
   migrateMattersPostgresSchema,
   PostgresMatterMemoryStore,
 } from './store-postgres-schema.ts';
+import { callbackAttempt } from './callback-attempt.ts';
 import { handoverCoordinatorPostgres } from './store-handover.ts';
 import {
   deleteMatterIfUnusedPostgres,
@@ -1352,7 +1353,13 @@ export class PostgresMattersStore
     input: StoreHandoverCoordinatorInput,
   ): Promise<StoreHandoverCoordinatorResult> {
     this.ensureOpen();
-    const result = await handoverCoordinatorPostgres(this.db, this.tables, matterId, input);
+    const result = await handoverCoordinatorPostgres(
+      this.db,
+      this.tables,
+      matterId,
+      input,
+      (reqId) => Boolean(callbackAttempt(this, reqId)),
+    );
     if (!result.alreadySoleCoordinator) this.touch();
     for (const supervisor of result.releasedSupervisors) {
       this.callbackReleases.committed(supervisor);

@@ -30,6 +30,7 @@ export async function handoverCoordinatorPostgres(
   tables: PostgresMattersTables,
   matterId: string,
   input: StoreHandoverCoordinatorInput,
+  isInFlightSend?: (requestId: string) => boolean,
 ): Promise<StoreHandoverCoordinatorResult> {
   const { toSessionId, fromSessionId, targetContextMode } = validateHandoverInputs(input);
   const now = new Date().toISOString();
@@ -342,6 +343,7 @@ export async function handoverCoordinatorPostgres(
         autoWake,
         now,
         input.acceptedCallbackRequests,
+        isInFlightSend,
       );
       const res = await tx.query<DelegationRow>(
         `UPDATE ${tables.delegations}

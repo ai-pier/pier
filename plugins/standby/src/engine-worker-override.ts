@@ -17,7 +17,7 @@ import { isSlotActivelyExhausted, sameRecipeSlot, WORKER_OVERRIDE_ROLES } from '
  *    (e.g., per-role customization to an internal provider), abstain (`undefined`) instead of overwriting.
  * 3. Trust-domain enforcement intersects all applicable sources (actual `currentProfile`,
  *    `workerDuty` origin channel, persisted `workerDuty.trustDomain`, linked recipe primary worker
- *    trustDomain, and `overrideCtx.matterId` matter override) and fails closed on any `internal` match.
+ *    trustDomain, and `overrideCtx.scopeId` matter override) and fails closed on any `internal` match.
  */
 export async function resolveWorkerDispatchOverride(
   ctx: StandbyEngineContext,
@@ -160,7 +160,7 @@ export async function resolveWorkerDispatchOverride(
     policy,
     action: 'auto_switch',
     sessionId: 'worker-dispatch',
-    ...(overrideCtx.matterId && { matterId: overrideCtx.matterId }),
+    ...(overrideCtx.scopeId && { matterId: overrideCtx.scopeId }),
     ...(strictestSourceDomain && { persistedTrustDomain: strictestSourceDomain }),
     sourceAgent: effectiveSourceAgent,
     sourceProvider: effectiveSourceProvider,
@@ -173,7 +173,7 @@ export async function resolveWorkerDispatchOverride(
   if (isSlotActivelyExhausted(targetSlot, activeExhaustions, ctx.now())) {
     await ctx.recordEvent({
       kind: 'candidate_unavailable',
-      ...(overrideCtx.matterId && { matterId: overrideCtx.matterId }),
+      ...(overrideCtx.scopeId && { matterId: overrideCtx.scopeId }),
       originChannelKey: workerDuty.originChannelKey,
       targetChannelKey: workerDuty.standbyChannelKey,
       reason: 'standby_worker_cooling',

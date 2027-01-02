@@ -1094,7 +1094,7 @@ for (const driver of ['sqlite', 'postgres'] as const) {
       () =>
         engine.resolveDispatchProfileOverride({
           role: 'work',
-          matterId: 'matter-int',
+          scopeId: 'matter-int',
           recipeId: 'plan-a',
           currentProfile: { agent: 'codex', provider: 'prov-origin-ext', model: 'm-origin' },
         }),

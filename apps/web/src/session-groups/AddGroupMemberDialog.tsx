@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { agentName, type Session, type SessionGroup } from '@ai-pier/core';
 import type { PierClient } from '@ai-pier/sdk';
-import { PierSheet } from '@ai-pier/react';
+import { PierSelect, PierSheet, type PierSelectOption } from '@ai-pier/react';
 import { useLocale } from '../i18n.tsx';
 import { usePlugins } from '../plugin-host.ts';
 import { useMobileViewport } from '../thread-header/useHeaderDensity.ts';
@@ -116,6 +116,32 @@ export function AddGroupMemberDialog({
       setSelectedLinkId(linkableSessions[0]?.id ?? '');
     }
   }, [open, linkableSessions, selectedLinkId]);
+
+  const agentOptions = useMemo<PierSelectOption[]>(() => {
+    if (creatableRuntimes.length > 0) {
+      return creatableRuntimes.map((rt) => ({
+        value: rt.id,
+        label: rt.label || agentName(rt.id),
+      }));
+    }
+    return [
+      {
+        value: sourceSession.agent,
+        label: agentName(sourceSession.agent, sourceSession.agentLabel),
+      },
+    ];
+  }, [creatableRuntimes, sourceSession.agent, sourceSession.agentLabel]);
+
+  const providerOptions = useMemo<PierSelectOption[]>(
+    () => [
+      { value: '', label: isEn ? 'Default / Native' : '默认 / 原生' },
+      ...(providersQuery.data ?? []).map((provider) => ({
+        value: provider.id,
+        label: provider.label,
+      })),
+    ],
+    [isEn, providersQuery.data],
+  );
 
   if (!open) return null;
 
@@ -254,42 +280,33 @@ export function AddGroupMemberDialog({
             </div>
           )}
 
-          <label className="sg-add-field">
+          <div className="sg-add-field">
             <span>{isEn ? 'Runtime (Harness)' : '目标 Harness'}</span>
-            <select
+            <PierSelect
               value={selectedAgent}
-              data-testid="sg-add-agent-select"
-              onChange={(e) => setSelectedAgent(e.target.value)}
-            >
-              {creatableRuntimes.length > 0 ? (
-                creatableRuntimes.map((rt) => (
-                  <option key={rt.id} value={rt.id}>
-                    {rt.label || agentName(rt.id)}
-                  </option>
-                ))
-              ) : (
-                <option value={sourceSession.agent}>
-                  {agentName(sourceSession.agent, sourceSession.agentLabel)}
-                </option>
-              )}
-            </select>
-          </label>
+              options={agentOptions}
+              onChange={setSelectedAgent}
+              locale={locale}
+              ariaLabel={isEn ? 'Runtime (Harness)' : '目标 Harness'}
+              title={isEn ? 'Runtime (Harness)' : '目标 Harness'}
+              testId="sg-add-agent-select"
+              disabled={submitting}
+            />
+          </div>
 
-          <label className="sg-add-field">
+          <div className="sg-add-field">
             <span>{isEn ? 'Provider channel (optional)' : '模型通道（可选）'}</span>
-            <select
+            <PierSelect
               value={selectedProvider}
-              data-testid="sg-add-provider-select"
-              onChange={(e) => setSelectedProvider(e.target.value)}
-            >
-              <option value="">{isEn ? 'Default / Native' : '默认 / 原生'}</option>
-              {(providersQuery.data ?? []).map((provider) => (
-                <option key={provider.id} value={provider.id}>
-                  {provider.label}
-                </option>
-              ))}
-            </select>
-          </label>
+              options={providerOptions}
+              onChange={setSelectedProvider}
+              locale={locale}
+              ariaLabel={isEn ? 'Provider channel (optional)' : '模型通道（可选）'}
+              title={isEn ? 'Provider channel (optional)' : '模型通道（可选）'}
+              testId="sg-add-provider-select"
+              disabled={submitting}
+            />
+          </div>
 
           <label className="sg-add-field">
             <span>{isEn ? 'Model (optional)' : '模型（可选）'}</span>

@@ -80,6 +80,20 @@ export function TextSelectionActionPopover({
       queueMicrotask(syncSelection);
     };
     const onKeyUp = () => syncSelection();
+    const syncVisibleSelection = () => {
+      if (pressingPopoverRef.current) return;
+      const next = extractSelectionExcerptFromDom(container, sessionId);
+      if (
+        !next ||
+        typeof window === 'undefined' ||
+        next.rect.bottom <= 0 ||
+        next.rect.top >= window.innerHeight
+      ) {
+        setActive(null);
+        return;
+      }
+      setActive(next);
+    };
     const onScroll = (event: Event) => {
       if (pressingPopoverRef.current) return;
       const target = event.target;
@@ -90,10 +104,10 @@ export function TextSelectionActionPopover({
           container &&
           (target.contains(container) || container.contains(target)))
       ) {
-        setActive(null);
+        syncVisibleSelection();
       }
     };
-    const onResize = () => setActive(null);
+    const onResize = () => syncVisibleSelection();
     const onPointerDownDoc = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && popoverRef.current?.contains(target)) {

@@ -332,7 +332,10 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
         headers: hub.headers,
       });
       assert.equal(res.statusCode, 200, res.body);
-      const detail = res.json() as { session: { title: string } };
+      const detail = res.json() as { session: { nativeId?: string; title: string } };
+      if (detail.session.nativeId && adapter.sessions.has(detail.session.nativeId)) {
+        return detail.session.nativeId;
+      }
       for (const rec of adapter.sessions.values()) {
         if (rec.title === detail.session.title) return rec.id;
       }

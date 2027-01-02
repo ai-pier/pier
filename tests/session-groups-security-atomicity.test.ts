@@ -1031,7 +1031,7 @@ test('Track F2 prerequisite: Matters dispatch forwards active recipeId to Dispat
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   const runtime = createRuntime(dir, ['sess-a']);
-  const capturedContexts: Array<{ role: string; matterId?: string; recipeId?: string }> = [];
+  const capturedContexts: Array<{ role: string; scopeId?: string; recipeId?: string }> = [];
 
   const probePlugin: PierPlugin = {
     protocolVersion: 1,
@@ -1041,7 +1041,7 @@ test('Track F2 prerequisite: Matters dispatch forwards active recipeId to Dispat
       host.registerDispatchProfileOverrideProvider?.((ctx) => {
         capturedContexts.push({
           role: ctx.role,
-          matterId: ctx.matterId,
+          scopeId: ctx.scopeId,
           recipeId: ctx.recipeId,
         });
         return undefined;
@@ -1099,7 +1099,7 @@ test('Track F2 prerequisite: Matters dispatch forwards active recipeId to Dispat
 
   assert.equal(capturedContexts.length, 1);
   assert.equal(capturedContexts[0]!.role, 'work');
-  assert.equal(capturedContexts[0]!.matterId, matter.id);
+  assert.equal(capturedContexts[0]!.scopeId, matter.id);
   assert.equal(capturedContexts[0]!.recipeId, saved.id);
 });
 

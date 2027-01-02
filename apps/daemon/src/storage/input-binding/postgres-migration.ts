@@ -3,7 +3,7 @@ import {
   qualifiedTable,
   validatePostgresSchema,
   type PostgresMigration,
-} from '../postgres-schema.ts';
+} from '../postgres-schema-helpers.ts';
 import type { PgRunner } from '../postgres.ts';
 
 export const INPUT_BINDINGS_MIGRATION_VERSION = 24;

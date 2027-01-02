@@ -201,7 +201,7 @@ export async function serveAgentMcp(
     'sessions_find',
     {
       title: '查找会话',
-      description: '检索会话（scope: meta/content/all）。',
+      description: '检索会话（支持 scope="all"/content/meta）。',
       inputSchema: agentToolInputs.sessions_find,
       annotations: readOnly,
     },

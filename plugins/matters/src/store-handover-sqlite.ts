@@ -46,6 +46,7 @@ export function handoverCoordinatorSqlite(
   db: DatabaseSync,
   matterId: string,
   input: StoreHandoverCoordinatorInput,
+  isInFlightSend?: (requestId: string) => boolean,
 ): StoreHandoverCoordinatorResult {
   const { toSessionId, fromSessionId, targetContextMode } = validateHandoverInputs(input);
   const now = new Date().toISOString();
@@ -369,6 +370,7 @@ export function handoverCoordinatorSqlite(
         autoWake,
         now,
         input.acceptedCallbackRequests,
+        isInFlightSend,
       );
       const updatedRow = transferStmt.get(
         toSessionId,

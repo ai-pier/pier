@@ -359,7 +359,6 @@
   color: var(--ink-secondary);
 }
 
-.sg-add-field select,
 .sg-add-field input {
   width: 100%;
   height: 34px;

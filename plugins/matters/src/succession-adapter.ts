@@ -604,6 +604,16 @@ export function registerMatterSuccessionHooks(
 
       // Step 3: Atomic coordinator handover (notify: false because Gen-N+1 already got its handover card).
       // Preserve createdSessionId on any handover failure so retries resume handover without duplicating createSession.
+      // Only sync into a Core SessionGroup for Standby/escape failovers or when one of the
+      // sessions already belongs to a SessionGroup; standalone generational retirements keep
+      // their transparent handedOverTo redirect chain without locking retired generations into a group.
+      const shouldSyncSessionGroup =
+        input.reason === 'escape' ||
+        Boolean(
+          host.sessionGroups &&
+          ((await host.sessionGroups.getBySessionId(input.fromSessionId)) ||
+            (await host.sessionGroups.getBySessionId(toSessionId))),
+        );
       let handoverResult: Awaited<ReturnType<typeof executeCoordinatorHandover>>;
       try {
         handoverResult = await executeCoordinatorHandover({ store, host, wake }, matter.id, {
@@ -612,6 +622,7 @@ export function registerMatterSuccessionHooks(
           note: input.note,
           notify: false,
           requestId: input.requestId,
+          ...(!shouldSyncSessionGroup && { skipSessionGroupSync: true }),
         });
       } catch (error) {
         throw wrapErrorWithCreatedSessionId(error, toSessionId, 'succession_handover_failed');
