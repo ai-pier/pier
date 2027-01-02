@@ -6,9 +6,10 @@ export async function readPierSelectValue(trigger: Locator): Promise<string> {
 }
 
 async function openPierSelectListbox(page: Page, trigger: Locator): Promise<Locator> {
-  await trigger.waitFor({ state: 'visible' });
-  await trigger.click();
-  const controls = await trigger.getAttribute('aria-controls');
+  const combobox = trigger.and(page.locator('[role="combobox"]'));
+  await combobox.waitFor({ state: 'visible' });
+  await combobox.click();
+  const controls = await combobox.getAttribute('aria-controls');
   const listbox = controls
     ? page.locator(`[role="listbox"][id=${JSON.stringify(controls)}]`)
     : page.locator('[data-pier-select-root] [role="listbox"]').last();
