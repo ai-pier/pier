@@ -1,5 +1,9 @@
 import { isBlockingSessionActivity, isLiveRunningActivity, type Activity } from '@ai-pier/core';
-import { cleanMarkdownText } from './markdown-text.ts';
+import {
+  cleanMarkdownPreservingLinks,
+  cleanMarkdownText,
+  parseSafeRichTextSegments,
+} from './markdown-text.ts';
 import {
   CAPTAIN_PROJECTION_SCHEMA_VERSION,
   type CaptainInboxItem,
@@ -41,6 +45,55 @@ export function sanitizeProjectionText(
   }
   const withoutPaths = collapsed.replace(ABSOLUTE_PATH_PATTERN, '[path]');
   return withoutPaths.length > maxChars ? withoutPaths.slice(0, maxChars - 1) + '…' : withoutPaths;
+}
+
+/**
+ * Sanitizes decision-card text while preserving safe `https://` / `http://` Markdown
+ * links and bare external URLs. Sensitive tokens are redacted fail-closed, and local
+ * filesystem paths are only masked in plain-text segments so URL paths stay intact.
+ */
+export function sanitizeRichCardText(
+  raw: string | undefined,
+  maxChars: number,
+  fallback = '',
+): string {
+  if (!raw) return fallback;
+  const cleaned = cleanMarkdownPreservingLinks(raw);
+  const collapsed = cleaned.replace(/\s+/g, ' ').trim();
+  if (!collapsed) return fallback;
+  if (containsSensitiveToken(collapsed)) {
+    return fallback;
+  }
+  const segments = parseSafeRichTextSegments(collapsed);
+  const rebuilt = segments
+    .map((seg) => {
+      if (seg.kind === 'link') {
+        return seg.label === seg.href ? seg.href : `[${seg.label}](${seg.href})`;
+      }
+      return seg.text.replace(ABSOLUTE_PATH_PATTERN, '[path]');
+    })
+    .join('');
+  if (rebuilt.length <= maxChars) return rebuilt;
+  // Avoid slicing through the middle of a Markdown link when truncating.
+  let out = '';
+  for (const seg of segments) {
+    const piece =
+      seg.kind === 'link'
+        ? seg.label === seg.href
+          ? seg.href
+          : `[${seg.label}](${seg.href})`
+        : seg.text.replace(ABSOLUTE_PATH_PATTERN, '[path]');
+    if (out.length + piece.length <= maxChars - 1) {
+      out += piece;
+      continue;
+    }
+    if (seg.kind === 'text') {
+      const remaining = Math.max(0, maxChars - 1 - out.length);
+      out += piece.slice(0, remaining);
+    }
+    return `${out.trimEnd()}…`;
+  }
+  return rebuilt;
 }
 
 function resolveProjectedCaptainState(
@@ -106,15 +159,17 @@ export function buildCaptainProjection(params: {
     }
     const captain = captainById.get(item.captainId);
     if (!captain || captain.scopeCorrupted) continue;
-    const ancestors = ancestorIdsByMatter.get(item.matterId) ?? [];
-    const decision = evaluateCaptainScope(
-      captain.scope,
-      item.matterId,
-      ancestors,
-      captain.scopeCorrupted,
-    );
-    // Strict boundary: never expose isolated OR muted pending items in open projection.
-    if (!decision.visibleUpstream) continue;
+    if (!(item.sourceKind === 'captain' && !item.matterId)) {
+      const ancestors = ancestorIdsByMatter.get(item.matterId) ?? [];
+      const decision = evaluateCaptainScope(
+        captain.scope,
+        item.matterId,
+        ancestors,
+        captain.scopeCorrupted,
+      );
+      // Strict boundary: never expose isolated OR muted pending items in open projection.
+      if (!decision.visibleUpstream) continue;
+    }
     projectedPending.push({
       id: item.id,
       matterId: item.matterId,

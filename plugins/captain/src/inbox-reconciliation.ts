@@ -99,6 +99,13 @@ export function evaluateOpenItemExternalResolution(params: {
     };
   }
 
+  // Captain self-created cards stay open until explicitly dismissed/replied by the user
+  // or closed by Captain via captain_inbox_resolve — ordinary chats in Captain's session
+  // must NEVER auto-close them.
+  if (item.sourceKind === 'captain') {
+    return undefined;
+  }
+
   const activityState = detail.session?.activity?.state;
 
   // 3. L0 approval / waiting-input items close once the blocking prompt is cleared.
@@ -424,14 +431,16 @@ export class CaptainInboxReconciler {
       if (item.replyRequestId) continue;
       if (excludeItemId && item.id === excludeItemId) continue;
       if (excludeSourceTurnId && item.sourceTurnId === excludeSourceTurnId) continue;
-      // Preserve live approval/input/escalation gates until their own prompt or delegation resolves.
+      // Preserve live approval/input/escalation gates and Captain self-created cards.
       if (
         item.sourceKind === 'approval' ||
         item.sourceKind === 'input' ||
         item.sourceKind === 'escalation' ||
+        item.sourceKind === 'captain' ||
         item.sourceTurnId.startsWith('approval:') ||
         item.sourceTurnId.startsWith('input:') ||
-        item.sourceTurnId.startsWith('escalation:')
+        item.sourceTurnId.startsWith('escalation:') ||
+        item.sourceTurnId.startsWith('captain:')
       ) {
         continue;
       }

@@ -1,34 +1,41 @@
 import { useEffect, useMemo, useState } from 'react';
-import { cleanMarkdownText } from '../markdown-text.ts';
+import { cleanMarkdownPreservingLinks } from '../markdown-text.ts';
 import type { CaptainDecisionCard, CaptainDecisionOption } from '../model.ts';
 import { getDecisionSourceLabel, sortDecisionOptions } from './dock-state.ts';
 import type { CaptainCopy } from './i18n.ts';
+import { LinkedText } from './LinkedText.tsx';
 
 export interface DecisionCardProps {
   card: CaptainDecisionCard;
+  captainSessionId?: string;
   index: number;
   total: number;
   copy: CaptainCopy;
   onStep: (delta: -1 | 1) => void;
   onCollapse: () => void;
   onPreviewSession: (sessionId: string) => void;
+  onLocateMessage?: (card: CaptainDecisionCard) => void;
   onChooseOption: (card: CaptainDecisionCard, option: CaptainDecisionOption) => Promise<void>;
   onDelegate: (card: CaptainDecisionCard) => Promise<void>;
   onLearnProgress: (card: CaptainDecisionCard) => Promise<void>;
+  onDismiss?: (card: CaptainDecisionCard) => Promise<void>;
   onReplyInComposer: (card: CaptainDecisionCard) => void;
 }
 
 export function DecisionCard({
   card,
+  captainSessionId,
   index,
   total,
   copy,
   onStep,
   onCollapse,
   onPreviewSession,
+  onLocateMessage,
   onChooseOption,
   onDelegate,
   onLearnProgress,
+  onDismiss,
   onReplyInComposer,
 }: DecisionCardProps) {
   const [evidenceOpen, setEvidenceOpen] = useState(false);
@@ -43,13 +50,13 @@ export function DecisionCard({
   }, [card.id]);
 
   const orderedOptions = useMemo(() => sortDecisionOptions(card.options), [card.options]);
-  const cleanQuestion = useMemo(() => cleanMarkdownText(card.question), [card.question]);
+  const cleanQuestion = useMemo(() => cleanMarkdownPreservingLinks(card.question), [card.question]);
   const cleanReason = useMemo(
-    () => (card.whyNeedsUser ? cleanMarkdownText(card.whyNeedsUser) : ''),
+    () => (card.whyNeedsUser ? cleanMarkdownPreservingLinks(card.whyNeedsUser) : ''),
     [card.whyNeedsUser],
   );
   const cleanEvidence = useMemo(
-    () => card.evidence.map((line) => cleanMarkdownText(line)).filter(Boolean),
+    () => card.evidence.map((line) => cleanMarkdownPreservingLinks(line)).filter(Boolean),
     [card.evidence],
   );
   const sourceLabel = getDecisionSourceLabel(card);
@@ -60,7 +67,15 @@ export function DecisionCard({
       : card.severity === 'attention'
         ? copy.severityAttention
         : copy.severityDecision;
-  const isL0 = card.sourceKind !== 'triage';
+  const isSelfCard = card.sourceKind === 'captain';
+  const isL0 = card.sourceKind !== 'triage' && !isSelfCard;
+  const canLocateMessage =
+    isSelfCard &&
+    Boolean(card.sourceMessageId || card.sourceTurnId) &&
+    (!captainSessionId || card.sessionId === captainSessionId) &&
+    typeof onLocateMessage === 'function';
+  const showPreviewSession =
+    !isSelfCard || (Boolean(captainSessionId) && card.sessionId !== captainSessionId);
 
   const runAction = async (key: string, fn: () => Promise<void>) => {
     if (busyKey !== null) return;
@@ -80,6 +95,7 @@ export function DecisionCard({
       aria-label={copy.capsuleDecisions}
       data-testid="captain-decision-panel"
       data-decision-id={card.id}
+      data-source-kind={card.sourceKind}
     >
       <div className="pier-cap-panel-head">
         <div className="pier-cap-panel-head-left">
@@ -99,14 +115,25 @@ export function DecisionCard({
         </div>
 
         <div className="pier-cap-panel-head-right">
-          <button
-            type="button"
-            className="pier-cap-link-quiet"
-            data-testid="captain-decision-preview"
-            onClick={() => onPreviewSession(card.sessionId)}
-          >
-            {copy.viewOriginalSession}
-          </button>
+          {canLocateMessage ? (
+            <button
+              type="button"
+              className="pier-cap-link-quiet"
+              data-testid="captain-decision-locate"
+              onClick={() => onLocateMessage(card)}
+            >
+              {copy.locateMessage}
+            </button>
+          ) : showPreviewSession ? (
+            <button
+              type="button"
+              className="pier-cap-link-quiet"
+              data-testid="captain-decision-preview"
+              onClick={() => onPreviewSession(card.sessionId)}
+            >
+              {copy.viewOriginalSession}
+            </button>
+          ) : null}
 
           {total > 1 ? (
             <span className="pier-cap-pager-pill" data-testid="captain-decision-pager">
@@ -151,12 +178,12 @@ export function DecisionCard({
 
       <div className="pier-cap-decision-body">
         <div className="pier-cap-decision-question" data-testid="captain-decision-question">
-          {cleanQuestion}
+          <LinkedText text={cleanQuestion} />
         </div>
 
         {cleanReason ? (
           <div className="pier-cap-decision-reason" data-testid="captain-decision-reason">
-            {cleanReason}
+            <LinkedText text={cleanReason} />
           </div>
         ) : null}
 
@@ -178,7 +205,9 @@ export function DecisionCard({
             {evidenceOpen ? (
               <ul className="pier-cap-evidence-list" data-testid="captain-evidence-content">
                 {cleanEvidence.map((line, idx) => (
-                  <li key={`${card.id}-ev-${idx}`}>{line}</li>
+                  <li key={`${card.id}-ev-${idx}`}>
+                    <LinkedText text={line} />
+                  </li>
                 ))}
               </ul>
             ) : null}
@@ -197,6 +226,7 @@ export function DecisionCard({
                   className={`pier-cap-option-row ${opt.recommended ? 'is-recommended' : ''}`}
                   data-testid={`captain-decision-option-${opt.id}`}
                   data-recommended={opt.recommended ? 'true' : 'false'}
+                  data-option-action={opt.action ?? 'reply'}
                   disabled={busyKey !== null}
                   onClick={() => void runAction(actionKey, () => onChooseOption(card, opt))}
                 >
@@ -237,28 +267,46 @@ export function DecisionCard({
             disabled={busyKey !== null}
             onClick={() => onReplyInComposer(card)}
           >
-            {copy.replyViaComposerBtn}
+            {isSelfCard ? copy.replyViaComposerCaptainBtn : copy.replyViaComposerBtn}
           </button>
-          <button
-            type="button"
-            className="pier-cap-mini-btn"
-            data-testid="captain-delegate-btn"
-            disabled={busyKey !== null}
-            onClick={() => void runAction('delegate', () => onDelegate(card))}
-          >
-            {busyKey === 'delegate' ? copy.submittingAction : copy.delegateToCaptainBtn}
-          </button>
-          <button
-            type="button"
-            className="pier-cap-mini-btn is-learn"
-            data-testid="captain-learn-progress-btn"
-            disabled={busyKey !== null}
-            onClick={() => void runAction('learn', () => onLearnProgress(card))}
-          >
-            {busyKey === 'learn' ? copy.submittingAction : copy.learnProgressBtn}
-          </button>
+          {isSelfCard ? (
+            onDismiss ? (
+              <button
+                type="button"
+                className="pier-cap-mini-btn"
+                data-testid="captain-dismiss-btn"
+                disabled={busyKey !== null}
+                onClick={() => void runAction('dismiss', () => onDismiss(card))}
+              >
+                {busyKey === 'dismiss' ? copy.submittingAction : copy.dismissSelfCardBtn}
+              </button>
+            ) : null
+          ) : (
+            <>
+              <button
+                type="button"
+                className="pier-cap-mini-btn"
+                data-testid="captain-delegate-btn"
+                disabled={busyKey !== null}
+                onClick={() => void runAction('delegate', () => onDelegate(card))}
+              >
+                {busyKey === 'delegate' ? copy.submittingAction : copy.delegateToCaptainBtn}
+              </button>
+              <button
+                type="button"
+                className="pier-cap-mini-btn is-learn"
+                data-testid="captain-learn-progress-btn"
+                disabled={busyKey !== null}
+                onClick={() => void runAction('learn', () => onLearnProgress(card))}
+              >
+                {busyKey === 'learn' ? copy.submittingAction : copy.learnProgressBtn}
+              </button>
+            </>
+          )}
         </div>
-        <span className="pier-cap-triage-note">{isL0 ? copy.triageNoteL0 : copy.triageNoteL1}</span>
+        <span className="pier-cap-triage-note">
+          {isSelfCard ? copy.triageNoteCaptain : isL0 ? copy.triageNoteL0 : copy.triageNoteL1}
+        </span>
       </div>
     </section>
   );

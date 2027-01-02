@@ -1,6 +1,9 @@
 import { Activity, Suspense, useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import type { HostSessionTranscriptScrollMetrics } from '@ai-pier/core/plugin';
+import type {
+  HostSessionScrollToMessageOptions,
+  HostSessionTranscriptScrollMetrics,
+} from '@ai-pier/core/plugin';
 import { AppErrorBoundary } from '../AppErrorBoundary.tsx';
 import { usePlugins } from '../plugin-host.ts';
 import type {
@@ -82,6 +85,20 @@ function HostSessionPortalItem({
     [entry],
   );
 
+  const registerScrollToMessage = useCallback(
+    (
+      fn:
+        | ((
+            messageId: string,
+            options?: HostSessionScrollToMessageOptions,
+          ) => boolean | Promise<boolean>)
+        | null,
+    ) => {
+      entry.scrollToMessageImpl = fn;
+    },
+    [entry],
+  );
+
   const registerFocusComposer = useCallback(
     (fn: (() => void) | null) => {
       entry.focusComposerImpl = fn;
@@ -99,6 +116,7 @@ function HostSessionPortalItem({
       onBeforeSend: entry.onBeforeSend,
       onTranscriptScroll: handleTranscriptScroll,
       registerScrollToBottom,
+      registerScrollToMessage,
       registerFocusComposer,
     }),
     [
@@ -110,6 +128,7 @@ function HostSessionPortalItem({
       entry.onBeforeSend,
       handleTranscriptScroll,
       registerScrollToBottom,
+      registerScrollToMessage,
       registerFocusComposer,
     ],
   );

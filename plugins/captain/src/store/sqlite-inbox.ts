@@ -15,7 +15,10 @@ import type {
   ResolveInboxExternallyPatch,
   SupersedeOpenL1InboxInput,
   UpdateInboxStatePatch,
+  UpsertSelfInboxItemInput,
+  UpsertSelfInboxItemResult,
 } from './contract.ts';
+import { upsertSelfInboxItemSqlite } from './inbox-self-create.ts';
 import { mapInboxRow, mapTriageRow, type RawInboxRow, type RawTriageRow } from './mappers.ts';
 
 function escapeLikeLiteral(raw: string): string {
@@ -90,6 +93,10 @@ export class SqliteCaptainInboxRepo {
       )
       .get(input.captainId, input.sessionId, input.sourceTurnId) as unknown as RawInboxRow;
     return { item: mapInboxRow(raced), created: false };
+  }
+
+  upsertSelfInboxItem(input: UpsertSelfInboxItemInput): UpsertSelfInboxItemResult {
+    return upsertSelfInboxItemSqlite(this.db, this.bumpRevision, input);
   }
 
   getInboxItem(id: string): CaptainInboxItem | undefined {

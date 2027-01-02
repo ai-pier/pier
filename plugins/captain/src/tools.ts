@@ -5,6 +5,7 @@ import { captainCandidatesInputSchema, captainRouteInputSchema } from './schemas
 import type { CaptainService } from './service.ts';
 import { createCaptainContextTools } from './tools-context.ts';
 import { createCaptainInboxTools } from './tools-inbox.ts';
+import { createCaptainInboxCreateTool } from './tools-inbox-create.ts';
 import { createCaptainOpsTools } from './tools-ops.ts';
 import { createCaptainOverviewTools } from './tools-overview.ts';
 import { createCaptainSelfHandoverTools } from './tools-self-handover.ts';
@@ -115,6 +116,7 @@ export function createCaptainTools(service: CaptainService): PluginAgentToolDefi
     candidatesTool,
     routeTool,
     ...createCaptainInboxTools(service),
+    createCaptainInboxCreateTool(service),
     ...createCaptainOverviewTools(service),
     ...createCaptainOpsTools(service),
     ...createCaptainContextTools(service),

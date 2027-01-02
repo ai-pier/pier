@@ -174,6 +174,8 @@ export interface CaptainMcpInboxItemView {
   sessionId: string;
   sessionTitle?: string;
   sourceTurnId: string;
+  sourceMessageId?: string;
+  dedupeKey?: string;
   sourceKind: CaptainDecisionSourceKind;
   severity: CaptainDecisionSeverity;
   triageReason?: string;
@@ -209,6 +211,8 @@ export function toMcpInboxItemView(item: CaptainInboxItem): CaptainMcpInboxItemV
     sessionId: item.sessionId,
     ...(sessionTitle && { sessionTitle }),
     sourceTurnId: item.sourceTurnId,
+    ...(item.sourceMessageId && { sourceMessageId: item.sourceMessageId }),
+    ...(item.dedupeKey && { dedupeKey: item.dedupeKey }),
     sourceKind: card.sourceKind,
     severity: card.severity,
     ...(item.triageReason && { triageReason: item.triageReason }),

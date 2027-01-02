@@ -167,7 +167,11 @@ export function CaptainView({
       const receiptNote = await decideFnRef.current(target, { replyText });
       setRouteTarget(null);
       pushNoteRef.current('✓', receiptNote);
-      showToastRef.current(copyRef.current.toastRouteSent);
+      showToastRef.current(
+        target.sourceKind === 'captain'
+          ? copyRef.current.toastCaptainReplied
+          : copyRef.current.toastRouteSent,
+      );
       return { handled: true };
     },
     [],
@@ -292,13 +296,51 @@ export function CaptainView({
     setDockState((prev) => ({ ...prev, selectedDecisionId: id }));
   }, []);
 
+  const handleLocateMessage = useCallback(
+    (card: CaptainDecisionCard) => {
+      suppressScrollFoldUntilRef.current = performance.now() + 800;
+      setDockState((prev) => closeDockPanels(prev));
+      const handle = hostHandleRef.current;
+      if (!handle?.scrollToMessage) {
+        state.showToast(copy.locateUnavailable);
+        return;
+      }
+      void Promise.resolve(
+        handle.scrollToMessage(card.sourceMessageId ?? '', {
+          ...(card.sourceTurnId && { turnId: card.sourceTurnId }),
+          highlight: true,
+          align: 'center',
+        }),
+      ).then((located) => {
+        if (!located) state.showToast(copy.locateUnavailable);
+      });
+    },
+    [copy.locateUnavailable, state],
+  );
+
   const handleChooseOption = useCallback(
     async (card: CaptainDecisionCard, option: CaptainDecisionOption) => {
       const receiptNote = await state.decideDecision(card, { optionId: option.id });
       state.pushReceiptNote('✓', receiptNote);
-      state.showToast(copy.toastDecisionSent);
+      state.showToast(
+        option.action === 'dismiss'
+          ? copy.toastDismissed
+          : card.sourceKind === 'captain'
+            ? copy.toastCaptainReplied
+            : copy.toastDecisionSent,
+      );
     },
-    [copy.toastDecisionSent, state],
+    [copy.toastCaptainReplied, copy.toastDecisionSent, copy.toastDismissed, state],
+  );
+
+  const handleDismissDecision = useCallback(
+    async (card: CaptainDecisionCard) => {
+      await state.dismissDecision(card);
+      const label = getDecisionSourceLabel(card);
+      state.pushReceiptNote('✓', copy.receiptDismissed(label));
+      state.showToast(copy.toastDismissed);
+    },
+    [copy, state],
   );
 
   const handleDelegate = useCallback(
@@ -479,13 +521,12 @@ export function CaptainView({
         ? createPortal(
             <CaptainComposerDock
               copy={copy}
+              captainSessionId={state.captain.sessionId}
               activePanel={dockState.activePanel}
               selectedDecisionId={dockState.selectedDecisionId}
               newArrivedCount={dockState.newArrivedCount}
               digestVisited={digestVisited}
               decisions={state.decisions}
-              managedMatterCount={state.managedMatterCount}
-              runningMatters={state.runningMatters}
               digest={state.digest}
               choices={state.choices}
               routeTarget={routeTarget}
@@ -494,9 +535,11 @@ export function CaptainView({
               onClosePanels={handleClosePanels}
               onSelectDecisionId={handleSelectDecisionId}
               onPreviewSession={handlePreviewSession}
+              onLocateMessage={handleLocateMessage}
               onChooseOption={handleChooseOption}
               onDelegate={handleDelegate}
               onLearnProgress={handleLearnProgress}
+              onDismiss={handleDismissDecision}
               onReplyInComposer={handleReplyInComposer}
               onClearRouteTarget={handleClearRouteTarget}
               onResolveChoice={handleResolveChoice}

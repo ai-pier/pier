@@ -32,6 +32,7 @@ export interface CaptainCopy {
   panelPrev: string;
   panelNext: string;
   viewOriginalSession: string;
+  locateMessage: string;
   drawerPreviewAction: string;
 
   // Decision Card
@@ -41,10 +42,13 @@ export interface CaptainCopy {
   recommendedTag: string;
   evidenceTitle: (count: number) => string;
   replyViaComposerBtn: string;
+  replyViaComposerCaptainBtn: string;
   delegateToCaptainBtn: string;
   learnProgressBtn: string;
+  dismissSelfCardBtn: string;
   triageNoteL0: string;
   triageNoteL1: string;
+  triageNoteCaptain: string;
   submittingAction: string;
 
   // RouteChip
@@ -133,6 +137,8 @@ export interface CaptainCopy {
   toastCaptainStarted: string;
   toastCaptainDeleted: string;
   toastDecisionSent: string;
+  toastCaptainReplied: string;
+  toastDismissed: string;
   toastDelegated: string;
   toastLearnProgress: string;
   toastRouteSent: string;
@@ -142,7 +148,9 @@ export interface CaptainCopy {
   toastIsolated: string;
   toastRestored: string;
   previewUnavailable: string;
+  locateUnavailable: string;
   receiptLearnProgress: (label: string) => string;
+  receiptDismissed: (label: string) => string;
 }
 
 const ZH: CaptainCopy = {
@@ -180,6 +188,7 @@ const ZH: CaptainCopy = {
   panelPrev: '上一条',
   panelNext: '下一条',
   viewOriginalSession: '看原会话',
+  locateMessage: '定位到消息',
   drawerPreviewAction: '查看',
 
   severityUrgent: '待确认',
@@ -188,10 +197,13 @@ const ZH: CaptainCopy = {
   recommendedTag: '推荐',
   evidenceTitle: (n) => (n > 0 ? `查看原会话背景摘录（${n} 条）` : '查看原会话背景摘录'),
   replyViaComposerBtn: '在下方输入框回复该事项',
+  replyViaComposerCaptainBtn: '在下方输入框回复',
   delegateToCaptainBtn: '交给船长甄别',
   learnProgressBtn: '这类归入进展，不再找我拍板',
+  dismissSelfCardBtn: '已阅关闭',
   triageNoteL0: '关键阻塞直通',
   triageNoteL1: '经船长分诊提级',
+  triageNoteCaptain: '船长主动提醒',
   submittingAction: '处理中…',
 
   routeChipPrefix: '正在直接回复',
@@ -281,6 +293,8 @@ const ZH: CaptainCopy = {
   toastCaptainStarted: '船长已就绪',
   toastCaptainDeleted: '已移除该船长实例',
   toastDecisionSent: '已将拍板结果回传对应事项主控',
+  toastCaptainReplied: '已回复船长继续处理',
+  toastDismissed: '已阅关闭',
   toastDelegated: '已交给船长核查甄别',
   toastLearnProgress: '已写入分诊策略并移入今日航志',
   toastRouteSent: '已直达回复对应事项主控并自动切回船长',
@@ -290,7 +304,9 @@ const ZH: CaptainCopy = {
   toastIsolated: '已设为「彻底静默隔离」',
   toastRestored: '已恢复正常纳管',
   previewUnavailable: '当前宿主版本不支持原地抽屉预览。',
+  locateUnavailable: '未在当前对话中找到对应消息。',
   receiptLearnProgress: (label) => `已记住策略 · 「${label}」同类进展以后归入今日航志`,
+  receiptDismissed: (label) => `已阅关闭「${label}」`,
 };
 
 const EN: CaptainCopy = {
@@ -330,6 +346,7 @@ const EN: CaptainCopy = {
   panelPrev: 'Previous',
   panelNext: 'Next',
   viewOriginalSession: 'View session',
+  locateMessage: 'Locate message',
   drawerPreviewAction: 'View',
 
   severityUrgent: 'Confirm',
@@ -338,10 +355,13 @@ const EN: CaptainCopy = {
   recommendedTag: 'Recommended',
   evidenceTitle: (n) => (n > 0 ? `View source excerpts (${n})` : 'View source excerpts'),
   replyViaComposerBtn: 'Reply in composer below',
+  replyViaComposerCaptainBtn: 'Reply in composer below',
   delegateToCaptainBtn: 'Ask Captain to triage',
   learnProgressBtn: 'Treat as progress, stop asking me',
+  dismissSelfCardBtn: 'Mark read & close',
   triageNoteL0: 'Blocking gate',
   triageNoteL1: 'Escalated by Captain triage',
+  triageNoteCaptain: 'Raised by Captain',
   submittingAction: 'Submitting…',
 
   routeChipPrefix: 'Replying directly to',
@@ -433,6 +453,8 @@ const EN: CaptainCopy = {
   toastCaptainStarted: 'Captain is ready',
   toastCaptainDeleted: 'Captain removed',
   toastDecisionSent: 'Decision delivered to matter lead',
+  toastCaptainReplied: 'Sent back to Captain',
+  toastDismissed: 'Marked as read & closed',
   toastDelegated: 'Sent to Captain to triage',
   toastLearnProgress: 'Saved triage policy and archived to Daily Log',
   toastRouteSent: 'Delivered directly to matter lead and switched back to Captain',
@@ -442,7 +464,9 @@ const EN: CaptainCopy = {
   toastIsolated: 'Matter isolated completely',
   toastRestored: 'Matter restored to managed scope',
   previewUnavailable: 'In-place preview drawer is unavailable in this host version.',
+  locateUnavailable: 'Could not find the anchored message in this conversation.',
   receiptLearnProgress: (label) => `Policy saved · future "${label}" updates go to Daily Log`,
+  receiptDismissed: (label) => `Dismissed "${label}"`,
 };
 
 export function getCaptainCopy(locale: CaptainLocale): CaptainCopy {

@@ -28,7 +28,7 @@ export function transformCaptainBubble(text: string): BubblePresentation {
   return { text };
 }
 
-export type CaptainDockPanel = 'decision' | 'running' | 'digest' | null;
+export type CaptainDockPanel = 'decision' | 'digest' | null;
 
 export const SCROLL_AUTO_FOLD_DISTANCE_PX = 120;
 export const SCROLL_AUTO_RESTORE_DISTANCE_PX = 24;

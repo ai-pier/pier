@@ -12,6 +12,7 @@ import type {
 } from '@ai-pier/core';
 import type {
   HostSessionBeforeSendHandler,
+  HostSessionScrollToMessageOptions,
   HostSessionTranscriptScrollMetrics,
 } from '@ai-pier/core/plugin';
 import type { CreatedSessionHandoff } from './NewSession.tsx';
@@ -30,6 +31,14 @@ export interface HostSessionThreadBridge {
   onBeforeSend?: HostSessionBeforeSendHandler;
   onTranscriptScroll?(metrics: HostSessionTranscriptScrollMetrics): void;
   registerScrollToBottom?(fn: ((behavior?: 'auto' | 'smooth') => void) | null): void;
+  registerScrollToMessage?(
+    fn:
+      | ((
+          messageId: string,
+          options?: HostSessionScrollToMessageOptions,
+        ) => boolean | Promise<boolean>)
+      | null,
+  ): void;
   registerFocusComposer?(fn: (() => void) | null): void;
 }
 

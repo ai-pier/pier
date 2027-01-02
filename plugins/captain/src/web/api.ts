@@ -139,6 +139,20 @@ export class CaptainWebApi {
     );
   }
 
+  dismissInbox(
+    itemId: string,
+    body: { expectedVersion?: number; reason?: string } = {},
+  ): Promise<{ item: unknown }> {
+    return this.client.request<{ item: unknown }>(
+      `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/dismiss`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
   learnProgress(
     itemId: string,
     body: LearnProgressRequest = { scope: 'matter' },

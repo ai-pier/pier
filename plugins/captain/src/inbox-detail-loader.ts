@@ -65,6 +65,8 @@ export interface CaptainInboxItemFullDetail {
   sessionId: string;
   sessionTitle?: string;
   sourceTurnId: string;
+  sourceMessageId?: string;
+  dedupeKey?: string;
   fullBody: string;
   fullBodySource: 'origin_session' | 'persisted_summary';
   summary: string;
@@ -262,7 +264,9 @@ export async function assertItemReadableByCaptain(
   acl: SubjectInboxAcl,
   item: CaptainInboxItem,
 ): Promise<void> {
-  await assertMatterReadableByAcl(acl, item.matterId);
+  if (!(item.sourceKind === 'captain' && !item.matterId)) {
+    await assertMatterReadableByAcl(acl, item.matterId);
+  }
   if (!(await acl.canReadSession(item.sessionId))) {
     throw new PierError('session_access_denied', '无权访问该事项原会话。', 403);
   }
@@ -364,7 +368,8 @@ function resolveStrictTurnId(item: CaptainInboxItem, detail: Detail): string | u
     item.sourceKind === 'escalation' ||
     raw.startsWith('escalation:') ||
     raw.startsWith('approval:') ||
-    raw.startsWith('cursor:')
+    raw.startsWith('cursor:') ||
+    raw.startsWith('captain:')
   ) {
     return undefined;
   }
@@ -404,7 +409,8 @@ export async function loadFullCaptainInboxItemDetail(
     item.sourceKind === 'escalation' ||
     rawTurnId.startsWith('escalation:') ||
     rawTurnId.startsWith('approval:') ||
-    rawTurnId.startsWith('cursor:');
+    rawTurnId.startsWith('cursor:') ||
+    rawTurnId.startsWith('captain:');
 
   let fullBody = '';
   let fullBodySource: 'origin_session' | 'persisted_summary' = 'persisted_summary';
@@ -459,6 +465,8 @@ export async function loadFullCaptainInboxItemDetail(
     sessionId: item.sessionId,
     ...(item.sessionTitle && { sessionTitle: item.sessionTitle }),
     sourceTurnId: item.sourceTurnId,
+    ...(item.sourceMessageId && { sourceMessageId: item.sourceMessageId }),
+    ...(item.dedupeKey && { dedupeKey: item.dedupeKey }),
     fullBody,
     fullBodySource,
     summary: item.summary,
@@ -495,7 +503,9 @@ export async function getFullInboxItemDetailForActor(params: {
     subject,
     request,
   });
-  await assertMatterReadableByAcl(acl, item.matterId);
+  if (!(item.sourceKind === 'captain' && !item.matterId)) {
+    await assertMatterReadableByAcl(acl, item.matterId);
+  }
   if (request !== undefined && !(await acl.canReadSession(item.sessionId))) {
     throw new PierError('session_access_denied', '无权访问该事项原会话。', 403);
   }

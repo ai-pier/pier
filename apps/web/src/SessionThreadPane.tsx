@@ -133,6 +133,7 @@ export function SessionThreadPane({
     jumping,
     jumpAroundTurn: offline ? undefined : jumpAroundTurn,
     offline,
+    registerScrollToMessage: hostBridge?.registerScrollToMessage,
   });
   const plugins = usePlugins();
   const pane = useRef<HTMLElement>(null);

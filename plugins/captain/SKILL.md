@@ -19,6 +19,7 @@ pier captain send <text> [--captain <id>]
 
 # Inbox full-lifecycle governance (0-echo silent operations unless replying)
 pier captain inbox [--captain <id>] [--state open|delegated|replied|snoozed|dismissed|archived|resolved_externally|superseded] [--json]
+pier captain inbox create --question <text> [--why <text>] [--evidence <text>...] [--severity urgent|decision|attention] [--option <spec>...] [--matter <matterId>] [--source-message <id>] [--source-turn <id>] [--dedupe-key <key>] [--captain <id>] [--json]
 pier captain inbox get <itemId> [--json]
 pier captain inbox dismiss <itemId> [--reason <text>] [--version <n>] [--json]
 pier captain inbox snooze <itemId> [--minutes <n>] [--until <iso>] [--version <n>] [--json]
@@ -53,7 +54,7 @@ pier captain mute <matterId> [--json]
 pier captain unmute <matterId> [--json]
 ```
 
-## MCP Tools (18 Official Tools)
+## MCP Tools (19 Official Tools)
 
 ### 1. Routing, Lifecycle & Candidate Discovery
 
@@ -63,6 +64,12 @@ pier captain unmute <matterId> [--json]
 
 ### 2. Inbox Full-Lifecycle Governance
 
+- `captain_inbox_create({ question, whyNeedsUser?, evidence?, severity?, options?, matterId?, sourceMessageId?, sourceTurnId?, dedupeKey? })`: Proactively surface a Captain self-created card (`sourceKind: 'captain'`) into **Needs Me** when the user genuinely needs to make a decision, handle an action item, or inspect an important deliverable (e.g. morning brief action items, Feishu doc links, QR/scan reminders):
+  - **ALWAYS pass a stable `dedupeKey`** for recurring or updatable cards so active `open`/`snoozed` items update in place without duplicates (closed `dismissed`/`replied` history stays closed and allows a fresh card next cycle).
+  - Markdown links (`[title](https://...)`) and bare `https://` URLs in `question` / `whyNeedsUser` / `evidence` are preserved and rendered clickable.
+  - Options support explicit action semantics (`action: 'dismiss'` silently closes with `0` messages to Captain vs `action: 'reply'` sends the choice back to Captain; plain string options also supported).
+  - Pass `sourceMessageId` / `sourceTurnId` when anchoring to a specific Captain message (e.g. 06:20 morning brief) to enable 1-click **Locate message** scrolling.
+  - **Anti-spam rule**: Keep routine progress in Daily Log — never spam the inbox; once the user finishes handling an item directly in chat, call `captain_inbox_resolve({ action: 'dismiss', itemId })` to silently close the card.
 - `captain_inbox_list({ itemId?, matterId?, state?, states?, limit? })`: ACL-scoped inbox listing (defaults to `open`, `delegated`, `snoozed`).
 - `captain_inbox_get({ itemId })`: Read-only **untruncated** full card detail (`fullBody` from origin turn with reasoning/thinking stripped, full `summary`, `evidence`, `options`, `triageReason`, `closeReason`, and parent/ancestor Matter lineage).
 - `captain_inbox_resolve({ action, itemId, expectedVersion?, ... })`: Optimistic-locked settlement:

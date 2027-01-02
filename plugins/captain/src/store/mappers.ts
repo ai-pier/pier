@@ -303,6 +303,9 @@ export interface RawInboxRow extends Record<string, unknown> {
   session_id: string;
   session_title?: string | null;
   source_turn_id: string;
+  anchor_turn_id?: string | null;
+  source_message_id?: string | null;
+  dedupe_key?: string | null;
   event_cursor: number | string | null;
   bucket: string;
   priority: string;
@@ -338,7 +341,9 @@ export function mapInboxRow(row: RawInboxRow): CaptainInboxItem {
     matterTitle: row.matter_title,
     sessionId: row.session_id,
     ...(row.session_title && { sessionTitle: row.session_title }),
-    sourceTurnId: row.source_turn_id,
+    sourceTurnId: row.anchor_turn_id ?? row.source_turn_id,
+    ...(row.source_message_id && { sourceMessageId: row.source_message_id }),
+    ...(row.dedupe_key && { dedupeKey: row.dedupe_key }),
     ...(row.event_cursor !== null && { eventCursor: Number(row.event_cursor) }),
     bucket: row.bucket as CaptainInboxBucket,
     priority: row.priority as CaptainInboxPriority,

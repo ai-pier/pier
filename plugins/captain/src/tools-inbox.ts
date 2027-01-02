@@ -217,6 +217,13 @@ async function resolveInboxItemForCaptain(params: {
   if (!RESOLVABLE_INBOX_STATES.has(item.state)) {
     throw new PierError('invalid_inbox_state', `当前状态 ${item.state} 不支持回复原主控。`, 409);
   }
+  if (item.sourceKind === 'captain') {
+    throw new PierError(
+      'invalid_request',
+      '船长自提卡片不支持由船长通过 reply 回复自身，请使用 dismiss 静默关闭。',
+      400,
+    );
+  }
   await acl.verifyLeadUnchanged(item);
   const requestId = input.requestId ?? randomUUID();
   const closeReason = `captain_reply:${sanitizeProjectionText(input.authorizationBasis, 200, 'authorized')}`;
@@ -317,10 +324,12 @@ export function createCaptainInboxTools(service: CaptainService): PluginAgentToo
         if (items.length >= limit) break;
         if (parsed.data.matterId && item.matterId !== parsed.data.matterId) continue;
         if (item.state === 'open' && !isActionableOpenDecision(item)) continue;
-        const matterAccess = await acl.checkMatterAccess(item.matterId, {
-          checkMuted: item.state === 'open',
-        });
-        if (matterAccess !== 'ok') continue;
+        if (!(item.sourceKind === 'captain' && !item.matterId)) {
+          const matterAccess = await acl.checkMatterAccess(item.matterId, {
+            checkMuted: item.state === 'open',
+          });
+          if (matterAccess !== 'ok') continue;
+        }
         if (!(await acl.canReadSession(item.sessionId))) continue;
         items.push(toMcpInboxItemView(item));
       }

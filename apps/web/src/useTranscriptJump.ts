@@ -14,8 +14,27 @@ import { findMessageIndexCached } from './thread-window/outline-index.ts';
 
 export interface TranscriptJump {
   messageId: string;
+  turnId?: string;
   nonce?: number;
   align?: 'start' | 'center';
+  highlight?: boolean;
+}
+
+function resolveJumpTargetIndex(messages: Detail['messages'], jump: TranscriptJump): number {
+  if (jump.messageId) {
+    const direct = findMessageIndexCached(messages, jump.messageId);
+    if (direct >= 0) return direct;
+  }
+  const targetTurn = jump.turnId?.trim();
+  if (targetTurn) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.turnId === targetTurn && messages[i]?.role === 'assistant') return i;
+    }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.turnId === targetTurn) return i;
+    }
+  }
+  return -1;
 }
 
 interface LandedPin {
@@ -53,30 +72,31 @@ export function useTranscriptJump({
 
   useLayoutEffect(() => {
     if (!jump || jump === handledJump.current) return;
-    const index = findMessageIndexCached(messages, jump.messageId);
+    const index = resolveJumpTargetIndex(messages, jump);
     if (index < 0) return;
+    const resolvedMessageId = messages[index]?.id ?? jump.messageId;
     const exchangeStart = exchangeStartAt(messages, index);
     if (index < start) {
       landedScrollTopRef.current = undefined;
       setFirstId(messages[exchangeStart]?.id);
       // Proactively pin the target exchange so long virtualized threads mount it on the first pass.
-      setPinnedMessageId?.(jump.messageId);
+      setPinnedMessageId?.(resolvedMessageId);
       return;
     }
     const fallbackId = messages[exchangeStart]?.id;
     const target =
       viewport.current?.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(jump.messageId)}"]`,
+        `[data-message-id="${CSS.escape(resolvedMessageId)}"]`,
       ) ??
-      (fallbackId && fallbackId !== jump.messageId
+      (fallbackId && fallbackId !== resolvedMessageId
         ? viewport.current?.querySelector<HTMLElement>(
             `[data-message-id="${CSS.escape(fallbackId)}"]`,
           )
         : null);
     if (!target) {
-      if (setPinnedMessageId && pinnedMessageId !== jump.messageId) {
+      if (setPinnedMessageId && pinnedMessageId !== resolvedMessageId) {
         landedScrollTopRef.current = undefined;
-        setPinnedMessageId(jump.messageId);
+        setPinnedMessageId(resolvedMessageId);
       }
       return;
     }
@@ -86,9 +106,11 @@ export function useTranscriptJump({
       landedScrollTopRef.current = viewport.current.scrollTop;
       guard.current!.markProgrammaticJump(viewport.current);
       setShowLatest(!guard.current!.isFollowing() && !nearTranscriptEnd(viewport.current));
-      flashHighlight(target);
-      if (setPinnedMessageId && pinnedMessageId === jump.messageId) {
-        setLandedPin({ jump, messageId: jump.messageId });
+      if (jump.highlight !== false) {
+        flashHighlight(target);
+      }
+      if (setPinnedMessageId && pinnedMessageId === resolvedMessageId) {
+        setLandedPin({ jump, messageId: resolvedMessageId });
       }
     }
   }, [

@@ -20,6 +20,12 @@ const INBOX_V4_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
   { name: 'close_reason', sqlType: 'TEXT' },
 ];
 
+const INBOX_V6_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'source_message_id', sqlType: 'TEXT' },
+  { name: 'dedupe_key', sqlType: 'TEXT' },
+  { name: 'anchor_turn_id', sqlType: 'TEXT' },
+];
+
 const CAPTAIN_V5_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
   { name: 'effort', sqlType: 'TEXT' },
   { name: 'permission_mode', sqlType: 'TEXT' },
@@ -36,7 +42,7 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
     ),
   );
 
-  for (const col of [...INBOX_V2_COLUMNS, ...INBOX_V4_COLUMNS]) {
+  for (const col of [...INBOX_V2_COLUMNS, ...INBOX_V4_COLUMNS, ...INBOX_V6_COLUMNS]) {
     if (!existingCols.has(col.name)) {
       db.exec(`ALTER TABLE captain_inbox ADD COLUMN ${col.name} ${col.sqlType};`);
     }
@@ -112,6 +118,9 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_captain_inbox_captain_session_state
       ON captain_inbox(captain_id, session_id, state, created_at DESC)
       WHERE state = 'open';
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_captain_inbox_active_dedupe
+      ON captain_inbox(captain_id, dedupe_key)
+      WHERE dedupe_key IS NOT NULL AND state IN ('open', 'snoozed');
   `);
 }
 
@@ -255,6 +264,30 @@ export async function migrateCaptainPostgresV2(
     await tx.query(
       `INSERT INTO ${tables.migrations} (plugin_id, version, name)
        VALUES ('captain', 5, '005_captain_channel_override_metadata')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+
+  await db.transaction(async (tx) => {
+    const appliedV6 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 6`,
+    );
+    if (appliedV6.rows.length > 0) return;
+
+    for (const col of INBOX_V6_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.inbox} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+    await tx.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_pier_captain_inbox_active_dedupe
+       ON ${tables.inbox}(captain_id, dedupe_key)
+       WHERE dedupe_key IS NOT NULL AND state IN ('open', 'snoozed')`,
+    );
+
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 6, '006_captain_self_inbox_dedupe_and_anchor')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });

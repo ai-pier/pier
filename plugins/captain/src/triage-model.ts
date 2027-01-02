@@ -6,13 +6,22 @@ export type CaptainTriageVerdict = 'decision' | 'digest' | 'ignore';
 
 export type CaptainDecisionSeverity = 'urgent' | 'decision' | 'attention';
 
-export type CaptainDecisionSourceKind = 'approval' | 'input' | 'escalation' | 'failed' | 'triage';
+export type CaptainDecisionSourceKind =
+  | 'approval'
+  | 'input'
+  | 'escalation'
+  | 'failed'
+  | 'triage'
+  | 'captain';
+
+export type CaptainDecisionOptionAction = 'reply' | 'dismiss';
 
 export interface CaptainDecisionOption {
   id: string;
   label: string;
   effect?: string;
   recommended?: boolean;
+  action?: CaptainDecisionOptionAction;
 }
 
 export interface CaptainDecisionCard {
@@ -22,6 +31,9 @@ export interface CaptainDecisionCard {
   matterTitle?: string;
   sessionId: string;
   sessionTitle?: string;
+  sourceTurnId?: string;
+  sourceMessageId?: string;
+  dedupeKey?: string;
   severity: CaptainDecisionSeverity;
   sourceKind: CaptainDecisionSourceKind;
   question: string;

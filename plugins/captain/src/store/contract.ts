@@ -193,6 +193,8 @@ export interface CreateInboxItemInput {
   sessionId: string;
   sessionTitle?: string;
   sourceTurnId: string;
+  sourceMessageId?: string;
+  dedupeKey?: string;
   eventCursor?: number;
   bucket: CaptainInboxBucket;
   priority: CaptainInboxPriority;
@@ -207,6 +209,32 @@ export interface CreateInboxItemInput {
   summary: string;
   detailRef?: string;
   peerSourceSessionId?: string;
+}
+
+export interface UpsertSelfInboxItemInput {
+  id: string;
+  captainId: string;
+  ownerId: string;
+  matterId: string;
+  matterTitle: string;
+  sessionId: string;
+  sessionTitle?: string;
+  sourceTurnId?: string;
+  sourceMessageId?: string;
+  dedupeKey?: string;
+  priority: CaptainInboxPriority;
+  severity: CaptainDecisionSeverity;
+  question: string;
+  whyNeedsUser?: string;
+  evidence?: string[];
+  options?: CaptainDecisionOption[];
+  summary: string;
+}
+
+export interface UpsertSelfInboxItemResult {
+  item: CaptainInboxItem;
+  created: boolean;
+  updated: boolean;
 }
 
 export type ResolveInboxExternallyPatch =
@@ -446,6 +474,7 @@ export interface CaptainStore {
   createInboxItem(
     input: CreateInboxItemInput,
   ): MaybePromise<{ item: CaptainInboxItem; created: boolean }>;
+  upsertSelfInboxItem(input: UpsertSelfInboxItemInput): MaybePromise<UpsertSelfInboxItemResult>;
   getInboxItem(id: string): MaybePromise<CaptainInboxItem | undefined>;
   listInboxItems(filter?: ListInboxItemsFilter): MaybePromise<CaptainInboxItem[]>;
   countOpenActionableInboxBySession(filter: {

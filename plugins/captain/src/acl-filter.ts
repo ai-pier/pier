@@ -81,16 +81,18 @@ export async function isInboxItemAuthorized(params: {
 }): Promise<boolean> {
   const { acl, captain, item, checkMutedForOpen = true } = params;
   if (!captain || captain.scopeCorrupted) return false;
-  const ancestors = acl.ancestorIdsByMatter.get(item.matterId) ?? [];
-  const decision = evaluateCaptainScope(
-    captain.scope,
-    item.matterId,
-    ancestors,
-    captain.scopeCorrupted,
-  );
-  if (decision.isolated) return false;
-  if (checkMutedForOpen && item.state === 'open' && decision.muted) return false;
-  if (acl.topologyAvailable && !acl.authorizedMatterIds.has(item.matterId)) return false;
+  if (!(item.sourceKind === 'captain' && !item.matterId)) {
+    const ancestors = acl.ancestorIdsByMatter.get(item.matterId) ?? [];
+    const decision = evaluateCaptainScope(
+      captain.scope,
+      item.matterId,
+      ancestors,
+      captain.scopeCorrupted,
+    );
+    if (decision.isolated) return false;
+    if (checkMutedForOpen && item.state === 'open' && decision.muted) return false;
+    if (acl.topologyAvailable && !acl.authorizedMatterIds.has(item.matterId)) return false;
+  }
   return acl.canReadSession(item.sessionId);
 }
 
