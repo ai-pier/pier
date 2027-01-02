@@ -789,8 +789,12 @@ test('Startup watch reconciliation skips stale cold sessions, fetches workspace 
       cwd: dir,
       sessionId: 'codex.dev.cap-startup-guard',
     });
-    // Backdate captain.createdAt so stale sessions (2h ago) are still newer than captain.createdAt.
-    store.updateCaptain(captain.id, { updatedAt: oldCaptainCreatedAt });
+    // Backdate captain.created_at so stale sessions (2h ago) are still newer than captain.createdAt.
+    const rawDb = new DatabaseSync(join(dir, 'plugins', 'captain', 'captain.sqlite'));
+    rawDb
+      .prepare('UPDATE captains SET created_at = ? WHERE id = ?')
+      .run(oldCaptainCreatedAt, captain.id);
+    rawDb.close();
 
     const staleSessions = Array.from({ length: 50 }, (_, idx) => ({
       id: `codex.dev.stale-${idx}`,
@@ -820,6 +824,7 @@ test('Startup watch reconciliation skips stale cold sessions, fetches workspace 
     const sentToCaptain: string[] = [];
 
     const mockHost = {
+      stateDir: dir,
       workspace: () => ({ id: 'ws-guard', sessionGroupingPluginId: 'matters' }),
       readOperation: async () => undefined,
       readSessionTopology: async () =>
