@@ -7,19 +7,13 @@ export async function readPierSelectValue(trigger: Locator): Promise<string> {
 
 async function openPierSelectListbox(page: Page, trigger: Locator): Promise<Locator> {
   await trigger.waitFor({ state: 'visible' });
-  const handle = await trigger.elementHandle();
-  if (!handle) throw new Error('PierSelect trigger element not found');
-  try {
-    await handle.click();
-    const controls = await handle.getAttribute('aria-controls');
-    const listbox = controls
-      ? page.locator(`[role="listbox"][id=${JSON.stringify(controls)}]`)
-      : page.locator('[data-pier-select-root] [role="listbox"]').last();
-    await listbox.waitFor({ state: 'visible' });
-    return listbox;
-  } finally {
-    await handle.dispose();
-  }
+  await trigger.click();
+  const controls = await trigger.getAttribute('aria-controls');
+  const listbox = controls
+    ? page.locator(`[role="listbox"][id=${JSON.stringify(controls)}]`)
+    : page.locator('[data-pier-select-root] [role="listbox"]').last();
+  await listbox.waitFor({ state: 'visible' });
+  return listbox;
 }
 
 /** Open a PierSelect combobox (desktop popover or mobile bottom sheet) and pick an option by value. */

@@ -55,7 +55,7 @@ export const matterDispatchTool: PluginAgentToolDefinition = {
   name: 'matter_dispatch',
   title: '派发事项子会话',
   description:
-    '按用户偏好优先用 session_send 续聊、matter_assign 归组，确需新开时非阻塞派发子会话；改派传 contextRefs.sessionIds。',
+    '按用户偏好优先用 session_send 续聊、matter_assign 归组，确需新开再用 matter_dispatch；改派传 contextRefs.sessionIds。',
   access: 'read-write',
   exposure: 'eager',
   annotations: {

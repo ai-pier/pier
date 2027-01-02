@@ -14,6 +14,7 @@ import type {
   PierWebSlotMountHandle,
 } from '@ai-pier/core/plugin';
 import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { usePierPluginHost } from '@ai-pier/react/shell';
 import type { RegisteredQuickConfigSection } from '@ai-pier/sdk/plugins';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
@@ -212,6 +213,7 @@ export function QuickConfigPage({
   onOpenPluginSettings(pluginId: string): void;
 }) {
   const { locale, isEn, pick } = useLocale();
+  const pluginHost = usePierPluginHost();
   const host = usePlugins();
   const cache = useQueryClient();
   const [pendingAgent, setPendingAgent] = useState<string | null>(null);
@@ -273,7 +275,7 @@ export function QuickConfigPage({
       >();
       const reconcile = () => {
         if (disposed) return;
-        const desired = host.slots.filter((slot) => slot.name === name);
+        const desired = pluginHost.slots.filter((slot) => slot.name === name);
         const desiredIds = new Set(desired.map((slot) => slot.id));
         for (const [id, entry] of mounted) {
           if (!desiredIds.has(id)) {
@@ -303,7 +305,7 @@ export function QuickConfigPage({
         }
       };
       reconcile();
-      const unsub = host.subscribe(reconcile);
+      const unsub = pluginHost.subscribe(reconcile);
       return {
         update(nextContext) {
           currentContext = nextContext;
@@ -321,7 +323,7 @@ export function QuickConfigPage({
         },
       };
     },
-    [host],
+    [pluginHost],
   );
 
   const bannerContext = useMemo(

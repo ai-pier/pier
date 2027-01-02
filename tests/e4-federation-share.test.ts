@@ -428,7 +428,7 @@ test(
 );
 
 test(
-  'E4-07 (W+H+D): read-only single-session share blocks send/fork/queue/approvals/admin + all 15 official plugins with 403 & zero side effects, revokes immediately, plus reply-mode positive flow',
+  'E4-07 (W+H+D): read-only single-session share blocks send/fork/queue/approvals/admin + all 16 official plugins with 403 & zero side effects, revokes immediately, plus reply-mode positive flow',
   { timeout: 120_000 },
   async (t: TestContext) => {
     const root = await mkdtemp(join(tmpdir(), 'pier-e4-07-'));
@@ -578,8 +578,8 @@ test(
     const plugin403Ids = await runAllPluginsShare403Matrix(hub.url, roAuth.token, alphaId);
     assert.equal(
       new Set(plugin403Ids).size,
-      15,
-      'all 15 official plugins must return 403 to guest',
+      16,
+      'all 16 official plugins must return 403 to guest',
     );
 
     // Assert zero side effects
@@ -605,7 +605,7 @@ test(
       },
     );
 
-    // Positive reply-allowed share on remote node session (D): guest reads & replies, still blocked from beta + 15 plugins
+    // Positive reply-allowed share on remote node session (D): guest reads & replies, still blocked from beta + 16 plugins
     const replyShare = await hub.client.createSessionShare(remoteId, {
       password: 'e4-reply-password',
       mode: 'reply',
@@ -621,7 +621,7 @@ test(
     await expectClientStatus(replyGuest.read(betaId), 403);
     assert.equal(
       (await runAllPluginsShare403Matrix(hub.url, replyAuth.token, remoteId)).length,
-      15,
+      16,
     );
   },
 );
