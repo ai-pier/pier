@@ -15,12 +15,11 @@ import {
   probeSuccession,
   probeSync,
   probeWorld,
-  runAllPluginsShare403Matrix,
   type Share403Check,
 } from './all-plugins-probes-ops.ts';
 import { isPidAlive, waitForCondition } from './process-harness.ts';
 
-export { buildAllPluginsShare403Checks, runAllPluginsShare403Matrix, type Share403Check };
+export { buildAllPluginsShare403Checks, type Share403Check };
 
 export const ALL_OFFICIAL_PLUGIN_PROBE_IDS = [
   'matters',
@@ -38,6 +37,7 @@ export const ALL_OFFICIAL_PLUGIN_PROBE_IDS = [
   'eval',
   'briefing',
   'captain',
+  'standby',
 ] as const;
 
 export type OfficialPluginId = (typeof ALL_OFFICIAL_PLUGIN_PROBE_IDS)[number];
@@ -455,6 +455,84 @@ async function probeUsage(ctx: AllPluginsProbeContext): Promise<string> {
   return `summary=200, breakdown=${breakdown.data.groups.length}, timeseries(day)=200`;
 }
 
+async function probeStandby(ctx: AllPluginsProbeContext): Promise<string> {
+  const status = await fetchPluginJson<{
+    policy: { enabled: boolean };
+    activeDuties: unknown[];
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/standby/status');
+  assert.equal(status.status, 200);
+  assert.equal(typeof status.data.policy?.enabled, 'boolean');
+  assert.ok(Array.isArray(status.data.activeDuties));
+
+  const candidates = await fetchPluginJson<{ candidates: unknown[] }>(
+    ctx.baseUrl,
+    ctx.token,
+    '/api/plugins/standby/candidates',
+  );
+  assert.equal(candidates.status, 200);
+  assert.ok(Array.isArray(candidates.data.candidates));
+
+  const initial = await fetchPluginJson<{
+    policy: { revision: number; hysteresisMinutes: number };
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/standby/policy');
+  assert.equal(initial.status, 200);
+  const origHysteresis = initial.data.policy.hysteresisMinutes;
+  const nextHysteresis = origHysteresis === 45 ? 35 : 45;
+
+  const updated = await fetchPluginJson<{
+    policy: { revision: number; hysteresisMinutes: number };
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/standby/policy', {
+    method: 'PUT',
+    body: JSON.stringify({
+      hysteresisMinutes: nextHysteresis,
+      expectedRevision: initial.data.policy.revision,
+    }),
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.data.policy.hysteresisMinutes, nextHysteresis);
+
+  const restored = await fetchPluginJson<{
+    policy: { revision: number; hysteresisMinutes: number };
+  }>(ctx.baseUrl, ctx.token, '/api/plugins/standby/policy', {
+    method: 'PUT',
+    body: JSON.stringify({
+      hysteresisMinutes: origHysteresis,
+      expectedRevision: updated.data.policy.revision,
+    }),
+  });
+  assert.equal(restored.status, 200);
+  assert.equal(restored.data.policy.hysteresisMinutes, origHysteresis);
+
+  return `status=200, candidates=${candidates.data.candidates.length}, policy roundtrip(${origHysteresis}->${nextHysteresis}->restored)`;
+}
+
+export async function runAllPluginsShare403Matrix(
+  baseUrl: string,
+  guestToken: string,
+  leadSessionId: string,
+): Promise<OfficialPluginId[]> {
+  const checks = buildAllPluginsShare403Checks(leadSessionId);
+  const verified: OfficialPluginId[] = [];
+  for (const check of checks) {
+    const res = await fetch(`${baseUrl}${check.path}`, {
+      method: check.method,
+      headers: {
+        authorization: `Bearer ${guestToken}`,
+        ...(check.body ? { 'content-type': 'application/json' } : {}),
+      },
+      ...(check.body ? { body: JSON.stringify(check.body) } : {}),
+    });
+    await res.arrayBuffer();
+    assert.equal(
+      res.status,
+      403,
+      `Read-only share guest must receive 403 for [${check.pluginId}] ${check.method} ${check.path}, got ${res.status}`,
+    );
+    verified.push(check.pluginId);
+  }
+  return verified;
+}
+
 export async function runAllPluginsFunctionalProbes(
   ctx: AllPluginsProbeContext,
 ): Promise<AllPluginsFunctionalResult> {
@@ -475,6 +553,7 @@ export async function runAllPluginsFunctionalProbes(
   outcomes.push({ pluginId: 'eval', detail: await probeEval(ctx) });
   outcomes.push({ pluginId: 'briefing', detail: await probeBriefing(ctx) });
   outcomes.push({ pluginId: 'captain', detail: await probeCaptain(ctx) });
+  outcomes.push({ pluginId: 'standby', detail: await probeStandby(ctx) });
 
   return {
     verifiedPluginIds: outcomes.map((o) => o.pluginId),

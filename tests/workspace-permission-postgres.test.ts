@@ -151,9 +151,9 @@ test('P1-16: PG cold upgrade permission-default revision strictly matches local 
     `INSERT INTO ${migratedTables.journalSettings} (key, value)
      VALUES ('workspace:default-dispatch-permission-mode', 'auto')`,
   );
-  // Apply v24 migration -> backfills revision baseline '1'.
+  // Apply v24+ migrations -> v24 backfills revision baseline '1'.
   const newlyApplied = await runPostgresMigrations(runTx, 'p116_migrated', POSTGRES_MIGRATIONS);
-  assert.deepEqual(newlyApplied, [24]);
+  assert.deepEqual(newlyApplied, [24, 25, 26, 27]);
   const migratedPg = new PostgresWorkspacePermissionSettings(
     {
       query: async <R extends Record<string, unknown> = Record<string, unknown>>(

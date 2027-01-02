@@ -13,6 +13,7 @@ import {
   type Message,
   type ReplySettings,
 } from '../../packages/core/src/index.ts';
+import { resolveCodexSpawnPath } from './v5-codex-shim.ts';
 
 interface Thread {
   id: string;
@@ -92,7 +93,7 @@ export function runtime({ root, mcp }: Options): Adapter & { drain(): Promise<vo
     const child = spawn('codex', args, {
       cwd,
       env: {
-        PATH: process.env.PATH,
+        PATH: resolveCodexSpawnPath(root),
         HOME: home,
         CODEX_HOME: join(home, '.codex'),
         LANG: 'C.UTF-8',

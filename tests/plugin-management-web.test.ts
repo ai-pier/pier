@@ -47,7 +47,7 @@ test(
             .getByRole('tablist', { name: '工作台视图' })
             .getByRole('tab')
             .allTextContents(),
-          ['会话', '插件'],
+          ['会话', '常用', '插件'],
         );
         await plugins.click();
         const manager = page.getByRole('main', { name: '插件管理' });

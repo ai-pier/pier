@@ -286,6 +286,14 @@ const CORE_ROUTE_TO_CLI_MAP: Record<string, readonly string[]> = {
   'GET /api/sessions/:id/permission-modes': ['pier permission'],
   'POST /api/sessions/:id/permission-mode': ['pier permission'],
 
+  // Logical session groups
+  'GET /api/session-groups': ['pier group list'],
+  'GET /api/session-groups/:groupId': ['pier group show'],
+  'POST /api/session-groups': ['pier group create'],
+  'POST /api/session-groups/:groupId/members': ['pier group add'],
+  'POST /api/session-groups/:groupId/switch': ['pier group switch'],
+  'DELETE /api/session-groups/:groupId/members/:sessionId': ['pier group detach'],
+
   // Attention triage queue
   'GET /api/attention': ['pier attention'],
   'GET /api/attention/dismissals': ['pier attention'],
@@ -486,6 +494,8 @@ const BROWSER_OR_PROTOCOL_ONLY_ROUTES: Record<string, string> = {
     'Browser/SDK read-only usage overview projection with capability availability metadata for Web plugins',
   'GET /api/capabilities/summaries':
     'Browser/SDK read-only generic extension summary cards projection with capability availability metadata',
+  'GET /api/providers/recommendations':
+    'Web/SDK read-only provider extension quick-config recipe recommendations and quota summary projection',
   'GET /api/sessions/activity-daily':
     'Browser/SDK read-only daily completed-turn activity summary for Web dashboards and plugins',
 };

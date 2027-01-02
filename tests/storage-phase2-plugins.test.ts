@@ -1611,6 +1611,7 @@ test(
         { plugin_id: 'matters', version: 33 },
         { plugin_id: 'matters', version: 34 },
         { plugin_id: 'matters', version: 35 },
+        { plugin_id: 'matters', version: 36 },
         { plugin_id: 'usage', version: 1 },
         { plugin_id: 'usage', version: 2 },
       ],

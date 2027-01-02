@@ -46,7 +46,7 @@ function discoverWorkspaceOfficialPluginIds(): string[] {
   ).filter(Boolean);
 }
 
-test('Release Confidence Layer 1b guard: 15 bundled & 15 workspace official plugins match catalog and plugins/*/package.json 100%', () => {
+test('Release Confidence Layer 1b guard: 16 bundled & 16 workspace official plugins match catalog and plugins/*/package.json 100%', () => {
   const catalogIds = sortedUnique(Object.keys(bundledPluginDisplay));
   const workspacePluginIds = discoverWorkspaceOfficialPluginIds();
   const bundledManifestIds = sortedUnique(
@@ -61,11 +61,11 @@ test('Release Confidence Layer 1b guard: 15 bundled & 15 workspace official plug
     buildAllPluginsShare403Checks('session-stub').map((c) => c.pluginId),
   );
 
-  assert.equal(catalogIds.length, 15, 'expected 15 official bundled plugins in plugins/catalog.ts');
+  assert.equal(catalogIds.length, 16, 'expected 16 official bundled plugins in plugins/catalog.ts');
   assert.equal(
     workspacePluginIds.length,
-    15,
-    'expected 15 workspace official plugins matching plugins/*/package.json',
+    16,
+    'expected 16 workspace official plugins matching plugins/*/package.json',
   );
   assert.deepEqual(
     bundledManifestIds,
@@ -86,22 +86,22 @@ test('Release Confidence Layer 1b guard: 15 bundled & 15 workspace official plug
   assert.deepEqual(
     probeIds,
     workspacePluginIds,
-    'Dimension A functional probe matrix must cover every workspace official plugin (13/13)',
+    'Dimension A functional probe matrix must cover every workspace official plugin (16/16)',
   );
   assert.deepEqual(
     uiIds,
     workspacePluginIds,
-    'Dimension B Web UI matrix must cover every workspace official plugin (13/13)',
+    'Dimension B Web UI matrix must cover every workspace official plugin (16/16)',
   );
   assert.deepEqual(
     share403Ids,
     workspacePluginIds,
-    'Dimension C read-only Share 403 matrix must cover every workspace official plugin (13/13)',
+    'Dimension C read-only Share 403 matrix must cover every workspace official plugin (16/16)',
   );
 });
 
 test(
-  'Release Confidence Layer 1b: all 13 official plugins real functional roundtrips + Web UI (light/dark/desktop/mobile) + Share 403 matrix',
+  'Release Confidence Layer 1b: all 16 official plugins real functional roundtrips + Web UI (light/dark/desktop/mobile) + Share 403 matrix',
   { timeout: 240_000 },
   async (t: TestContext) => {
     const workDir = await mkdtemp(join(tmpdir(), 'pier-rc-all-13-plugins-'));

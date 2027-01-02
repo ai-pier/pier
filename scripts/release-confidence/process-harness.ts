@@ -36,6 +36,7 @@ export function buildAllOfficialPluginManifest(repoRoot: string): OfficialPlugin
     { id: 'eval', module: resolve(repoRoot, 'plugins/eval/src/index.ts') },
     { id: 'briefing', module: resolve(repoRoot, 'plugins/briefing/src/index.ts') },
     { id: 'captain', module: resolve(repoRoot, 'plugins/captain/src/index.ts') },
+    { id: 'standby', module: resolve(repoRoot, 'plugins/standby/src/index.ts') },
   ];
 }
 

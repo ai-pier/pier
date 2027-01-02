@@ -4,6 +4,7 @@ import type { PierClient } from '@ai-pier/sdk';
 import type { configuration } from './config.ts';
 import { registerWorkspaceCommands } from './cli-workspace.ts';
 import { registerSessionsCommands } from './cli-sessions.ts';
+import { registerSessionGroupsCommands } from './cli-session-groups.ts';
 import { registerQueueCommands } from './cli-queue.ts';
 import { registerSessionOpsCommands } from './cli-session-ops.ts';
 import { registerModelsCommands } from './cli-models.ts';
@@ -34,6 +35,7 @@ export function registerCoreCliCommands(cli: CliContext, entryScript?: string): 
   registerWorkspaceCommands(cli);
   registerAutostartCommands(cli, entryScript);
   registerSessionsCommands(cli);
+  registerSessionGroupsCommands(cli);
   registerQueueCommands(cli);
   registerSessionOpsCommands(cli);
   registerModelsCommands(cli);

@@ -10,9 +10,10 @@ import type { Adapter, Message, NativeSession, Receipt } from '../packages/core/
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
 
-const SCREENSHOT_DIR =
-  process.env.SESSION_GROUP_SCREENSHOT_DIR ||
-  '/data00/home/xubaifu/.gemini/antigravity-cli/brain/1aa916f9-468c-4a0c-b003-59ff9ea4c4bf/scratch';
+const CONFIGURED_SCREENSHOT_DIR =
+  process.env.SESSION_GROUP_SCREENSHOT_DIR || process.env.PIER_SCREENSHOT_DIR;
+let screenshotDir = '';
+let cleanupScreenshotDir = false;
 
 const FORBIDDEN_ROLE_WORDS = ['⚡', '主力', '替补', '试跑'];
 
@@ -121,7 +122,13 @@ function makeAdapter(agent: string, ownedIds: string[], state: SessionFixtureSta
 let browser: Browser;
 
 before(async () => {
-  await mkdir(SCREENSHOT_DIR, { recursive: true });
+  if (CONFIGURED_SCREENSHOT_DIR) {
+    screenshotDir = CONFIGURED_SCREENSHOT_DIR;
+    await mkdir(screenshotDir, { recursive: true });
+  } else {
+    screenshotDir = await mkdtemp(join(tmpdir(), 'pier-sg-screenshots-'));
+    cleanupScreenshotDir = true;
+  }
   browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
   });
@@ -129,6 +136,9 @@ before(async () => {
 
 after(async () => {
   await browser?.close();
+  if (cleanupScreenshotDir && screenshotDir) {
+    await rm(screenshotDir, { recursive: true, force: true });
+  }
 });
 
 async function newPage(
@@ -273,7 +283,7 @@ test('Session Group Web E2E: single-member hidden pill, add via ..., consolidate
 
     // Screenshot 1: Desktop Dark (with dropdown open)
     await desktopDark.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-session-group-desktop-dark.png'),
+      path: join(screenshotDir, 'v5-session-group-desktop-dark.png'),
     });
 
     // Click "只读查看" on inactive member (primarySessionId) -> composer locks read-only with 2 buttons
@@ -318,7 +328,7 @@ test('Session Group Web E2E: single-member hidden pill, add via ..., consolidate
       'desktop light must have 0 horizontal overflow',
     );
     await desktopLight.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-session-group-desktop-light.png'),
+      path: join(screenshotDir, 'v5-session-group-desktop-light.png'),
     });
     await desktopLight.close();
 
@@ -333,7 +343,7 @@ test('Session Group Web E2E: single-member hidden pill, add via ..., consolidate
     await mobileDark.locator('[data-testid="session-group-menu"]').waitFor({ state: 'visible' });
     await mobileDark.waitForTimeout(300);
     await mobileDark.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-session-group-mobile-dark.png'),
+      path: join(screenshotDir, 'v5-session-group-mobile-dark.png'),
     });
     await mobileDark.close();
 
@@ -348,7 +358,7 @@ test('Session Group Web E2E: single-member hidden pill, add via ..., consolidate
     await mobileLight.locator('[data-testid="session-group-menu"]').waitFor({ state: 'visible' });
     await mobileLight.waitForTimeout(300);
     await mobileLight.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-session-group-mobile-light.png'),
+      path: join(screenshotDir, 'v5-session-group-mobile-light.png'),
     });
 
     // Detach one member -> group auto-dissolves -> topbar pill hides & sidebar restores to 2 rows!

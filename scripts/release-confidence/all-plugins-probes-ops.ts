@@ -567,32 +567,10 @@ export function buildAllPluginsShare403Checks(leadSessionId: string): Share403Ch
       method: 'GET',
       path: '/api/plugins/captain/status',
     },
+    {
+      pluginId: 'standby',
+      method: 'GET',
+      path: '/api/plugins/standby/status',
+    },
   ];
-}
-
-export async function runAllPluginsShare403Matrix(
-  baseUrl: string,
-  guestToken: string,
-  leadSessionId: string,
-): Promise<OfficialPluginId[]> {
-  const checks = buildAllPluginsShare403Checks(leadSessionId);
-  const verified: OfficialPluginId[] = [];
-  for (const check of checks) {
-    const res = await fetch(`${baseUrl}${check.path}`, {
-      method: check.method,
-      headers: {
-        authorization: `Bearer ${guestToken}`,
-        ...(check.body ? { 'content-type': 'application/json' } : {}),
-      },
-      ...(check.body ? { body: JSON.stringify(check.body) } : {}),
-    });
-    await res.arrayBuffer();
-    assert.equal(
-      res.status,
-      403,
-      `Read-only share guest must receive 403 for [${check.pluginId}] ${check.method} ${check.path}, got ${res.status}`,
-    );
-    verified.push(check.pluginId);
-  }
-  return verified;
 }

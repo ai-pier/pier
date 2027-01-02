@@ -305,7 +305,7 @@ async function openWorkspaceView(page: Page, pluginId: string, viewTabId: string
 }
 
 test(
-  'E4-Lifecycle: all 15 official plugins follow install->restart->active->disable->restart->remove->fresh-boot contract, while pure-CLI activates immediately',
+  'E4-Lifecycle: all 16 official plugins follow install->restart->active->disable->restart->remove->fresh-boot contract, while pure-CLI activates immediately',
   { timeout: 120_000 },
   async (t: TestContext) => {
     const stateDir = await mkdtemp(join(tmpdir(), 'pier-e4-lifecycle-'));
@@ -345,7 +345,8 @@ test(
     assert.ok(cliRow?.installed && cliRow.active && cliRow.cliOnly);
     assert.equal((await removePluginEntry(stateDir, 'e4-cli-only', env)).restartRequired, false);
 
-    assert.equal(OFFICIAL_IDS.length, 15);
+    assert.equal(OFFICIAL_IDS.length, 16);
+    assert.ok(OFFICIAL_IDS.includes('standby'));
     for (const id of OFFICIAL_IDS) {
       const r = await apiJson<{ restartRequired: boolean }>(
         srv.url,
@@ -396,6 +397,7 @@ test(
       assert.ok(p?.installed && !p.active && !p.enabled);
     }
     assert.equal((await apiJson(srv.url, srv.token, '/api/plugins/captain/status')).status, 404);
+    assert.equal((await apiJson(srv.url, srv.token, '/api/plugins/standby/status')).status, 404);
     for (const id of OFFICIAL_IDS) {
       assert.equal(
         (

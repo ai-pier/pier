@@ -23,6 +23,7 @@ export const ALL_OFFICIAL_PLUGIN_UI_IDS: readonly OfficialPluginId[] = [
   'eval',
   'briefing',
   'captain',
+  'standby',
 ] as const;
 
 export interface AllPluginsUiContext {
@@ -191,14 +192,14 @@ async function verifyAll13OnDesktop(
       verified.push(item.pluginId);
     }
 
-    // 11..13. Settings plugin panels in Plugins view: notify, sync, succession
+    // Settings plugin panels in Plugins view: notify, sync, succession, standby
     const pluginsTab = page.locator(
       'nav button[role="tab"][aria-label="Plugins"], nav button[role="tab"][aria-label="插件管理"]',
     );
     await pluginsTab.first().waitFor({ state: 'visible', timeout: 15_000 });
     await pluginsTab.first().click();
 
-    for (const pluginId of ['notify', 'sync', 'succession'] as const) {
+    for (const pluginId of ['notify', 'sync', 'succession', 'standby'] as const) {
       const row = page.getByTestId(`plugin-${pluginId}`);
       await row.waitFor({ state: 'visible', timeout: 15_000 });
       const configureBtn = row.locator('button').filter({ hasText: /^(Configure|配置)$/i });
@@ -318,7 +319,7 @@ async function verifyMobileViewportSweep(
     await pluginsRow.first().waitFor({ state: 'visible', timeout: 10_000 });
     await pluginsRow.first().click();
 
-    for (const pluginId of ['notify', 'sync', 'succession'] as const) {
+    for (const pluginId of ['notify', 'sync', 'succession', 'standby'] as const) {
       const row = page.getByTestId(`plugin-${pluginId}`);
       await row.waitFor({ state: 'visible', timeout: 15_000 });
       await row

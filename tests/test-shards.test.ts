@@ -154,9 +154,9 @@ test('every Wave-2 browser suite carries a weight above the unit baseline', () =
       `${file} should be registered as a heavy browser suite`,
     );
   }
-  // Explicit map keys must all be repo-relative workspace test paths.
+  // Explicit map keys must all be repo-relative workspace test paths matching TEST_FILE_PATTERNS.
   const validTestKeyPattern =
-    /^(?:tests|apps\/[^/]+\/test|packages\/[^/]+\/test|plugins\/[^/]+\/test)\//;
+    /^(?:tests|apps\/[^/]+\/test|packages\/[^/]+\/test|plugins\/[^/]+\/tests?)\//;
   for (const key of TEST_FILE_WEIGHTS.keys()) {
     assert.ok(validTestKeyPattern.test(key), `unexpected weight key: ${key}`);
   }

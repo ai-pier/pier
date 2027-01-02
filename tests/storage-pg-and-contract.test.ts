@@ -903,6 +903,9 @@ test(
         { version: 22, name: '022_catalog_change_log' },
         { version: 23, name: '023_web_sessions' },
         { version: 24, name: '024_input_bindings_and_controlled_assets' },
+        { version: 25, name: '025_session_groups' },
+        { version: 26, name: '026_session_group_sync_intents' },
+        { version: 27, name: '027_session_group_sync_intents_scopes_and_plugins' },
       ],
     );
 

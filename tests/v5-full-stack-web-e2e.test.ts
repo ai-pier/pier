@@ -23,14 +23,21 @@ import { createCaptainPlugin } from '../plugins/captain/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import { createStandbyPlugin, StandbyClient } from '../plugins/standby/src/index.ts';
 
-const SCREENSHOT_DIR =
-  process.env.V5_FULLSTACK_SCREENSHOT_DIR ||
-  '/data00/home/xubaifu/.gemini/antigravity-cli/brain/1aa916f9-468c-4a0c-b003-59ff9ea4c4bf/scratch';
+const CONFIGURED_SCREENSHOT_DIR =
+  process.env.V5_FULLSTACK_SCREENSHOT_DIR || process.env.PIER_SCREENSHOT_DIR;
+let screenshotDir = '';
+let cleanupScreenshotDir = false;
 
 let browser: Browser;
 
 before(async () => {
-  await mkdir(SCREENSHOT_DIR, { recursive: true });
+  if (CONFIGURED_SCREENSHOT_DIR) {
+    screenshotDir = CONFIGURED_SCREENSHOT_DIR;
+    await mkdir(screenshotDir, { recursive: true });
+  } else {
+    screenshotDir = await mkdtemp(join(tmpdir(), 'pier-v5-fullstack-screenshots-'));
+    cleanupScreenshotDir = true;
+  }
   browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
   });
@@ -38,6 +45,9 @@ before(async () => {
 
 after(async () => {
   await browser?.close();
+  if (cleanupScreenshotDir && screenshotDir) {
+    await rm(screenshotDir, { recursive: true, force: true });
+  }
 });
 
 async function newPage(
@@ -499,7 +509,7 @@ test('V5 Full-Stack Web E2E (Matters + Standby + Captain + ProviderExtension): Q
     assert.equal(await overflowPx(qcDarkPage), 0, 'qc desktop dark overflow');
     await qcDarkPage.evaluate(() => document.fonts.ready);
     await qcDarkPage.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-fullstack-quick-config-desktop-dark.png'),
+      path: join(screenshotDir, 'v5-fullstack-quick-config-desktop-dark.png'),
     });
   } finally {
     await qcDarkPage.context().close();
@@ -524,7 +534,7 @@ test('V5 Full-Stack Web E2E (Matters + Standby + Captain + ProviderExtension): Q
     assert.equal(await overflowPx(qcMobLightPage), 0, 'qc mobile light overflow');
     await qcMobLightPage.evaluate(() => document.fonts.ready);
     await qcMobLightPage.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-fullstack-quick-config-mobile-light.png'),
+      path: join(screenshotDir, 'v5-fullstack-quick-config-mobile-light.png'),
     });
   } finally {
     await qcMobLightPage.context().close();
@@ -601,7 +611,7 @@ test('V5 Full-Stack Web E2E (Matters + Standby + Captain + ProviderExtension): Q
     assert.equal(await overflowPx(groupMobDarkPage), 0, 'group mobile dark overflow');
     await groupMobDarkPage.evaluate(() => document.fonts.ready);
     await groupMobDarkPage.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-fullstack-group-recovered-mobile-dark.png'),
+      path: join(screenshotDir, 'v5-fullstack-group-recovered-mobile-dark.png'),
     });
   } finally {
     await groupMobDarkPage.context().close();
@@ -627,7 +637,7 @@ test('V5 Full-Stack Web E2E (Matters + Standby + Captain + ProviderExtension): Q
     assert.equal(await overflowPx(recoveredDarkPage), 0, 'recovered desktop dark overflow');
     await recoveredDarkPage.evaluate(() => document.fonts.ready);
     await recoveredDarkPage.screenshot({
-      path: join(SCREENSHOT_DIR, 'v5-fullstack-recovered-banner-desktop-dark.png'),
+      path: join(screenshotDir, 'v5-fullstack-recovered-banner-desktop-dark.png'),
     });
 
     // Click "一键切回主力方案" -> restores exact originSessionId in the same group & clears banner!
