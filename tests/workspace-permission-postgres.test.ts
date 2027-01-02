@@ -153,7 +153,7 @@ test('P1-16: PG cold upgrade permission-default revision strictly matches local 
   );
   // Apply v24+ migrations -> v24 backfills revision baseline '1'.
   const newlyApplied = await runPostgresMigrations(runTx, 'p116_migrated', POSTGRES_MIGRATIONS);
-  assert.deepEqual(newlyApplied, [24, 25, 26, 27]);
+  assert.deepEqual(newlyApplied, [24, 25, 26, 27, 28]);
   const migratedPg = new PostgresWorkspacePermissionSettings(
     {
       query: async <R extends Record<string, unknown> = Record<string, unknown>>(
