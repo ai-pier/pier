@@ -176,6 +176,18 @@ export const captainPolicyManageInputSchema = z
       action: z.literal('unmute'),
       matterId: z.string().trim().min(1).max(128),
     }),
+    z.strictObject({
+      action: z.literal('set_standalone_watch'),
+      enabled: z.boolean(),
+    }),
+    z.strictObject({
+      action: z.literal('mute_session'),
+      sessionId: z.string().trim().min(1).max(200),
+    }),
+    z.strictObject({
+      action: z.literal('unmute_session'),
+      sessionId: z.string().trim().min(1).max(200),
+    }),
   ])
   .superRefine((data, ctx) => {
     if (data.action === 'add') refinePolicyPattern(data, ctx);
@@ -201,6 +213,17 @@ export const captainOpsPolicyDeleteBodySchema = z.strictObject({
 export const captainOpsMuteRestBodySchema = z.strictObject({
   captainId: z.string().trim().min(1).max(64).optional(),
   matterId: z.string().trim().min(1).max(128),
+  mode: z.enum(['mute', 'unmute']),
+});
+
+export const captainOpsStandaloneWatchRestBodySchema = z.strictObject({
+  captainId: z.string().trim().min(1).max(64).optional(),
+  enabled: z.boolean(),
+});
+
+export const captainOpsMuteSessionRestBodySchema = z.strictObject({
+  captainId: z.string().trim().min(1).max(64).optional(),
+  sessionId: z.string().trim().min(1).max(200),
   mode: z.enum(['mute', 'unmute']),
 });
 

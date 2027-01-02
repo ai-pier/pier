@@ -19,6 +19,14 @@ import { CaptainRoutingService } from './service-routing.ts';
 import { CaptainSelfHandoverService } from './service-self-handover.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { isActionableOpenDecision } from './triage-pipeline.ts';
+import {
+  CaptainWatchCallbackCoordinator,
+  type CaptainWatchCallbackOptions,
+} from './watch-callback-coordinator.ts';
+
+export interface CaptainServiceOptions {
+  watchCallbacks?: CaptainWatchCallbackOptions;
+}
 
 export class CaptainService {
   readonly host: PierPluginServerHost;
@@ -27,6 +35,7 @@ export class CaptainService {
   readonly matters: CaptainMattersClient;
   readonly exclusions: CaptainCaptureExclusions;
   readonly reconciler: CaptainInboxReconciler;
+  readonly watchCoordinator: CaptainWatchCallbackCoordinator;
   readonly collector: CaptainUpstreamCollector;
   readonly captains: CaptainInstanceService;
   readonly routing: CaptainRoutingService;
@@ -35,7 +44,7 @@ export class CaptainService {
   private startupReconcileTimer?: ReturnType<typeof setTimeout>;
   private closed = false;
 
-  constructor(host: PierPluginServerHost, store: CaptainStore) {
+  constructor(host: PierPluginServerHost, store: CaptainStore, options?: CaptainServiceOptions) {
     this.host = host;
     this.store = store;
     this.events = new CaptainEventPublisher(host, store);
@@ -46,12 +55,19 @@ export class CaptainService {
       store,
       events: this.events,
     });
+    this.watchCoordinator = new CaptainWatchCallbackCoordinator({
+      host,
+      store,
+      exclusions: this.exclusions,
+      options: options?.watchCallbacks,
+    });
     this.collector = new CaptainUpstreamCollector({
       host,
       store,
       exclusions: this.exclusions,
       events: this.events,
       reconciler: this.reconciler,
+      watchCoordinator: this.watchCoordinator,
     });
     this.captains = new CaptainInstanceService(host, store);
     this.routing = new CaptainRoutingService({
@@ -59,6 +75,7 @@ export class CaptainService {
       store,
       matters: this.matters,
       events: this.events,
+      watchCoordinator: this.watchCoordinator,
     });
     this.inbox = new CaptainInboxService({
       host,
@@ -101,6 +118,13 @@ export class CaptainService {
         error instanceof Error ? error.message : String(error),
       );
     });
+    if (this.closed) return;
+    await this.watchCoordinator.reconcileOnStartup().catch((error) => {
+      console.warn(
+        '[pier.captain] Startup watch callback reconciliation degraded:',
+        error instanceof Error ? error.message : String(error),
+      );
+    });
   }
 
   close(): void {
@@ -109,6 +133,7 @@ export class CaptainService {
       clearTimeout(this.startupReconcileTimer);
       this.startupReconcileTimer = undefined;
     }
+    this.watchCoordinator.close();
     this.reconciler.close();
     this.collector.close();
   }

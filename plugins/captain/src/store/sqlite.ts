@@ -28,33 +28,7 @@ import {
   type CaptainTurnState,
 } from '../model.ts';
 import { normalizeCaptainScope } from '../scope.ts';
-import type {
-  AllocateNextGenerationInput,
-  AllocateNextGenerationResult,
-  CaptainStore,
-  CommitHandoverGenerationInput,
-  CommitHandoverGenerationResult,
-  CreateCaptainInput,
-  CreateChoiceInput,
-  CreateDigestEntryInput,
-  CreateGenerationInput,
-  CreateInboxItemInput,
-  CreateRouteInput,
-  CreateTriagePolicyInput,
-  CreateTurnInput,
-  FindRecentParentDecisionInput,
-  ListDigestEntriesFilter,
-  ListInboxItemsFilter,
-  OpenActionableInboxCountRow,
-  LegacyInboxBackfillOptions,
-  LegacyInboxBackfillResult,
-  ResolveInboxExternallyPatch,
-  SupersedeOpenL1InboxInput,
-  UpdateCaptainInput,
-  UpdateInboxStatePatch,
-  UpdateRouteInput,
-  UpsertSelfInboxItemInput,
-} from './contract.ts';
+import type * as C from './contract.ts';
 import { backfillSqliteLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
 import {
   mapCaptainRow,
@@ -63,15 +37,19 @@ import {
   type RawPreferenceRow,
 } from './mappers.ts';
 import { migrateCaptainSqlite } from './migrations.ts';
+import { SqliteCaptainRouteWatchRepo } from './route-watch.ts';
 import { SqliteCaptainInboxRepo } from './sqlite-inbox.ts';
 import { SqliteCaptainMetaRepo } from './sqlite-meta.ts';
 import { SqliteCaptainRoutingRepo } from './sqlite-routing.ts';
 import { SqliteCaptainTriagePolicyRepo } from './triage-policy-store.ts';
+import { SqliteCaptainWatchCursorRepo } from './watch-cursors.ts';
 
-export class SqliteCaptainStore implements CaptainStore {
+export class SqliteCaptainStore implements C.CaptainStore {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly routing: SqliteCaptainRoutingRepo;
+  private readonly routeWatch: SqliteCaptainRouteWatchRepo;
+  private readonly watchCursors: SqliteCaptainWatchCursorRepo;
   private readonly inbox: SqliteCaptainInboxRepo;
   private readonly meta: SqliteCaptainMetaRepo;
   private readonly triage: SqliteCaptainTriagePolicyRepo;
@@ -84,6 +62,8 @@ export class SqliteCaptainStore implements CaptainStore {
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;');
     migrateCaptainSqlite(this.db);
     this.routing = new SqliteCaptainRoutingRepo(this.db, () => this.bumpRevision());
+    this.routeWatch = new SqliteCaptainRouteWatchRepo(this.db, () => this.bumpRevision());
+    this.watchCursors = new SqliteCaptainWatchCursorRepo(this.db, () => this.bumpRevision());
     this.inbox = new SqliteCaptainInboxRepo(this.db, () => this.bumpRevision());
     this.meta = new SqliteCaptainMetaRepo(this.db, () => this.bumpRevision());
     this.triage = new SqliteCaptainTriagePolicyRepo(this.db, () => this.bumpRevision());
@@ -150,7 +130,7 @@ export class SqliteCaptainStore implements CaptainStore {
     return row ? mapCaptainRow(row) : undefined;
   }
 
-  createCaptain(input: CreateCaptainInput): CaptainInstance {
+  createCaptain(input: C.CreateCaptainInput): CaptainInstance {
     const now = new Date().toISOString();
     const scope = normalizeCaptainScope(input.scope ?? DEFAULT_CAPTAIN_SCOPE);
     this.db
@@ -186,7 +166,7 @@ export class SqliteCaptainStore implements CaptainStore {
     workspaceId: string,
     ownerId: string,
     id: string,
-    patch: UpdateCaptainInput,
+    patch: C.UpdateCaptainInput,
   ): CaptainInstance | undefined {
     const current = this.getCaptain(workspaceId, ownerId, id);
     if (!current) return undefined;
@@ -266,13 +246,15 @@ export class SqliteCaptainStore implements CaptainStore {
     return this.getPreference(workspaceId, ownerId)!;
   }
 
-  createGeneration(input: CreateGenerationInput): CaptainGeneration {
+  createGeneration(input: C.CreateGenerationInput): CaptainGeneration {
     return this.meta.createGeneration(input);
   }
-  allocateNextGeneration(input: AllocateNextGenerationInput): AllocateNextGenerationResult {
+  allocateNextGeneration(input: C.AllocateNextGenerationInput): C.AllocateNextGenerationResult {
     return this.meta.allocateNextGeneration(input);
   }
-  commitHandoverGeneration(input: CommitHandoverGenerationInput): CommitHandoverGenerationResult {
+  commitHandoverGeneration(
+    input: C.CommitHandoverGenerationInput,
+  ): C.CommitHandoverGenerationResult {
     return this.meta.commitHandoverGeneration(input);
   }
   getGenerationByRequestId(createRequestId: string): CaptainGeneration | undefined {
@@ -316,7 +298,7 @@ export class SqliteCaptainStore implements CaptainStore {
     return this.meta.deletePolicy(captainId, key);
   }
 
-  createTurn(input: CreateTurnInput): CaptainTurnRecord {
+  createTurn(input: C.CreateTurnInput): CaptainTurnRecord {
     return this.meta.createTurn(input);
   }
 
@@ -341,7 +323,7 @@ export class SqliteCaptainStore implements CaptainStore {
   }
 
   // Routing delegations
-  createRoute(input: CreateRouteInput) {
+  createRoute(input: C.CreateRouteInput) {
     return this.routing.createRoute(input);
   }
   getRoute(id: string) {
@@ -374,10 +356,37 @@ export class SqliteCaptainStore implements CaptainStore {
   ) {
     return this.routing.claimRoute(id, expectedVersion, patch);
   }
-  updateRoute(id: string, patch: UpdateRouteInput) {
+  updateRoute(id: string, patch: C.UpdateRouteInput) {
     return this.routing.updateRoute(id, patch);
   }
-  createChoice(input: CreateChoiceInput) {
+  armRouteWatch(input: C.ArmRouteWatchInput) {
+    return this.routeWatch.armRouteWatch(input);
+  }
+  listWatchingRoutes(filter?: C.ListWatchingRoutesFilter) {
+    return this.routeWatch.listWatchingRoutes(filter);
+  }
+  claimWatchingRoutesCallback(input: C.ClaimWatchingRoutesCallbackInput) {
+    return this.routeWatch.claimWatchingRoutesCallback(input);
+  }
+  settleWatchingRoutes(input: C.SettleWatchingRoutesInput) {
+    return this.routeWatch.settleWatchingRoutes(input);
+  }
+  getWatchCursor(captainId: string, sessionId: string) {
+    return this.watchCursors.getWatchCursor(captainId, sessionId);
+  }
+  listWatchCursors(filter?: C.ListWatchCursorsFilter) {
+    return this.watchCursors.listWatchCursors(filter);
+  }
+  upsertWatchCursor(input: C.UpsertWatchCursorInput) {
+    return this.watchCursors.upsertWatchCursor(input);
+  }
+  claimWatchCursorPending(input: C.ClaimWatchCursorPendingInput) {
+    return this.watchCursors.claimWatchCursorPending(input);
+  }
+  settleWatchCursor(input: C.SettleWatchCursorInput) {
+    return this.watchCursors.settleWatchCursor(input);
+  }
+  createChoice(input: C.CreateChoiceInput) {
     return this.routing.createChoice(input);
   }
   getChoice(id: string) {
@@ -402,22 +411,22 @@ export class SqliteCaptainStore implements CaptainStore {
   }
 
   // Inbox delegations
-  createInboxItem(input: CreateInboxItemInput) {
+  createInboxItem(input: C.CreateInboxItemInput) {
     return this.inbox.createInboxItem(input);
   }
-  upsertSelfInboxItem(input: UpsertSelfInboxItemInput) {
+  upsertSelfInboxItem(input: C.UpsertSelfInboxItemInput) {
     return this.inbox.upsertSelfInboxItem(input);
   }
   getInboxItem(id: string) {
     return this.inbox.getInboxItem(id);
   }
-  listInboxItems(filter?: ListInboxItemsFilter): CaptainInboxItem[] {
+  listInboxItems(filter?: C.ListInboxItemsFilter): CaptainInboxItem[] {
     return this.inbox.listInboxItems(filter);
   }
   countOpenActionableInboxBySession(filter: {
     captainId: string;
     ownerId: string;
-  }): OpenActionableInboxCountRow[] {
+  }): C.OpenActionableInboxCountRow[] {
     return this.inbox.countOpenActionableInboxBySession(filter);
   }
   listOpenInboxBySession(sessionId: string): CaptainInboxItem[] {
@@ -434,22 +443,24 @@ export class SqliteCaptainStore implements CaptainStore {
     return this.inbox.findInboxByReplyRequestId(captainId, replyRequestId, sessionId);
   }
   findRecentParentDecisionByPeerSource(
-    input: FindRecentParentDecisionInput,
+    input: C.FindRecentParentDecisionInput,
   ): CaptainInboxItem | undefined {
     return this.inbox.findRecentParentDecisionByPeerSource(input);
   }
-  supersedeOpenL1InboxBySessions(input: SupersedeOpenL1InboxInput): CaptainInboxItem[] {
+  supersedeOpenL1InboxBySessions(input: C.SupersedeOpenL1InboxInput): CaptainInboxItem[] {
     return this.inbox.supersedeOpenL1InboxBySessions(input);
   }
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: ResolveInboxExternallyPatch,
+    patch: C.ResolveInboxExternallyPatch,
   ): CaptainInboxItem | undefined {
     return this.inbox.resolveInboxExternally(id, captainId, expectedVersion, patch);
   }
-  backfillLegacyUntriagedInbox(options?: LegacyInboxBackfillOptions): LegacyInboxBackfillResult {
+  backfillLegacyUntriagedInbox(
+    options?: C.LegacyInboxBackfillOptions,
+  ): C.LegacyInboxBackfillResult {
     return backfillSqliteLegacyUntriagedInbox(this.db, () => this.bumpRevision(), options);
   }
   claimInboxReply(id: string, captainId: string, expectedVersion: number, replyRequestId: string) {
@@ -467,7 +478,7 @@ export class SqliteCaptainStore implements CaptainStore {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: UpdateInboxStatePatch,
+    patch: C.UpdateInboxStatePatch,
   ) {
     return this.inbox.updateInboxState(id, captainId, expectedVersion, patch);
   }
@@ -488,7 +499,7 @@ export class SqliteCaptainStore implements CaptainStore {
   }
 
   // Triage policy memory & digest archive delegations
-  createTriagePolicy(input: CreateTriagePolicyInput) {
+  createTriagePolicy(input: C.CreateTriagePolicyInput) {
     return this.triage.createTriagePolicy(input);
   }
   getTriagePolicy(id: string) {
@@ -505,13 +516,13 @@ export class SqliteCaptainStore implements CaptainStore {
   deleteTriagePolicy(ownerSubject: string, id: string) {
     return this.triage.deleteTriagePolicy(ownerSubject, id);
   }
-  createDigestEntry(input: CreateDigestEntryInput) {
+  createDigestEntry(input: C.CreateDigestEntryInput) {
     return this.triage.createDigestEntry(input);
   }
-  listDigestEntries(filter: ListDigestEntriesFilter) {
+  listDigestEntries(filter: C.ListDigestEntriesFilter) {
     return this.triage.listDigestEntries(filter);
   }
-  countDigestEntries(filter: Omit<ListDigestEntriesFilter, 'limit'>) {
+  countDigestEntries(filter: Omit<C.ListDigestEntriesFilter, 'limit'>) {
     return this.triage.countDigestEntries(filter);
   }
   markDigestEntriesSeen(ownerId: string, captainId?: string) {

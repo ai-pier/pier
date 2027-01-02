@@ -115,7 +115,7 @@ function buildLegacyUpgradeFixture(params: {
     createdAt: new Date(baseMs + 500 * 60_000).toISOString(),
   });
 
-  // 3. 2 genuine latest-turn decisions on sessionIdB and sessionIdC -> MUST survive and get v2 fields
+  // 3. 2 genuine latest-turn L0 decisions on sessionIdB and sessionIdC -> MUST survive and get v2 fields
   rows.push({
     id: 'legacy-real-decision-1',
     captainId,
@@ -123,7 +123,7 @@ function buildLegacyUpgradeFixture(params: {
     matterId,
     matterTitle: '核心重构事项',
     sessionId: sessionIdB,
-    sourceTurnId: 'turn-real-dec-1',
+    sourceTurnId: 'approval:prod-index-cutover',
     eventCursor: cursor++,
     bucket: 'action_needed',
     priority: 'high',
@@ -139,7 +139,7 @@ function buildLegacyUpgradeFixture(params: {
     matterId,
     matterTitle: '核心重构事项',
     sessionId: sessionIdC,
-    sourceTurnId: 'turn-real-dec-2',
+    sourceTurnId: 'escalation:queue-policy',
     eventCursor: cursor++,
     bucket: 'review',
     priority: 'normal',
@@ -343,20 +343,21 @@ async function runLegacyBackfillSymmetrySuite(backend: 'sqlite' | 'postgres') {
     assert.equal(rerun.skippedClaimed, 1, 'in-flight claimed row must remain untouched');
     assert.equal(rerun.hasMore, false);
 
-    // Check promoted decisions got full v2 structured metadata.
+    // Check promoted L0 decisions got full v2 structured metadata.
     const dec1 = await store.getInboxItem('legacy-real-decision-1');
     assert.equal(dec1?.state, 'open');
     assert.equal(dec1?.verdict, 'decision');
     assert.equal(dec1?.severity, 'urgent');
-    assert.equal(dec1?.sourceKind, 'triage');
+    assert.equal(dec1?.sourceKind, 'approval');
     assert.ok(dec1?.triageReason?.startsWith('v2_backfill:'));
     assert.ok((dec1?.options?.length ?? 0) >= 2);
 
     const dec2 = await store.getInboxItem('legacy-real-decision-2');
     assert.equal(dec2?.state, 'open');
     assert.equal(dec2?.verdict, 'decision');
-    assert.equal(dec2?.severity, 'decision');
-    assert.ok(dec2?.options?.some((o) => o.label.includes('方案 A')));
+    assert.equal(dec2?.severity, 'urgent');
+    assert.equal(dec2?.sourceKind, 'escalation');
+    assert.ok((dec2?.options?.length ?? 0) >= 2);
 
     // Routine & superseded turns must be archived into digest_archive as seen (zero unread badge noise).
     const archivedRoutine = await store.getInboxItem('legacy-routine-0');

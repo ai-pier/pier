@@ -442,13 +442,14 @@ test(
     assert.equal(adapter.sentFor(matterLead.id).length, leadSentBeforeSilent);
     assert.ok(adapter.sentFor(captainNativeId).at(-1)?.includes('先灰度 10% 观察半小时'));
 
-    // Scenario 5: Passive Matter lead decision card regression (delegate + learn-progress + preview remain intact!)
-    const passiveTurnId = adapter.completeTurn(
+    // Scenario 5: Passive L0 Matter lead decision card regression (delegate + learn-progress + preview remain intact!)
+    const passiveTurnId = adapter.failTurn(
       matterLead.id,
-      '支付网关灰度比例需要你拍板：请确认选择方案 A 还是方案 B？\n- 方案 A：5% 灰度（推荐）\n- 方案 B：20% 灰度',
+      '支付网关灰度脚本执行异常中断，需要人工确认后续处理。',
       'passive-lead-turn-1',
+      { kind: 'unknown', detail: 'gateway rollout script failed', retryable: true },
     );
-    await events.queueNative(leadPubId, { type: 'turn.completed', turnId: passiveTurnId });
+    await events.queueNative(leadPubId, { type: 'turn.failed', turnId: passiveTurnId });
     await events.publishNative();
 
     await desktop.waitForFunction(
@@ -462,7 +463,7 @@ test(
     await portal.getByTestId('captain-decision-panel').waitFor({ state: 'visible' });
     assert.equal(
       await portal.getByTestId('captain-decision-panel').getAttribute('data-source-kind'),
-      'triage',
+      'failed',
     );
     assert.equal(await portal.getByTestId('captain-decision-preview').count(), 1);
     assert.equal(await portal.getByTestId('captain-delegate-btn').count(), 1);

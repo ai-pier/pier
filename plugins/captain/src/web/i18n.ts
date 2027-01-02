@@ -104,6 +104,15 @@ export interface CaptainCopy {
   exclusionAddMute: string;
   exclusionAddIsolate: string;
   exclusionEmpty: string;
+  drawerStandaloneTitle: string;
+  drawerStandaloneDesc: string;
+  standaloneToggleOn: string;
+  standaloneToggleOff: string;
+  standaloneGroupsOnlyHint: string;
+  standaloneMutePlaceholder: string;
+  standaloneMuteBtn: string;
+  standaloneUnmuteBtn: string;
+  standaloneMutedEmpty: string;
   drawerCaptainsTitle: string;
   drawerCaptainsDesc: string;
   drawerNewCaptainPlaceholder: string;
@@ -259,6 +268,16 @@ const ZH: CaptainCopy = {
   exclusionAddMute: '静音',
   exclusionAddIsolate: '隔离',
   exclusionEmpty: '暂无纳管事项记录，可输入事项 ID 手动配置。',
+  drawerStandaloneTitle: '独立会话代理',
+  drawerStandaloneDesc:
+    '默认开启：未归入任何事项的一级会话在后台跑完或异常时自动提醒船长（现场实时已读对话自动防噪）。',
+  standaloneToggleOn: '代理独立会话：已开启',
+  standaloneToggleOff: '代理独立会话：已关闭',
+  standaloneGroupsOnlyHint: '当前船长仅限定在指定事项组内工作，不代理事项外独立会话。',
+  standaloneMutePlaceholder: '输入独立会话 ID 静音…',
+  standaloneMuteBtn: '静音会话',
+  standaloneUnmuteBtn: '恢复代理',
+  standaloneMutedEmpty: '暂无被静音的独立会话。',
   drawerCaptainsTitle: '船长实例',
   drawerCaptainsDesc: '仅 1 位船长时顶栏保持极简；新增第 2 位后顶栏自动浮现切换器。',
   drawerNewCaptainPlaceholder: '新船长名称…',
@@ -419,6 +438,16 @@ const EN: CaptainCopy = {
   exclusionAddMute: 'Mute',
   exclusionAddIsolate: 'Isolate',
   exclusionEmpty: 'No managed matters yet. Enter a matter ID to configure exclusions.',
+  drawerStandaloneTitle: 'Standalone Session Proxy',
+  drawerStandaloneDesc:
+    'Enabled by default: notifies Captain when unassigned first-level sessions finish or fail in background (live read chats stay quiet).',
+  standaloneToggleOn: 'Proxy standalone sessions: On',
+  standaloneToggleOff: 'Proxy standalone sessions: Off',
+  standaloneGroupsOnlyHint: 'This Captain is restricted to specific Matter groups.',
+  standaloneMutePlaceholder: 'Enter standalone session ID to mute…',
+  standaloneMuteBtn: 'Mute session',
+  standaloneUnmuteBtn: 'Unmute',
+  standaloneMutedEmpty: 'No muted standalone sessions.',
   drawerCaptainsTitle: 'Captain Instances',
   drawerCaptainsDesc: 'Header stays minimal with 1 captain; a switcher appears with 2+.',
   drawerNewCaptainPlaceholder: 'New captain name…',

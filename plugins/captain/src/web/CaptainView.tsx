@@ -567,6 +567,8 @@ export function CaptainView({
         runtimes={runtimes}
         onDeletePolicy={handleDeletePolicy}
         onUpdateExclusion={handleUpdateExclusion}
+        onSetStandaloneWatch={state.setStandaloneWatch}
+        onUpdateSessionMute={state.updateSessionMute}
         onCreateCaptain={handleStartCaptain}
         onHandoverCaptain={handleHandoverCaptain}
         onDeleteCaptain={async (id) => {

@@ -18,6 +18,7 @@ import { evaluateCaptainScope } from './scope.ts';
 import { reconcileCaptainInflightRoutes } from './route-reconciliation.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { resolveAuthoritativeCaptainTurnId } from './turn-resolver.ts';
+import type { CaptainWatchCallbackCoordinator } from './watch-callback-coordinator.ts';
 
 export interface RouteExecutionOutcome {
   route: CaptainRouteRecord;
@@ -31,17 +32,20 @@ export class CaptainRoutingService {
   private readonly store: CaptainStore;
   private readonly matters: CaptainMattersClient;
   private readonly events: CaptainEventPublisher;
+  private readonly watchCoordinator?: CaptainWatchCallbackCoordinator;
 
   constructor(deps: {
     host: PierPluginServerHost;
     store: CaptainStore;
     matters: CaptainMattersClient;
     events: CaptainEventPublisher;
+    watchCoordinator?: CaptainWatchCallbackCoordinator;
   }) {
     this.host = deps.host;
     this.store = deps.store;
     this.matters = deps.matters;
     this.events = deps.events;
+    this.watchCoordinator = deps.watchCoordinator;
   }
 
   async getCandidates(params: {
@@ -95,25 +99,13 @@ export class CaptainRoutingService {
       captain,
     });
 
-    // Idempotent check by (captainId, generation, sourceTurnId, itemKey).
     const existing = await this.store.getRouteByKey(
       captain.id,
       captain.generation,
       sourceTurnId,
       input.itemKey,
     );
-    if (existing) {
-      const pendingChoice =
-        existing.state === 'waiting_user_confirmation'
-          ? await this.store.getPendingChoiceByRouteId(existing.id)
-          : undefined;
-      return {
-        route: existing,
-        ...(existing.receipt && { receipt: existing.receipt }),
-        ...(pendingChoice && { choice: pendingChoice }),
-        replayed: true,
-      };
-    }
+    if (existing) return this.buildReplayOutcome(existing);
 
     const routeId = randomUUID();
     const { route, created } = await this.store.createRoute({
@@ -127,18 +119,7 @@ export class CaptainRoutingService {
       intentRef: input.intent,
       ...(input.action === 'dispatch_existing' && { targetMatterId: input.matterId }),
     });
-    if (!created) {
-      const pendingChoice =
-        route.state === 'waiting_user_confirmation'
-          ? await this.store.getPendingChoiceByRouteId(route.id)
-          : undefined;
-      return {
-        route,
-        ...(route.receipt && { receipt: route.receipt }),
-        ...(pendingChoice && { choice: pendingChoice }),
-        replayed: true,
-      };
-    }
+    if (!created) return this.buildReplayOutcome(route);
 
     if (input.action === 'ask_user') {
       return this.createChoiceForRoute({
@@ -420,6 +401,10 @@ export class CaptainRoutingService {
       throw new PierError('version_conflict', '路由状态已变更，请勿重复提交。', 409);
     }
 
+    const baseline = await this.watchCoordinator?.captureTargetBaseline(
+      subject,
+      initialTargetSessionId,
+    );
     let sendReceipt: Receipt | undefined;
     try {
       sendReceipt = await this.host.requestAs<Receipt>(subject, {
@@ -476,11 +461,13 @@ export class CaptainRoutingService {
         targetSessionId: landedSessionId,
         receipt,
       })) ?? claimed;
+    const watched =
+      (await this.watchCoordinator?.armDeliveredRoute(delivered, baseline)) ?? delivered;
 
     await this.events.emit({
       type: 'route.dispatched',
       ownerId: captain.ownerId,
-      resourceId: delivered.id,
+      resourceId: watched.id,
       sessionId: landedSessionId,
       payload: {
         captainId: captain.id,
@@ -492,7 +479,7 @@ export class CaptainRoutingService {
       },
     });
 
-    return { route: delivered, receipt };
+    return { route: watched, receipt };
   }
 
   private async createNewMatter(params: {
@@ -567,11 +554,12 @@ export class CaptainRoutingService {
         targetSessionId,
         receipt,
       })) ?? claimed;
+    const watched = (await this.watchCoordinator?.armDeliveredRoute(delivered)) ?? delivered;
 
     await this.events.emit({
       type: 'route.dispatched',
       ownerId: captain.ownerId,
-      resourceId: delivered.id,
+      resourceId: watched.id,
       sessionId: targetSessionId || undefined,
       payload: {
         captainId: captain.id,
@@ -583,7 +571,20 @@ export class CaptainRoutingService {
       },
     });
 
-    return { route: delivered, receipt };
+    return { route: watched, receipt };
+  }
+
+  private async buildReplayOutcome(route: CaptainRouteRecord): Promise<RouteExecutionOutcome> {
+    const pendingChoice =
+      route.state === 'waiting_user_confirmation'
+        ? await this.store.getPendingChoiceByRouteId(route.id)
+        : undefined;
+    return {
+      route,
+      ...(route.receipt && { receipt: route.receipt }),
+      ...(pendingChoice && { choice: pendingChoice }),
+      replayed: true,
+    };
   }
 
   async reconcileInflightRoutes(): Promise<{ reconciled: number; uncertain: number }> {

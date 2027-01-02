@@ -5,8 +5,10 @@ import type { CaptainInstance } from '../model.ts';
 import {
   captainMatterOpsRestBodySchema,
   captainOpsMuteRestBodySchema,
+  captainOpsMuteSessionRestBodySchema,
   captainOpsPolicyAddRestBodySchema,
   captainOpsPolicyDeleteBodySchema,
+  captainOpsStandaloneWatchRestBodySchema,
   captainSessionDiagnoseInputSchema,
   type CaptainMatterOpsInput,
   type CaptainOpsCallerContext,
@@ -188,6 +190,38 @@ export function registerCaptainOpsRoutes(api: FastifyInstance, service: CaptainS
     return manageCaptainPolicies(service, caller, {
       action: parsed.data.mode,
       matterId: parsed.data.matterId,
+    });
+  });
+
+  api.post<{ Body: unknown }>('/plugins/captain/ops/standalone-watch', async (req) => {
+    const parsed = captainOpsStandaloneWatchRestBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new PierError(
+        'invalid_request',
+        `独立会话代理开关参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+        400,
+      );
+    }
+    const caller = await resolveCaptainForHttpRequest(service, req, parsed.data.captainId);
+    return manageCaptainPolicies(service, caller, {
+      action: 'set_standalone_watch',
+      enabled: parsed.data.enabled,
+    });
+  });
+
+  api.post<{ Body: unknown }>('/plugins/captain/ops/mute-session', async (req) => {
+    const parsed = captainOpsMuteSessionRestBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new PierError(
+        'invalid_request',
+        `独立会话静音参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+        400,
+      );
+    }
+    const caller = await resolveCaptainForHttpRequest(service, req, parsed.data.captainId);
+    return manageCaptainPolicies(service, caller, {
+      action: parsed.data.mode === 'mute' ? 'mute_session' : 'unmute_session',
+      sessionId: parsed.data.sessionId,
     });
   });
 }

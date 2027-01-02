@@ -1,50 +1,37 @@
 import type { Agent } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
-import type {
-  CaptainChannelOverride,
-  CaptainChoiceOption,
-  CaptainChoiceReason,
-  CaptainChoiceRecord,
-  CaptainChoiceState,
-  CaptainCursorRecord,
-  CaptainDecisionOption,
-  CaptainDecisionSeverity,
-  CaptainDecisionSourceKind,
-  CaptainDigestEntry,
-  CaptainDigestEntryKind,
-  CaptainEventType,
-  CaptainGeneration,
-  CaptainGenerationState,
-  CaptainInboxBucket,
-  CaptainInboxItem,
-  CaptainInboxPriority,
-  CaptainInboxState,
-  CaptainInstance,
-  CaptainOutboxRecord,
-  CaptainPolicyEntry,
-  CaptainPreference,
-  CaptainRouteAction,
-  CaptainRouteReceipt,
-  CaptainRouteRecord,
-  CaptainRouteState,
-  CaptainScope,
-  CaptainSubjectRecord,
-  CaptainTriagePolicy,
-  CaptainTriagePolicyAction,
-  CaptainTriagePolicyPatternKind,
-  CaptainTriageQueueItem,
-  CaptainTriageState,
-  CaptainTriageVerdict,
-  CaptainTurnRecord,
-  CaptainTurnState,
-} from '../model.ts';
-
+import type * as M from '../model.ts';
 import type {
   LegacyInboxBackfillOptions,
   LegacyInboxBackfillResult,
 } from './legacy-inbox-backfill.ts';
+import type {
+  ArmRouteWatchInput,
+  ClaimWatchingRoutesCallbackInput,
+  ListWatchingRoutesFilter,
+  SettleWatchingRoutesInput,
+} from './route-watch.ts';
+import type {
+  CaptainWatchCursorStore,
+  ClaimWatchCursorPendingInput,
+  ListWatchCursorsFilter,
+  SettleWatchCursorInput,
+  UpsertWatchCursorInput,
+} from './watch-cursors.ts';
 
-export type { LegacyInboxBackfillOptions, LegacyInboxBackfillResult };
+export type {
+  ArmRouteWatchInput,
+  CaptainWatchCursorStore,
+  ClaimWatchCursorPendingInput,
+  ClaimWatchingRoutesCallbackInput,
+  LegacyInboxBackfillOptions,
+  LegacyInboxBackfillResult,
+  ListWatchCursorsFilter,
+  ListWatchingRoutesFilter,
+  SettleWatchCursorInput,
+  SettleWatchingRoutesInput,
+  UpsertWatchCursorInput,
+};
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -62,7 +49,7 @@ export interface CreateCaptainInput {
   cwd: string;
   sessionId?: string;
   generation?: number;
-  scope?: CaptainScope;
+  scope?: M.CaptainScope;
 }
 
 export interface UpdateCaptainInput {
@@ -76,7 +63,7 @@ export interface UpdateCaptainInput {
   cwd?: string;
   sessionId?: string | null;
   generation?: number;
-  scope?: CaptainScope;
+  scope?: M.CaptainScope;
   policyRevision?: number;
 }
 
@@ -85,21 +72,21 @@ export interface CreateGenerationInput {
   generation: number;
   createRequestId: string;
   sessionId?: string;
-  state: CaptainGenerationState;
-  channelOverride?: CaptainChannelOverride;
+  state: M.CaptainGenerationState;
+  channelOverride?: M.CaptainChannelOverride;
   seededAt?: string;
 }
 
 export interface AllocateNextGenerationInput {
   captainId: string;
   createRequestId: string;
-  channelOverride?: CaptainChannelOverride;
+  channelOverride?: M.CaptainChannelOverride;
 }
 
 export type AllocateNextGenerationResult =
-  | { status: 'allocated'; generation: CaptainGeneration; fromGeneration: number }
-  | { status: 'existing_request'; generation: CaptainGeneration; fromGeneration: number }
-  | { status: 'in_flight'; generation: CaptainGeneration; fromGeneration: number }
+  | { status: 'allocated'; generation: M.CaptainGeneration; fromGeneration: number }
+  | { status: 'existing_request'; generation: M.CaptainGeneration; fromGeneration: number }
+  | { status: 'in_flight'; generation: M.CaptainGeneration; fromGeneration: number }
   | { status: 'captain_not_found' };
 
 export interface CommitHandoverGenerationInput {
@@ -114,7 +101,7 @@ export interface CommitHandoverGenerationInput {
     effort: string | null;
     permissionMode: string | null;
     cwd: string;
-    channelOverride?: CaptainChannelOverride | null;
+    channelOverride?: M.CaptainChannelOverride | null;
   };
   initialTurn: {
     id: string;
@@ -127,14 +114,14 @@ export interface CommitHandoverGenerationInput {
 }
 
 export type CommitHandoverGenerationResult =
-  | { status: 'committed'; captain: CaptainInstance; generation: CaptainGeneration }
-  | { status: 'already_committed'; captain: CaptainInstance; generation: CaptainGeneration }
+  | { status: 'committed'; captain: M.CaptainInstance; generation: M.CaptainGeneration }
+  | { status: 'already_committed'; captain: M.CaptainInstance; generation: M.CaptainGeneration }
   | {
       status: 'conflict';
       reason: 'generation_mismatch' | 'invalid_generation_state' | 'session_conflict';
       currentGeneration: number;
       expectedFromGeneration: number;
-      captain: CaptainInstance;
+      captain: M.CaptainInstance;
     }
   | { status: 'not_found' };
 
@@ -145,7 +132,7 @@ export interface CreateTurnInput {
   sourceTurnId: string;
   inputRequestId: string;
   inputRef: string;
-  state?: CaptainTurnState;
+  state?: M.CaptainTurnState;
 }
 
 export interface CreateRouteInput {
@@ -154,8 +141,8 @@ export interface CreateRouteInput {
   generation: number;
   sourceTurnId: string;
   itemKey: string;
-  action: CaptainRouteAction;
-  state: CaptainRouteState;
+  action: M.CaptainRouteAction;
+  state: M.CaptainRouteState;
   intentRef: string;
   targetMatterId?: string;
   targetSessionId?: string;
@@ -164,12 +151,12 @@ export interface CreateRouteInput {
 
 export interface UpdateRouteInput {
   expectedVersion: number;
-  state?: CaptainRouteState;
-  action?: CaptainRouteAction;
+  state?: M.CaptainRouteState;
+  action?: M.CaptainRouteAction;
   targetMatterId?: string | null;
   targetSessionId?: string | null;
   requestId?: string;
-  receipt?: CaptainRouteReceipt | null;
+  receipt?: M.CaptainRouteReceipt | null;
   errorCode?: string | null;
   errorMessage?: string | null;
 }
@@ -179,8 +166,8 @@ export interface CreateChoiceInput {
   routeId: string;
   captainId: string;
   sourceTurnId: string;
-  options: CaptainChoiceOption[];
-  reason: CaptainChoiceReason;
+  options: M.CaptainChoiceOption[];
+  reason: M.CaptainChoiceReason;
   expiresAt?: string;
 }
 
@@ -196,16 +183,16 @@ export interface CreateInboxItemInput {
   sourceMessageId?: string;
   dedupeKey?: string;
   eventCursor?: number;
-  bucket: CaptainInboxBucket;
-  priority: CaptainInboxPriority;
-  severity?: CaptainDecisionSeverity;
-  sourceKind?: CaptainDecisionSourceKind;
+  bucket: M.CaptainInboxBucket;
+  priority: M.CaptainInboxPriority;
+  severity?: M.CaptainDecisionSeverity;
+  sourceKind?: M.CaptainDecisionSourceKind;
   question?: string;
   whyNeedsUser?: string;
   evidence?: string[];
-  options?: CaptainDecisionOption[];
+  options?: M.CaptainDecisionOption[];
   triageReason?: string;
-  verdict?: CaptainTriageVerdict;
+  verdict?: M.CaptainTriageVerdict;
   summary: string;
   detailRef?: string;
   peerSourceSessionId?: string;
@@ -222,30 +209,30 @@ export interface UpsertSelfInboxItemInput {
   sourceTurnId?: string;
   sourceMessageId?: string;
   dedupeKey?: string;
-  priority: CaptainInboxPriority;
-  severity: CaptainDecisionSeverity;
+  priority: M.CaptainInboxPriority;
+  severity: M.CaptainDecisionSeverity;
   question: string;
   whyNeedsUser?: string;
   evidence?: string[];
-  options?: CaptainDecisionOption[];
+  options?: M.CaptainDecisionOption[];
   summary: string;
 }
 
 export interface UpsertSelfInboxItemResult {
-  item: CaptainInboxItem;
+  item: M.CaptainInboxItem;
   created: boolean;
   updated: boolean;
 }
 
 export type ResolveInboxExternallyPatch =
   | {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      state: Extract<M.CaptainInboxState, 'resolved_externally' | 'superseded'>;
       closeReason: string;
       triageReason?: string;
       supersededByItemId?: string;
     }
   | {
-      state: Extract<CaptainInboxState, 'resolved_externally' | 'superseded'>;
+      state: Extract<M.CaptainInboxState, 'resolved_externally' | 'superseded'>;
       closeReason?: string;
       /** @deprecated Legacy alias preserved for caller compatibility; persisted into `close_reason` without overwriting `triage_reason`. */
       triageReason: string;
@@ -253,7 +240,7 @@ export type ResolveInboxExternallyPatch =
     };
 
 export interface UpdateInboxStatePatch {
-  state: CaptainInboxState;
+  state: M.CaptainInboxState;
   snoozeUntil?: string | null;
   replyRequestId?: string | null;
   closeReason?: string | null;
@@ -282,9 +269,9 @@ export interface CreateTriagePolicyInput {
   ownerSubject: string;
   captainId?: string;
   matterId?: string;
-  patternKind: CaptainTriagePolicyPatternKind;
+  patternKind: M.CaptainTriagePolicyPatternKind;
   patternValue: string;
-  action: CaptainTriagePolicyAction;
+  action: M.CaptainTriagePolicyAction;
   note?: string;
 }
 
@@ -298,7 +285,7 @@ export interface CreateDigestEntryInput {
   sourceTurnId?: string;
   title: string;
   summary: string;
-  kind: CaptainDigestEntryKind;
+  kind: M.CaptainDigestEntryKind;
   needsLook?: boolean;
   createdAt?: string;
 }
@@ -328,10 +315,10 @@ export interface ListInboxItemsFilter {
   matterId?: string;
   sessionId?: string;
   peerSourceSessionId?: string;
-  sourceKind?: CaptainDecisionSourceKind;
-  state?: CaptainInboxState;
-  states?: readonly CaptainInboxState[];
-  verdict?: CaptainTriageVerdict;
+  sourceKind?: M.CaptainDecisionSourceKind;
+  state?: M.CaptainInboxState;
+  states?: readonly M.CaptainInboxState[];
+  verdict?: M.CaptainTriageVerdict;
   limit?: number;
 }
 
@@ -341,7 +328,7 @@ export interface OpenActionableInboxCountRow {
   count: number;
 }
 
-export interface CaptainStore {
+export interface CaptainStore extends CaptainWatchCursorStore {
   init?(): Promise<void>;
   close(): MaybePromise<void>;
   getRevision(): MaybePromise<number>;
@@ -350,156 +337,171 @@ export interface CaptainStore {
   listCaptains(filter?: {
     workspaceId?: string;
     ownerId?: string;
-  }): MaybePromise<CaptainInstance[]>;
+  }): MaybePromise<M.CaptainInstance[]>;
   getCaptain(
     workspaceId: string,
     ownerId: string,
     id: string,
-  ): MaybePromise<CaptainInstance | undefined>;
-  getCaptainById(id: string): MaybePromise<CaptainInstance | undefined>;
-  getCaptainBySessionId(sessionId: string): MaybePromise<CaptainInstance | undefined>;
-  createCaptain(input: CreateCaptainInput): MaybePromise<CaptainInstance>;
+  ): MaybePromise<M.CaptainInstance | undefined>;
+  getCaptainById(id: string): MaybePromise<M.CaptainInstance | undefined>;
+  getCaptainBySessionId(sessionId: string): MaybePromise<M.CaptainInstance | undefined>;
+  createCaptain(input: CreateCaptainInput): MaybePromise<M.CaptainInstance>;
   updateCaptain(
     workspaceId: string,
     ownerId: string,
     id: string,
     patch: UpdateCaptainInput,
-  ): MaybePromise<CaptainInstance | undefined>;
+  ): MaybePromise<M.CaptainInstance | undefined>;
   deleteCaptain(workspaceId: string, ownerId: string, id: string): MaybePromise<boolean>;
-  getPreference(workspaceId: string, ownerId: string): MaybePromise<CaptainPreference | undefined>;
+  getPreference(
+    workspaceId: string,
+    ownerId: string,
+  ): MaybePromise<M.CaptainPreference | undefined>;
   setDefaultCaptain(
     workspaceId: string,
     ownerId: string,
     defaultCaptainId: string | null,
-  ): MaybePromise<CaptainPreference>;
+  ): MaybePromise<M.CaptainPreference>;
 
   // Generations (tracks active + retired sessions for anti-loop & succession)
-  createGeneration(input: CreateGenerationInput): MaybePromise<CaptainGeneration>;
+  createGeneration(input: CreateGenerationInput): MaybePromise<M.CaptainGeneration>;
   allocateNextGeneration(
     input: AllocateNextGenerationInput,
   ): MaybePromise<AllocateNextGenerationResult>;
   commitHandoverGeneration(
     input: CommitHandoverGenerationInput,
   ): MaybePromise<CommitHandoverGenerationResult>;
-  getGenerationByRequestId(createRequestId: string): MaybePromise<CaptainGeneration | undefined>;
-  getGenerationBySessionId(sessionId: string): MaybePromise<CaptainGeneration | undefined>;
-  listGenerations(captainId: string): MaybePromise<CaptainGeneration[]>;
+  getGenerationByRequestId(createRequestId: string): MaybePromise<M.CaptainGeneration | undefined>;
+  getGenerationBySessionId(sessionId: string): MaybePromise<M.CaptainGeneration | undefined>;
+  listGenerations(captainId: string): MaybePromise<M.CaptainGeneration[]>;
   listAllCaptainSessionIds(): MaybePromise<string[]>;
   updateGeneration(
     captainId: string,
     generation: number,
     patch: {
       sessionId?: string;
-      state?: CaptainGenerationState;
-      channelOverride?: CaptainChannelOverride | null;
+      state?: M.CaptainGenerationState;
+      channelOverride?: M.CaptainChannelOverride | null;
       seededAt?: string;
       retiredAt?: string;
     },
-  ): MaybePromise<CaptainGeneration | undefined>;
+  ): MaybePromise<M.CaptainGeneration | undefined>;
 
   // Persisted recoverable subjects (no bearer/sensitive headers)
-  saveSubject(captainId: string, subject: PluginSubject): MaybePromise<CaptainSubjectRecord>;
-  getSubject(captainId: string): MaybePromise<CaptainSubjectRecord | undefined>;
+  saveSubject(captainId: string, subject: PluginSubject): MaybePromise<M.CaptainSubjectRecord>;
+  getSubject(captainId: string): MaybePromise<M.CaptainSubjectRecord | undefined>;
 
   // Policy memory
-  listPolicies(captainId: string): MaybePromise<CaptainPolicyEntry[]>;
-  upsertPolicy(captainId: string, key: string, value: string): MaybePromise<CaptainPolicyEntry>;
+  listPolicies(captainId: string): MaybePromise<M.CaptainPolicyEntry[]>;
+  upsertPolicy(captainId: string, key: string, value: string): MaybePromise<M.CaptainPolicyEntry>;
   deletePolicy(captainId: string, key: string): MaybePromise<boolean>;
 
   // Turns
-  createTurn(input: CreateTurnInput): MaybePromise<CaptainTurnRecord>;
-  getTurnByRequestId(inputRequestId: string): MaybePromise<CaptainTurnRecord | undefined>;
+  createTurn(input: CreateTurnInput): MaybePromise<M.CaptainTurnRecord>;
+  getTurnByRequestId(inputRequestId: string): MaybePromise<M.CaptainTurnRecord | undefined>;
   getTurnBySourceTurnId(
     captainId: string,
     generation: number,
     sourceTurnId: string,
-  ): MaybePromise<CaptainTurnRecord | undefined>;
-  getLatestTurn(captainId: string, generation: number): MaybePromise<CaptainTurnRecord | undefined>;
-  updateTurnState(id: string, state: CaptainTurnState): MaybePromise<CaptainTurnRecord | undefined>;
+  ): MaybePromise<M.CaptainTurnRecord | undefined>;
+  getLatestTurn(
+    captainId: string,
+    generation: number,
+  ): MaybePromise<M.CaptainTurnRecord | undefined>;
+  updateTurnState(
+    id: string,
+    state: M.CaptainTurnState,
+  ): MaybePromise<M.CaptainTurnRecord | undefined>;
 
   // Routes & optimistic claiming
   createRoute(
     input: CreateRouteInput,
-  ): MaybePromise<{ route: CaptainRouteRecord; created: boolean }>;
-  getRoute(id: string): MaybePromise<CaptainRouteRecord | undefined>;
+  ): MaybePromise<{ route: M.CaptainRouteRecord; created: boolean }>;
+  getRoute(id: string): MaybePromise<M.CaptainRouteRecord | undefined>;
   getRouteByKey(
     captainId: string,
     generation: number,
     sourceTurnId: string,
     itemKey: string,
-  ): MaybePromise<CaptainRouteRecord | undefined>;
-  getRouteByRequestId(requestId: string): MaybePromise<CaptainRouteRecord | undefined>;
+  ): MaybePromise<M.CaptainRouteRecord | undefined>;
+  getRouteByRequestId(requestId: string): MaybePromise<M.CaptainRouteRecord | undefined>;
   listRoutes(filter?: {
     captainId?: string;
     captainIds?: readonly string[];
-    states?: readonly CaptainRouteState[];
+    states?: readonly M.CaptainRouteState[];
     limit?: number;
-  }): MaybePromise<CaptainRouteRecord[]>;
+  }): MaybePromise<M.CaptainRouteRecord[]>;
   claimRoute(
     id: string,
     expectedVersion: number,
     patch: {
       state: 'claimed' | 'dispatching';
       requestId?: string;
-      action?: CaptainRouteAction;
+      action?: M.CaptainRouteAction;
       targetMatterId?: string;
       targetSessionId?: string;
     },
-  ): MaybePromise<CaptainRouteRecord | undefined>;
-  updateRoute(id: string, patch: UpdateRouteInput): MaybePromise<CaptainRouteRecord | undefined>;
+  ): MaybePromise<M.CaptainRouteRecord | undefined>;
+  updateRoute(id: string, patch: UpdateRouteInput): MaybePromise<M.CaptainRouteRecord | undefined>;
+  armRouteWatch(input: ArmRouteWatchInput): MaybePromise<M.CaptainRouteRecord | undefined>;
+  listWatchingRoutes(filter?: ListWatchingRoutesFilter): MaybePromise<M.CaptainRouteRecord[]>;
+  claimWatchingRoutesCallback(
+    input: ClaimWatchingRoutesCallbackInput,
+  ): MaybePromise<M.CaptainRouteRecord[]>;
+  settleWatchingRoutes(input: SettleWatchingRoutesInput): MaybePromise<M.CaptainRouteRecord[]>;
 
   // Choices & optimistic claiming
-  createChoice(input: CreateChoiceInput): MaybePromise<CaptainChoiceRecord>;
-  getChoice(id: string): MaybePromise<CaptainChoiceRecord | undefined>;
-  getPendingChoiceByRouteId(routeId: string): MaybePromise<CaptainChoiceRecord | undefined>;
+  createChoice(input: CreateChoiceInput): MaybePromise<M.CaptainChoiceRecord>;
+  getChoice(id: string): MaybePromise<M.CaptainChoiceRecord | undefined>;
+  getPendingChoiceByRouteId(routeId: string): MaybePromise<M.CaptainChoiceRecord | undefined>;
   listChoices(filter?: {
     captainId?: string;
     captainIds?: readonly string[];
-    state?: CaptainChoiceState;
+    state?: M.CaptainChoiceState;
     limit?: number;
-  }): MaybePromise<CaptainChoiceRecord[]>;
+  }): MaybePromise<M.CaptainChoiceRecord[]>;
   claimChoice(
     id: string,
     captainId: string,
     optionId: string,
     expectedVersion: number,
-  ): MaybePromise<CaptainChoiceRecord | undefined>;
+  ): MaybePromise<M.CaptainChoiceRecord | undefined>;
   settleChoice(
     id: string,
     expectedVersion: number,
     state: 'resolved' | 'cancelled' | 'expired',
-  ): MaybePromise<CaptainChoiceRecord | undefined>;
+  ): MaybePromise<M.CaptainChoiceRecord | undefined>;
 
   // Inbox & optimistic reply claiming
   createInboxItem(
     input: CreateInboxItemInput,
-  ): MaybePromise<{ item: CaptainInboxItem; created: boolean }>;
+  ): MaybePromise<{ item: M.CaptainInboxItem; created: boolean }>;
   upsertSelfInboxItem(input: UpsertSelfInboxItemInput): MaybePromise<UpsertSelfInboxItemResult>;
-  getInboxItem(id: string): MaybePromise<CaptainInboxItem | undefined>;
-  listInboxItems(filter?: ListInboxItemsFilter): MaybePromise<CaptainInboxItem[]>;
+  getInboxItem(id: string): MaybePromise<M.CaptainInboxItem | undefined>;
+  listInboxItems(filter?: ListInboxItemsFilter): MaybePromise<M.CaptainInboxItem[]>;
   countOpenActionableInboxBySession(filter: {
     captainId: string;
     ownerId: string;
   }): MaybePromise<OpenActionableInboxCountRow[]>;
-  listOpenInboxBySession(sessionId: string): MaybePromise<CaptainInboxItem[]>;
-  listOpenInboxByDelegation(delegationId: string): MaybePromise<CaptainInboxItem[]>;
+  listOpenInboxBySession(sessionId: string): MaybePromise<M.CaptainInboxItem[]>;
+  listOpenInboxByDelegation(delegationId: string): MaybePromise<M.CaptainInboxItem[]>;
   findInboxByReplyRequestId(
     captainId: string,
     replyRequestId: string,
     sessionId?: string,
-  ): MaybePromise<CaptainInboxItem | undefined>;
+  ): MaybePromise<M.CaptainInboxItem | undefined>;
   findRecentParentDecisionByPeerSource(
     input: FindRecentParentDecisionInput,
-  ): MaybePromise<CaptainInboxItem | undefined>;
+  ): MaybePromise<M.CaptainInboxItem | undefined>;
   supersedeOpenL1InboxBySessions(
     input: SupersedeOpenL1InboxInput,
-  ): MaybePromise<CaptainInboxItem[]>;
+  ): MaybePromise<M.CaptainInboxItem[]>;
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
     patch: ResolveInboxExternallyPatch,
-  ): MaybePromise<CaptainInboxItem | undefined>;
+  ): MaybePromise<M.CaptainInboxItem | undefined>;
   backfillLegacyUntriagedInbox(
     options?: LegacyInboxBackfillOptions,
   ): MaybePromise<LegacyInboxBackfillResult>;
@@ -508,74 +510,74 @@ export interface CaptainStore {
     captainId: string,
     expectedVersion: number,
     replyRequestId: string,
-  ): MaybePromise<CaptainInboxItem | undefined>;
+  ): MaybePromise<M.CaptainInboxItem | undefined>;
   releaseInboxReplyClaim(
     id: string,
     captainId: string,
     expectedVersion: number,
     replyRequestId: string,
-  ): MaybePromise<CaptainInboxItem | undefined>;
+  ): MaybePromise<M.CaptainInboxItem | undefined>;
   updateInboxState(
     id: string,
     captainId: string,
     expectedVersion: number,
     patch: UpdateInboxStatePatch,
-  ): MaybePromise<CaptainInboxItem | undefined>;
+  ): MaybePromise<M.CaptainInboxItem | undefined>;
 
   // Triage queue
   enqueueTriage(
     captainId: string,
     itemId: string,
     availableAt: string,
-  ): MaybePromise<CaptainTriageQueueItem>;
+  ): MaybePromise<M.CaptainTriageQueueItem>;
   claimNextTriageBatch(
     captainId: string,
     nowIso: string,
     batchId: string,
     maxItems: number,
-  ): MaybePromise<CaptainTriageQueueItem[]>;
+  ): MaybePromise<M.CaptainTriageQueueItem[]>;
   completeTriageBatch(
     batchId: string,
-    state: Extract<CaptainTriageState, 'completed' | 'failed'>,
+    state: Extract<M.CaptainTriageState, 'completed' | 'failed'>,
   ): MaybePromise<void>;
-  listQueuedTriage(captainId?: string): MaybePromise<CaptainTriageQueueItem[]>;
+  listQueuedTriage(captainId?: string): MaybePromise<M.CaptainTriageQueueItem[]>;
 
   // Triage policy memory & digest archive (v2 symmetric)
   createTriagePolicy(
     input: CreateTriagePolicyInput,
-  ): MaybePromise<{ policy: CaptainTriagePolicy; created: boolean }>;
-  getTriagePolicy(id: string): MaybePromise<CaptainTriagePolicy | undefined>;
+  ): MaybePromise<{ policy: M.CaptainTriagePolicy; created: boolean }>;
+  getTriagePolicy(id: string): MaybePromise<M.CaptainTriagePolicy | undefined>;
   listTriagePolicies(filter: {
     ownerSubject: string;
     captainId?: string;
     matterId?: string;
     includeGlobal?: boolean;
-  }): MaybePromise<CaptainTriagePolicy[]>;
+  }): MaybePromise<M.CaptainTriagePolicy[]>;
   deleteTriagePolicy(ownerSubject: string, id: string): MaybePromise<boolean>;
   createDigestEntry(
     input: CreateDigestEntryInput,
-  ): MaybePromise<{ entry: CaptainDigestEntry; created: boolean }>;
-  listDigestEntries(filter: ListDigestEntriesFilter): MaybePromise<CaptainDigestEntry[]>;
+  ): MaybePromise<{ entry: M.CaptainDigestEntry; created: boolean }>;
+  listDigestEntries(filter: ListDigestEntriesFilter): MaybePromise<M.CaptainDigestEntry[]>;
   countDigestEntries(
     filter: Omit<ListDigestEntriesFilter, 'limit' | 'before'>,
   ): MaybePromise<DigestArchiveStats>;
   markDigestEntriesSeen(ownerId: string, captainId?: string): MaybePromise<number>;
 
   // Event cursor & outbox
-  getCursor(workspaceId: string, consumer: string): MaybePromise<CaptainCursorRecord | undefined>;
+  getCursor(workspaceId: string, consumer: string): MaybePromise<M.CaptainCursorRecord | undefined>;
   saveCursor(
     workspaceId: string,
     consumer: string,
     epoch: string,
     cursor: number,
-  ): MaybePromise<CaptainCursorRecord>;
+  ): MaybePromise<M.CaptainCursorRecord>;
   recordOutbox(input: {
     eventKey: string;
     ownerId: string;
-    type: CaptainEventType;
+    type: M.CaptainEventType;
     resourceId: string;
     revision: number;
     payload: Record<string, unknown>;
-  }): MaybePromise<CaptainOutboxRecord>;
+  }): MaybePromise<M.CaptainOutboxRecord>;
   markOutboxPublished(eventKey: string): MaybePromise<void>;
 }

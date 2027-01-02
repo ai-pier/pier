@@ -193,6 +193,7 @@ test(
       }),
     });
     assert.equal(matterRes.status, 200);
+    const matterId = ((await matterRes.json()) as { matter: { id: string } }).matter.id;
 
     const startCapRes = await fetch(`${base}/api/plugins/captain/captains/start`, {
       method: 'POST',
@@ -214,8 +215,18 @@ test(
       '验证清单：单测与构建全部通过，变更范围仅限隔离分支，待你最终确认。',
     ].join('\n');
     const turnId = adapter.completeTurn(lead.id, longQuestion, 'layout-turn-1');
-    await events.queueNative(leadPubId, { type: 'turn.completed', turnId });
-    await events.publishNative();
+    await events.publishPluginEvent('matters', {
+      type: 'matter.escalated',
+      resourceId: matterId,
+      sessionId: leadPubId,
+      ownerId: 'admin',
+      payload: {
+        matterId,
+        matterTitle: 'AI Pier',
+        reason: longQuestion,
+        turnId,
+      },
+    });
 
     const browser = await chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,

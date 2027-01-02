@@ -434,25 +434,25 @@ test(
     assert.ok(digestText.includes('48/48') || digestText.includes('单测通过'));
     await desktop.getByTestId('captain-digest-collapse').click();
 
-    // 3) Trigger 2 genuine decisions -> auto-expands 1 / 2 with EvidenceFold + recommended nowrap tag
+    // 3) Trigger 2 genuine L0 failure decisions -> auto-expands 1 / 2 with EvidenceFold + recommended nowrap tag
     adapter.completeAssistantTurn(
       leadOps.id,
-      '当定时任务命中不支持 steer 的通道时，请拍板最终策略：\n- 方案 A：直接报错保护（零排队、零中断）\n- 方案 B：降级为排队等待',
+      '当定时任务命中不支持 steer 的通道时，执行异常中断，需要人工确认后续处理。',
       'ops-decision-real-1',
     );
     await events.queueNative(opsSessionId, {
-      type: 'turn.completed',
+      type: 'turn.failed',
       turnId: 'ops-decision-real-1',
     });
     await events.publishNative();
 
     adapter.completeAssistantTurn(
       leadGateway.id,
-      '线上发布前请确认是否将外部只读分享默认有效期从 7 天收紧为 24 小时？\n- 方案 A：默认 24 小时\n- 方案 B：维持 7 天',
+      '线上发布前校验异常中断，需要人工确认是否重试或暂缓。',
       'gw-decision-real-1',
     );
     await events.queueNative(gatewaySessionId, {
-      type: 'turn.completed',
+      type: 'turn.failed',
       turnId: 'gw-decision-real-1',
     });
     await events.publishNative();
@@ -665,11 +665,11 @@ test(
     // 9) RouteChip in-place reply via REAL native Composer + auto-clear back to Captain!
     adapter.completeAssistantTurn(
       leadBilling.id,
-      '对账批处理已准备就绪，请拍板是否立即切换晚间定时任务？\n- 方案 A：今晚切换\n- 方案 B：明天切换',
+      '对账批处理切换校验异常中断，需要确认下一步处理方式。',
       'billing-routechip-decision',
     );
     await events.queueNative(billingSessionId, {
-      type: 'turn.completed',
+      type: 'turn.failed',
       turnId: 'billing-routechip-decision',
     });
     await events.publishNative();
@@ -730,11 +730,11 @@ test(
     await desktop.waitForTimeout(150);
     adapter.completeAssistantTurn(
       leadBilling.id,
-      '隐藏态徽章恢复验证：请拍板是否立即归档旧对账表？\n- 方案 A：立即归档\n- 方案 B：保留一周',
+      '隐藏态徽章恢复验证：归档脚本执行失败中断。',
       'billing-hidden-badge-decision',
     );
     await events.queueNative(billingSessionId, {
-      type: 'turn.completed',
+      type: 'turn.failed',
       turnId: 'billing-hidden-badge-decision',
     });
     await events.publishNative();
@@ -809,11 +809,11 @@ test(
     // =========================================================================
     adapter.completeAssistantTurn(
       leadGateway.id,
-      '移动端确认测试：请确认是否开启灰度限流保护？\n- 方案 A：立即开启（推荐）\n- 方案 B：暂不开启',
+      '移动端确认测试：灰度限流检查执行失败中断。',
       'gw-mobile-decision-1',
     );
     await events.queueNative(gatewaySessionId, {
-      type: 'turn.completed',
+      type: 'turn.failed',
       turnId: 'gw-mobile-decision-1',
     });
     await events.publishNative();

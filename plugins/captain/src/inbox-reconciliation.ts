@@ -485,6 +485,7 @@ export class CaptainInboxReconciler {
         const ids = new Set<string>();
         for (const r of routes) {
           if (r.requestId) ids.add(r.requestId);
+          if (r.callbackRequestId) ids.add(r.callbackRequestId);
         }
         automatedRequestIds = ids;
         automatedRequestIdsByCaptain.set(item.captainId, ids);

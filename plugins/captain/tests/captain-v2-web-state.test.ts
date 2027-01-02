@@ -252,6 +252,7 @@ test('transformCaptainBubble strips ONLY exact trailing static role pointer and 
     'captain_session_tail',
     'captain_inbox_create',
     'dedupeKey',
+    '<pier-captain-watch-events>',
   ]) {
     assert.ok(
       STATIC_CAPTAIN_ROLE_POINTER.includes(toolName),

@@ -18,6 +18,8 @@ import {
   resolveDeferredChildSummary,
   resolveNonEscalationSourceTurnId,
   resolveTargetSessionId,
+  sleepWithAbort,
+  type CollectorRetryPolicy,
 } from './collector-host-reads.ts';
 import {
   archiveDeferredChildDigest,
@@ -34,8 +36,10 @@ import {
   isEscalationEventType,
   runCaptainTriagePipeline,
 } from './triage-pipeline.ts';
+import type { CaptainWatchCallbackCoordinator } from './watch-callback-coordinator.ts';
 
 export type { AttentionEscalationReconcileSummary } from './collector-escalation.ts';
+export type { CollectorRetryPolicy } from './collector-host-reads.ts';
 
 const COLLECTOR_CONSUMER_ID = 'upstream-collector';
 
@@ -46,40 +50,13 @@ const DEFAULT_MAX_RESUBSCRIBE_CYCLES = 3;
 const DEFAULT_RESUBSCRIBE_BASE_DELAY_MS = 2_000;
 const DEFAULT_BOOT_READY_DELAY_MS = 0;
 
-export interface CollectorRetryPolicy {
-  maxRetries?: number;
-  initialDelayMs?: number;
-  maxDelayMs?: number;
-  maxResubscribeCycles?: number;
-  resubscribeBaseDelayMs?: number;
-  bootReadyDelayMs?: number;
-}
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(
-      () => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(true);
-      },
-      Math.max(0, ms),
-    );
-    timer.unref?.();
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 export class CaptainUpstreamCollector {
   private readonly host: PierPluginServerHost;
   private readonly store: CaptainStore;
   private readonly exclusions: CaptainCaptureExclusions;
   private readonly events: CaptainEventPublisher;
   private readonly reconciler?: CaptainInboxReconciler;
+  private readonly watchCoordinator?: CaptainWatchCallbackCoordinator;
   private readonly reader: CollectorHostReader;
   private readonly escalations: CollectorEscalationHandler;
   private readonly retry: Required<CollectorRetryPolicy>;
@@ -98,6 +75,7 @@ export class CaptainUpstreamCollector {
     exclusions: CaptainCaptureExclusions;
     events: CaptainEventPublisher;
     reconciler?: CaptainInboxReconciler;
+    watchCoordinator?: CaptainWatchCallbackCoordinator;
     retryPolicy?: CollectorRetryPolicy;
   }) {
     this.host = deps.host;
@@ -105,6 +83,7 @@ export class CaptainUpstreamCollector {
     this.exclusions = deps.exclusions;
     this.events = deps.events;
     this.reconciler = deps.reconciler;
+    this.watchCoordinator = deps.watchCoordinator;
     this.reader = new CollectorHostReader(deps.host, deps.store);
     this.escalations = new CollectorEscalationHandler({
       host: deps.host,
@@ -112,6 +91,7 @@ export class CaptainUpstreamCollector {
       exclusions: deps.exclusions,
       events: deps.events,
       reader: this.reader,
+      watchCoordinator: deps.watchCoordinator,
       isClosed: () => this.closed,
     });
     this.retry = {
@@ -326,6 +306,11 @@ export class CaptainUpstreamCollector {
   }
 
   async handleEvent(event: PierEvent): Promise<void> {
+    await this.processCollectorEvent(event);
+    await this.watchCoordinator?.onCollectorEvent(event);
+  }
+
+  private async processCollectorEvent(event: PierEvent): Promise<void> {
     const terminalDelStatus = delegationTerminalStatus(event.type);
     if (terminalDelStatus) {
       const delegationId =
@@ -475,11 +460,6 @@ export class CaptainUpstreamCollector {
         assistantText,
         detail,
         policies,
-        ...(lineage.isReplyEcho && { isReplyEcho: true }),
-        ...(lineage.repliedQuestionFingerprint && {
-          repliedQuestionFingerprint: lineage.repliedQuestionFingerprint,
-        }),
-        ...(lineage.hasManagedParentLead && { hasManagedParentLead: true }),
       });
 
       if (lineage.activeParent.deferred && !isPhysicalHumanGate) {
@@ -550,6 +530,13 @@ export class CaptainUpstreamCollector {
           assistantText,
           lineage,
           outcome,
+        });
+        await this.watchCoordinator?.suppressForDecision({
+          captainId: winner.id,
+          sessionId,
+          matterId: topo.groupId,
+          sourceTurnId,
+          completedAt: detail.session?.updatedAt,
         });
         continue;
       }

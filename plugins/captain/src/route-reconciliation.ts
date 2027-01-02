@@ -1,6 +1,7 @@
 import type { PierPluginServerHost } from '@ai-pier/core/plugin';
 import type { CaptainRouteReceipt } from './model.ts';
 import type { CaptainStore } from './store/contract.ts';
+import { buildRouteWatchMergeKey } from './store/route-watch.ts';
 
 /**
  * Crash recovery: reconciles in-flight (`claimed` / `dispatching`) routes strictly by
@@ -43,12 +44,24 @@ export async function reconcileCaptainInflightRoutes(
         worktreeManaged: false,
         ts: new Date().toISOString(),
       };
-      await store.updateRoute(route.id, {
+      const delivered = await store.updateRoute(route.id, {
         expectedVersion: route.version,
         state: 'delivered',
         targetSessionId,
         receipt,
       });
+      if (
+        delivered &&
+        !delivered.watchState &&
+        delivered.targetMatterId &&
+        (delivered.action === 'dispatch_existing' || delivered.action === 'create_matter')
+      ) {
+        await store.armRouteWatch({
+          routeId: delivered.id,
+          watchMergeKey: buildRouteWatchMergeKey(delivered.captainId, delivered.targetMatterId),
+          watchBaselineAt: delivered.createdAt,
+        });
+      }
       reconciled += 1;
     } else if (op?.state === 'failed') {
       await store.updateRoute(route.id, {

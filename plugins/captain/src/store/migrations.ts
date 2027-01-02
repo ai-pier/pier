@@ -19,6 +19,7 @@ export interface CaptainPgTables {
   triageQueue: string;
   cursors: string;
   outbox: string;
+  watchCursors: string;
 }
 
 export function captainPgTables(schema: string): CaptainPgTables {
@@ -39,6 +40,7 @@ export function captainPgTables(schema: string): CaptainPgTables {
     triageQueue: `${schema}.pier_captain_triage_queue`,
     cursors: `${schema}.pier_captain_cursors`,
     outbox: `${schema}.pier_captain_outbox`,
+    watchCursors: `${schema}.pier_captain_watch_cursors`,
   };
 }
 

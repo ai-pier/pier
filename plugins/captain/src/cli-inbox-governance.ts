@@ -62,6 +62,10 @@ export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPlugin
       [],
     )
     .option('--matter <matterId>', 'Optional associated Matter ID in Captain scope')
+    .option(
+      '--session <sessionId>',
+      'Optional target session ID for 1-click "View original session"',
+    )
     .option('--source-message <id>', 'Optional Captain message ID for 1-click jump')
     .option('--source-turn <id>', 'Optional Captain turn ID for 1-click jump')
     .option(
@@ -79,6 +83,7 @@ export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPlugin
           severity?: string;
           option: string[];
           matter?: string;
+          session?: string;
           sourceMessage?: string;
           sourceTurn?: string;
           dedupeKey?: string;
@@ -94,6 +99,7 @@ export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPlugin
           ...(opts.evidence.length > 0 && { evidence: opts.evidence }),
           ...(opts.option.length > 0 && { options: opts.option.map(parseCliOptionSpec) }),
           ...(opts.matter?.trim() && { matterId: opts.matter.trim() }),
+          ...(opts.session?.trim() && { sessionId: opts.session.trim() }),
           ...(opts.sourceMessage?.trim() && { sourceMessageId: opts.sourceMessage.trim() }),
           ...(opts.sourceTurn?.trim() && { sourceTurnId: opts.sourceTurn.trim() }),
           ...(opts.dedupeKey?.trim() && { dedupeKey: opts.dedupeKey.trim() }),

@@ -25,33 +25,7 @@ import {
   type CaptainTurnState,
 } from '../model.ts';
 import { normalizeCaptainScope } from '../scope.ts';
-import type {
-  AllocateNextGenerationInput,
-  AllocateNextGenerationResult,
-  CaptainStore,
-  CommitHandoverGenerationInput,
-  CommitHandoverGenerationResult,
-  CreateCaptainInput,
-  CreateChoiceInput,
-  CreateDigestEntryInput,
-  CreateGenerationInput,
-  CreateInboxItemInput,
-  CreateRouteInput,
-  CreateTriagePolicyInput,
-  CreateTurnInput,
-  FindRecentParentDecisionInput,
-  ListDigestEntriesFilter,
-  ListInboxItemsFilter,
-  OpenActionableInboxCountRow,
-  LegacyInboxBackfillOptions,
-  LegacyInboxBackfillResult,
-  ResolveInboxExternallyPatch,
-  SupersedeOpenL1InboxInput,
-  UpdateCaptainInput,
-  UpdateInboxStatePatch,
-  UpdateRouteInput,
-  UpsertSelfInboxItemInput,
-} from './contract.ts';
+import type * as C from './contract.ts';
 import { backfillPostgresLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
 import {
   mapCaptainRow,
@@ -63,12 +37,16 @@ import { captainPgTables, migrateCaptainPostgres, type CaptainPgTables } from '.
 import { PostgresCaptainInboxRepo } from './postgres-inbox.ts';
 import { PostgresCaptainMetaRepo } from './postgres-meta.ts';
 import { PostgresCaptainRoutingRepo } from './postgres-routing.ts';
+import { PostgresCaptainRouteWatchRepo } from './route-watch.ts';
 import { PostgresCaptainTriagePolicyRepo } from './triage-policy-store.ts';
+import { PostgresCaptainWatchCursorRepo } from './watch-cursors.ts';
 
-export class PostgresCaptainStore implements CaptainStore {
+export class PostgresCaptainStore implements C.CaptainStore {
   private readonly db: PluginPostgresDatabaseContext;
   private readonly tables: CaptainPgTables;
   private readonly routing: PostgresCaptainRoutingRepo;
+  private readonly routeWatch: PostgresCaptainRouteWatchRepo;
+  private readonly watchCursors: PostgresCaptainWatchCursorRepo;
   private readonly inbox: PostgresCaptainInboxRepo;
   private readonly meta: PostgresCaptainMetaRepo;
   private readonly triage: PostgresCaptainTriagePolicyRepo;
@@ -78,6 +56,10 @@ export class PostgresCaptainStore implements CaptainStore {
     this.db = db;
     this.tables = captainPgTables(db.schema);
     this.routing = new PostgresCaptainRoutingRepo(db, this.tables, () => this.bumpRevision());
+    this.routeWatch = new PostgresCaptainRouteWatchRepo(db, this.tables, () => this.bumpRevision());
+    this.watchCursors = new PostgresCaptainWatchCursorRepo(db, this.tables, () =>
+      this.bumpRevision(),
+    );
     this.inbox = new PostgresCaptainInboxRepo(db, this.tables, () => this.bumpRevision());
     this.meta = new PostgresCaptainMetaRepo(db, this.tables, () => this.bumpRevision());
     this.triage = new PostgresCaptainTriagePolicyRepo(db, this.tables, () => this.bumpRevision());
@@ -160,7 +142,7 @@ export class PostgresCaptainStore implements CaptainStore {
     return res.rows[0] ? mapCaptainRow(res.rows[0]) : undefined;
   }
 
-  async createCaptain(input: CreateCaptainInput): Promise<CaptainInstance> {
+  async createCaptain(input: C.CreateCaptainInput): Promise<CaptainInstance> {
     const now = new Date().toISOString();
     const scope = normalizeCaptainScope(input.scope ?? DEFAULT_CAPTAIN_SCOPE);
     const res = await this.db.query<RawCaptainRow>(
@@ -196,7 +178,7 @@ export class PostgresCaptainStore implements CaptainStore {
     workspaceId: string,
     ownerId: string,
     id: string,
-    patch: UpdateCaptainInput,
+    patch: C.UpdateCaptainInput,
   ): Promise<CaptainInstance | undefined> {
     const current = await this.getCaptain(workspaceId, ownerId, id);
     if (!current) return undefined;
@@ -282,17 +264,17 @@ export class PostgresCaptainStore implements CaptainStore {
     return mapPreferenceRow(res.rows[0]!);
   }
 
-  createGeneration(input: CreateGenerationInput): Promise<CaptainGeneration> {
+  createGeneration(input: C.CreateGenerationInput): Promise<CaptainGeneration> {
     return this.meta.createGeneration(input);
   }
   allocateNextGeneration(
-    input: AllocateNextGenerationInput,
-  ): Promise<AllocateNextGenerationResult> {
+    input: C.AllocateNextGenerationInput,
+  ): Promise<C.AllocateNextGenerationResult> {
     return this.meta.allocateNextGeneration(input);
   }
   commitHandoverGeneration(
-    input: CommitHandoverGenerationInput,
-  ): Promise<CommitHandoverGenerationResult> {
+    input: C.CommitHandoverGenerationInput,
+  ): Promise<C.CommitHandoverGenerationResult> {
     return this.meta.commitHandoverGeneration(input);
   }
   getGenerationByRequestId(createRequestId: string): Promise<CaptainGeneration | undefined> {
@@ -336,7 +318,7 @@ export class PostgresCaptainStore implements CaptainStore {
     return this.meta.deletePolicy(captainId, key);
   }
 
-  createTurn(input: CreateTurnInput): Promise<CaptainTurnRecord> {
+  createTurn(input: C.CreateTurnInput): Promise<CaptainTurnRecord> {
     return this.meta.createTurn(input);
   }
 
@@ -361,7 +343,7 @@ export class PostgresCaptainStore implements CaptainStore {
   }
 
   // Routing delegations
-  createRoute(input: CreateRouteInput) {
+  createRoute(input: C.CreateRouteInput) {
     return this.routing.createRoute(input);
   }
   getRoute(id: string) {
@@ -394,10 +376,37 @@ export class PostgresCaptainStore implements CaptainStore {
   ) {
     return this.routing.claimRoute(id, expectedVersion, patch);
   }
-  updateRoute(id: string, patch: UpdateRouteInput) {
+  updateRoute(id: string, patch: C.UpdateRouteInput) {
     return this.routing.updateRoute(id, patch);
   }
-  createChoice(input: CreateChoiceInput) {
+  armRouteWatch(input: C.ArmRouteWatchInput) {
+    return this.routeWatch.armRouteWatch(input);
+  }
+  listWatchingRoutes(filter?: C.ListWatchingRoutesFilter) {
+    return this.routeWatch.listWatchingRoutes(filter);
+  }
+  claimWatchingRoutesCallback(input: C.ClaimWatchingRoutesCallbackInput) {
+    return this.routeWatch.claimWatchingRoutesCallback(input);
+  }
+  settleWatchingRoutes(input: C.SettleWatchingRoutesInput) {
+    return this.routeWatch.settleWatchingRoutes(input);
+  }
+  getWatchCursor(captainId: string, sessionId: string) {
+    return this.watchCursors.getWatchCursor(captainId, sessionId);
+  }
+  listWatchCursors(filter?: C.ListWatchCursorsFilter) {
+    return this.watchCursors.listWatchCursors(filter);
+  }
+  upsertWatchCursor(input: C.UpsertWatchCursorInput) {
+    return this.watchCursors.upsertWatchCursor(input);
+  }
+  claimWatchCursorPending(input: C.ClaimWatchCursorPendingInput) {
+    return this.watchCursors.claimWatchCursorPending(input);
+  }
+  settleWatchCursor(input: C.SettleWatchCursorInput) {
+    return this.watchCursors.settleWatchCursor(input);
+  }
+  createChoice(input: C.CreateChoiceInput) {
     return this.routing.createChoice(input);
   }
   getChoice(id: string) {
@@ -422,22 +431,22 @@ export class PostgresCaptainStore implements CaptainStore {
   }
 
   // Inbox delegations
-  createInboxItem(input: CreateInboxItemInput) {
+  createInboxItem(input: C.CreateInboxItemInput) {
     return this.inbox.createInboxItem(input);
   }
-  upsertSelfInboxItem(input: UpsertSelfInboxItemInput) {
+  upsertSelfInboxItem(input: C.UpsertSelfInboxItemInput) {
     return this.inbox.upsertSelfInboxItem(input);
   }
   getInboxItem(id: string) {
     return this.inbox.getInboxItem(id);
   }
-  listInboxItems(filter?: ListInboxItemsFilter): Promise<CaptainInboxItem[]> {
+  listInboxItems(filter?: C.ListInboxItemsFilter): Promise<CaptainInboxItem[]> {
     return this.inbox.listInboxItems(filter);
   }
   countOpenActionableInboxBySession(filter: {
     captainId: string;
     ownerId: string;
-  }): Promise<OpenActionableInboxCountRow[]> {
+  }): Promise<C.OpenActionableInboxCountRow[]> {
     return this.inbox.countOpenActionableInboxBySession(filter);
   }
   listOpenInboxBySession(sessionId: string): Promise<CaptainInboxItem[]> {
@@ -454,24 +463,24 @@ export class PostgresCaptainStore implements CaptainStore {
     return this.inbox.findInboxByReplyRequestId(captainId, replyRequestId, sessionId);
   }
   findRecentParentDecisionByPeerSource(
-    input: FindRecentParentDecisionInput,
+    input: C.FindRecentParentDecisionInput,
   ): Promise<CaptainInboxItem | undefined> {
     return this.inbox.findRecentParentDecisionByPeerSource(input);
   }
-  supersedeOpenL1InboxBySessions(input: SupersedeOpenL1InboxInput): Promise<CaptainInboxItem[]> {
+  supersedeOpenL1InboxBySessions(input: C.SupersedeOpenL1InboxInput): Promise<CaptainInboxItem[]> {
     return this.inbox.supersedeOpenL1InboxBySessions(input);
   }
   resolveInboxExternally(
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: ResolveInboxExternallyPatch,
+    patch: C.ResolveInboxExternallyPatch,
   ): Promise<CaptainInboxItem | undefined> {
     return this.inbox.resolveInboxExternally(id, captainId, expectedVersion, patch);
   }
   backfillLegacyUntriagedInbox(
-    options?: LegacyInboxBackfillOptions,
-  ): Promise<LegacyInboxBackfillResult> {
+    options?: C.LegacyInboxBackfillOptions,
+  ): Promise<C.LegacyInboxBackfillResult> {
     return backfillPostgresLegacyUntriagedInbox(
       this.db,
       this.tables,
@@ -494,7 +503,7 @@ export class PostgresCaptainStore implements CaptainStore {
     id: string,
     captainId: string,
     expectedVersion: number,
-    patch: UpdateInboxStatePatch,
+    patch: C.UpdateInboxStatePatch,
   ) {
     return this.inbox.updateInboxState(id, captainId, expectedVersion, patch);
   }
@@ -519,7 +528,7 @@ export class PostgresCaptainStore implements CaptainStore {
   }
 
   // Triage policy memory & digest archive delegations
-  createTriagePolicy(input: CreateTriagePolicyInput) {
+  createTriagePolicy(input: C.CreateTriagePolicyInput) {
     return this.triage.createTriagePolicy(input);
   }
   getTriagePolicy(id: string) {
@@ -536,13 +545,13 @@ export class PostgresCaptainStore implements CaptainStore {
   deleteTriagePolicy(ownerSubject: string, id: string) {
     return this.triage.deleteTriagePolicy(ownerSubject, id);
   }
-  createDigestEntry(input: CreateDigestEntryInput) {
+  createDigestEntry(input: C.CreateDigestEntryInput) {
     return this.triage.createDigestEntry(input);
   }
-  listDigestEntries(filter: ListDigestEntriesFilter) {
+  listDigestEntries(filter: C.ListDigestEntriesFilter) {
     return this.triage.listDigestEntries(filter);
   }
-  countDigestEntries(filter: Omit<ListDigestEntriesFilter, 'limit'>) {
+  countDigestEntries(filter: Omit<C.ListDigestEntriesFilter, 'limit'>) {
     return this.triage.countDigestEntries(filter);
   }
   markDigestEntriesSeen(ownerId: string, captainId?: string) {

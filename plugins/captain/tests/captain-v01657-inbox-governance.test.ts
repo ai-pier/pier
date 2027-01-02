@@ -404,12 +404,13 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
     // -------------------------------------------------------------------------
     // Part 2: captain_inbox_list(matterId) + snooze + REST reopen
     // -------------------------------------------------------------------------
-    const peerTurn1 = adapter.completeTurn(
+    const peerTurn1 = adapter.failTurn(
       peerLead.id,
-      '请确认是否启用方案 A 还是方案 B 处理异步任务重试？\n- 方案 A：指数退避\n- 方案 B：固定间隔',
+      '异步任务重试器执行失败中断，请确认恢复方案。',
       'gov-peer-1',
+      { kind: 'unknown', detail: 'async worker retry failed', retryable: true },
     );
-    await hub.events.queueNative(peerPubId, { type: 'turn.completed', turnId: peerTurn1 });
+    await hub.events.queueNative(peerPubId, { type: 'turn.failed', turnId: peerTurn1 });
     await hub.events.publishNative();
 
     const peerCard1 = await waitForCondition(async () => {
@@ -798,8 +799,12 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
     // Part 4: captain_inbox_batch & REST POST /inbox/batch (itemIds & matterId)
     // -------------------------------------------------------------------------
     const createPeerCard = async (turnKey: string, q: string) => {
-      const turnId = adapter.completeTurn(peerLead.id, q, turnKey);
-      await hub.events.queueNative(peerPubId, { type: 'turn.completed', turnId });
+      const turnId = adapter.failTurn(peerLead.id, q, turnKey, {
+        kind: 'unknown',
+        detail: `batch failure ${turnKey}`,
+        retryable: true,
+      });
+      await hub.events.queueNative(peerPubId, { type: 'turn.failed', turnId });
       await hub.events.publishNative();
       return waitForCondition(async () => {
         const res = await hub.app.inject({
@@ -847,12 +852,13 @@ async function runFullGovernanceSuite(backend: 'sqlite' | 'postgres') {
       '批量测试 3（投递中）：选方案 A 还是方案 B？\n- 方案 A：默认\n- 方案 B：备选',
     );
     const parentBatchKeep = await (async () => {
-      const turnId = adapter.completeTurn(
+      const turnId = adapter.failTurn(
         parentLead.id,
-        '父事项待处理：选方案 A 还是方案 B？\n- 方案 A：保留\n- 方案 B：调整',
+        '父事项执行失败需要处理。',
         'gov-parent-keep',
+        { kind: 'unknown', detail: 'parent task aborted', retryable: true },
       );
-      await hub.events.queueNative(parentPubId, { type: 'turn.completed', turnId });
+      await hub.events.queueNative(parentPubId, { type: 'turn.failed', turnId });
       await hub.events.publishNative();
       return waitForCondition(async () => {
         const res = await hub.app.inject({
@@ -1142,10 +1148,18 @@ async function runGovernanceAclFailClosedSuite(backend: 'sqlite' | 'postgres') {
       ).json() as { matter: { id: string } }
     ).matter.id;
 
-    const turnA1 = adapter.completeTurn(leadA1.id, 'A确认：请确认是否发布？', 'acl-gov-a1');
-    await hub.events.queueNative(pubA1, { type: 'turn.completed', turnId: turnA1 });
-    const turnB = adapter.completeTurn(leadB.id, 'B确认：请确认是否继续？', 'acl-gov-b1');
-    await hub.events.queueNative(pubB, { type: 'turn.completed', turnId: turnB });
+    const turnA1 = adapter.failTurn(leadA1.id, 'A 执行失败中断，需确认。', 'acl-gov-a1', {
+      kind: 'unknown',
+      detail: 'tenant A failure',
+      retryable: true,
+    });
+    await hub.events.queueNative(pubA1, { type: 'turn.failed', turnId: turnA1 });
+    const turnB = adapter.failTurn(leadB.id, 'B 执行失败中断，需确认。', 'acl-gov-b1', {
+      kind: 'unknown',
+      detail: 'tenant B failure',
+      retryable: true,
+    });
+    await hub.events.queueNative(pubB, { type: 'turn.failed', turnId: turnB });
     await hub.events.publishNative();
 
     const itemA1 = await waitForCondition(async () => {

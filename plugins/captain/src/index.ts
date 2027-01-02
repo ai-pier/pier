@@ -9,7 +9,7 @@ import {
 import { registerCaptainCli } from './cli.ts';
 import { CAPTAIN_PLUGIN_ID } from './model.ts';
 import { registerCaptainRoutes } from './routes/index.ts';
-import { CaptainService } from './service.ts';
+import { CaptainService, type CaptainServiceOptions } from './service.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { PostgresCaptainStore } from './store/postgres.ts';
 import { SqliteCaptainStore } from './store/sqlite.ts';
@@ -47,7 +47,9 @@ export const captainSkillBundles: readonly PierPluginSkillBundle[] = [
   },
 ];
 
-export function createCaptainPlugin(): PierPlugin {
+export type CaptainPluginOptions = CaptainServiceOptions;
+
+export function createCaptainPlugin(options?: CaptainPluginOptions): PierPlugin {
   return {
     protocolVersion: pluginProtocolVersion,
     id: CAPTAIN_PLUGIN_ID,
@@ -78,7 +80,7 @@ export function createCaptainPlugin(): PierPlugin {
         store = new SqliteCaptainStore(host.stateDir);
       }
 
-      const service = new CaptainService(host, store);
+      const service = new CaptainService(host, store, options);
 
       // Register generic session automation protection so Captain sessions are never grouped into
       // Matters and never automatically captured by other plugins (e.g. Briefing).
@@ -127,13 +129,15 @@ export * from './inbox-rules.ts';
 export * from './inbox-reconciliation.ts';
 export * from './escalation-card.ts';
 export * from './triage-pipeline.ts';
+export * from './watch-callback-format.ts';
+export * from './watch-callback-coordinator.ts';
 export * from './client.ts';
 export {
   CaptainUpstreamCollector,
   type AttentionEscalationReconcileSummary,
   type CollectorRetryPolicy,
 } from './collector.ts';
-export { CaptainService } from './service.ts';
+export { CaptainService, type CaptainServiceOptions } from './service.ts';
 export { SqliteCaptainStore } from './store/sqlite.ts';
 export { PostgresCaptainStore } from './store/postgres.ts';
 export type {
