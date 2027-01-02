@@ -1,11 +1,6 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  nativeProviderId,
-  providerAllowsAgent,
-  type CreateCatalogSnapshot,
-  type ProviderWireApi,
-} from '@ai-pier/core';
+import { nativeProviderId, type ProviderWireApi } from '@ai-pier/core';
 import type {
   PierHostViewTarget,
   PierQuickConfigSectionContext,
@@ -13,63 +8,25 @@ import type {
   PierWebSlotContexts,
   PierWebSlotMountHandle,
 } from '@ai-pier/core/plugin';
-import { PierClientError, type PierClient } from '@ai-pier/sdk';
+import { PierSelect } from '@ai-pier/react';
 import { usePierPluginHost } from '@ai-pier/react/shell';
+import { PierClientError, type PierClient } from '@ai-pier/sdk';
 import type { RegisteredQuickConfigSection } from '@ai-pier/sdk/plugins';
+import { AgentLogo } from './AgentLogo.tsx';
 import { problem } from './environment.ts';
 import { useLocale } from './i18n.tsx';
 import { hasIconName, Icon } from './Icon.tsx';
 import type { ThemeMode } from './orchestration.ts';
 import { createPluginExecutionPickerMount } from './plugin-execution-picker.tsx';
 import { PluginSlot, usePlugins } from './plugin-host.ts';
+import {
+  buildRuntimeSelectOptions,
+  DEFAULT_VISIBLE_SWITCHABLE_LIMIT,
+  deriveRuntimeRows,
+  partitionRuntimeRows,
+  type RuntimeDefaultRow,
+} from './quick-config-rows.ts';
 import { localizedText } from './useWorkspaceViewPartition.ts';
-
-interface RuntimeProxyChoice {
-  readonly providerId: string;
-  readonly providerLabel: string;
-  readonly wireApi: ProviderWireApi;
-  readonly isDefaultGateway: boolean;
-}
-
-interface RuntimeDefaultRow {
-  readonly agent: string;
-  readonly label: string;
-  readonly activeProviderId: string;
-  readonly activeWireApi?: ProviderWireApi;
-  readonly proxies: readonly RuntimeProxyChoice[];
-}
-
-function deriveRuntimeRows(catalog: CreateCatalogSnapshot): RuntimeDefaultRow[] {
-  const providerById = new Map(catalog.providers.map((p) => [p.id, p]));
-  const rows: RuntimeDefaultRow[] = [];
-  for (const runtime of catalog.runtimes) {
-    if (!runtime.canCreate) continue;
-    const supported = runtime.supportedWireApis ?? [];
-    const proxies: RuntimeProxyChoice[] = [];
-    for (const channel of catalog.channels) {
-      if (channel.agent !== runtime.id || channel.mode !== 'proxy') continue;
-      const profile = providerById.get(channel.providerId);
-      const wireApi = profile?.wireApi;
-      if (!wireApi || !supported.includes(wireApi)) continue;
-      if (!providerAllowsAgent(profile, runtime.id)) continue;
-      proxies.push({
-        providerId: channel.providerId,
-        providerLabel: channel.providerLabel,
-        wireApi,
-        isDefaultGateway: Boolean(channel.isDefaultGateway),
-      });
-    }
-    const activeProxy = proxies.find((item) => item.isDefaultGateway);
-    rows.push({
-      agent: runtime.id,
-      label: runtime.label || runtime.id,
-      activeProviderId: activeProxy?.providerId ?? nativeProviderId,
-      activeWireApi: activeProxy?.wireApi,
-      proxies,
-    });
-  }
-  return rows;
-}
 
 function disposeMountHandle(handle: unknown): void {
   if (typeof handle === 'function') {
@@ -152,7 +109,7 @@ function QuickConfigSectionCard({
       <div className="quick-config-card-head">
         <div className="quick-config-card-title-row">
           <span className="quick-config-card-icon" aria-hidden="true">
-            <Icon name={iconName} size={16} />
+            <Icon name={iconName} size={15} />
           </span>
           <div className="quick-config-card-heading-copy">
             <h2>{title}</h2>
@@ -218,6 +175,7 @@ export function QuickConfigPage({
   const cache = useQueryClient();
   const [pendingAgent, setPendingAgent] = useState<string | null>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
+  const [expandedAllRuntimes, setExpandedAllRuntimes] = useState(false);
 
   const catalogQuery = useQuery({
     queryKey: ['create-catalog'],
@@ -375,33 +333,49 @@ export function QuickConfigPage({
     [host.quickConfigSections, host.version],
   );
 
-  const runtimeRows = useMemo(
-    () => (catalogQuery.data ? deriveRuntimeRows(catalogQuery.data) : []),
+  const partitioned = useMemo(
+    () => partitionRuntimeRows(catalogQuery.data ? deriveRuntimeRows(catalogQuery.data) : []),
     [catalogQuery.data],
   );
+
+  const hasOverflowRuntimes = partitioned.switchable.length > DEFAULT_VISIBLE_SWITCHABLE_LIMIT;
+  const hiddenRuntimeCount = Math.max(
+    0,
+    partitioned.switchable.length - DEFAULT_VISIBLE_SWITCHABLE_LIMIT,
+  );
+  const visibleSwitchableRows = expandedAllRuntimes
+    ? partitioned.switchable
+    : partitioned.switchable.slice(0, DEFAULT_VISIBLE_SWITCHABLE_LIMIT);
 
   const isForbidden =
     !isAdmin ||
     (catalogQuery.error instanceof PierClientError && catalogQuery.error.status === 403);
 
-  const handleSelectGateway = (
-    row: RuntimeDefaultRow,
-    targetProviderId: string | null,
-    targetWireApi?: ProviderWireApi,
-  ) => {
+  const handleSelectGateway = (row: RuntimeDefaultRow, nextValue: string) => {
     if (setDefaultMutation.isPending) return;
-    if (targetProviderId === null) {
+    if (nextValue === nativeProviderId) {
       if (row.activeProviderId === nativeProviderId || !row.activeWireApi) return;
       setDefaultMutation.mutate({ agent: row.agent, wireApi: row.activeWireApi, providerId: null });
       return;
     }
-    if (row.activeProviderId === targetProviderId || !targetWireApi) return;
+    const target = row.proxies.find((proxy) => proxy.providerId === nextValue);
+    if (!target || row.activeProviderId === target.providerId) return;
     setDefaultMutation.mutate({
       agent: row.agent,
-      wireApi: targetWireApi,
-      providerId: targetProviderId,
+      wireApi: target.wireApi,
+      providerId: target.providerId,
     });
   };
+
+  const nativeLabel = pick('原生', 'Native');
+  const nativeOnlySummary =
+    partitioned.nativeOnlyCount > 0
+      ? isEn
+        ? partitioned.nativeOnlyCount === 1
+          ? '1 other runtime uses native channel only'
+          : `${partitioned.nativeOnlyCount} other runtimes use native channel only`
+        : `其余 ${partitioned.nativeOnlyCount} 个运行时仅支持原生通道`
+      : null;
 
   return (
     <main
@@ -427,6 +401,15 @@ export function QuickConfigPage({
         </div>
 
         <div className="quick-config-stack">
+          {visibleSections.map((entry) => (
+            <QuickConfigSectionCard
+              key={entry.key}
+              entry={entry}
+              context={sectionContext}
+              isEn={isEn}
+            />
+          ))}
+
           <section
             className="quick-config-card"
             data-testid="quick-config-new-session-defaults"
@@ -435,14 +418,14 @@ export function QuickConfigPage({
             <div className="quick-config-card-head">
               <div className="quick-config-card-title-row">
                 <span className="quick-config-card-icon" aria-hidden="true">
-                  <Icon name="sliders" size={16} />
+                  <Icon name="sliders" size={15} />
                 </span>
                 <div className="quick-config-card-heading-copy">
                   <h2>{pick('新建会话默认', 'New Session Defaults')}</h2>
                   <p className="quick-config-card-summary">
                     {pick(
-                      '为各运行时选择新建会话时默认使用的模型通道',
-                      'Choose the default gateway for new sessions per runtime',
+                      '为各运行时选择新建会话默认通道',
+                      'Choose the default gateway per runtime',
                     )}
                   </p>
                 </div>
@@ -456,7 +439,7 @@ export function QuickConfigPage({
                     onClick={onOpenProviders}
                   >
                     <Icon name="gateway" size={14} />
-                    <span>{pick('管理全部通道', 'Manage all gateways')}</span>
+                    <span>{pick('管理通道', 'Manage gateways')}</span>
                   </button>
                 </div>
               )}
@@ -485,80 +468,82 @@ export function QuickConfigPage({
                     {pick('重试', 'Retry')}
                   </button>
                 </div>
-              ) : runtimeRows.length === 0 ? (
+              ) : partitioned.totalCount === 0 ? (
                 <p className="quick-config-status" role="status">
                   {pick(
                     '当前设备尚未检测到可新建会话的运行时。',
                     'No runtimes supporting new sessions were detected on this device.',
                   )}
                 </p>
+              ) : partitioned.switchable.length === 0 ? (
+                <p
+                  className="quick-config-status"
+                  role="status"
+                  data-testid="quick-config-all-native-status"
+                >
+                  {pick(
+                    '当前所有已检出运行时均使用原生通道',
+                    'All detected runtimes currently use native channel only',
+                  )}
+                </p>
               ) : (
-                <div className="quick-config-runtime-list">
-                  {runtimeRows.map((row) => {
-                    const rowBusy = pendingAgent === row.agent || setDefaultMutation.isPending;
-                    return (
-                      <div
-                        key={row.agent}
-                        className="quick-config-runtime-row"
-                        data-testid={`quick-config-runtime-${row.agent}`}
-                      >
-                        <div className="quick-config-runtime-meta">
-                          <span className="quick-config-runtime-name">{row.label}</span>
-                        </div>
-                        {row.proxies.length === 0 ? (
-                          <span
-                            className="quick-config-native-only-pill"
-                            data-testid={`quick-config-native-only-${row.agent}`}
-                          >
-                            {pick('仅原生', 'Native only')}
-                          </span>
-                        ) : (
-                          <div
-                            className="quick-config-segmented"
-                            role="radiogroup"
-                            aria-label={row.label}
-                          >
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={row.activeProviderId === nativeProviderId}
-                              className={
-                                'quick-config-segment-btn' +
-                                (row.activeProviderId === nativeProviderId ? ' is-active' : '')
-                              }
-                              data-testid={`quick-config-choice-${row.agent}-native`}
-                              disabled={rowBusy}
-                              onClick={() => handleSelectGateway(row, null)}
-                            >
-                              {pick('原生', 'Native')}
-                            </button>
-                            {row.proxies.map((proxy) => {
-                              const active = row.activeProviderId === proxy.providerId;
-                              return (
-                                <button
-                                  key={proxy.providerId}
-                                  type="button"
-                                  role="radio"
-                                  aria-checked={active}
-                                  className={
-                                    'quick-config-segment-btn' + (active ? ' is-active' : '')
-                                  }
-                                  data-testid={`quick-config-choice-${row.agent}-${proxy.providerId}`}
-                                  disabled={rowBusy}
-                                  onClick={() =>
-                                    handleSelectGateway(row, proxy.providerId, proxy.wireApi)
-                                  }
-                                >
-                                  {proxy.providerLabel}
-                                </button>
-                              );
-                            })}
+                <>
+                  <div
+                    className="quick-config-runtime-list"
+                    data-testid="quick-config-runtime-list"
+                  >
+                    {visibleSwitchableRows.map((row) => {
+                      const rowBusy = pendingAgent === row.agent || setDefaultMutation.isPending;
+                      return (
+                        <div
+                          key={row.agent}
+                          className="quick-config-runtime-row"
+                          data-testid={`quick-config-runtime-${row.agent}`}
+                        >
+                          <div className="quick-config-runtime-meta">
+                            <AgentLogo agent={row.agent} label={row.label} size="sm" decorative />
+                            <span className="quick-config-runtime-name">{row.label}</span>
                           </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                          <div className="quick-config-runtime-control">
+                            <PierSelect
+                              variant="compact"
+                              align="end"
+                              value={row.activeProviderId}
+                              options={buildRuntimeSelectOptions(row, nativeLabel)}
+                              onChange={(nextValue) => handleSelectGateway(row, nextValue)}
+                              disabled={rowBusy}
+                              ariaLabel={row.label}
+                              title={pick(`${row.label} 默认通道`, `${row.label} default gateway`)}
+                              locale={locale}
+                              theme={theme}
+                              testId={`quick-config-select-${row.agent}`}
+                              className="quick-config-select-trigger"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {hasOverflowRuntimes && (
+                    <div className="quick-config-expand-row">
+                      <button
+                        type="button"
+                        className="quick-config-expand-btn"
+                        aria-expanded={expandedAllRuntimes}
+                        data-testid="quick-config-runtime-expand-toggle"
+                        onClick={() => setExpandedAllRuntimes((prev) => !prev)}
+                      >
+                        {expandedAllRuntimes
+                          ? pick('收起 ▴', 'Show less ▴')
+                          : pick(
+                              `展开更多 (${hiddenRuntimeCount}) ▾`,
+                              `Show more (${hiddenRuntimeCount}) ▾`,
+                            )}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
 
               {switchError && (
@@ -567,26 +552,27 @@ export function QuickConfigPage({
                 </div>
               )}
 
-              <p className="quick-config-footnote">
-                <Icon name="info" size={14} />
-                <span>
+              <div className="quick-config-footnotes">
+                {partitioned.switchable.length > 0 && nativeOnlySummary && (
+                  <p
+                    className="quick-config-footnote-line"
+                    data-testid="quick-config-native-only-summary"
+                  >
+                    {nativeOnlySummary}
+                  </p>
+                )}
+                <p
+                  className="quick-config-footnote-line"
+                  data-testid="quick-config-defaults-footnote"
+                >
                   {pick(
-                    '仅影响在 AI Pier 中新建的会话，不修改已有会话，也不改动你本机终端的原生配置。',
-                    'Only affects new sessions created in AI Pier. Existing sessions and your local terminal config remain untouched.',
+                    '仅影响 AI Pier 新建会话，不改动老会话与本机终端配置',
+                    'Only affects new AI Pier sessions; existing sessions and local terminal configs stay untouched',
                   )}
-                </span>
-              </p>
+                </p>
+              </div>
             </div>
           </section>
-
-          {visibleSections.map((entry) => (
-            <QuickConfigSectionCard
-              key={entry.key}
-              entry={entry}
-              context={sectionContext}
-              isEn={isEn}
-            />
-          ))}
         </div>
       </div>
     </main>

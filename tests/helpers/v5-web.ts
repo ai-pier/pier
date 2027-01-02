@@ -108,7 +108,13 @@ export async function quick(page: Page, mobile: boolean, captain: boolean) {
     );
     await page.getByTestId('mobile-tab-quick-config').tap();
   } else await page.getByTestId('nav-quick-config-btn').click();
-  await page.getByTestId('quick-config-runtime-codex').waitFor();
+  await page.getByTestId('quick-config-new-session-defaults').waitFor();
+  await page
+    .locator(
+      '[data-testid="quick-config-runtime-list"], [data-testid="quick-config-all-native-status"]',
+    )
+    .first()
+    .waitFor();
   assert.doesNotMatch(
     await page.getByTestId('quick-config-page').innerText(),
     /openai-responses|anthropic-messages|wireApi/i,

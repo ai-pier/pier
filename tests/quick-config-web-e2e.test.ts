@@ -3,14 +3,17 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test, { after, before } from 'node:test';
-import { chromium, type Browser, type Page } from 'playwright';
+import { chromium, type Browser, type Locator, type Page } from 'playwright';
 import { SendJournal } from '../apps/daemon/src/journal.ts';
 import { ProviderStore } from '../apps/daemon/src/provider-store.ts';
 import { buildServer } from '../apps/daemon/src/server.ts';
-import type { Adapter, Message, NativeSession } from '../packages/core/src/index.ts';
+import type { Adapter, Message, NativeSession, ReplyModels } from '../packages/core/src/index.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { createMattersPlugin } from '../plugins/matters/src/index.ts';
+import { pickPierSelectOption, readPierSelectValue } from './helpers/pier-select.ts';
 
 const SCREENSHOT_DIR = process.env.QUICK_CONFIG_SCREENSHOT_DIR || resolve('dist/quick-config-qa');
+const STRESS_SHOT_DIR = process.env.PIER_QC_SHOT_DIR || join(tmpdir(), 'pier-qc-shots');
 
 const sessions: NativeSession[] = [
   {
@@ -30,6 +33,7 @@ const messages: Message[] = [
 function makeAdapter(
   agent: string,
   supportedWireApis?: readonly ('openai-responses' | 'anthropic-messages' | 'openai-chat')[],
+  models?: ReplyModels,
 ): Adapter {
   const lookup = async (id: string) => {
     const record = sessions.find((session) => session.nativeId === id);
@@ -53,6 +57,11 @@ function makeAdapter(
     async send() {
       assert.fail('Unexpected send');
     },
+    ...(models && {
+      async createModels() {
+        return models;
+      },
+    }),
   };
 }
 
@@ -60,6 +69,7 @@ let browser: Browser;
 
 before(async () => {
   await mkdir(SCREENSHOT_DIR, { recursive: true });
+  await mkdir(STRESS_SHOT_DIR, { recursive: true });
   browser = await chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE,
   });
@@ -76,6 +86,7 @@ async function newPage(
 ): Promise<Page> {
   const context = await browser.newContext({
     locale: 'zh-CN',
+    colorScheme: theme,
     viewport,
     hasTouch: mobile,
   });
@@ -94,7 +105,47 @@ async function overflowPx(page: Page): Promise<number> {
   });
 }
 
-test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session default switching persists, zero wireApi jargon, zero empty banner height', async () => {
+async function assertCardHeaderNoWrap(card: Locator, label: string): Promise<void> {
+  const metrics = await card.evaluate((el) => {
+    const head = el.querySelector('.quick-config-card-head');
+    const titleRow = head?.querySelector('.quick-config-card-title-row');
+    const actions = head?.querySelector('.quick-config-card-actions');
+    if (!head || !titleRow || !actions) return null;
+    const headRect = head.getBoundingClientRect();
+    const titleRect = titleRow.getBoundingClientRect();
+    const actionsRect = actions.getBoundingClientRect();
+    const actionBtn = actions.querySelector<HTMLElement>('.quick-config-action-btn');
+    const actionBtnRect = actionBtn?.getBoundingClientRect();
+    return {
+      headRight: headRect.right,
+      titleTop: titleRect.top,
+      titleBottom: titleRect.bottom,
+      titleRight: titleRect.right,
+      actionsLeft: actionsRect.left,
+      actionsRight: actionsRect.right,
+      actionsTop: actionsRect.top,
+      actionsBottom: actionsRect.bottom,
+      actionBtnHeight: actionBtnRect?.height ?? 0,
+    };
+  });
+  assert.ok(metrics, `${label}: missing card header elements`);
+  assert.ok(
+    metrics.actionsLeft >= metrics.titleRight - 1,
+    `${label}: actions wrapped under title row (${JSON.stringify(metrics)})`,
+  );
+  assert.ok(
+    metrics.actionsRight <= metrics.headRight + 1,
+    `${label}: actions overflowed card header (${JSON.stringify(metrics)})`,
+  );
+  if (metrics.actionBtnHeight > 0) {
+    assert.ok(
+      metrics.actionBtnHeight <= 36,
+      `${label}: header action button wrapped multi-line (${metrics.actionBtnHeight}px)`,
+    );
+  }
+}
+
+test('Quick Config 0-plugin mode: hides native-only rows, PierSelect persists gateway switch, zero wireApi jargon, zero empty banner height', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-qc-zero-'));
   let server: Awaited<ReturnType<typeof buildServer>> | undefined;
   try {
@@ -137,7 +188,7 @@ test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session defau
     const base = await server.listen({ host: '127.0.0.1', port: 0 });
     const url = `${base}/#token=${encodeURIComponent(journal.token)}`;
 
-    // 1. Desktop 1280x800 light: navigate via rail button, switch defaults, reload to prove persistence
+    // 1. Desktop 1280x800 light: navigate via rail button, switch defaults via PierSelect, reload to prove persistence
     const desktopLight = await newPage({ width: 1280, height: 800 }, 'light');
     try {
       await desktopLight.goto(url);
@@ -146,7 +197,23 @@ test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session defau
       await navBtn.click();
       await desktopLight.getByTestId('quick-config-page').waitFor();
       await desktopLight.getByTestId('quick-config-runtime-codex').waitFor();
-      await desktopLight.getByTestId('quick-config-native-only-local-cli').waitFor();
+      await desktopLight.getByTestId('quick-config-runtime-claude').waitFor();
+
+      // Native-only runtime is hidden from rows and summarized at card bottom
+      assert.equal(await desktopLight.getByTestId('quick-config-runtime-local-cli').count(), 0);
+      assert.equal(
+        await desktopLight.locator('[data-testid^="quick-config-native-only-"]').count(),
+        1,
+      );
+      assert.equal(
+        (await desktopLight.getByTestId('quick-config-native-only-summary').innerText()).trim(),
+        '其余 1 个运行时仅支持原生通道',
+      );
+      assert.equal(
+        await desktopLight.locator('select').count(),
+        0,
+        'must not render native <select>',
+      );
 
       // Empty banner slot must take 0px height and no visible border
       const bannerBox = await desktopLight
@@ -172,20 +239,23 @@ test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session defau
       );
       assert.equal(pageText.includes('openai-chat'), false, 'must not expose openai-chat');
 
-      // Switch Codex default to gateway-alpha and verify PUT + reload persistence
+      // Switch Codex default to gateway-alpha via PierSelect and verify PUT + reload persistence
+      const codexSelect = desktopLight.getByTestId('quick-config-select-codex');
+      assert.equal(await readPierSelectValue(codexSelect), 'native');
+
       const putReqPromise = desktopLight.waitForRequest(
         (req) =>
           req.method() === 'PUT' && req.url().includes('/api/providers/defaults/openai-responses'),
       );
-      await desktopLight.getByTestId('quick-config-choice-codex-gateway-alpha').click();
+      await pickPierSelectOption(desktopLight, codexSelect, 'gateway-alpha');
       const putReq = await putReqPromise;
       assert.deepEqual(putReq.postDataJSON(), { providerId: 'gateway-alpha' });
       await desktopLight
         .locator(
-          '[data-testid="quick-config-choice-codex-gateway-alpha"][aria-checked="true"]:not(:disabled)',
+          '[data-testid="quick-config-select-codex"][data-value="gateway-alpha"]:not(:disabled)',
         )
         .waitFor();
-      await desktopLight.waitForTimeout(200);
+      await desktopLight.waitForTimeout(150);
 
       assert.equal(await overflowPx(desktopLight), 0, 'desktop light overflow');
       await desktopLight.evaluate(() => document.fonts.ready);
@@ -197,7 +267,7 @@ test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session defau
       await desktopLight.reload();
       await desktopLight.getByTestId('quick-config-page').waitFor();
       await desktopLight
-        .locator('[data-testid="quick-config-choice-codex-gateway-alpha"][aria-checked="true"]')
+        .locator('[data-testid="quick-config-select-codex"][data-value="gateway-alpha"]')
         .waitFor();
 
       // Switch back to Native and verify providerId: null
@@ -205,11 +275,11 @@ test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session defau
         (req) =>
           req.method() === 'PUT' && req.url().includes('/api/providers/defaults/openai-responses'),
       );
-      await desktopLight.getByTestId('quick-config-choice-codex-native').click();
+      await pickPierSelectOption(desktopLight, codexSelect, 'native');
       const resetReq = await resetReqPromise;
       assert.deepEqual(resetReq.postDataJSON(), { providerId: null });
       await desktopLight
-        .locator('[data-testid="quick-config-choice-codex-native"][aria-checked="true"]')
+        .locator('[data-testid="quick-config-select-codex"][data-value="native"]:not(:disabled)')
         .waitFor();
     } finally {
       await desktopLight.context().close();
@@ -259,7 +329,7 @@ test('Quick Config 0-plugin mode: desktop/mobile light & dark, new-session defau
   }
 });
 
-test('Quick Config generic plugin mode: quick-config.banner, order-sorted sections, collapse toggle, and openPluginSettings direct navigation', async () => {
+test('Quick Config generic plugin mode: plugin sections render above defaults, all-native state shows compact line, order/collapse/settings work', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'pier-qc-plugin-'));
   let server: Awaited<ReturnType<typeof buildServer>> | undefined;
   try {
@@ -362,6 +432,25 @@ test('Quick Config generic plugin mode: quick-config.banner, order-sorted sectio
       await page.goto(`${base}/?view=quick-config#token=${encodeURIComponent(journal.token)}`);
       await page.getByTestId('mock-qc-banner').waitFor();
       await page.getByTestId('mock-qc-alpha-body').waitFor();
+      await page.getByTestId('quick-config-all-native-status').waitFor();
+
+      assert.equal(
+        (await page.getByTestId('quick-config-all-native-status').innerText()).trim(),
+        '当前所有已检出运行时均使用原生通道',
+      );
+      await page.getByTestId('quick-config-manage-providers').waitFor();
+
+      // Plugin sections appear above New Session Defaults
+      const alphaTop = await page
+        .getByTestId('quick-config-section-mock-qc-plugin-alpha-section')
+        .evaluate((el) => el.getBoundingClientRect().top);
+      const defaultsTop = await page
+        .getByTestId('quick-config-new-session-defaults')
+        .evaluate((el) => el.getBoundingClientRect().top);
+      assert.ok(
+        alphaTop < defaultsTop,
+        `expected plugin section (${alphaTop}) above defaults (${defaultsTop})`,
+      );
 
       // Verify order sorting: alpha-section (order 200) renders before beta-section (order 350)
       const sectionOrder = await page
@@ -394,6 +483,357 @@ test('Quick Config generic plugin mode: quick-config.banner, order-sorted sectio
       await page.goto(`${base}/?view=settings#token=${encodeURIComponent(journal.token)}`);
       await page.getByTestId('settings-plugin-shortcut-mock-qc-plugin').click();
       await page.getByTestId('mock-qc-plugin-settings').waitFor();
+    } finally {
+      await page.context().close();
+    }
+  } finally {
+    await server?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Quick Config stress 4-quadrant QA: Matters top-first, 3 switchable x 5 long gateways + 4 native-only, 6 real Chromium screenshots', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-qc-stress-'));
+  let server: Awaited<ReturnType<typeof buildServer>> | undefined;
+  try {
+    const providerStore = new ProviderStore(dir, {});
+    const openaiGateways = [
+      ['oa-enterprise-flash', 'DeepSeek V4.1 Flash × Codex Responses Gateway Enterprise'],
+      ['oa-primary-pool', 'Cloud Proxy Gateway · Primary Production Pool'],
+      ['oa-backup-relay', 'Backup Workspace Relay · High-Throughput Channel'],
+      ['oa-edge-mesh', 'Edge Inference Mesh · Multi-Region Low-Latency Route'],
+      ['oa-sandbox-pool', 'Dedicated Sandbox Cluster · Overflow Capacity Pool'],
+    ] as const;
+    const anthropicGateways = [
+      ['an-enterprise-relay', 'Anthropic Enterprise Relay · Primary Production Pool'],
+      ['an-secondary-pool', 'Cloud Proxy Gateway · Secondary High-Throughput Channel'],
+      ['an-bridge-mesh', 'Multi-Region Workspace Bridge · Low-Latency Cluster'],
+      ['an-coding-route', 'Dedicated Coding Mesh · Long-Context Enterprise Route'],
+      ['an-backup-relay', 'Backup Workspace Relay · Overflow Capacity Channel'],
+    ] as const;
+    const chatGateways = [
+      ['ch-global-prod', 'Global Chat Completions Gateway · Production Pool'],
+      ['ch-fast-stream', 'Cloud Proxy Gateway · Ultra-Fast Streaming Channel'],
+      ['ch-backup-mesh', 'Backup Workspace Relay · Cross-Region Mesh Route'],
+      ['ch-enterprise-hub', 'Enterprise Inference Hub · High-Throughput Pool'],
+      ['ch-eval-cluster', 'Dedicated Evaluation Cluster · Isolated Route'],
+    ] as const;
+
+    for (const [id, label] of openaiGateways) {
+      providerStore.upsert({
+        id,
+        label,
+        wireApi: 'openai-responses',
+        baseUrl: `https://${id}.example.test/v1`,
+        apiKey: `key-${id}`,
+      });
+    }
+    for (const [id, label] of anthropicGateways) {
+      providerStore.upsert({
+        id,
+        label,
+        wireApi: 'anthropic-messages',
+        baseUrl: `https://${id}.example.test/v1`,
+        apiKey: `key-${id}`,
+      });
+    }
+    for (const [id, label] of chatGateways) {
+      providerStore.upsert({
+        id,
+        label,
+        wireApi: 'openai-chat',
+        baseUrl: `https://${id}.example.test/v1`,
+        apiKey: `key-${id}`,
+      });
+    }
+    providerStore.setDefault('oa-enterprise-flash');
+
+    const basicModels: ReplyModels = {
+      controls: { model: true, effort: true },
+      models: [
+        {
+          id: 'default-pro',
+          name: 'Default Pro',
+          isDefault: true,
+          acceptsImages: true,
+          efforts: [{ id: 'high', description: '高' }],
+        },
+      ],
+    };
+
+    const service = new PierService(
+      [
+        {
+          adapter: makeAdapter('codex', ['openai-responses'], basicModels),
+          label: 'Codex',
+          source: 'stress-codex',
+        },
+        {
+          adapter: makeAdapter('claude', ['anthropic-messages'], basicModels),
+          label: 'Claude Code',
+          source: 'stress-claude',
+        },
+        {
+          adapter: makeAdapter('gemini', ['openai-chat'], basicModels),
+          label: 'Gemini CLI',
+          source: 'stress-gemini',
+        },
+        { adapter: makeAdapter('opencode'), label: 'OpenCode', source: 'stress-opencode' },
+        { adapter: makeAdapter('aider'), label: 'Aider CLI', source: 'stress-aider' },
+        { adapter: makeAdapter('goose'), label: 'Goose', source: 'stress-goose' },
+        { adapter: makeAdapter('local-cli'), label: 'Local CLI', source: 'stress-local' },
+      ],
+      () => true,
+    );
+
+    const journal = new SendJournal(dir);
+    server = buildServer({
+      service,
+      journal,
+      providers: providerStore,
+      webRoot: resolve('apps/web/dist'),
+      plugins: [createMattersPlugin()],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+    const url = `${base}/?view=quick-config#token=${encodeURIComponent(journal.token)}`;
+
+    const verifyStressInvariants = async (page: Page, label: string) => {
+      const collabCard = page.getByTestId('quick-config-section-matters-collaboration-recipes');
+      const defaultsCard = page.getByTestId('quick-config-new-session-defaults');
+      await collabCard.waitFor();
+      await defaultsCard.waitFor();
+      await page.getByTestId('collaboration-recipes-section').waitFor();
+      await page.getByTestId('quick-config-runtime-codex').waitFor();
+
+      // Collaboration section must appear above New Session Defaults
+      const [collabTop, defaultsTop] = await Promise.all([
+        collabCard.evaluate((el) => el.getBoundingClientRect().top),
+        defaultsCard.evaluate((el) => el.getBoundingClientRect().top),
+      ]);
+      assert.ok(
+        collabTop < defaultsTop,
+        `${label}: expected collaboration card (${collabTop}) above defaults card (${defaultsTop})`,
+      );
+
+      // 4 native-only runtimes take 0 rows and are summarized in one bottom line
+      const rowAgents = await page
+        .locator('[data-testid^="quick-config-runtime-"]')
+        .evaluateAll((els) =>
+          els
+            .map((el) => el.getAttribute('data-testid'))
+            .filter(
+              (id): id is string =>
+                Boolean(id) &&
+                id !== 'quick-config-runtime-list' &&
+                id !== 'quick-config-runtime-expand-toggle',
+            ),
+        );
+      assert.deepEqual(rowAgents, [
+        'quick-config-runtime-codex',
+        'quick-config-runtime-claude',
+        'quick-config-runtime-gemini',
+      ]);
+      assert.equal(
+        (await page.getByTestId('quick-config-native-only-summary').innerText()).trim(),
+        '其余 4 个运行时仅支持原生通道',
+      );
+      assert.equal(
+        (await page.getByTestId('quick-config-defaults-footnote').innerText()).trim(),
+        '仅影响 AI Pier 新建会话，不改动老会话与本机终端配置',
+      );
+
+      // Every runtime row stays compact single-row (<= 56px)
+      const rowHeights = await page
+        .locator('.quick-config-runtime-row')
+        .evaluateAll((els) => els.map((el) => Math.round(el.getBoundingClientRect().height)));
+      assert.equal(rowHeights.length, 3);
+      for (const h of rowHeights) {
+        assert.ok(h <= 56, `${label}: runtime row height ${h}px exceeds 56px`);
+      }
+
+      await assertCardHeaderNoWrap(collabCard, `${label} collab-header`);
+      await assertCardHeaderNoWrap(defaultsCard, `${label} defaults-header`);
+      assert.equal(await page.locator('select').count(), 0, `${label}: zero native <select>`);
+      assert.equal(await overflowPx(page), 0, `${label}: zero horizontal overflow`);
+    };
+
+    // 1. Mobile 390x844 Light & Dark: first screen + bottom sheet open (4 shots)
+    for (const theme of ['light', 'dark'] as const) {
+      const mobile = await newPage({ width: 390, height: 844 }, theme, true);
+      const errors: string[] = [];
+      mobile.on('pageerror', (err) => errors.push(err.message));
+      mobile.on('console', (msg) => {
+        if (msg.type() === 'error' && !msg.text().includes('status of 404')) {
+          errors.push(msg.text());
+        }
+      });
+      try {
+        await mobile.goto(url);
+        await verifyStressInvariants(mobile, `mobile-${theme}`);
+        await mobile.evaluate(() => document.fonts.ready);
+        await mobile.screenshot({
+          path: join(STRESS_SHOT_DIR, `qc-mobile-390-${theme}-first-screen.png`),
+          animations: 'disabled',
+        });
+
+        // Open PierSelect bottom sheet for Codex (5 long gateways + Native)
+        const codexSelect = mobile.getByTestId('quick-config-select-codex');
+        await codexSelect.scrollIntoViewIfNeeded();
+        await codexSelect.click();
+        const sheet = mobile.getByTestId('quick-config-select-codex-sheet');
+        await sheet.waitFor({ state: 'visible' });
+        assert.equal(await sheet.locator('[role="option"]').count(), 6);
+        assert.equal(await overflowPx(mobile), 0, `mobile-${theme}-sheet overflow`);
+        await mobile.evaluate(() => document.fonts.ready);
+        await mobile.screenshot({
+          path: join(STRESS_SHOT_DIR, `qc-mobile-390-${theme}-sheet-open.png`),
+          animations: 'disabled',
+        });
+
+        await sheet.getByTestId('pier-select-sheet-close').click();
+        await sheet.waitFor({ state: 'detached' });
+        assert.deepEqual(errors, []);
+      } finally {
+        await mobile.context().close();
+      }
+    }
+
+    // 2. Desktop 1280x800 Light: first screen + dropdown open
+    const desktopLight = await newPage({ width: 1280, height: 800 }, 'light');
+    try {
+      await desktopLight.goto(url);
+      await verifyStressInvariants(desktopLight, 'desktop-light');
+      const codexSelect = desktopLight.getByTestId('quick-config-select-codex');
+      await codexSelect.click();
+      const popover = desktopLight.getByTestId('quick-config-select-codex-popover');
+      await popover.waitFor({ state: 'visible' });
+      assert.equal(await popover.locator('[role="option"]').count(), 6);
+      assert.equal(await overflowPx(desktopLight), 0, 'desktop-light dropdown overflow');
+      await desktopLight.evaluate(() => document.fonts.ready);
+      await desktopLight.screenshot({
+        path: join(STRESS_SHOT_DIR, 'qc-desktop-1280-light-dropdown.png'),
+        animations: 'disabled',
+      });
+    } finally {
+      await desktopLight.context().close();
+    }
+
+    // 3. Desktop 1280x800 Dark: first screen
+    const desktopDark = await newPage({ width: 1280, height: 800 }, 'dark');
+    try {
+      await desktopDark.goto(url);
+      await verifyStressInvariants(desktopDark, 'desktop-dark');
+      await desktopDark.evaluate(() => document.fonts.ready);
+      await desktopDark.screenshot({
+        path: join(STRESS_SHOT_DIR, 'qc-desktop-1280-dark-first-screen.png'),
+        animations: 'disabled',
+      });
+    } finally {
+      await desktopDark.context().close();
+    }
+  } finally {
+    await server?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Quick Config >4 switchable runtimes: stably promotes active proxy rows first, collapses to 4 rows, and expands/collapses cleanly', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-qc-collapse-'));
+  let server: Awaited<ReturnType<typeof buildServer>> | undefined;
+  try {
+    const providerStore = new ProviderStore(dir, {});
+    providerStore.upsert({
+      id: 'gw-responses',
+      label: 'Responses Gateway',
+      wireApi: 'openai-responses',
+      baseUrl: 'https://resp.example.test/v1',
+      apiKey: 'test-key-1',
+    });
+    providerStore.upsert({
+      id: 'gw-anthropic-active',
+      label: 'Anthropic Active Gateway',
+      wireApi: 'anthropic-messages',
+      baseUrl: 'https://anth.example.test/v1',
+      apiKey: 'test-key-2',
+    });
+    // Only the 5th registered runtime uses anthropic-messages so it should be promoted to row 1
+    providerStore.setDefault('gw-anthropic-active');
+
+    const service = new PierService(
+      [
+        {
+          adapter: makeAdapter('rt-alpha', ['openai-responses']),
+          label: 'Alpha Runtime',
+          source: 'c-1',
+        },
+        {
+          adapter: makeAdapter('rt-beta', ['openai-responses']),
+          label: 'Beta Runtime',
+          source: 'c-2',
+        },
+        {
+          adapter: makeAdapter('rt-gamma', ['openai-responses']),
+          label: 'Gamma Runtime',
+          source: 'c-3',
+        },
+        {
+          adapter: makeAdapter('rt-delta', ['openai-responses']),
+          label: 'Delta Runtime',
+          source: 'c-4',
+        },
+        {
+          adapter: makeAdapter('rt-epsilon', ['anthropic-messages']),
+          label: 'Epsilon Runtime',
+          source: 'c-5',
+        },
+      ],
+      () => true,
+    );
+    const journal = new SendJournal(dir);
+    server = buildServer({
+      service,
+      journal,
+      providers: providerStore,
+      webRoot: resolve('apps/web/dist'),
+      plugins: [],
+    });
+    const base = await server.listen({ host: '127.0.0.1', port: 0 });
+
+    const page = await newPage({ width: 390, height: 844 }, 'light', true);
+    try {
+      await page.goto(`${base}/?view=quick-config#token=${encodeURIComponent(journal.token)}`);
+      await page.getByTestId('quick-config-runtime-rt-epsilon').waitFor();
+
+      const readVisibleRowAgents = () =>
+        page
+          .locator('.quick-config-runtime-row')
+          .evaluateAll((els) => els.map((el) => el.getAttribute('data-testid')));
+
+      // Default collapsed to 4 rows with active non-native runtime promoted to top
+      assert.deepEqual(await readVisibleRowAgents(), [
+        'quick-config-runtime-rt-epsilon',
+        'quick-config-runtime-rt-alpha',
+        'quick-config-runtime-rt-beta',
+        'quick-config-runtime-rt-gamma',
+      ]);
+      const toggleBtn = page.getByTestId('quick-config-runtime-expand-toggle');
+      assert.equal((await toggleBtn.innerText()).trim(), '展开更多 (1) ▾');
+
+      // Expand reveals the 5th runtime
+      await toggleBtn.click();
+      assert.deepEqual(await readVisibleRowAgents(), [
+        'quick-config-runtime-rt-epsilon',
+        'quick-config-runtime-rt-alpha',
+        'quick-config-runtime-rt-beta',
+        'quick-config-runtime-rt-gamma',
+        'quick-config-runtime-rt-delta',
+      ]);
+      assert.equal((await toggleBtn.innerText()).trim(), '收起 ▴');
+
+      // Collapse returns to 4 rows
+      await toggleBtn.click();
+      assert.equal((await readVisibleRowAgents()).length, 4);
+      assert.equal((await toggleBtn.innerText()).trim(), '展开更多 (1) ▾');
     } finally {
       await page.context().close();
     }
