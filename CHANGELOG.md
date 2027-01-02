@@ -7,6 +7,24 @@ All notable user-facing changes to open-source **AI Pier** (`@ai-pier/*`) are do
 
 ---
 
+## v0.16.60 (2027-01-02)
+
+### Added
+
+- **Captain Unified First-Level Watch Callbacks & Self-Raised Inbox (`@ai-pier/plugin-captain`, opt-in experimental plugin)**: Extended Captain's proxy coverage to both non-muted Matter coordinators (`matter_lead`) and standalone sessions (never bypassing into child worker sessions), delivering compact `<pier-captain-watch-events>` wakeups with live-chat anti-noise (`readCursors`), echo suppression, and Owner ACL enforcement. Added `captain_inbox_create` across MCP, REST, and CLI so Captain can raise actionable cards on demand with safe clickable HTTPS links (`LinkedText`), in-place message jump (`HostSessionMountHandle.scrollToMessage`), and silent dismiss.
+- **Structured Daily Log Disposal Ledger (`@ai-pier/plugin-captain`)**: Extended `captain_digest_archive` symmetrically across SQLite and PostgreSQL (Migration v8, backward-compatible fallback to `auto`) with `actor`, `action`, `basis`, and `outcome` across all disposal write paths (user decisions, Captain dispatches, inbox governance/card creation, matter/handover ops, and automatic stream collection). Redesigned the **Today's Log** tray with a 2-tab switcher (**Disposals** by default | **All Activity (N)**), `HH:mm` timestamps, distinct actor/action badges, full 2-line preview, in-place expansion with clickable safe links, and an on-demand **View Session** action.
+
+### Changed
+
+- **Captain L0-Only Direct Escalation & Simplified 2-Capsule Dock**: Removed regex text-to-decision guessing from Captain's triage analyzer so passive direct cards in **Needs You** are strictly limited to deterministic L0 physical blockers (`approval`, `input`, `escalation`, `failed`), routing non-L0 completions to Captain first. Simplified the Captain composer dock to two capsules (**Needs You** + **Today's Log**).
+- **Minimal Quick Config Layout**: Reordered **Quick Config** to put plugin sections (such as Collaboration Recipes) first, folded native-only runtimes into a single faint footer summary, replaced segmented channel switches with compact single-row `PierSelect` dropdowns (`390px` bottom sheets on mobile), folded `>4` switchable runtimes by default, and prevented header action buttons from wrapping.
+
+### Fixed
+
+- **Mobile/PWA Dropped Refresh-Cookie Session Loss**: Fixed a delayed 30-minute sign-out when a mobile browser drops the `Set-Cookie` header of a rotated refresh token by caching ephemeral grace-window refresh tokens to re-emit `Set-Cookie` on replay, and adding persistent `refresh_confirmed` tracking (SQLite + PostgreSQL Migration v28) so unconfirmed rotations recover safely across mobile sleep or daemon restarts while confirmed stale rotations remain strictly rejected (`401`).
+
+---
+
 ## v0.16.59 (2027-01-02)
 
 ### Added
