@@ -56,6 +56,21 @@ export function buildWebSessionsMigration(
   };
 }
 
+export function buildWebSessionsRefreshConfirmedMigration(
+  resolveTable: (rawSchema: string) => string,
+): PostgresMigration {
+  return {
+    version: 28,
+    name: '028_web_sessions_refresh_confirmed',
+    statements(rawSchema: string): readonly string[] {
+      const table = resolveTable(rawSchema);
+      return [
+        `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS refresh_confirmed BOOLEAN NOT NULL DEFAULT TRUE`,
+      ];
+    },
+  };
+}
+
 export class PostgresWebSessionStore implements WebSessionStore {
   private readonly runner: PgRunner;
   private readonly tables: PostgresTableNames;
@@ -81,8 +96,8 @@ export class PostgresWebSessionStore implements WebSessionStore {
            id, refresh_digest, prev_refresh_digest, prev_grace_until,
            access_digest, prev_access_digest, prev_access_expires,
            auth_method, device_label, created_at, last_used_at,
-           access_expires, refresh_expires, revoked_at
-         ) VALUES ($1, $2, NULL, NULL, $3, NULL, NULL, $4, $5, $6, $7, $8, $9, NULL)`,
+           access_expires, refresh_expires, revoked_at, refresh_confirmed
+         ) VALUES ($1, $2, NULL, NULL, $3, NULL, NULL, $4, $5, $6, $7, $8, $9, NULL, TRUE)`,
         [
           prepared.session.sessionId,
           prepared.refreshDigest,
@@ -122,9 +137,10 @@ export class PostgresWebSessionStore implements WebSessionStore {
         `SELECT id, refresh_digest, prev_refresh_digest, prev_grace_until,
                 access_digest, prev_access_digest, prev_access_expires,
                 auth_method, device_label, created_at, last_used_at,
-                access_expires, refresh_expires, revoked_at
+                access_expires, refresh_expires, revoked_at, refresh_confirmed
          FROM ${this.tables.webSessions}
-         WHERE refresh_digest = $1 OR (prev_refresh_digest = $1 AND prev_grace_until > $2)
+         WHERE refresh_digest = $1
+            OR (prev_refresh_digest = $1 AND (prev_grace_until > $2 OR refresh_confirmed = FALSE))
          LIMIT 1
          FOR UPDATE`,
         [digest, now],
@@ -143,9 +159,9 @@ export class PostgresWebSessionStore implements WebSessionStore {
       if (transition.reusedAccess) {
         await tx.query(
           `UPDATE ${this.tables.webSessions}
-           SET last_used_at = $1
-           WHERE id = $2 AND revoked_at IS NULL`,
-          [now, row.id],
+           SET last_used_at = $1, refresh_confirmed = $2
+           WHERE id = $3 AND revoked_at IS NULL`,
+          [now, transition.nextRefreshConfirmed, row.id],
         );
       } else {
         await tx.query(
@@ -153,18 +169,20 @@ export class PostgresWebSessionStore implements WebSessionStore {
            SET refresh_digest = $1,
                prev_refresh_digest = $2,
                prev_grace_until = $3,
-               access_digest = $4,
-               prev_access_digest = $5,
-               prev_access_expires = $6,
-               device_label = $7,
-               last_used_at = $8,
-               access_expires = $9,
-               refresh_expires = $10
-           WHERE id = $11 AND revoked_at IS NULL`,
+               refresh_confirmed = $4,
+               access_digest = $5,
+               prev_access_digest = $6,
+               prev_access_expires = $7,
+               device_label = $8,
+               last_used_at = $9,
+               access_expires = $10,
+               refresh_expires = $11
+           WHERE id = $12 AND revoked_at IS NULL`,
           [
             transition.nextRefreshDigest,
             transition.prevRefreshDigest,
             transition.prevGraceUntil,
+            transition.nextRefreshConfirmed,
             transition.nextAccessDigest,
             transition.prevAccessDigest,
             transition.prevAccessExpires,
@@ -176,12 +194,23 @@ export class PostgresWebSessionStore implements WebSessionStore {
           ],
         );
         if (transition.prevGraceUntil !== null && transition.prevGraceUntil > now) {
+          const cachedRefreshToken =
+            transition.result.refreshToken ??
+            (cachedGrace?.refreshDigest === transition.nextRefreshDigest
+              ? cachedGrace.refreshToken
+              : undefined);
           this.graceCache.set(
             row.id,
             {
               accessToken: transition.result.accessToken,
               accessDigest: transition.nextAccessDigest,
               accessExpiresMs: transition.nextAccessExpiresMs,
+              ...(cachedRefreshToken
+                ? {
+                    refreshToken: cachedRefreshToken,
+                    refreshDigest: transition.nextRefreshDigest,
+                  }
+                : {}),
               graceUntilMs: transition.prevGraceUntil,
             },
             now,
@@ -284,7 +313,10 @@ export class PostgresWebSessionStore implements WebSessionStore {
       `UPDATE ${this.tables.webSessions}
        SET revoked_at = $1
        WHERE revoked_at IS NULL
-         AND (refresh_digest = $2 OR (prev_refresh_digest = $2 AND prev_grace_until > $1))
+         AND (
+           refresh_digest = $2
+           OR (prev_refresh_digest = $2 AND (prev_grace_until > $1 OR refresh_confirmed = FALSE))
+         )
        RETURNING id`,
       [now, digest],
     );

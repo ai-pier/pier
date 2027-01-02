@@ -906,6 +906,7 @@ test(
         { version: 25, name: '025_session_groups' },
         { version: 26, name: '026_session_group_sync_intents' },
         { version: 27, name: '027_session_group_sync_intents_scopes_and_plugins' },
+        { version: 28, name: '028_web_sessions_refresh_confirmed' },
       ],
     );
 

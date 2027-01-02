@@ -111,11 +111,18 @@ async function runWebSessionStorageContract(
 
   // 4a. Concurrent tabs replaying both R1 and R2 inside the 30s grace window reuse the valid
   // access token without chain-rotating R2 or evicting Tab A's access token.
+  // Crucially, replaying stale R1 inside grace re-emits R2 so a dropped Set-Cookie response
+  // heals immediately, while presenting current R2 confirms the rotation with no redundant cookie.
   now += 15_000;
   const graceHit = await store.refresh(sInvite.refreshToken);
   assert.ok(graceHit);
   assert.equal(graceHit.rotated, false);
-  assert.equal(graceHit.refreshToken, undefined);
+  assert.equal(
+    graceHit.refreshToken,
+    rotated1.refreshToken,
+    `${driverLabel}: stale R1 replay inside grace must re-emit R2 to heal dropped Set-Cookie`,
+  );
+  assert.ok((graceHit.refreshMaxAgeSeconds ?? 0) > 0);
   assert.equal(graceHit.accessToken, rotated1.accessToken);
   const graceHitCurrent = await store.refresh(rotated1.refreshToken);
   assert.ok(graceHitCurrent);
@@ -128,16 +135,37 @@ async function runWebSessionStorageContract(
     `${driverLabel}: Tab A access token must stay valid during concurrent grace refresh`,
   );
 
-  // 4b. Replaying R1 after 30s grace window fails and classifies as stale_rotation (not revoked),
-  // while R2 rotates cleanly to R3.
+  // 4b. Because R2 was confirmed in 4a, replaying R1 after the 30s grace window strictly fails
+  // and classifies as stale_rotation (not revoked), while R2 rotates cleanly to R3.
   now += WEB_SESSION_REFRESH_GRACE_MS;
   assert.equal(await store.refresh(sInvite.refreshToken), undefined);
   assert.equal(await store.inspectRefreshFailure?.(sInvite.refreshToken), 'stale_rotation');
   const rotated2 = await store.refresh(rotated1.refreshToken);
   assert.ok(rotated2 && rotated2.rotated && rotated2.refreshToken);
 
+  // 4c. Lost Set-Cookie across >30s mobile sleep: rotated2 issued R3 (unconfirmed because client
+  // dropped Set-Cookie and never presented R3). When the client wakes 45m later still presenting
+  // R2, the store recovers cleanly by rotating R2 -> R4 instead of forcing password re-login.
+  now += 45 * 60 * 1000;
+  const recoveredFromSleep = await store.refresh(rotated1.refreshToken);
+  assert.ok(
+    recoveredFromSleep && recoveredFromSleep.rotated && recoveredFromSleep.refreshToken,
+    `${driverLabel}: unconfirmed rotation must recover when client replays previous token after >30s`,
+  );
+  assert.notEqual(recoveredFromSleep.refreshToken, rotated2.refreshToken);
+  assert.notEqual(recoveredFromSleep.refreshToken, rotated1.refreshToken);
+  // Once client presents R4, R4 rotates to R5 and confirms progression; old R2 is now strictly rejected.
+  now += WEB_SESSION_REFRESH_GRACE_MS + 1_000;
+  const confirmedNext = await store.refresh(recoveredFromSleep.refreshToken);
+  assert.ok(confirmedNext && confirmedNext.rotated && confirmedNext.refreshToken);
+  assert.equal(
+    await store.refresh(rotated1.refreshToken),
+    undefined,
+    `${driverLabel}: superseded R2 must be rejected once R4 progressed the session`,
+  );
+
   // 5. Sliding 30-day renewal + absolute 90-day ceiling.
-  let currentRefresh = rotated2.refreshToken;
+  let currentRefresh = confirmedNext.refreshToken;
   // Day 20 -> slides to Day 50
   now = Date.UTC(2026, 0, 1) + 20 * 24 * 60 * 60 * 1000;
   const d20 = await store.refresh(currentRefresh);
@@ -392,6 +420,43 @@ test('web session HTTP endpoints enforce CSRF, dynamic Secure/Path cookie attrib
   const newAccessToken = refreshed.json().token as string;
   assert.ok(newAccessToken && newAccessToken !== httpRedeemBody.token);
 
+  // 4a. Dropped Set-Cookie recovery inside 30s grace window: replaying the previous cookie
+  // immediately re-emits Set-Cookie for the rotated refresh token so mobile/PWA jars heal.
+  const graceHealRes = await app.inject({
+    method: 'POST',
+    url: '/api/access/session/refresh',
+    headers: {
+      host: '192.0.2.10:4477',
+      origin: 'http://192.0.2.10:4477',
+      'content-type': 'application/json',
+      cookie: `pier_refresh=${refreshToken}`,
+    },
+    payload: {},
+  });
+  assert.equal(graceHealRes.statusCode, 200);
+  assert.equal(graceHealRes.json().token, newAccessToken);
+  assert.equal(
+    extractRefreshCookieValue(graceHealRes.headers['set-cookie']),
+    rotatedCookieVal,
+    'replaying prev_refresh_digest inside grace window must re-emit Set-Cookie with current refresh token',
+  );
+
+  // 4b. Presenting the already-healed current cookie inside grace does NOT emit a redundant cookie.
+  const graceCurrentRes = await app.inject({
+    method: 'POST',
+    url: '/api/access/session/refresh',
+    headers: {
+      host: '192.0.2.10:4477',
+      origin: 'http://192.0.2.10:4477',
+      'content-type': 'application/json',
+      cookie: `pier_refresh=${rotatedCookieVal}`,
+    },
+    payload: {},
+  });
+  assert.equal(graceCurrentRes.statusCode, 200);
+  assert.equal(graceCurrentRes.json().token, newAccessToken);
+  assert.equal(extractRefreshCookieValue(graceCurrentRes.headers['set-cookie']), undefined);
+
   // 5. GET /api/access/sessions & DELETE /api/access/sessions/:id authz & revocation.
   assert.equal((await app.inject({ method: 'GET', url: '/api/access/sessions' })).statusCode, 401);
   assert.equal(
@@ -482,6 +547,35 @@ test('web session HTTP endpoints enforce CSRF, dynamic Secure/Path cookie attrib
     assert.equal(res.statusCode, 200);
     assert.equal(res.json().isAdmin, true);
   }
+});
+
+test('web_sessions recovers dropped Set-Cookie across fresh daemon restart (cold grace cache) and supports unconfirmed logout', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-websess-restart-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const first = createSqliteHubStorage({ stateDir: dir, name: 'Restart Hub 1' });
+  await first.init();
+  const issued = await first.journal.webSessions!.issue('password', 'Chrome · Android');
+  // Rotate R1 -> R2 (unconfirmed; simulates dropped Set-Cookie before restart).
+  const rot = await first.journal.webSessions!.refresh(issued.refreshToken, 'Chrome · Android');
+  assert.ok(rot && rot.rotated && rot.refreshToken);
+  await first.close();
+
+  // Brand-new storage instance (cold in-memory graceCache) immediately after restart:
+  // replaying R1 inside 30s grace must rotate to a fresh R3 (never returning 200 without cookie).
+  const second = createSqliteHubStorage({ stateDir: dir, name: 'Restart Hub 2' });
+  await second.init();
+  t.after(() => second.close());
+
+  const healed = await second.journal.webSessions!.refresh(issued.refreshToken, 'Chrome · Android');
+  assert.ok(healed && healed.rotated && healed.refreshToken);
+  assert.notEqual(healed.refreshToken, issued.refreshToken);
+  assert.notEqual(healed.refreshToken, rot.refreshToken);
+
+  // Logout presenting the still-unconfirmed R1 cookie must still revoke the session cleanly.
+  const revokedId = await second.journal.webSessions!.revokeByRefresh(issued.refreshToken);
+  assert.equal(revokedId, issued.sessionId);
+  assert.equal(await second.journal.webSessions!.isActive(issued.sessionId), false);
 });
 
 test('PierClient HTTP and SSE share single-flight 401 refresh and preserve transient 503 errors', async () => {

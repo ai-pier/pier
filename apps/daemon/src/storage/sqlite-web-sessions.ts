@@ -35,7 +35,8 @@ export function initSqliteWebSessionsSchema(db: DatabaseSync): void {
       last_used_at INTEGER NOT NULL,
       access_expires INTEGER NOT NULL,
       refresh_expires INTEGER NOT NULL,
-      revoked_at INTEGER
+      revoked_at INTEGER,
+      refresh_confirmed INTEGER NOT NULL DEFAULT 1
     );
     CREATE INDEX IF NOT EXISTS web_sessions_prev_refresh_idx
       ON web_sessions(prev_refresh_digest) WHERE prev_refresh_digest IS NOT NULL;
@@ -44,6 +45,10 @@ export function initSqliteWebSessionsSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS web_sessions_refresh_expires_idx
       ON web_sessions(refresh_expires);
   `);
+  const cols = db.prepare('PRAGMA table_info(web_sessions)').all() as Array<{ name?: string }>;
+  if (!cols.some((col) => col.name === 'refresh_confirmed')) {
+    db.exec('ALTER TABLE web_sessions ADD COLUMN refresh_confirmed INTEGER NOT NULL DEFAULT 1');
+  }
 }
 
 export class SqliteWebSessionStore implements WebSessionStore {
@@ -78,8 +83,8 @@ export class SqliteWebSessionStore implements WebSessionStore {
              id, refresh_digest, prev_refresh_digest, prev_grace_until,
              access_digest, prev_access_digest, prev_access_expires,
              auth_method, device_label, created_at, last_used_at,
-             access_expires, refresh_expires, revoked_at
-           ) VALUES (?, ?, NULL, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL)`,
+             access_expires, refresh_expires, revoked_at, refresh_confirmed
+           ) VALUES (?, ?, NULL, NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, 1)`,
         )
         .run(
           prepared.session.sessionId,
@@ -122,9 +127,10 @@ export class SqliteWebSessionStore implements WebSessionStore {
           `SELECT id, refresh_digest, prev_refresh_digest, prev_grace_until,
                   access_digest, prev_access_digest, prev_access_expires,
                   auth_method, device_label, created_at, last_used_at,
-                  access_expires, refresh_expires, revoked_at
+                  access_expires, refresh_expires, revoked_at, refresh_confirmed
            FROM web_sessions
-           WHERE refresh_digest = ? OR (prev_refresh_digest = ? AND prev_grace_until > ?)
+           WHERE refresh_digest = ?
+              OR (prev_refresh_digest = ? AND (prev_grace_until > ? OR refresh_confirmed = 0))
            LIMIT 1`,
         )
         .get(digest, digest, now) as unknown as WebSessionRow | undefined;
@@ -138,10 +144,13 @@ export class SqliteWebSessionStore implements WebSessionStore {
         cachedGrace,
       );
       if (!transition) return undefined;
+      const confirmedInt = transition.nextRefreshConfirmed ? 1 : 0;
       if (transition.reusedAccess) {
         this.db
-          .prepare('UPDATE web_sessions SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL')
-          .run(now, row.id);
+          .prepare(
+            'UPDATE web_sessions SET last_used_at = ?, refresh_confirmed = ? WHERE id = ? AND revoked_at IS NULL',
+          )
+          .run(now, confirmedInt, row.id);
       } else {
         this.db
           .prepare(
@@ -149,6 +158,7 @@ export class SqliteWebSessionStore implements WebSessionStore {
              SET refresh_digest = ?,
                  prev_refresh_digest = ?,
                  prev_grace_until = ?,
+                 refresh_confirmed = ?,
                  access_digest = ?,
                  prev_access_digest = ?,
                  prev_access_expires = ?,
@@ -162,6 +172,7 @@ export class SqliteWebSessionStore implements WebSessionStore {
             transition.nextRefreshDigest,
             transition.prevRefreshDigest,
             transition.prevGraceUntil,
+            confirmedInt,
             transition.nextAccessDigest,
             transition.prevAccessDigest,
             transition.prevAccessExpires,
@@ -172,12 +183,23 @@ export class SqliteWebSessionStore implements WebSessionStore {
             row.id,
           );
         if (transition.prevGraceUntil !== null && transition.prevGraceUntil > now) {
+          const cachedRefreshToken =
+            transition.result.refreshToken ??
+            (cachedGrace?.refreshDigest === transition.nextRefreshDigest
+              ? cachedGrace.refreshToken
+              : undefined);
           this.graceCache.set(
             row.id,
             {
               accessToken: transition.result.accessToken,
               accessDigest: transition.nextAccessDigest,
               accessExpiresMs: transition.nextAccessExpiresMs,
+              ...(cachedRefreshToken
+                ? {
+                    refreshToken: cachedRefreshToken,
+                    refreshDigest: transition.nextRefreshDigest,
+                  }
+                : {}),
               graceUntilMs: transition.prevGraceUntil,
             },
             now,
@@ -285,7 +307,10 @@ export class SqliteWebSessionStore implements WebSessionStore {
         `UPDATE web_sessions
          SET revoked_at = ?
          WHERE revoked_at IS NULL
-           AND (refresh_digest = ? OR (prev_refresh_digest = ? AND prev_grace_until > ?))
+           AND (
+             refresh_digest = ?
+             OR (prev_refresh_digest = ? AND (prev_grace_until > ? OR refresh_confirmed = 0))
+           )
          RETURNING id`,
       )
       .get(now, digest, digest, now) as { id?: string } | undefined;

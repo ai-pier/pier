@@ -129,7 +129,7 @@ export function registerPublicWebSessionRoutes(params: {
       if (refreshCookie) {
         const refreshed = await store.refresh(refreshCookie, deviceLabel);
         if (refreshed) {
-          if (refreshed.rotated && refreshed.refreshToken) {
+          if (refreshed.refreshToken) {
             appendSetCookieHeader(
               reply,
               formatWebSessionRefreshCookie(

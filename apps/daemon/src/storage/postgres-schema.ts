@@ -8,7 +8,10 @@ import {
   type PostgresMigration,
 } from './postgres-schema-helpers.ts';
 import { buildInputBindingsMigration } from './input-binding/postgres-migration.ts';
-import { buildWebSessionsMigration } from './postgres-web-sessions.ts';
+import {
+  buildWebSessionsMigration,
+  buildWebSessionsRefreshConfirmedMigration,
+} from './postgres-web-sessions.ts';
 import { buildSessionGroupsMigration } from './postgres-session-groups.ts';
 import {
   buildSessionGroupSyncIntentsMigration,
@@ -518,6 +521,7 @@ export const POSTGRES_MIGRATIONS: readonly PostgresMigration[] = [
   buildSessionGroupsMigration((rawSchema) => postgresTables(rawSchema)),
   buildSessionGroupSyncIntentsMigration((rawSchema) => postgresTables(rawSchema)),
   buildSessionGroupSyncIntentsV27Migration((rawSchema) => postgresTables(rawSchema)),
+  buildWebSessionsRefreshConfirmedMigration((rawSchema) => postgresTables(rawSchema).webSessions),
 ];
 
 /**

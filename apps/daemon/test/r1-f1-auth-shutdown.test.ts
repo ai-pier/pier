@@ -465,7 +465,9 @@ test('P1-1: multi-tab concurrent refresh stays valid without clearing site-wide 
     cookie: `pier_refresh=${cookieVal}`,
   });
 
-  // 5 concurrent tabs refresh using R1: all 5 return 200, only 1 rotates to R2, and ALL tokens work.
+  // 5 concurrent tabs refresh using R1: all 5 return 200, converge onto a single rotated R2
+  // (re-emitting identical Set-Cookie R2 so dropped mobile/PWA responses heal without chain-rotating),
+  // and ALL tokens work.
   const concurrentResults = await Promise.all(
     Array.from({ length: 5 }, () =>
       app.inject({
@@ -476,19 +478,22 @@ test('P1-1: multi-tab concurrent refresh stays valid without clearing site-wide 
       }),
     ),
   );
-  let rotatedCookie: string | undefined;
+  const rotatedCookies = new Set<string>();
   const tokens = new Set<string>();
   for (const res of concurrentResults) {
     assert.equal(res.statusCode, 200);
     assert.equal(hasClearRefreshCookie(res.headers['set-cookie']), false);
     const nextCookie = extractRefreshCookie(res.headers['set-cookie']);
-    if (nextCookie) {
-      assert.equal(rotatedCookie, undefined, 'only one concurrent tab should rotate the cookie');
-      rotatedCookie = nextCookie;
-    }
+    assert.ok(nextCookie && nextCookie !== issued.refreshToken);
+    rotatedCookies.add(nextCookie);
     tokens.add((res.json() as { token: string }).token);
   }
-  assert.ok(rotatedCookie);
+  assert.equal(
+    rotatedCookies.size,
+    1,
+    'concurrent stale-R1 refreshes must converge on one rotated cookie without chain-rotating',
+  );
+  const rotatedCookie = [...rotatedCookies][0]!;
   assert.equal(
     tokens.size,
     1,
@@ -534,7 +539,16 @@ test('P1-1: multi-tab concurrent refresh stays valid without clearing site-wide 
     'stale raced refresh cookie must NOT wipe newer browser cookie with Max-Age=0',
   );
 
-  // Stale R2 (in prev_refresh_digest past grace) after another rotation window also returns 401 WITHOUT Max-Age=0.
+  // Once the client confirms receipt of R3 inside grace, stale R2 past grace MUST return 401 WITHOUT Max-Age=0.
+  const confirmR3 = await app.inject({
+    method: 'POST',
+    url: '/api/access/session/refresh',
+    headers: headersFor(r3),
+    payload: {},
+  });
+  assert.equal(confirmR3.statusCode, 200);
+  assert.equal(extractRefreshCookie(confirmR3.headers['set-cookie']), undefined);
+
   now += WEB_SESSION_REFRESH_GRACE_MS + 1_000;
   const staleR2 = await app.inject({
     method: 'POST',
