@@ -22,6 +22,7 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import { createCaptainPlugin } from '../plugins/captain/src/index.ts';
 import { createMattersPlugin, MattersClient } from '../plugins/matters/src/index.ts';
 import { createStandbyPlugin, StandbyClient } from '../plugins/standby/src/index.ts';
+import { listPierSelectOptions, pickPierSelectOption } from './helpers/pier-select.ts';
 
 const CONFIGURED_SCREENSHOT_DIR =
   process.env.V5_FULLSTACK_SCREENSHOT_DIR || process.env.PIER_SCREENSHOT_DIR;
@@ -471,15 +472,14 @@ test('V5 Full-Stack Web E2E (Matters + Standby + Captain + ProviderExtension): Q
 
     // Link 2nd recommended recipe ("全走云端通道主力") as standby via Standby embedded footer
     const standbySelect = qcDarkPage.getByTestId('standby-recipe-link-select');
-    const secondOptionValue = await standbySelect.evaluate((el: HTMLSelectElement) => {
-      const opt = Array.from(el.options).find((o) => o.textContent?.includes('全走云端通道主力'));
-      return opt?.value ?? '';
-    });
+    const standbyOptions = await listPierSelectOptions(qcDarkPage, standbySelect);
+    const secondOptionValue =
+      standbyOptions.find((o) => o.label.includes('全走云端通道主力'))?.value ?? '';
     assert.ok(secondOptionValue, '2nd recommended recipe must be selectable as standby');
     const linkSaved = qcDarkPage.waitForResponse(
       (res) => res.url().includes('/api/plugins/standby/policy') && res.status() === 200,
     );
-    await standbySelect.selectOption(secondOptionValue);
+    await pickPierSelectOption(qcDarkPage, standbySelect, secondOptionValue);
     await linkSaved;
 
     // Enable Auto Standby switch

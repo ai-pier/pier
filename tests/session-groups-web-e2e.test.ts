@@ -9,6 +9,7 @@ import { buildServer } from '../apps/daemon/src/server.ts';
 import type { Adapter, Message, NativeSession, Receipt } from '../packages/core/src/index.ts';
 import type { PierPlugin } from '../packages/core/src/plugin.ts';
 import { PierService } from '../packages/core/src/service.ts';
+import { pickPierSelectOption } from './helpers/pier-select.ts';
 
 const CONFIGURED_SCREENSHOT_DIR =
   process.env.SESSION_GROUP_SCREENSHOT_DIR || process.env.PIER_SCREENSHOT_DIR;
@@ -247,7 +248,11 @@ test('Session Group Web E2E: single-member hidden pill, add via ..., consolidate
     await desktopDark
       .locator('[data-testid="session-group-add-dialog"]')
       .waitFor({ state: 'visible' });
-    await desktopDark.locator('[data-testid="sg-add-agent-select"]').selectOption('claude');
+    await pickPierSelectOption(
+      desktopDark,
+      desktopDark.locator('[data-testid="sg-add-agent-select"]'),
+      'claude',
+    );
     await desktopDark.locator('[data-testid="sg-add-model-input"]').fill('claude-sonnet-4-5');
     await desktopDark.locator('[data-testid="sg-add-submit"]').click();
 
