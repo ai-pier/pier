@@ -7,6 +7,14 @@ All notable user-facing changes to open-source **AI Pier** (`@ai-pier/*`) are do
 
 ---
 
+## v0.16.61 (2027-01-02)
+
+### Fixed
+
+- **Captain Cold-Upgrade Startup `/readyz` Starvation & Shutdown Log Spam (`@ai-pier/plugin-captain`)**: Bounded startup watch-callback reconciliation on untracked sessions to a recent 15-minute catch-up window (up to 20 most recent sessions) while keeping persisted watching routes and pending watch cursors unconditionally reconciled, cached `/api/matters/workspace` snapshots once per batch instead of N+1 reads, yielded between candidates so `/readyz` probes stay responsive during auto-upgrades, and added cooperative `isClosed()` cancellation to eliminate `Fastify has already been closed` warnings on shutdown.
+
+---
+
 ## v0.16.60 (2027-01-02)
 
 ### Added

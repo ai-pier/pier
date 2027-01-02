@@ -11,6 +11,7 @@ import { formatCaptainWatchEventsEnvelope } from './watch-callback-format.ts';
 import {
   captureTargetRouteBaseline,
   isBusySendError,
+  readBatchWatchSnapshots,
   readTopologySafe,
   resolveCaptainSubject,
   type CapturedRouteBaseline,
@@ -297,12 +298,18 @@ export class CaptainWatchCallbackCoordinator {
       if (this.closed) break;
       summary.checkedCaptains += 1;
       await this.runSerialized(captain.id, async () => {
+        if (this.closed) return;
         const collected = await collectStartupWatchCandidates(
-          { host: this.host, store: this.store, exclusions: this.exclusions },
+          {
+            host: this.host,
+            store: this.store,
+            exclusions: this.exclusions,
+            isClosed: () => this.closed,
+          },
           captain,
         );
         summary.settledAlreadyCompleted += collected.settledAlreadyCompleted;
-        if (!collected.candidates.length) return;
+        if (this.closed || !collected.candidates.length) return;
         const delivered = await this.deliverCandidatesForCaptain(captain, collected.candidates, 0);
         if (delivered.woken) summary.wokenCaptains += 1;
         summary.suppressed += delivered.suppressed;
@@ -378,11 +385,19 @@ export class CaptainWatchCallbackCoordinator {
     candidates: readonly PendingWatchCandidate[],
     busyAttempt: number,
   ): Promise<{ woken: boolean; suppressed: number }> {
+    if (this.closed) return { woken: false, suppressed: 0 };
     const subject = await resolveCaptainSubject(this.store, captain);
+    const hasMatterCandidates = candidates.some((c) => c.scopeKind === 'matter_lead' && c.matterId);
+    const preloadedSnapshots = hasMatterCandidates
+      ? await readBatchWatchSnapshots(this.host, subject, () => this.closed)
+      : undefined;
+    if (this.closed) return { woken: false, suppressed: 0 };
     const evalDeps = {
       host: this.host,
       store: this.store,
       exclusions: this.exclusions,
+      isClosed: () => this.closed,
+      ...(preloadedSnapshots && { preloadedSnapshots }),
       suppressForDecision: (
         p: Parameters<CaptainWatchCallbackCoordinator['suppressForDecision']>[0],
       ) => this.suppressForDecision(p),
@@ -395,8 +410,10 @@ export class CaptainWatchCallbackCoordinator {
       const res = await evaluateWatchCandidate(evalDeps, captain, subject, cand);
       if (res.kind === 'suppressed') suppressed += 1;
       else if (res.kind === 'ready') prepared.push(res.notification);
+      // Yield between candidates so /readyz health probes and interactive HTTP traffic stay < 5ms.
+      await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    if (!prepared.length) return { woken: false, suppressed };
+    if (this.closed || !prepared.length) return { woken: false, suppressed };
 
     const latestCaptain = await this.store.getCaptainById(captain.id);
     const captainSessionId = latestCaptain?.sessionId;

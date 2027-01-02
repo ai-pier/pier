@@ -334,14 +334,51 @@ export async function captureTargetRouteBaseline(
   }
 }
 
+export interface BatchWatchSnapshots {
+  topo?: ReadonlyMap<string, SessionTopologyInfo>;
+  workspace?: Partial<OverviewWorkspaceSnapshot>;
+  hasWorkspace: boolean;
+}
+
+export async function readBatchWatchSnapshots(
+  host: PierPluginServerHost,
+  subject: PluginSubject,
+  isClosed?: () => boolean,
+): Promise<BatchWatchSnapshots> {
+  if (isClosed?.()) return { hasWorkspace: false };
+  const topo = await readTopologySafe(host, subject);
+  if (isClosed?.()) return { topo, hasWorkspace: false };
+  if (host.workspace().sessionGroupingPluginId !== 'matters') {
+    return { topo, hasWorkspace: false };
+  }
+  try {
+    const workspace = await host.requestAs<Partial<OverviewWorkspaceSnapshot>>(subject, {
+      origin: 'automation',
+      method: 'GET',
+      url: '/api/matters/workspace?compact=1',
+    });
+    return { topo, workspace, hasWorkspace: true };
+  } catch (error) {
+    if (!isClosed?.()) {
+      console.warn(
+        '[pier.captain] Watch workspace read failed; falling back to topology:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    return { topo, hasWorkspace: false };
+  }
+}
+
 export async function readMatterLiveWatchContext(
   host: PierPluginServerHost,
   subject: PluginSubject,
   matterId: string,
   fallbackSessionId: string | undefined,
   fallbackTitle: string | undefined,
+  preloaded?: BatchWatchSnapshots,
+  isClosed?: () => boolean,
 ): Promise<MatterLiveWatchContext> {
-  const topo = await readTopologySafe(host, subject);
+  const topo = preloaded ? preloaded.topo : await readTopologySafe(host, subject);
   let topoLeadSessionId: string | undefined;
   let topoTitle: string | undefined;
   let topoActiveDelegations = 0;
@@ -365,32 +402,37 @@ export async function readMatterLiveWatchContext(
   let wsLeadSessionId: string | undefined;
   let wsTitle: string | undefined;
   let wsActiveDelegations = 0;
-  if (host.workspace().sessionGroupingPluginId === 'matters') {
+  let ws = preloaded?.workspace;
+  if (!preloaded && !isClosed?.() && host.workspace().sessionGroupingPluginId === 'matters') {
     try {
-      const ws = await host.requestAs<Partial<OverviewWorkspaceSnapshot>>(subject, {
+      ws = await host.requestAs<Partial<OverviewWorkspaceSnapshot>>(subject, {
         origin: 'automation',
         method: 'GET',
         url: '/api/matters/workspace?compact=1',
       });
-      const matter = (ws.matters ?? []).find((m) => m.id === matterId);
-      wsTitle = matter?.title;
-      const activeCoord = (ws.bindings ?? []).find(
-        (b) =>
-          b.matterId === matterId &&
-          b.role === 'coordinator' &&
-          b.focused !== false &&
-          b.workState !== 'archived',
-      );
-      wsLeadSessionId = activeCoord?.sessionId;
-      wsActiveDelegations = (ws.delegations ?? []).filter(
-        (d) => d.matterId === matterId && !TERMINAL_DELEGATION_STATUSES.has(d.status),
-      ).length;
     } catch (error) {
-      console.warn(
-        '[pier.captain] Watch workspace read failed; falling back to topology:',
-        error instanceof Error ? error.message : String(error),
-      );
+      if (!isClosed?.()) {
+        console.warn(
+          '[pier.captain] Watch workspace read failed; falling back to topology:',
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     }
+  }
+  if (ws) {
+    const matter = (ws.matters ?? []).find((m) => m.id === matterId);
+    wsTitle = matter?.title;
+    const activeCoord = (ws.bindings ?? []).find(
+      (b) =>
+        b.matterId === matterId &&
+        b.role === 'coordinator' &&
+        b.focused !== false &&
+        b.workState !== 'archived',
+    );
+    wsLeadSessionId = activeCoord?.sessionId;
+    wsActiveDelegations = (ws.delegations ?? []).filter(
+      (d) => d.matterId === matterId && !TERMINAL_DELEGATION_STATUSES.has(d.status),
+    ).length;
   }
 
   return {

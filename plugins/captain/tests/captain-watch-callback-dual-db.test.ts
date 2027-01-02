@@ -772,3 +772,145 @@ test('409 send_in_progress busy retry reuses identical callbackRequestId & recon
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Startup watch reconciliation skips stale cold sessions, fetches workspace once per batch, and stops cleanly on close()', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'pier-cap-watch-startup-guard-'));
+  const store = new SqliteCaptainStore(dir);
+  try {
+    const oldCaptainCreatedAt = new Date(Date.now() - 24 * 60 * 60_000).toISOString();
+    const staleAt = new Date(Date.now() - 2 * 60 * 60_000).toISOString();
+    const recentAt = new Date(Date.now() - 30_000).toISOString();
+    const captain = store.createCaptain({
+      id: 'cap-startup-guard',
+      workspaceId: 'ws-guard',
+      ownerId: 'admin',
+      name: '冷启守卫船长',
+      agent: 'codex',
+      cwd: dir,
+      sessionId: 'codex.dev.cap-startup-guard',
+    });
+    // Backdate captain.createdAt so stale sessions (2h ago) are still newer than captain.createdAt.
+    store.updateCaptain(captain.id, { updatedAt: oldCaptainCreatedAt });
+
+    const staleSessions = Array.from({ length: 50 }, (_, idx) => ({
+      id: `codex.dev.stale-${idx}`,
+      title: `历史会话 ${idx}`,
+      updatedAt: staleAt,
+      archived: false,
+      visibility: 'visible',
+    }));
+    const recentLeads = [
+      { id: 'codex.dev.lead-a', matterId: 'm-a', title: '事项 A' },
+      { id: 'codex.dev.lead-b', matterId: 'm-b', title: '事项 B' },
+      { id: 'codex.dev.lead-c', matterId: 'm-c', title: '事项 C' },
+    ];
+    const allSessions = [
+      ...staleSessions,
+      ...recentLeads.map((l) => ({
+        id: l.id,
+        title: `${l.title}主控`,
+        updatedAt: recentAt,
+        archived: false,
+        visibility: 'visible',
+      })),
+    ];
+
+    let workspaceReads = 0;
+    const sessionDetailReads: string[] = [];
+    const sentToCaptain: string[] = [];
+
+    const mockHost = {
+      workspace: () => ({ id: 'ws-guard', sessionGroupingPluginId: 'matters' }),
+      readOperation: async () => undefined,
+      readSessionTopology: async () =>
+        new Map(
+          recentLeads.map((l) => [
+            l.id,
+            {
+              groupId: l.matterId,
+              groupTitle: l.title,
+              role: 'lead',
+              isManagedChild: false,
+              ancestorGroupIds: [],
+            },
+          ]),
+        ),
+      readSessionReadCursors: async () => new Map(),
+      requestAs: async (_subject: unknown, req: { url: string }) => {
+        if (req.url === '/api/sessions') return { sessions: allSessions };
+        if (req.url.startsWith('/api/matters/workspace')) {
+          workspaceReads += 1;
+          return {
+            matters: recentLeads.map((l) => ({ id: l.matterId, title: l.title })),
+            bindings: recentLeads.map((l) => ({
+              matterId: l.matterId,
+              sessionId: l.id,
+              role: 'coordinator',
+              focused: true,
+              workState: 'active',
+            })),
+            delegations: [],
+          };
+        }
+        if (req.url.startsWith('/api/sessions/')) {
+          const sid = decodeURIComponent(req.url.slice('/api/sessions/'.length).split('?')[0]!);
+          sessionDetailReads.push(sid);
+          return {
+            session: { id: sid, title: sid, activity: { state: 'idle' }, updatedAt: recentAt },
+            turns: [{ id: `t-${sid}`, status: 'completed' }],
+            messages: [
+              {
+                id: `m-${sid}`,
+                role: 'assistant',
+                turnId: `t-${sid}`,
+                text: `已完成 ${sid}`,
+                at: recentAt,
+              },
+            ],
+          };
+        }
+        return {};
+      },
+      sendSystemMessage: async (_sid: string, text: string) => {
+        sentToCaptain.push(text);
+        return { requestId: 'req-ok' };
+      },
+    } as unknown as PierPluginServerHost;
+
+    const exclusions = new CaptainCaptureExclusions(mockHost, store);
+    const coordinator = new CaptainWatchCallbackCoordinator({
+      host: mockHost,
+      store,
+      exclusions,
+      options: { debounceMs: 10 },
+    });
+
+    const summary = await coordinator.reconcileOnStartup();
+    assert.equal(summary.checkedCaptains, 1);
+    assert.equal(summary.wokenCaptains, 1);
+    assert.equal(
+      workspaceReads,
+      1,
+      `Must fetch /api/matters/workspace at most once per batch, got ${workspaceReads}`,
+    );
+    assert.deepEqual(
+      sessionDetailReads.sort(),
+      recentLeads.map((l) => l.id).sort(),
+      'Stale historical sessions older than 15m cold catch-up window must not be scanned',
+    );
+    assert.equal(sentToCaptain.length, 1);
+    assert.ok(sentToCaptain[0]?.includes('事项 A') && sentToCaptain[0]?.includes('事项 C'));
+
+    // After close(), reconcileOnStartup must make 0 host requests.
+    const readsBeforeClose = sessionDetailReads.length;
+    const wsReadsBeforeClose = workspaceReads;
+    coordinator.close();
+    const afterClose = await coordinator.reconcileOnStartup();
+    assert.equal(afterClose.checkedCaptains, 0);
+    assert.equal(sessionDetailReads.length, readsBeforeClose);
+    assert.equal(workspaceReads, wsReadsBeforeClose);
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

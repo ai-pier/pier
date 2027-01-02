@@ -15,7 +15,15 @@ import {
   readMatterLiveWatchContext,
   readTopologySafe,
   resolveCaptainSubject,
+  type BatchWatchSnapshots,
 } from './watch-callback-probe.ts';
+
+// Cap cold-start untracked session catch-up to recent activity so upgrading on a
+// host with hundreds of historical sessions never saturates the event loop or
+// floods the Captain with stale notifications. Explicit watching routes and
+// pending watch cursors are always reconciled unconditionally in steps 1 & 2.
+export const STARTUP_UNTRACKED_CATCHUP_WINDOW_MS = 15 * 60_000;
+export const MAX_STARTUP_SCAN_CANDIDATES = 20;
 
 export interface PendingWatchCandidate {
   key: string;
@@ -43,6 +51,8 @@ export interface WatchEvaluatorDeps {
   host: PierPluginServerHost;
   store: CaptainStore;
   exclusions: CaptainCaptureExclusions;
+  isClosed?: () => boolean;
+  preloadedSnapshots?: BatchWatchSnapshots;
   suppressForDecision: (params: {
     captainId: string;
     sessionId: string;
@@ -77,12 +87,13 @@ async function readLatestTurnIdSafe(
 }
 
 export async function collectStartupWatchCandidates(
-  deps: Pick<WatchEvaluatorDeps, 'host' | 'store' | 'exclusions'>,
+  deps: Pick<WatchEvaluatorDeps, 'host' | 'store' | 'exclusions' | 'isClosed'>,
   captain: CaptainInstance,
 ): Promise<{ candidates: PendingWatchCandidate[]; settledAlreadyCompleted: number }> {
   let settledAlreadyCompleted = 0;
   const candidates = new Map<string, PendingWatchCandidate>();
   const settledKeys = new Set<string>();
+  if (deps.isClosed?.()) return { candidates: [], settledAlreadyCompleted: 0 };
   const subject = await resolveCaptainSubject(deps.store, captain);
 
   // 1. Reconcile persisted pending watch cursors
@@ -92,6 +103,7 @@ export async function collectStartupWatchCandidates(
     limit: 200,
   });
   for (const cur of pendingCursors) {
+    if (deps.isClosed?.()) return { candidates: [], settledAlreadyCompleted };
     const reqId = cur.pendingCallbackRequestId;
     if (!reqId) continue;
     const op = await deps.host.readOperation(reqId);
@@ -186,8 +198,20 @@ export async function collectStartupWatchCandidates(
     }
   }
 
-  // 3. Scan live sessions for downtime completions/failures on watched leads & standalone sessions
-  const topoMap = await readTopologySafe(deps.host, subject);
+  // 3. Scan recently active live sessions for downtime completions/failures on watched leads & standalone sessions
+  if (deps.isClosed?.()) return { candidates: [], settledAlreadyCompleted };
+  const [topoMap, allCursors] = await Promise.all([
+    readTopologySafe(deps.host, subject),
+    deps.store.listWatchCursors({ captainId: captain.id, limit: 1000 }),
+  ]);
+  if (deps.isClosed?.()) return { candidates: [], settledAlreadyCompleted };
+  const cursorBySessionId = new Map(allCursors.map((c) => [c.sessionId, c]));
+  const captainCreatedMs = Date.parse(captain.createdAt);
+  const coldFloorMs = Math.max(
+    Number.isFinite(captainCreatedMs) ? captainCreatedMs : 0,
+    Date.now() - STARTUP_UNTRACKED_CATCHUP_WINDOW_MS,
+  );
+
   let sessions: SessionList['sessions'] = [];
   try {
     const list = await deps.host.requestAs<SessionList>(subject, {
@@ -197,14 +221,34 @@ export async function collectStartupWatchCandidates(
     });
     sessions = Array.isArray(list?.sessions) ? list.sessions : [];
   } catch (error) {
-    console.warn(
-      '[pier.captain] Startup watch session list degraded:',
-      error instanceof Error ? error.message : String(error),
-    );
+    if (!deps.isClosed?.()) {
+      console.warn(
+        '[pier.captain] Startup watch session list degraded:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
   }
 
-  for (const s of sessions) {
+  const orderedSessions = [...sessions].sort((a, b) =>
+    (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''),
+  );
+  let scanAdded = 0;
+
+  for (const s of orderedSessions) {
+    if (deps.isClosed?.()) return { candidates: [], settledAlreadyCompleted };
+    if (scanAdded >= MAX_STARTUP_SCAN_CANDIDATES) break;
     if (s.visibility === 'hidden' || s.archived) continue;
+
+    // Fast watermark filter before touching exclusions or transcript detail.
+    const updatedMs = Date.parse(s.updatedAt ?? '');
+    const existingCursor = cursorBySessionId.get(s.id);
+    if (existingCursor?.lastNotifiedAt) {
+      const lastMs = Date.parse(existingCursor.lastNotifiedAt);
+      if (Number.isFinite(updatedMs) && Number.isFinite(lastMs) && updatedMs <= lastMs) continue;
+    } else if (!Number.isFinite(updatedMs) || updatedMs < coldFloorMs) {
+      continue;
+    }
+
     if ((await deps.exclusions.isExcludedFromUpstreamCapture(s.id)).excluded) continue;
     const topo = topoMap?.get(s.id);
     if (topo && (topo.isManagedChild || topo.role === 'member')) continue;
@@ -226,6 +270,7 @@ export async function collectStartupWatchCandidates(
           matterTitle: topo.groupTitle,
           startupReconcile: true,
         });
+        scanAdded += 1;
       }
     } else if (!topo || !topo.groupId) {
       if (!evaluateStandaloneSessionScope(captain.scope, s.id, captain.scopeCorrupted).allowed) {
@@ -239,6 +284,7 @@ export async function collectStartupWatchCandidates(
           sessionId: s.id,
           startupReconcile: true,
         });
+        scanAdded += 1;
       }
     }
   }
@@ -273,6 +319,8 @@ export async function evaluateWatchCandidate(
       cand.matterId,
       watchingRoutes.at(-1)?.targetSessionId ?? cand.sessionId,
       watchingRoutes.at(-1)?.receipt?.label ?? cand.matterTitle,
+      deps.preloadedSnapshots,
+      deps.isClosed,
     );
     targetSessionId = live.targetSessionId ?? targetSessionId;
     title = live.matterTitle;
@@ -324,6 +372,7 @@ export async function evaluateWatchCandidate(
     }
   }
 
+  if (deps.isClosed?.()) return { kind: 'noop' };
   let detail: Detail;
   try {
     detail = await deps.host.requestAs<Detail>(subject, {
@@ -332,10 +381,12 @@ export async function evaluateWatchCandidate(
       url: `/api/sessions/${encodeURIComponent(targetSessionId)}?turns=6`,
     });
   } catch (error) {
-    console.warn(
-      '[pier.captain] Watch target session read failed:',
-      error instanceof Error ? error.message : String(error),
-    );
+    if (!deps.isClosed?.()) {
+      console.warn(
+        '[pier.captain] Watch target session read failed:',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
     return { kind: 'noop' };
   }
 
