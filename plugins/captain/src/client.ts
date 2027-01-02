@@ -244,15 +244,50 @@ export class CaptainClient {
     );
   }
 
-  dismissInbox(itemId: string, expectedVersion: number): Promise<{ item: CaptainInboxItem }> {
+  dismissInbox(
+    itemId: string,
+    expectedVersion?: number,
+    reason?: string,
+  ): Promise<{ item: CaptainInboxItem }> {
     return this.transport.request(
       `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/dismiss`,
       {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ expectedVersion }),
+        body: JSON.stringify({
+          ...(expectedVersion !== undefined && { expectedVersion }),
+          ...(reason && { reason }),
+        }),
       },
     );
+  }
+
+  createInboxItem(input: {
+    question: string;
+    whyNeedsUser?: string;
+    evidence?: string[];
+    severity?: 'urgent' | 'decision' | 'attention';
+    options?: Array<
+      | string
+      | {
+          id?: string;
+          label: string;
+          effect?: string;
+          recommended?: boolean;
+          action?: 'reply' | 'dismiss';
+        }
+    >;
+    matterId?: string;
+    sourceMessageId?: string;
+    sourceTurnId?: string;
+    dedupeKey?: string;
+    captainId?: string;
+  }): Promise<{ ok: true; created: boolean; updated: boolean; item: CaptainInboxItem }> {
+    return this.transport.request('/api/plugins/captain/inbox', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(input),
+    });
   }
 
   projection(options?: { captainId?: string; limit?: number }): Promise<CaptainProjectionResponse> {

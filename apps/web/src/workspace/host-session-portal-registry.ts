@@ -2,6 +2,7 @@ import type {
   HostSessionBeforeSendHandler,
   HostSessionMountHandle,
   HostSessionMountOptions,
+  HostSessionScrollToMessageOptions,
   HostSessionTranscriptScrollMetrics,
 } from '@ai-pier/core/plugin';
 import { requestComposerFocus } from '../composer-draft.ts';
@@ -19,6 +20,12 @@ export interface HostSessionPortalEntry {
   onBeforeSend?: HostSessionBeforeSendHandler;
   readonly scrollListeners: Set<(metrics: HostSessionTranscriptScrollMetrics) => void>;
   scrollToBottomImpl: ((behavior?: 'auto' | 'smooth') => void) | null;
+  scrollToMessageImpl:
+    | ((
+        messageId: string,
+        options?: HostSessionScrollToMessageOptions,
+      ) => boolean | Promise<boolean>)
+    | null;
   focusComposerImpl: (() => void) | null;
   version: number;
   disposed: boolean;
@@ -40,6 +47,29 @@ function scrollContainerFallback(container: HTMLElement, behavior: 'auto' | 'smo
   } else {
     viewport.scrollTop = top;
   }
+}
+
+function scrollMessageFallback(
+  container: HTMLElement,
+  messageId: string,
+  options?: HostSessionScrollToMessageOptions,
+): boolean {
+  const trimmed = messageId.trim();
+  if (!trimmed) return false;
+  const escaped =
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(trimmed) : trimmed;
+  const target = container.querySelector<HTMLElement>(`[data-message-id="${escaped}"]`);
+  if (!target) return false;
+  target.scrollIntoView({ block: options?.align ?? 'center' });
+  if (options?.highlight !== false) {
+    target.dataset.searchJumpHighlight = 'true';
+    setTimeout(() => {
+      if (target.dataset.searchJumpHighlight === 'true') {
+        delete target.dataset.searchJumpHighlight;
+      }
+    }, 1600);
+  }
+  return true;
 }
 
 export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
@@ -74,6 +104,7 @@ export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
       onBeforeSend: options.onBeforeSend,
       scrollListeners: new Set(),
       scrollToBottomImpl: null,
+      scrollToMessageImpl: null,
       focusComposerImpl: null,
       version: 0,
       disposed: false,
@@ -139,6 +170,13 @@ export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
         }
         scrollContainerFallback(entry.container, behavior);
       },
+      scrollToMessage(messageId, options) {
+        if (entry.disposed) return false;
+        if (entry.scrollToMessageImpl) {
+          return entry.scrollToMessageImpl(messageId, options);
+        }
+        return scrollMessageFallback(entry.container, messageId, options);
+      },
       onTranscriptScroll(listener) {
         if (entry.disposed) return () => {};
         entry.scrollListeners.add(listener);
@@ -159,6 +197,7 @@ export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
         entry.disposed = true;
         entry.scrollListeners.clear();
         entry.scrollToBottomImpl = null;
+        entry.scrollToMessageImpl = null;
         entry.focusComposerImpl = null;
         if (entries.delete(id)) emit();
       },
@@ -180,6 +219,7 @@ export function createHostSessionPortalRegistry(): HostSessionPortalRegistry {
         entry.disposed = true;
         entry.scrollListeners.clear();
         entry.scrollToBottomImpl = null;
+        entry.scrollToMessageImpl = null;
         entry.focusComposerImpl = null;
       }
       entries.clear();

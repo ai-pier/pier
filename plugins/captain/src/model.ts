@@ -208,6 +208,8 @@ export interface CaptainInboxItem {
   sessionId: string;
   sessionTitle?: string;
   sourceTurnId: string;
+  sourceMessageId?: string;
+  dedupeKey?: string;
   eventCursor?: number;
   bucket: CaptainInboxBucket;
   priority: CaptainInboxPriority;

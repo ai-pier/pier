@@ -61,11 +61,11 @@ test('dock-state: auto-expands first decision, paginates safely, and tracks +N n
   assert.equal(resolveDecisionIndex([c1, c2], state.selectedDecisionId), 0);
   assert.equal(state.newArrivedCount, 0);
 
-  // Switch to running tray (mutually exclusive) -> new card c3 increments +1 badge without hijacking tray
-  state = toggleDockPanel(state, 'running', [c1, c2]);
-  assert.equal(state.activePanel, 'running');
+  // Switch to digest tray (mutually exclusive) -> new card c3 increments +1 badge without hijacking tray
+  state = toggleDockPanel(state, 'digest', [c1, c2]);
+  assert.equal(state.activePanel, 'digest');
   state = reconcileDockDecisions(state, [c1, c2, c3], false);
-  assert.equal(state.activePanel, 'running');
+  assert.equal(state.activePanel, 'digest');
   assert.equal(state.newArrivedCount, 1);
 
   // Switching back to decision panel clears +N badge
@@ -250,6 +250,8 @@ test('transformCaptainBubble strips ONLY exact trailing static role pointer and 
     'captain_matter_memory_get',
     'captain_delegation_get',
     'captain_session_tail',
+    'captain_inbox_create',
+    'dedupeKey',
   ]) {
     assert.ok(
       STATIC_CAPTAIN_ROLE_POINTER.includes(toolName),

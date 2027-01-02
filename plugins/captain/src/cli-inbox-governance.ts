@@ -29,7 +29,95 @@ function parsePositiveInt(raw: string, flagName: string): number {
   return value;
 }
 
+function collectRepeatedOption(value: string, prev: string[]): string[] {
+  return [...prev, value];
+}
+
+function parseCliOptionSpec(raw: string): string | Record<string, unknown> {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  }
+  if (trimmed.endsWith('::dismiss')) {
+    return { label: trimmed.slice(0, -'::dismiss'.length).trim(), action: 'dismiss' };
+  }
+  if (trimmed.endsWith('::reply')) {
+    return { label: trimmed.slice(0, -'::reply'.length).trim(), action: 'reply' };
+  }
+  return trimmed;
+}
+
 export function attachInboxGovernanceCommands(inboxCmd: Command, ctx: PierPluginCliContext): void {
+  inboxCmd
+    .command('create')
+    .description('Create or idempotently update a Captain self-inbox card (sourceKind=captain)')
+    .requiredOption('--question <text>', 'Concise title or prompt requiring user attention')
+    .option('--why <text>', 'Optional reason explaining why user attention is needed')
+    .option('--evidence <text>', 'Evidence bullet or link (repeatable)', collectRepeatedOption, [])
+    .option('--severity <level>', 'Severity (urgent|decision|attention)', 'decision')
+    .option(
+      '--option <spec>',
+      'Quick option label, "Label::dismiss", "Label::reply", or JSON object (repeatable)',
+      collectRepeatedOption,
+      [],
+    )
+    .option('--matter <matterId>', 'Optional associated Matter ID in Captain scope')
+    .option('--source-message <id>', 'Optional Captain message ID for 1-click jump')
+    .option('--source-turn <id>', 'Optional Captain turn ID for 1-click jump')
+    .option(
+      '--dedupe-key <key>',
+      'Stable dedupeKey to idempotently update active open/snoozed card',
+    )
+    .option('--captain <id>', 'Optional Captain ID (defaults to default captain)')
+    .option('--json', 'Output JSON')
+    .action(
+      async (
+        opts: {
+          question: string;
+          why?: string;
+          evidence: string[];
+          severity?: string;
+          option: string[];
+          matter?: string;
+          sourceMessage?: string;
+          sourceTurn?: string;
+          dedupeKey?: string;
+          captain?: string;
+          json?: boolean;
+        },
+        command: Command,
+      ) => {
+        const body: Record<string, unknown> = {
+          question: opts.question.trim(),
+          severity: opts.severity?.trim() || 'decision',
+          ...(opts.why?.trim() && { whyNeedsUser: opts.why.trim() }),
+          ...(opts.evidence.length > 0 && { evidence: opts.evidence }),
+          ...(opts.option.length > 0 && { options: opts.option.map(parseCliOptionSpec) }),
+          ...(opts.matter?.trim() && { matterId: opts.matter.trim() }),
+          ...(opts.sourceMessage?.trim() && { sourceMessageId: opts.sourceMessage.trim() }),
+          ...(opts.sourceTurn?.trim() && { sourceTurnId: opts.sourceTurn.trim() }),
+          ...(opts.dedupeKey?.trim() && { dedupeKey: opts.dedupeKey.trim() }),
+          ...(opts.captain?.trim() && { captainId: opts.captain.trim() }),
+        };
+        const res = await getSdkClient(ctx).requestJson<{
+          ok: true;
+          created: boolean;
+          updated: boolean;
+          item: CaptainInboxItem;
+        }>('/api/plugins/captain/inbox', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        if (isJsonRequested(opts.json, command)) {
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+        const verb = res.updated ? 'Updated' : 'Created';
+        console.log(`${verb} captain inbox item ${res.item.id} (v${res.item.version})`);
+      },
+    );
+
   inboxCmd
     .command('get <itemId>')
     .description('Read untruncated inbox item detail including full body, evidence, and lineage')

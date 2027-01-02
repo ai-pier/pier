@@ -54,17 +54,19 @@ async function checkBatchItemAccess(
   acl: SubjectInboxAcl,
   item: CaptainInboxItem,
 ): Promise<CaptainInboxBatchFailedEntry | undefined> {
-  const access = await acl.checkMatterAccess(item.matterId, { checkMuted: false });
-  if (access === 'isolated') {
-    return batchFail(
-      item.id,
-      'matter_isolated',
-      '该事项已被隔离或超出当前船长作用域。',
-      item.matterId,
-    );
-  }
-  if (access !== 'ok') {
-    return batchFail(item.id, 'forbidden', '无权访问该原事项。', item.matterId);
+  if (!(item.sourceKind === 'captain' && !item.matterId)) {
+    const access = await acl.checkMatterAccess(item.matterId, { checkMuted: false });
+    if (access === 'isolated') {
+      return batchFail(
+        item.id,
+        'matter_isolated',
+        '该事项已被隔离或超出当前船长作用域。',
+        item.matterId,
+      );
+    }
+    if (access !== 'ok') {
+      return batchFail(item.id, 'forbidden', '无权访问该原事项。', item.matterId);
+    }
   }
   if (!(await acl.canReadSession(item.sessionId))) {
     return batchFail(item.id, 'session_access_denied', '无权访问该事项原会话。', item.matterId);

@@ -3,7 +3,6 @@ import type {
   CaptainChoiceRecord,
   CaptainDecisionCard,
   CaptainDecisionOption,
-  CaptainRunningMatterSummary,
 } from '../model.ts';
 import { ChoicePills } from './ChoicePills.tsx';
 import { DecisionCard } from './DecisionCard.tsx';
@@ -13,7 +12,7 @@ import {
   type CaptainDockPanel,
 } from './dock-state.ts';
 import type { CaptainCopy } from './i18n.ts';
-import { DigestTrayPanel, RunningTrayPanel } from './TrayPanels.tsx';
+import { DigestTrayPanel } from './TrayPanels.tsx';
 
 export interface CaptainReceiptNote {
   id: string;
@@ -23,13 +22,12 @@ export interface CaptainReceiptNote {
 
 export interface CaptainComposerDockProps {
   copy: CaptainCopy;
+  captainSessionId?: string;
   activePanel: CaptainDockPanel;
   selectedDecisionId: string | null;
   newArrivedCount: number;
   digestVisited: boolean;
   decisions: readonly CaptainDecisionCard[];
-  managedMatterCount: number;
-  runningMatters: readonly CaptainRunningMatterSummary[];
   digest: CaptainBootstrapDigest;
   choices: readonly CaptainChoiceRecord[];
   routeTarget: CaptainDecisionCard | null;
@@ -38,9 +36,11 @@ export interface CaptainComposerDockProps {
   onClosePanels: () => void;
   onSelectDecisionId: (id: string) => void;
   onPreviewSession: (sessionId: string) => void;
+  onLocateMessage: (card: CaptainDecisionCard) => void;
   onChooseOption: (card: CaptainDecisionCard, option: CaptainDecisionOption) => Promise<void>;
   onDelegate: (card: CaptainDecisionCard) => Promise<void>;
   onLearnProgress: (card: CaptainDecisionCard) => Promise<void>;
+  onDismiss: (card: CaptainDecisionCard) => Promise<void>;
   onReplyInComposer: (card: CaptainDecisionCard) => void;
   onClearRouteTarget: () => void;
   onResolveChoice: (choice: CaptainChoiceRecord, optionId: string) => Promise<void>;
@@ -50,13 +50,12 @@ export interface CaptainComposerDockProps {
 
 export function CaptainComposerDock({
   copy,
+  captainSessionId,
   activePanel,
   selectedDecisionId,
   newArrivedCount,
   digestVisited,
   decisions,
-  managedMatterCount,
-  runningMatters,
   digest,
   choices,
   routeTarget,
@@ -65,9 +64,11 @@ export function CaptainComposerDock({
   onClosePanels,
   onSelectDecisionId,
   onPreviewSession,
+  onLocateMessage,
   onChooseOption,
   onDelegate,
   onLearnProgress,
+  onDismiss,
   onReplyInComposer,
   onClearRouteTarget,
   onResolveChoice,
@@ -78,8 +79,6 @@ export function CaptainComposerDock({
   const currentDecision = decisionIndex >= 0 ? decisions[decisionIndex] : undefined;
 
   const hasUrgent = decisions.some((d) => d.severity === 'urgent');
-  const activeRunningCount = runningMatters.filter((m) => m.state === 'running').length;
-  const runningBadgeCount = activeRunningCount;
   const digestCount = digest.todayCount ?? digest.entries.length;
   const showDigestBlueDot = digest.needsLook && !digestVisited;
 
@@ -129,26 +128,19 @@ export function CaptainComposerDock({
       {activePanel === 'decision' && currentDecision ? (
         <DecisionCard
           card={currentDecision}
+          captainSessionId={captainSessionId}
           index={decisionIndex}
           total={decisions.length}
           copy={copy}
           onStep={handleStepDecision}
           onCollapse={onClosePanels}
           onPreviewSession={onPreviewSession}
+          onLocateMessage={onLocateMessage}
           onChooseOption={onChooseOption}
           onDelegate={onDelegate}
           onLearnProgress={onLearnProgress}
+          onDismiss={onDismiss}
           onReplyInComposer={onReplyInComposer}
-        />
-      ) : null}
-
-      {activePanel === 'running' ? (
-        <RunningTrayPanel
-          matters={runningMatters}
-          managedMatterCount={managedMatterCount}
-          copy={copy}
-          onCollapse={onClosePanels}
-          onPreviewSession={onPreviewSession}
         />
       ) : null}
 
@@ -191,26 +183,6 @@ export function CaptainComposerDock({
                 +{newArrivedCount}
               </span>
             ) : null}
-          </button>
-
-          <button
-            type="button"
-            className={`pier-cap-capsule ${activePanel === 'running' ? 'is-open' : ''} ${
-              runningBadgeCount === 0 ? 'is-quiet' : ''
-            }`}
-            data-testid="captain-capsule-running"
-            data-count={runningBadgeCount}
-            aria-expanded={activePanel === 'running'}
-            onClick={() => onTogglePanel('running')}
-          >
-            <span
-              className={runningBadgeCount > 0 ? 'pier-cap-pulse-dot' : 'pier-cap-dot is-muted'}
-              data-testid="captain-running-dot"
-            />
-            <span>{copy.capsuleRunning}</span>
-            <span className="pier-cap-capsule-count" data-testid="captain-capsule-running-count">
-              {runningBadgeCount}
-            </span>
           </button>
 
           <button

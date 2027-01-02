@@ -94,11 +94,13 @@ export function parseDecisionOptionsJson(
       if (!entry || typeof entry !== 'object') continue;
       const obj = entry as Record<string, unknown>;
       if (typeof obj.id !== 'string' || typeof obj.label !== 'string') continue;
+      const action = obj.action === 'dismiss' || obj.action === 'reply' ? obj.action : undefined;
       out.push({
         id: obj.id,
         label: obj.label,
         ...(typeof obj.effect === 'string' && { effect: obj.effect }),
         ...(obj.recommended === true && { recommended: true }),
+        ...(action && { action }),
       });
     }
     return out;

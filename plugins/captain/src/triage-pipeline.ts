@@ -6,7 +6,7 @@ import {
   stripPoliteClosingQuestions,
   type CaptainTurnCategory,
 } from './inbox-rules.ts';
-import { cleanMarkdownText } from './markdown-text.ts';
+import { cleanMarkdownPreservingLinks, cleanMarkdownText } from './markdown-text.ts';
 import type {
   CaptainDecisionCard,
   CaptainDecisionOption,
@@ -18,7 +18,7 @@ import type {
   CaptainInboxPriority,
   CaptainTriagePolicy,
 } from './model.ts';
-import { sanitizeProjectionText } from './redaction.ts';
+import { sanitizeProjectionText, sanitizeRichCardText } from './redaction.ts';
 import { analyzeTurnDiscourse, type TurnDiscourseAnalysis } from './triage-analyzer.ts';
 
 export interface TriagePipelineInput {
@@ -79,14 +79,14 @@ export function isEscalationEventType(eventType: string): boolean {
 }
 
 interface L0Match {
-  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage'>;
+  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage' | 'captain'>;
   severity: CaptainDecisionSeverity;
   priority: CaptainInboxPriority;
   triageReason: string;
 }
 
 function l0Urgent(
-  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage'>,
+  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage' | 'captain'>,
   triageReason: string,
 ): L0Match {
   return { sourceKind, severity: 'urgent', priority: 'urgent', triageReason };
@@ -163,7 +163,7 @@ export function matchTriagePolicy(
 }
 
 function extractL0Question(
-  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage'>,
+  sourceKind: Exclude<CaptainDecisionSourceKind, 'triage' | 'captain'>,
   matterTitle: string,
   analysis: TurnDiscourseAnalysis,
   detail?: Detail,
@@ -210,6 +210,8 @@ function buildWhyNeedsUser(
       return '该事项已显式上报至船长待拍板队列，需要你的最终裁决。';
     case 'failed':
       return '主控轮次执行失败中断，需要确认重试或改为人工介入。';
+    case 'captain':
+      return '船长主动提请确认或查看。';
     case 'triage':
       if (category === 'high_risk_confirmation') {
         return '涉及高风险或不可逆操作，需经你明确确认后才能继续。';
@@ -276,6 +278,9 @@ function resolveDecisionOptions(
   analysis: TurnDiscourseAnalysis,
   detail?: Detail,
 ): CaptainDecisionOption[] {
+  if (sourceKind === 'captain') {
+    return [];
+  }
   if (sourceKind === 'approval') {
     return [
       {
@@ -525,25 +530,36 @@ export function inboxItemToDecisionCard(item: CaptainInboxItem): CaptainDecision
   const severity: CaptainDecisionSeverity =
     item.severity ??
     (item.priority === 'urgent' ? 'urgent' : item.priority === 'high' ? 'decision' : 'attention');
-  const question = sanitizeProjectionText(
+  const question = sanitizeRichCardText(
     item.question ?? item.summary,
-    180,
+    400,
     `「${item.matterTitle}」需要你的确认。`,
   );
   const fallbackWhy = buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary));
-  const whyNeedsUser = sanitizeProjectionText(item.whyNeedsUser ?? fallbackWhy, 180, fallbackWhy);
-  const rawEvidence = item.evidence?.length
-    ? item.evidence
-    : [sanitizeProjectionText(item.summary, 200, '详见原会话上下文。')];
-  const evidence = rawEvidence.map((line) => cleanMarkdownText(line)).filter(Boolean);
-  const rawOptions = item.options?.length
-    ? item.options
-    : resolveDecisionOptions(sourceKind, analyzeTurnDiscourse(item.summary));
+  const whyNeedsUser =
+    sourceKind === 'captain' && !item.whyNeedsUser
+      ? ''
+      : sanitizeRichCardText(item.whyNeedsUser ?? fallbackWhy, 600, fallbackWhy);
+  const rawEvidence =
+    sourceKind === 'captain'
+      ? (item.evidence ?? [])
+      : item.evidence?.length
+        ? item.evidence
+        : [sanitizeRichCardText(item.summary, 280, '详见原会话上下文。')];
+  const evidence = rawEvidence.map((line) => cleanMarkdownPreservingLinks(line)).filter(Boolean);
+  const rawOptions =
+    sourceKind === 'captain'
+      ? (item.options ?? [])
+      : item.options?.length
+        ? item.options
+        : resolveDecisionOptions(sourceKind, analyzeTurnDiscourse(item.summary));
   const options = rawOptions.map((opt) => ({
     ...opt,
     label: cleanMarkdownText(opt.label) || opt.label,
     ...(opt.effect ? { effect: cleanMarkdownText(opt.effect) || opt.effect } : {}),
   }));
+  const realSourceTurnId =
+    item.sourceTurnId && !item.sourceTurnId.startsWith('captain:') ? item.sourceTurnId : undefined;
 
   return {
     id: item.id,
@@ -552,6 +568,9 @@ export function inboxItemToDecisionCard(item: CaptainInboxItem): CaptainDecision
     ...(item.matterTitle && { matterTitle: item.matterTitle }),
     sessionId: item.sessionId,
     ...(item.sessionTitle && { sessionTitle: item.sessionTitle }),
+    ...(realSourceTurnId && { sourceTurnId: realSourceTurnId }),
+    ...(item.sourceMessageId && { sourceMessageId: item.sourceMessageId }),
+    ...(item.dedupeKey && { dedupeKey: item.dedupeKey }),
     severity,
     sourceKind,
     question,

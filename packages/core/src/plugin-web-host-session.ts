@@ -39,9 +39,19 @@ export interface HostSessionMountOptions {
   onBeforeSend?: HostSessionBeforeSendHandler;
 }
 
+export interface HostSessionScrollToMessageOptions {
+  turnId?: string;
+  highlight?: boolean;
+  align?: 'start' | 'center';
+}
+
 export interface HostSessionMountHandle {
   update(next: Partial<Omit<HostSessionMountOptions, 'container'>>): void;
   scrollToBottom(behavior?: 'auto' | 'smooth'): void;
+  scrollToMessage?(
+    messageId: string,
+    options?: HostSessionScrollToMessageOptions,
+  ): boolean | Promise<boolean>;
   onTranscriptScroll(listener: (metrics: HostSessionTranscriptScrollMetrics) => void): () => void;
   focusComposer(): void;
   dispose(): void;

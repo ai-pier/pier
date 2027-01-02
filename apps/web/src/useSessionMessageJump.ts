@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Detail } from '@ai-pier/core';
+import type { HostSessionScrollToMessageOptions } from '@ai-pier/core/plugin';
 import {
   consumePendingMessageJump,
   subscribeSessionMessageJump,
@@ -48,6 +49,31 @@ export function useMessageJumpHighlight() {
 export interface SessionJumpRequest extends SessionMessageJumpTarget {
   turnId?: string;
   align?: 'start' | 'center';
+  highlight?: boolean;
+}
+
+function findLoadedMessageIdForJump(
+  messages: Detail['messages'] | undefined,
+  messageId: string,
+  turnId?: string,
+): string | undefined {
+  if (!messages?.length) return undefined;
+  if (messageId) {
+    const direct = messages.find((m) => m.id === messageId);
+    if (direct) return direct.id;
+  }
+  const targetTurn = turnId?.trim();
+  if (targetTurn) {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.turnId === targetTurn && messages[i]?.role === 'assistant') {
+        return messages[i]!.id;
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.turnId === targetTurn) return messages[i]!.id;
+    }
+  }
+  return undefined;
 }
 
 export function useSessionMessageJump(options: {
@@ -57,8 +83,24 @@ export function useSessionMessageJump(options: {
   jumping?: boolean;
   jumpAroundTurn?(targetId: string): Promise<boolean>;
   offline: boolean;
+  registerScrollToMessage?(
+    fn:
+      | ((
+          messageId: string,
+          options?: HostSessionScrollToMessageOptions,
+        ) => boolean | Promise<boolean>)
+      | null,
+  ): void;
 }) {
-  const { selected, transcript, earlier, jumping = false, jumpAroundTurn, offline } = options;
+  const {
+    selected,
+    transcript,
+    earlier,
+    jumping = false,
+    jumpAroundTurn,
+    offline,
+    registerScrollToMessage,
+  } = options;
   const jumpNonceRef = useRef(0);
   const jumpHistoryLoadsRef = useRef<{ nonce: number; count: number }>({ nonce: 0, count: 0 });
   const aroundStateRef = useRef<
@@ -67,16 +109,48 @@ export function useSessionMessageJump(options: {
   const [jump, setJump] = useState<SessionJumpRequest | undefined>();
 
   const jumpTo = useCallback(
-    (messageId: string, opts?: { turnId?: string; align?: 'start' | 'center' }) =>
+    (
+      messageId: string,
+      opts?: { turnId?: string; align?: 'start' | 'center'; highlight?: boolean },
+    ) =>
       setJump({
         sessionId: selected,
         messageId,
         ...(opts?.turnId && { turnId: opts.turnId }),
         nonce: --jumpNonceRef.current,
         align: opts?.align ?? 'start',
+        ...(opts?.highlight !== undefined && { highlight: opts.highlight }),
       }),
     [selected],
   );
+
+  const latestRef = useRef({ transcript, earlier, jumpAroundTurn, offline });
+  latestRef.current = { transcript, earlier, jumpAroundTurn, offline };
+
+  useLayoutEffect(() => {
+    if (!registerScrollToMessage) return;
+    registerScrollToMessage((rawMessageId, opts) => {
+      const messageId = rawMessageId.trim();
+      const turnId = opts?.turnId?.trim();
+      if (!messageId && !turnId) return false;
+      const {
+        transcript: curTranscript,
+        earlier: curEarlier,
+        jumpAroundTurn: curAround,
+        offline: curOffline,
+      } = latestRef.current;
+      const loadedId = findLoadedMessageIdForJump(curTranscript?.messages, messageId, turnId);
+      const canFetchHistory = !curOffline && Boolean(curAround || curEarlier);
+      if (!loadedId && !canFetchHistory) return false;
+      jumpTo(loadedId ?? messageId, {
+        ...(turnId && { turnId }),
+        align: opts?.align ?? 'center',
+        highlight: opts?.highlight ?? true,
+      });
+      return true;
+    });
+    return () => registerScrollToMessage(null);
+  }, [registerScrollToMessage, jumpTo]);
 
   useEffect(() => {
     const pending = consumePendingMessageJump(selected);
@@ -91,7 +165,7 @@ export function useSessionMessageJump(options: {
 
   useEffect(() => {
     if (!jump || jump.sessionId !== selected || !transcript || offline) return;
-    if (transcript.messages.some((message) => message.id === jump.messageId)) return;
+    if (findLoadedMessageIdForJump(transcript.messages, jump.messageId, jump.turnId)) return;
     if (jumping) return;
 
     // Single pagination owner: while an `aroundTurn` jump is pending or succeeded for this

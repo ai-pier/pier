@@ -158,7 +158,7 @@ export const snoozeInboxBodySchema = z.strictObject({
 });
 
 export const dismissInboxBodySchema = z.strictObject({
-  expectedVersion: z.number().int().min(1),
+  expectedVersion: z.number().int().min(1).optional(),
   reason: z.string().trim().min(1).max(500).optional(),
 });
 

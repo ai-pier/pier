@@ -111,6 +111,10 @@ export function createScopedHostSessionMount(
         if (disposed || !scope.active()) return;
         raw.scrollToBottom(behavior);
       },
+      scrollToMessage(messageId, options) {
+        if (disposed || !scope.active()) return false;
+        return raw.scrollToMessage?.(messageId, options) ?? false;
+      },
       onTranscriptScroll(listener) {
         if (disposed || !scope.active()) return () => {};
         return raw.onTranscriptScroll((metrics) => {

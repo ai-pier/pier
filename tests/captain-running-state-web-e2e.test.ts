@@ -354,9 +354,14 @@ test(
     await dPortal.getByTestId('captain-composer-dock').waitFor({ state: 'visible' });
 
     assert.equal(
-      await dPortal.getByTestId('captain-capsule-running').getAttribute('data-count'),
-      '0',
-      'Captain capsule must show 0 when no matter is running',
+      await dPortal.getByTestId('captain-capsule-running').count(),
+      0,
+      'Captain dock must no longer render the Running capsule',
+    );
+    assert.equal(
+      await dPortal.locator('[data-testid="captain-capsule-row"] button.pier-cap-capsule').count(),
+      2,
+      'Captain dock must render exactly 2 capsules (Needs Me + Daily Log)',
     );
     assert.equal(
       await dPortal.getByTestId('captain-capsule-digest').getAttribute('data-count'),
@@ -368,22 +373,19 @@ test(
       0,
       'Captain hosted composer must hide internal synthetic workspace directory footer',
     );
-    assert.equal(await dPortal.getByTestId('captain-capsule-running-count').innerText(), '0');
-    assert.ok(
-      (await dPortal.getByTestId('captain-running-dot').getAttribute('class'))?.includes(
-        'is-muted',
-      ),
-      '0 running capsule must show muted dot, never pulsing green dot',
-    );
+    const bootstrapZeroRes = await server.inject({
+      method: 'GET',
+      url: '/api/plugins/captain/bootstrap',
+      headers,
+    });
+    assert.equal(bootstrapZeroRes.statusCode, 200, bootstrapZeroRes.body);
+    const bootstrapZero = bootstrapZeroRes.json() as {
+      managedMatterCount: number;
+      runningMatters: Array<{ matterId: string; state: string; activityKind?: string }>;
+    };
+    assert.equal(bootstrapZero.managedMatterCount, 5);
+    assert.equal(bootstrapZero.runningMatters.length, 0);
 
-    await dPortal.getByTestId('captain-capsule-running').click();
-    await dPortal.getByTestId('captain-running-panel').waitFor({ state: 'visible' });
-    await desktop.waitForTimeout(240);
-    const emptyText = await dPortal.getByTestId('captain-running-empty').innerText();
-    assert.ok(
-      emptyText.includes('当前没有后台运行中的事项') && emptyText.includes('5 个事项'),
-      `Empty panel must display managed count cleanly, got: ${emptyText}`,
-    );
     await assertNoHorizontalOverflow(desktop, 'empty-desktop-light');
     if (screenshotDir) {
       await desktop.screenshot({
@@ -408,9 +410,10 @@ test(
     const mPortal = mobile.getByTestId('host-session-portal');
     await mPortal.waitFor({ state: 'visible' });
     await mPortal.getByTestId('captain-composer-dock').waitFor({ state: 'visible' });
+    assert.equal(await mPortal.getByTestId('captain-capsule-running').count(), 0);
     assert.equal(
-      await mPortal.getByTestId('captain-capsule-running').getAttribute('data-count'),
-      '0',
+      await mPortal.locator('[data-testid="captain-capsule-row"] button.pier-cap-capsule').count(),
+      2,
     );
     assert.equal(
       await mPortal.getByTestId('captain-capsule-digest').getAttribute('data-count'),
@@ -422,8 +425,6 @@ test(
       0,
       'Mobile Captain hosted composer must hide internal workspace directory footer',
     );
-    await mPortal.getByTestId('captain-capsule-running').click();
-    await mPortal.getByTestId('captain-running-empty').waitFor({ state: 'visible' });
     await mobile.waitForTimeout(240);
     await assertNoHorizontalOverflow(mobile, 'empty-mobile-light');
     if (screenshotDir) {
@@ -461,25 +462,7 @@ test(
       await events.detail(detail);
     }
 
-    // Wait for live SSE updates to reach Captain dock (3 running matters, 0 idle matters)
-    await desktop.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="captain-capsule-running"]')
-          ?.getAttribute('data-count') === '3',
-      undefined,
-      { timeout: 10_000 },
-    );
-    await mobile.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="captain-capsule-running"]')
-          ?.getAttribute('data-count') === '3',
-      undefined,
-      { timeout: 10_000 },
-    );
-
-    // 1. Backend runtime overview check
+    // 1. Backend runtime overview + bootstrap runningMatters SSOT check
     const overviewActive = await getRuntimeOverview();
     assert.equal(overviewActive.summary.byState.running, 3);
     assert.equal(overviewActive.sessions.length, 3);
@@ -491,34 +474,33 @@ test(
     assert.equal(waitingOverviewSession.rawActivityState, 'idle');
     assert.equal(waitingOverviewSession.waitingCount, 2);
 
-    // 2. Captain Tab assertions (Desktop 1280x800 Light & Dark)
-    assert.ok(
-      (await dPortal.getByTestId('captain-running-dot').getAttribute('class'))?.includes(
-        'pier-cap-pulse-dot',
-      ),
-      'Active running capsule must display pulsing green dot',
-    );
-    const dRunningPanel = dPortal.getByTestId('captain-running-panel');
-    await dRunningPanel.waitFor({ state: 'visible' });
-    assert.equal(
-      await dPortal.getByTestId(`captain-running-state-${mActive}`).innerText(),
-      '主控执行中',
-    );
-    assert.equal(
-      await dPortal.getByTestId(`captain-running-state-${mWaiting}`).innerText(),
-      '等待 2 个子任务',
-    );
-    assert.equal(
-      await dPortal.getByTestId(`captain-running-state-${mParent}`).innerText(),
-      '1 个子任务运行中',
-    );
-    assert.equal(await dPortal.getByTestId(`captain-running-row-${mIdle1}`).count(), 0);
-    assert.equal(await dPortal.getByTestId(`captain-running-row-${mIdle2}`).count(), 0);
-    assert.equal(
-      (await dRunningPanel.innerText()).includes('空闲'),
-      false,
-      'Running tray panel must NEVER render idle badges',
-    );
+    const bootstrapActiveRes = await server.inject({
+      method: 'GET',
+      url: '/api/plugins/captain/bootstrap',
+      headers,
+    });
+    assert.equal(bootstrapActiveRes.statusCode, 200, bootstrapActiveRes.body);
+    const bootstrapActive = bootstrapActiveRes.json() as {
+      runningMatters: Array<{
+        matterId: string;
+        state: string;
+        activityKind?: string;
+        waitingCount?: number;
+        activeChildCount?: number;
+      }>;
+    };
+    const runningByMatter = new Map(bootstrapActive.runningMatters.map((m) => [m.matterId, m]));
+    assert.equal(bootstrapActive.runningMatters.length, 3);
+    assert.equal(runningByMatter.get(mActive)?.activityKind, 'lead_running');
+    assert.equal(runningByMatter.get(mWaiting)?.activityKind, 'lead_waiting_subtasks');
+    assert.equal(runningByMatter.get(mWaiting)?.waitingCount, 2);
+    assert.equal(runningByMatter.get(mParent)?.activityKind, 'children_running');
+    assert.equal(runningByMatter.get(mParent)?.activeChildCount, 1);
+    assert.equal(runningByMatter.has(mIdle1), false);
+    assert.equal(runningByMatter.has(mIdle2), false);
+
+    // 2. Captain Tab assertions (Desktop 1280x800 Light & Dark): dock stays 2-capsule minimal
+    assert.equal(await dPortal.getByTestId('captain-capsule-running').count(), 0);
     await assertNoHorizontalOverflow(desktop, 'active-desktop-light');
     if (screenshotDir) {
       await desktop.screenshot({
@@ -535,17 +517,7 @@ test(
     await setPageTheme(desktop, 'light');
 
     // 3. Captain Tab assertions (Mobile 390x844 Light & Dark)
-    const mRunningPanel = mPortal.getByTestId('captain-running-panel');
-    await mRunningPanel.waitFor({ state: 'visible' });
-    assert.equal(
-      await mPortal.getByTestId(`captain-running-state-${mWaiting}`).innerText(),
-      '等待 2 个子任务',
-    );
-    assert.equal(
-      await mPortal.getByTestId(`captain-running-state-${mParent}`).innerText(),
-      '1 个子任务运行中',
-    );
-    assert.equal(await mPortal.getByTestId(`captain-running-row-${mIdle1}`).count(), 0);
+    assert.equal(await mPortal.getByTestId('captain-capsule-running').count(), 0);
     await assertNoHorizontalOverflow(mobile, 'active-mobile-light');
     if (screenshotDir) {
       await mobile.screenshot({
@@ -607,7 +579,7 @@ test(
     assert.equal(await dPortal.getByTestId('captain-digest-more-note').count(), 0);
     await dPortal.getByTestId('captain-digest-collapse').click();
 
-    // Verify Defect B: live SSE transition from 3 -> 2 without any manual refresh
+    // Verify live backend SSOT transition from 3 -> 2 -> 3
     adapter.setActivity(leadActive.id, { state: 'idle' });
     const refreshAfterIdle = await server.inject({
       method: 'POST',
@@ -616,26 +588,13 @@ test(
     });
     assert.equal(refreshAfterIdle.statusCode, 200, refreshAfterIdle.body);
     await events.detail(await adapter.read(leadActive.id));
-    await desktop.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="captain-capsule-running"]')
-          ?.getAttribute('data-count') === '2',
-      undefined,
-      { timeout: 10_000 },
-    );
+    assert.equal((await getRuntimeOverview()).summary.byState.running, 2);
+
     // Restore leadActive to running for the 3-way Sessions Tab reconciliation below
     adapter.setActivity(leadActive.id, { state: 'running', activeTool: 'edit_file' });
     await server.inject({ method: 'POST', url: '/api/sessions/refresh', headers });
     await events.detail(await adapter.read(leadActive.id));
-    await desktop.waitForFunction(
-      () =>
-        document
-          .querySelector('[data-testid="captain-capsule-running"]')
-          ?.getAttribute('data-count') === '3',
-      undefined,
-      { timeout: 10_000 },
-    );
+    assert.equal((await getRuntimeOverview()).summary.byState.running, 3);
 
     // 4. Switch Desktop & Mobile back to Sessions Tab and reconcile count === 3 (100% match!)
     await desktop.locator('button[role="tab"][aria-label="会话工作台"]').first().click();

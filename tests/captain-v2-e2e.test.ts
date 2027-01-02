@@ -779,21 +779,29 @@ test(
       timeout: 10_000,
     });
 
-    // Open Running tray and verify preview drawer from Running tray also works without leaving Captain
-    await desktop.getByTestId('host-session-portal').getByTestId('captain-capsule-running').click();
+    // Simplified 2-capsule dock: Running capsule is removed; Digest tray & preview drawer remain intact
+    assert.equal(
+      await desktop
+        .getByTestId('host-session-portal')
+        .getByTestId('captain-capsule-running')
+        .count(),
+      0,
+      'Running capsule must be removed from Captain bottom dock',
+    );
+    assert.equal(
+      await desktop
+        .getByTestId('host-session-portal')
+        .locator('[data-testid="captain-capsule-row"] button.pier-cap-capsule')
+        .count(),
+      2,
+      'Captain bottom dock must render exactly 2 capsules',
+    );
+    await desktop.getByTestId('host-session-portal').getByTestId('captain-capsule-digest').click();
     await desktop
       .getByTestId('host-session-portal')
-      .getByTestId('captain-running-panel')
+      .getByTestId('captain-digest-panel')
       .waitFor({ state: 'visible' });
-    const runningPreviewBtn = desktop
-      .getByTestId('host-session-portal')
-      .getByTestId(`captain-running-preview-${mGateway}`);
-    if ((await runningPreviewBtn.count()) > 0) {
-      await runningPreviewBtn.click();
-      await desktop.locator('.pier-side-pane').waitFor({ state: 'visible' });
-      assert.equal(await desktop.getByTestId('captain-view-root').isVisible(), true);
-      await desktop.getByTestId('side-pane-close').click();
-    }
+    await desktop.getByTestId('host-session-portal').getByTestId('captain-digest-collapse').click();
     await desktopCtx.close();
 
     // =========================================================================

@@ -18,7 +18,12 @@ import {
 } from './inbox-delivery-reconcile.ts';
 import type { CaptainInboxItem, CaptainInstance, CaptainTriagePolicy } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
-import { evaluateCaptainScope } from './scope.ts';
+import {
+  dismissInboxByOption,
+  formatCaptainSelfCardReply,
+  verifyCaptainSelfReplyAcl,
+  verifyMatterDeliveryAcl,
+} from './service-inbox-create.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { inboxItemToDecisionCard } from './triage-pipeline.ts';
 
@@ -132,60 +137,13 @@ export class CaptainInboxService {
     });
   }
 
-  private async verifyDeliveryAcl(
+  private verifyDeliveryAcl(
     req: unknown,
     captain: CaptainInstance,
     item: CaptainInboxItem,
     mode: 'lead' | 'delegate',
   ): Promise<string> {
-    const acl = await loadRequestAclContext(this.host, req);
-    const ancestors = acl.ancestorIdsByMatter.get(item.matterId) ?? [];
-    const scope = evaluateCaptainScope(
-      captain.scope,
-      item.matterId,
-      ancestors,
-      captain.scopeCorrupted,
-    );
-    if (scope.isolated || captain.scopeCorrupted) {
-      throw new PierError(
-        'matter_isolated',
-        mode === 'delegate'
-          ? '该事项已被完全隔离，禁止交由船长核查。'
-          : '该事项已被完全隔离，禁止原地回复。',
-        403,
-      );
-    }
-    if (acl.topologyAvailable && !acl.authorizedMatterIds.has(item.matterId)) {
-      throw new PierError('forbidden', '无权访问该原事项。', 403);
-    }
-
-    if (mode === 'delegate') {
-      if (!(await this.host.authorizeSession(req, 'read', item.sessionId))) {
-        throw new PierError('session_access_denied', '无权访问该事项原会话。', 403);
-      }
-      if (!captain.sessionId) {
-        throw new PierError('captain_not_started', '船长会话尚未启动，无法交给船长甄别。', 409);
-      }
-      if (!(await this.host.authorizeSession(req, 'reply', captain.sessionId))) {
-        throw new PierError('session_access_denied', '无权向船长会话发送甄别委托。', 403);
-      }
-      return captain.sessionId;
-    }
-
-    if (typeof this.host.readSessionTopology === 'function') {
-      const topo = (await this.host.readSessionTopology({ request: req })).get(item.sessionId);
-      if (!topo || topo.groupId !== item.matterId || topo.role !== 'lead') {
-        throw new PierError(
-          'lead_session_changed',
-          '原事项主控已变更或失效，请前往事项确认后再回复。',
-          409,
-        );
-      }
-    }
-    if (!(await this.host.authorizeSession(req, 'reply', item.sessionId))) {
-      throw new PierError('session_access_denied', '无权向该事项主控发送回复。', 403);
-    }
-    return item.sessionId;
+    return verifyMatterDeliveryAcl({ host: this.host, req, captain, item, mode });
   }
 
   private releaseClaim(captainId: string, target: CaptainInboxItem, requestId: string) {
@@ -384,7 +342,16 @@ export class CaptainInboxService {
     input: { text: string; expectedVersion: number; requestId?: string },
   ): Promise<{ item: CaptainInboxItem; receipt: Receipt }> {
     const { ownerId, captain, existing } = await this.loadItemContext(req, itemId, false);
-    await this.verifyDeliveryAcl(req, captain, existing, 'lead');
+    const isSelfCard = existing.sourceKind === 'captain';
+    const targetSessionId = isSelfCard
+      ? await verifyCaptainSelfReplyAcl({ host: this.host, req, captain, item: existing })
+      : await this.verifyDeliveryAcl(req, captain, existing, 'lead');
+    const text = isSelfCard
+      ? formatCaptainSelfCardReply({
+          cardQuestion: existing.question ?? existing.summary,
+          customReply: input.text.trim(),
+        }).outboundText
+      : input.text;
     return this.deliverSubjectInboxMessage({
       subject: captureRecoverableSubject(this.host, req),
       ownerId,
@@ -392,22 +359,22 @@ export class CaptainInboxService {
       item: existing,
       expectedVersion: input.expectedVersion,
       requestId: input.requestId ?? randomUUID(),
-      targetSessionId: existing.sessionId,
+      targetSessionId,
       origin: 'human',
       targetState: 'replied',
-      text: input.text,
+      text,
     });
   }
 
   /**
-   * Unified decision handler: recommended option, custom text, or delegate-to-captain triage.
-   * Strictly re-verifies Owner ACL on both the original matter and target session before delivery.
+   * Unified decision handler: recommended option (reply or silent dismiss), custom text,
+   * or delegate-to-captain triage. Strictly re-verifies Owner ACL before delivery.
    */
   async decideItem(
     req: unknown,
     itemId: string,
     input: DecideInboxInput,
-  ): Promise<{ ok: true; receiptNote: string; item: CaptainInboxItem; receipt: Receipt }> {
+  ): Promise<{ ok: true; receiptNote: string; item: CaptainInboxItem; receipt?: Receipt }> {
     const { ownerId, captain, existing } = await this.loadItemContext(req, itemId, false);
     const card = inboxItemToDecisionCard(existing);
     const selectedOption = input.optionId
@@ -418,7 +385,28 @@ export class CaptainInboxService {
       throw new PierError('invalid_option', '未找到对应的推荐决策选项。', 400);
     }
 
+    if (
+      selectedOption?.action === 'dismiss' &&
+      !input.replyText?.trim() &&
+      !input.delegateToCaptain
+    ) {
+      await this.loadItemContext(req, itemId, true);
+      return dismissInboxByOption({
+        store: this.store,
+        emitInboxUpdated: this.emitInboxUpdated.bind(this),
+        ownerId,
+        captain,
+        item: existing,
+        option: selectedOption,
+        expectedVersion: input.expectedVersion,
+      });
+    }
+
+    const isSelfCard = existing.sourceKind === 'captain';
     if (input.delegateToCaptain) {
+      if (isSelfCard) {
+        throw new PierError('invalid_request', '船长自提卡片无需再交回船长甄别。', 400);
+      }
       const captainSessionId = await this.verifyDeliveryAcl(req, captain, existing, 'delegate');
       const { item: delegated, receipt } = await this.deliverSubjectInboxMessage({
         subject: captureRecoverableSubject(this.host, req),
@@ -447,12 +435,20 @@ export class CaptainInboxService {
       };
     }
 
-    await this.verifyDeliveryAcl(req, captain, existing, 'lead');
-    const { outboundText, receiptNote } = formatDecisionOptionReply({
-      matterTitle: existing.matterTitle,
-      selectedOption,
-      customReply: input.replyText?.trim() ?? '',
-    });
+    const targetSessionId = isSelfCard
+      ? await verifyCaptainSelfReplyAcl({ host: this.host, req, captain, item: existing })
+      : await this.verifyDeliveryAcl(req, captain, existing, 'lead');
+    const { outboundText, receiptNote } = isSelfCard
+      ? formatCaptainSelfCardReply({
+          cardQuestion: card.question,
+          selectedOption,
+          customReply: input.replyText?.trim() ?? '',
+        })
+      : formatDecisionOptionReply({
+          matterTitle: existing.matterTitle,
+          selectedOption,
+          customReply: input.replyText?.trim() ?? '',
+        });
 
     const { item: replied, receipt } = await this.deliverSubjectInboxMessage({
       subject: captureRecoverableSubject(this.host, req),
@@ -461,7 +457,7 @@ export class CaptainInboxService {
       item: existing,
       expectedVersion: input.expectedVersion ?? existing.version,
       requestId: input.requestId ?? randomUUID(),
-      targetSessionId: existing.sessionId,
+      targetSessionId,
       origin: 'human',
       targetState: 'replied',
       text: outboundText,
@@ -509,6 +505,13 @@ export class CaptainInboxService {
     input: LearnProgressInput,
   ): Promise<{ ok: true; policy: CaptainTriagePolicy }> {
     const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
+    if (existing.sourceKind === 'captain') {
+      throw new PierError(
+        'invalid_request',
+        '船长自提卡片不支持归入分诊规则，请直接已阅关闭。',
+        400,
+      );
+    }
     const { policy } = await this.archiveItemToDigest({
       ownerId,
       item: existing,
@@ -566,7 +569,7 @@ export class CaptainInboxService {
   async dismissItem(
     req: unknown,
     itemId: string,
-    expectedVersion: number,
+    expectedVersion?: number,
     reason?: string,
   ): Promise<CaptainInboxItem> {
     const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
@@ -576,7 +579,7 @@ export class CaptainInboxService {
     const updated = await this.store.updateInboxState(
       existing.id,
       existing.captainId,
-      expectedVersion,
+      expectedVersion ?? existing.version,
       { state: 'dismissed', ...(cleanReason && { closeReason: cleanReason }) },
     );
     if (!updated) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);

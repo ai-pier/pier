@@ -672,11 +672,19 @@ test(
     // --- 5b. Native Captain v2 Composer: Markdown + image attachment delivery ---
     await exerciseNativeCaptainComposer(desktop, portalRoot, adapter, capNativeId);
 
-    // --- 6. Open Running & Digest (Daily Log) trays (routine progress goes to Digest, not Decisions) ---
-    await portalRoot.getByTestId('captain-capsule-running').click();
-    await portalRoot.getByTestId('captain-running-panel').waitFor({ state: 'visible' });
-    await portalRoot.getByTestId(`captain-running-row-${mOps}`).waitFor({ state: 'visible' });
-    await portalRoot.getByTestId('captain-running-collapse').click();
+    // --- 6. Simplified 2-capsule dock (no Running capsule) & Digest (Daily Log) tray ---
+    assert.equal(
+      await portalRoot.getByTestId('captain-capsule-running').count(),
+      0,
+      'Running capsule must be removed from Captain bottom dock',
+    );
+    assert.equal(
+      await portalRoot
+        .locator('[data-testid="captain-capsule-row"] button.pier-cap-capsule')
+        .count(),
+      2,
+      'Captain bottom dock must render exactly 2 capsules (Needs Me + Daily Log)',
+    );
 
     adapter.completeAssistantTurn(
       leadBilling.id,

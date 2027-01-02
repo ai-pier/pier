@@ -18,6 +18,10 @@ import {
 } from '../schemas-inbox-governance.ts';
 import { getFullInboxItemDetailForActor } from '../inbox-detail-loader.ts';
 import type { CaptainService } from '../service.ts';
+import {
+  captainInboxCreateHttpBodySchema,
+  createCaptainSelfInboxItemForActor,
+} from '../service-inbox-create.ts';
 import { executeCaptainInboxBatch, handoffInboxItemForActor } from '../tools-inbox-actions.ts';
 import { reopenInboxItemForActor } from '../tools-inbox.ts';
 import { isActionableOpenDecision } from '../triage-pipeline.ts';
@@ -99,6 +103,42 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
       .filter((item) => item.state !== 'open' || isActionableOpenDecision(item))
       .slice(0, limit);
     return { items };
+  });
+
+  api.post<{ Body: unknown }>('/plugins/captain/inbox', async (req) => {
+    const parsed = captainInboxCreateHttpBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      throw new PierError(
+        'invalid_request',
+        `创建待我处理卡片参数无效：${parsed.error.issues[0]?.message ?? 'schema mismatch'}`,
+        400,
+      );
+    }
+    const workspaceId = service.host.workspace().id;
+    const ownerId = resolveOwnerId(service.host, req);
+    const subject = captureRecoverableSubject(service.host, req);
+    const [captains, pref] = await Promise.all([
+      service.store.listCaptains({ workspaceId, ownerId }),
+      service.store.getPreference(workspaceId, ownerId),
+    ]);
+    const captain = parsed.data.captainId
+      ? captains.find((c) => c.id === parsed.data.captainId)
+      : ((pref?.defaultCaptainId
+          ? captains.find((c) => c.id === pref.defaultCaptainId)
+          : undefined) ?? captains[0]);
+    if (!captain) {
+      throw new PierError('captain_not_found', '未找到可用的船长实例。', 404);
+    }
+    const { captainId: _ignoredCaptainId, ...input } = parsed.data;
+    const result = await createCaptainSelfInboxItemForActor({
+      service,
+      captain,
+      subject,
+      input,
+      createdBy: 'user_http',
+      request: req,
+    });
+    return { ok: true, ...result };
   });
 
   api.post<{ Body: unknown }>('/plugins/captain/inbox/batch', async (req) => {
@@ -246,7 +286,7 @@ export function registerCaptainInboxRoutes(api: FastifyInstance, service: Captai
   api.post<{ Params: { id: string }; Body: unknown }>(
     '/plugins/captain/inbox/:id/dismiss',
     async (req) => {
-      const parsed = dismissInboxBodySchema.safeParse(req.body);
+      const parsed = dismissInboxBodySchema.safeParse(req.body ?? {});
       if (!parsed.success) {
         throw new PierError('invalid_request', '忽略参数无效。', 400);
       }

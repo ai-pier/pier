@@ -58,6 +58,7 @@ export interface CaptainStateResult {
   handoverCaptain: (input?: HandoverCaptainRequest) => Promise<HandoverCaptainApiResponse>;
   deleteCaptain: (id: string) => Promise<void>;
   decideDecision: (card: CaptainDecisionCard, input: DecideInboxRequest) => Promise<string>;
+  dismissDecision: (card: CaptainDecisionCard, reason?: string) => Promise<void>;
   learnProgress: (card: CaptainDecisionCard, scope?: 'matter' | 'global') => Promise<void>;
   deleteTriagePolicy: (policyId: string) => Promise<void>;
   updateExclusion: (
@@ -452,6 +453,19 @@ export function useCaptainState({
     [api, onPendingCountChange, refreshBootstrap],
   );
 
+  const dismissDecision = useCallback(
+    async (card: CaptainDecisionCard, reason?: string) => {
+      await api.dismissInbox(card.id, reason ? { reason } : {});
+      setDecisions((prev) => {
+        const next = prev.filter((d) => d.id !== card.id);
+        onPendingCountChange?.(next.length);
+        return next;
+      });
+      void refreshBootstrap();
+    },
+    [api, onPendingCountChange, refreshBootstrap],
+  );
+
   const learnProgress = useCallback(
     async (card: CaptainDecisionCard, scope: 'matter' | 'global' = 'matter') => {
       const res = await api.learnProgress(card.id, { scope });
@@ -528,6 +542,7 @@ export function useCaptainState({
     handoverCaptain,
     deleteCaptain,
     decideDecision,
+    dismissDecision,
     learnProgress,
     deleteTriagePolicy,
     updateExclusion,

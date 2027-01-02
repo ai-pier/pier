@@ -50,6 +50,7 @@ import type {
   UpdateCaptainInput,
   UpdateInboxStatePatch,
   UpdateRouteInput,
+  UpsertSelfInboxItemInput,
 } from './contract.ts';
 import { backfillPostgresLegacyUntriagedInbox } from './legacy-inbox-backfill.ts';
 import {
@@ -423,6 +424,9 @@ export class PostgresCaptainStore implements CaptainStore {
   // Inbox delegations
   createInboxItem(input: CreateInboxItemInput) {
     return this.inbox.createInboxItem(input);
+  }
+  upsertSelfInboxItem(input: UpsertSelfInboxItemInput) {
+    return this.inbox.upsertSelfInboxItem(input);
   }
   getInboxItem(id: string) {
     return this.inbox.getInboxItem(id);

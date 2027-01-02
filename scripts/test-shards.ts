@@ -365,6 +365,8 @@ export const TEST_FILE_WEIGHTS: ReadonlyMap<string, number> = new Map(
     'tests/v5-standby-f2-hardening.test.ts': 12,
     'tests/v5-standby-f2-recovery-cas.test.ts': 8,
     'plugins/captain/tests/captain-f2-digest-pagination.test.ts': 10,
+    'plugins/captain/tests/captain-self-inbox-dual-db.test.ts': 14,
+    'tests/captain-self-inbox-and-dock-web-e2e.test.ts': 22,
     'tests/v5-full-stack-web-e2e.test.ts': 20,
     'tests/v5-qa-group-invariants-e2e.test.ts': 82,
     'tests/v5-qa-nested-and-inflight-e2e.test.ts': 28,

@@ -15,7 +15,10 @@ import type {
   ResolveInboxExternallyPatch,
   SupersedeOpenL1InboxInput,
   UpdateInboxStatePatch,
+  UpsertSelfInboxItemInput,
+  UpsertSelfInboxItemResult,
 } from './contract.ts';
+import { upsertSelfInboxItemPostgres } from './inbox-self-create.ts';
 import { mapInboxRow, mapTriageRow, type RawInboxRow, type RawTriageRow } from './mappers.ts';
 import type { CaptainPgTables } from './migrations.ts';
 
@@ -98,6 +101,10 @@ export class PostgresCaptainInboxRepo {
       [input.captainId, input.sessionId, input.sourceTurnId],
     );
     return { item: mapInboxRow(raced.rows[0]!), created: false };
+  }
+
+  upsertSelfInboxItem(input: UpsertSelfInboxItemInput): Promise<UpsertSelfInboxItemResult> {
+    return upsertSelfInboxItemPostgres(this.db, this.tables, this.bumpRevision, input);
   }
 
   async getInboxItem(id: string): Promise<CaptainInboxItem | undefined> {
