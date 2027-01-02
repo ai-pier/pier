@@ -678,7 +678,7 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
       adapter.sentForNative(lead3.id).length + adapter.sentForNative(lead4.id).length;
     assert.equal(totalDelivered, 1, 'exactly one target lead must receive the message');
 
-    // 10. Upstream lead-only L0 capture via real EventStore approval.requested + inline reply (Δ captain = 0)
+    // 10. Upstream lead-only L0 capture via real EventStore turn.completed (waiting-approval) + inline reply (Δ captain = 0)
     adapter.completeAssistantTurn(
       lead1.id,
       '需要你的确认：是否执行方案 A？',
@@ -695,6 +695,10 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
       '需要你的确认：船长自身回复不应被总览捕获？',
       'cap-anti-loop-turn',
     );
+    for (const nativeId of [lead1.id, lead5.id, lead6.id, capNativeId]) {
+      const s = adapter.sessions.get(nativeId);
+      if (s) s.activityState = 'waiting-approval';
+    }
 
     for (const [sid, turnId] of [
       [lead1Pub, 'lead1-decision-turn'],
@@ -703,9 +707,8 @@ async function runCoreCaptainHubFlow(driver: 'sqlite' | 'postgres') {
       [capSessionId, 'cap-anti-loop-turn'],
     ] as const) {
       await hub.events.queueNative(sid, {
-        type: 'approval.requested',
+        type: 'turn.completed',
         turnId,
-        activity: { state: 'waiting-approval' },
       });
       await hub.events.publishNative();
       await new Promise((r) => setTimeout(r, 30));

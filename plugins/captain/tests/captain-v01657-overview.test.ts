@@ -500,7 +500,6 @@ async function runOverviewCoreSuite(backend: 'sqlite' | 'postgres') {
     await hub.events.queueNative(pub(rootLeadB.id), {
       type: 'turn.completed',
       turnId: turnB,
-      activity: { state: 'waiting-input' },
     });
     await hub.events.publishNative();
 

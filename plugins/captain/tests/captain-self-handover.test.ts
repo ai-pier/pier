@@ -48,7 +48,18 @@ interface FakeSessionRecord {
   turns: Array<{ id: string; status: 'completed' | 'running' | 'failed' }>;
   activityState: Session['activity']['state'];
   approvals: Array<{ id: string; kind: string; title: string; detail?: string }>;
-  pendingQuestions: Array<{ id: string; question: string; options?: string[] }>;
+  pendingQuestions: Array<{
+    key: string;
+    turnId: string;
+    blocking: boolean;
+    skip: 'none';
+    questions: Array<{
+      id: string;
+      title: string;
+      allowCustom: boolean;
+      options: Array<{ label: string; value: string; description?: string }>;
+    }>;
+  }>;
 }
 
 class HandoverTestAdapter implements Adapter {
@@ -422,7 +433,6 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
       await events.queueNative(sid, {
         type: 'turn.completed',
         turnId,
-        activity: { state: 'waiting-input' },
       });
       await events.publishNative();
       await new Promise((r) => setTimeout(r, 30));

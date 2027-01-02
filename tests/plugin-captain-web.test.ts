@@ -540,7 +540,6 @@ test(
     await events.queueNative(opsSessionId, {
       type: 'turn.completed',
       turnId: 'ops-decision-1',
-      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 
@@ -572,7 +571,6 @@ test(
     await events.queueNative(gatewaySessionId, {
       type: 'turn.completed',
       turnId: 'gateway-decision-1',
-      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 
@@ -889,7 +887,6 @@ test(
     await events.queueNative(billingSessionId, {
       type: 'turn.completed',
       turnId: 'billing-isolated-should-not-surface',
-      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 
@@ -921,7 +918,6 @@ test(
     await events.queueNative(gatewaySessionId, {
       type: 'turn.completed',
       turnId: 'gateway-decision-mobile',
-      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 
