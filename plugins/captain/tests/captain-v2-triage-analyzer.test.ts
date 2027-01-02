@@ -607,6 +607,21 @@ test('SQLite + PGlite/PostgreSQL v3 -> v4 migration, partial indexes, close_reas
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE public.pier_captain_digest_archive (
+      id TEXT PRIMARY KEY,
+      captain_id TEXT NOT NULL,
+      owner_id TEXT NOT NULL,
+      matter_id TEXT,
+      matter_title TEXT,
+      session_id TEXT,
+      source_turn_id TEXT,
+      title TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      needs_look BOOLEAN NOT NULL DEFAULT FALSE,
+      seen BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TEXT NOT NULL
+    );
     CREATE TABLE public.pier_captain_inbox (
       id TEXT PRIMARY KEY,
       captain_id TEXT NOT NULL,

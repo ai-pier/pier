@@ -366,28 +366,64 @@ async function runSelfHandoverE2ESuite(driver: 'sqlite' | 'postgres') {
     });
     assert.equal(routeRes.statusCode, 200, routeRes.body);
 
-    // Create 3 inbox items via real EventStore turn.completed events -> then transition 1 to delegated and 1 to snoozed
-    codexAdapter.completeAssistantTurn(
+    // Create 3 L0 waiting-input inbox items via real EventStore events -> then transition 1 to delegated and 1 to snoozed
+    const seedWaitingInput = (
+      nativeId: string,
+      turnId: string,
+      text: string,
+      questionTitle: string,
+    ) => {
+      codexAdapter.completeAssistantTurn(nativeId, text, turnId);
+      const s = codexAdapter.sessions.get(nativeId)!;
+      s.activityState = 'waiting-input';
+      s.pendingQuestions = [
+        {
+          key: `q-${turnId}`,
+          turnId,
+          blocking: true,
+          skip: 'none',
+          questions: [
+            {
+              id: 'q1',
+              title: questionTitle,
+              allowCustom: false,
+              options: [
+                { label: '方案 A', value: 'opt-a' },
+                { label: '方案 B', value: 'opt-b' },
+              ],
+            },
+          ],
+        },
+      ];
+    };
+    seedWaitingInput(
       lead.id,
-      '需要你的确认：是否批准发布窗口 A？\n- 方案 A：今晚执行\n- 方案 B：顺延',
       'esc-turn-open',
+      '需要你的确认：是否批准发布窗口 A？\n- 方案 A：今晚执行\n- 方案 B：顺延',
+      '是否批准发布窗口 A？',
     );
-    codexAdapter.completeAssistantTurn(
+    seedWaitingInput(
       lead2.id,
-      '需要你的确认：是否需要补充回滚演练？\n- 方案 A：补充演练\n- 方案 B：跳过',
       'esc-turn-delegated',
+      '需要你的确认：是否需要补充回滚演练？\n- 方案 A：补充演练\n- 方案 B：跳过',
+      '是否需要补充回滚演练？',
     );
-    codexAdapter.completeAssistantTurn(
+    seedWaitingInput(
       lead3.id,
-      '需要你的确认：是否延后灰名单清理？\n- 方案 A：延后 24 小时\n- 方案 B：立即清理',
       'esc-turn-snoozed',
+      '需要你的确认：是否延后灰名单清理？\n- 方案 A：延后 24 小时\n- 方案 B：立即清理',
+      '是否延后灰名单清理？',
     );
     for (const [sid, turnId] of [
       [leadSessionId, 'esc-turn-open'],
       [lead2SessionId, 'esc-turn-delegated'],
       [lead3SessionId, 'esc-turn-snoozed'],
     ] as const) {
-      await events.queueNative(sid, { type: 'turn.completed', turnId });
+      await events.queueNative(sid, {
+        type: 'turn.completed',
+        turnId,
+        activity: { state: 'waiting-input' },
+      });
       await events.publishNative();
       await new Promise((r) => setTimeout(r, 30));
     }

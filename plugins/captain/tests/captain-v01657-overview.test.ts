@@ -474,13 +474,34 @@ async function runOverviewCoreSuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(refreshRes.statusCode, 200, refreshRes.body);
 
-    // Generate 1 real open decision inbox item on Root B lead (and include secret transcript body)
+    // Generate 1 real L0 open decision inbox item on Root B lead (and include secret transcript body)
     const turnB = adapter.completeTurn(
       rootLeadB.id,
       '请确认方案 A 还是方案 B？TOP_SECRET_TRANSCRIPT_BODY_XYZ',
       'ov-turn-b-1',
     );
-    await hub.events.queueNative(pub(rootLeadB.id), { type: 'turn.completed', turnId: turnB });
+    adapter.setWaitingInput(rootLeadB.id, {
+      key: 'q-ov-b-1',
+      turnId: turnB,
+      blocking: true,
+      skip: 'none',
+      questions: [
+        {
+          id: 'q1',
+          title: '请确认方案 A 还是方案 B？',
+          allowCustom: false,
+          options: [
+            { label: '方案 A', value: 'option-a' },
+            { label: '方案 B', value: 'option-b' },
+          ],
+        },
+      ],
+    });
+    await hub.events.queueNative(pub(rootLeadB.id), {
+      type: 'turn.completed',
+      turnId: turnB,
+      activity: { state: 'waiting-input' },
+    });
     await hub.events.publishNative();
 
     await waitForCondition(async () => {

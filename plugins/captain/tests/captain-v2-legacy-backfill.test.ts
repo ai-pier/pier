@@ -395,6 +395,14 @@ async function runLegacyBackfillSymmetrySuite(backend: 'sqlite' | 'postgres') {
     await store.close();
   }
 
+  // Keep session B actively waiting for the legacy approval gate so startup reconciliation preserves it.
+  adapter.setWaitingApproval(leadB.id, {
+    key: 'prod-index-cutover',
+    title: '生产库索引切换',
+    description: '高风险操作：请确认是否执行生产库索引切换？',
+    choices: ['accept', 'decline'],
+  });
+
   // Boot fresh Hub over the migrated DB and verify ALL endpoints + badge count strictly agree (2, not 99+ / 117!).
   const hub2 = await startCaptainV2Hub({ dir, adapter, pglite });
   try {

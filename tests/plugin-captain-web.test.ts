@@ -34,6 +34,18 @@ interface FakeSessionRecord {
   messages: Message[];
   turns: Array<{ id: string; status: 'completed' | 'running' | 'failed' }>;
   activityState: Session['activity']['state'];
+  pendingQuestions?: Array<{
+    key: string;
+    turnId: string;
+    blocking: boolean;
+    skip: 'none';
+    questions: Array<{
+      id: string;
+      title: string;
+      allowCustom: boolean;
+      options: Array<{ label: string; value: string; description?: string }>;
+    }>;
+  }>;
 }
 
 class CaptainWebAdapter implements Adapter {
@@ -139,6 +151,7 @@ class CaptainWebAdapter implements Adapter {
       }),
       approvals: [],
       questions: [],
+      pendingQuestions: s.pendingQuestions ?? [],
     } as unknown as Detail;
   }
 
@@ -191,6 +204,7 @@ class CaptainWebAdapter implements Adapter {
     }
     const running = Boolean(images?.length && text);
     s.activityState = running ? 'running' : 'idle';
+    s.pendingQuestions = [];
     s.turns.push({ id: turnId, status: running ? 'running' : 'completed' });
     s.updatedAt = new Date().toISOString();
     const list = this.sentTexts.get(nativeId) ?? [];
@@ -497,13 +511,37 @@ test(
       }
     ).choice;
 
-    // Trigger 2 real upstream decision items via EventStore
+    // Trigger 2 real L0 waiting-input decision items via EventStore
     adapter.completeAssistantTurn(
       leadOps.id,
       '今天下午 **14:00 - 17:00** 可用会议室已查齐，请拍板：\n\n- **方案 A（推荐）**：B-302 四人小会议室\n- **方案 B**：F18-04 + F19-02 拼接',
       'ops-decision-1',
     );
-    await events.queueNative(opsSessionId, { type: 'turn.completed', turnId: 'ops-decision-1' });
+    leadOps.activityState = 'waiting-input';
+    leadOps.pendingQuestions = [
+      {
+        key: 'q-ops-decision-1',
+        turnId: 'ops-decision-1',
+        blocking: true,
+        skip: 'none',
+        questions: [
+          {
+            id: 'q1',
+            title: '今天下午 14:00 - 17:00 可用会议室已查齐，请拍板',
+            allowCustom: false,
+            options: [
+              { label: '方案 A：B-302 四人小会议室', value: 'opt-a' },
+              { label: '方案 B：F18-04 + F19-02 拼接', value: 'opt-b' },
+            ],
+          },
+        ],
+      },
+    ];
+    await events.queueNative(opsSessionId, {
+      type: 'turn.completed',
+      turnId: 'ops-decision-1',
+      activity: { state: 'waiting-input' },
+    });
     await events.publishNative();
 
     adapter.completeAssistantTurn(
@@ -511,9 +549,30 @@ test(
       '熔断阈值调整已完成回归与压测，请确认是否立即提交发布：\n\n- 方案 A（推荐）：立即合入并发布\n- 方案 B：延后至明日窗口',
       'gateway-decision-1',
     );
+    leadGateway.activityState = 'waiting-input';
+    leadGateway.pendingQuestions = [
+      {
+        key: 'q-gateway-decision-1',
+        turnId: 'gateway-decision-1',
+        blocking: true,
+        skip: 'none',
+        questions: [
+          {
+            id: 'q1',
+            title: '熔断阈值调整已完成回归与压测，请确认是否立即提交发布',
+            allowCustom: false,
+            options: [
+              { label: '方案 A：立即合入并发布', value: 'opt-a' },
+              { label: '方案 B：延后至明日窗口', value: 'opt-b' },
+            ],
+          },
+        ],
+      },
+    ];
     await events.queueNative(gatewaySessionId, {
       type: 'turn.completed',
       turnId: 'gateway-decision-1',
+      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 
@@ -807,9 +866,30 @@ test(
       '隔离事项测试：请拍板是否立即切换批处理任务？\n- 方案 A：切换\n- 方案 B：延后',
       'billing-isolated-should-not-surface',
     );
+    leadBilling.activityState = 'waiting-input';
+    leadBilling.pendingQuestions = [
+      {
+        key: 'q-billing-isolated',
+        turnId: 'billing-isolated-should-not-surface',
+        blocking: true,
+        skip: 'none',
+        questions: [
+          {
+            id: 'q1',
+            title: '对账链路是否切新版本？',
+            allowCustom: false,
+            options: [
+              { label: '方案 A', value: 'opt-a' },
+              { label: '方案 B', value: 'opt-b' },
+            ],
+          },
+        ],
+      },
+    ];
     await events.queueNative(billingSessionId, {
       type: 'turn.completed',
       turnId: 'billing-isolated-should-not-surface',
+      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 
@@ -818,9 +898,30 @@ test(
       '灰度限流校验已完成，请拍板是否按计划开启全量保护：\n\n- **方案 A（推荐）**：今晚 22:00 开启全量保护\n- **方案 B**：延长灰度观察 24 小时',
       'gateway-decision-mobile',
     );
+    leadGateway.activityState = 'waiting-input';
+    leadGateway.pendingQuestions = [
+      {
+        key: 'q-gateway-mobile',
+        turnId: 'gateway-decision-mobile',
+        blocking: true,
+        skip: 'none',
+        questions: [
+          {
+            id: 'q1',
+            title: '灰度限流校验已完成，请拍板是否按计划开启全量保护',
+            allowCustom: false,
+            options: [
+              { label: '方案 A：今晚 22:00 开启全量保护', value: 'opt-a' },
+              { label: '方案 B：延长灰度观察 24 小时', value: 'opt-b' },
+            ],
+          },
+        ],
+      },
+    ];
     await events.queueNative(gatewaySessionId, {
       type: 'turn.completed',
       turnId: 'gateway-decision-mobile',
+      activity: { state: 'waiting-input' },
     });
     await events.publishNative();
 

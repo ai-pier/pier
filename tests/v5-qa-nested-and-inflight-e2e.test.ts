@@ -272,6 +272,28 @@ test('QA-1.1/2/8/9/10/12/14 W → GS → GP → Captain decision and reverse dis
   l.reply('请拍板是否立即切换晚间任务？\n- 方案 A：今晚切换\n- 方案 B：明天切换');
   const up = await send('matter:' + p.matter, s.B, '请示父事项');
   assert.equal(up.resolvedSessionId, p.B);
+  const kNative = k.sessionId.split('.').at(-1)!;
+  await until(
+    async () =>
+      (await inputs(l, kNative)).some(
+        (x) => x.includes('<pier-captain-watch-events') && x.includes(p.B),
+      ),
+    'K watch wakeup',
+  );
+  const created = await post<{ item: { itemId: string; version: number } }>(
+    '/api/agent/tools/captain_inbox_create',
+    {
+      question: '请拍板是否立即切换晚间任务？',
+      sessionId: p.B,
+      matterId: p.matter,
+      whyNeedsUser: '父事项主控需要拍板切换时间窗口。',
+      options: [
+        { id: 'a', label: '方案 A：今晚切换', recommended: true },
+        { id: 'b', label: '方案 B：明天切换' },
+      ],
+    },
+    k.sessionId,
+  );
   const path = '/api/plugins/captain/inbox';
   const list = async () =>
     (
@@ -279,8 +301,8 @@ test('QA-1.1/2/8/9/10/12/14 W → GS → GP → Captain decision and reverse dis
         path + '?captainId=' + k.id + '&matterId=' + p.matter,
       )
     ).items;
-  await until(async () => (await list()).some((x) => x.sourceTurnId === up.turnId), 'K decision');
-  const cards = (await list()).filter((x) => x.sourceTurnId === up.turnId);
+  await until(async () => (await list()).some((x) => x.id === created.item.itemId), 'K decision');
+  const cards = (await list()).filter((x) => x.id === created.item.itemId);
   assert.equal(cards.length, 1);
   const card = cards[0]!;
   l.reply('已处理');
