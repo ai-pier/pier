@@ -13,6 +13,8 @@ export const FAIL_CLOSED_CAPTAIN_SCOPE: CaptainScope = {
   includeDescendants: false,
   excludeGroupIds: [],
   isolatedGroupIds: [],
+  watchStandaloneSessions: false,
+  excludeSessionIds: [],
 };
 
 function dedupe(values: readonly string[] | undefined): string[] {
@@ -29,6 +31,8 @@ export function normalizeCaptainScope(input?: Partial<CaptainScope>): CaptainSco
     includeDescendants: input?.includeDescendants !== false,
     excludeGroupIds: dedupe(input?.excludeGroupIds),
     isolatedGroupIds: dedupe(input?.isolatedGroupIds),
+    watchStandaloneSessions: input?.watchStandaloneSessions !== false,
+    excludeSessionIds: dedupe(input?.excludeSessionIds),
   };
 }
 
@@ -134,6 +138,50 @@ export function selectCaptainForUpstream(
     const aSpecific = a.scope.kind === 'groups' ? 1 : 0;
     const bSpecific = b.scope.kind === 'groups' ? 1 : 0;
     if (bSpecific !== aSpecific) return bSpecific - aSpecific;
+    const aDefault = a.id === defaultCaptainId ? 1 : 0;
+    const bDefault = b.id === defaultCaptainId ? 1 : 0;
+    if (bDefault !== aDefault) return bDefault - aDefault;
+    const cmp = a.createdAt.localeCompare(b.createdAt);
+    return cmp !== 0 ? cmp : a.id.localeCompare(b.id);
+  });
+  return matched[0];
+}
+
+export interface StandaloneScopeDecision {
+  allowed: boolean;
+  muted: boolean;
+  reason?: 'corrupted' | 'groups_only' | 'standalone_disabled' | 'session_muted';
+}
+
+export function evaluateStandaloneSessionScope(
+  scope: CaptainScope,
+  sessionId: string,
+  corrupted = false,
+): StandaloneScopeDecision {
+  if (corrupted) return { allowed: false, muted: true, reason: 'corrupted' };
+  if (scope.kind !== 'all') return { allowed: false, muted: false, reason: 'groups_only' };
+  if (scope.watchStandaloneSessions === false) {
+    return { allowed: false, muted: false, reason: 'standalone_disabled' };
+  }
+  const mutedIds = scope.excludeSessionIds ?? [];
+  if (mutedIds.includes(sessionId)) {
+    return { allowed: false, muted: true, reason: 'session_muted' };
+  }
+  return { allowed: true, muted: false };
+}
+
+export function selectCaptainForStandalone(
+  captains: readonly CaptainInstance[],
+  defaultCaptainId: string | undefined,
+  sessionId: string,
+): CaptainInstance | undefined {
+  const matched = captains
+    .filter((c) => c.enabled && !c.scopeCorrupted)
+    .filter((c) => evaluateStandaloneSessionScope(c.scope, sessionId, c.scopeCorrupted).allowed);
+
+  if (matched.length <= 1) return matched[0];
+
+  matched.sort((a, b) => {
     const aDefault = a.id === defaultCaptainId ? 1 : 0;
     const bDefault = b.id === defaultCaptainId ? 1 : 0;
     if (bDefault !== aDefault) return bDefault - aDefault;

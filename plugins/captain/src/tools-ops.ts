@@ -173,9 +173,9 @@ export function createCaptainOpsTools(service: CaptainService): PluginAgentToolD
 
   const policyManageTool: PluginAgentToolDefinition = {
     name: 'captain_policy_manage',
-    title: 'Manage Captain Triage Policies & Mute Scope',
+    title: 'Manage Captain Triage Policies & Watch Scope',
     description:
-      'List, add, or remove Captain triage policies (digest/ignore/decision by matter/category/keyword/source_kind), or mute/unmute a Matter via excludeGroupIds without ever altering isolatedGroupIds.',
+      'List, add, or remove Captain triage policies (digest/ignore/decision by matter/category/keyword/source_kind), mute/unmute a Matter via excludeGroupIds (never alters isolatedGroupIds), toggle standalone session proxy watching (set_standalone_watch), or mute/unmute an individual standalone session (mute_session / unmute_session).',
     access: 'read-write',
     annotations: { readOnlyHint: false },
     inputSchema: {
@@ -185,9 +185,20 @@ export function createCaptainOpsTools(service: CaptainService): PluginAgentToolD
       properties: {
         action: {
           type: 'string',
-          enum: ['list', 'add', 'remove', 'mute', 'unmute'],
+          enum: [
+            'list',
+            'add',
+            'remove',
+            'mute',
+            'unmute',
+            'set_standalone_watch',
+            'mute_session',
+            'unmute_session',
+          ],
         },
         matterId: { type: 'string', minLength: 1, maxLength: 128 },
+        sessionId: { type: 'string', minLength: 1, maxLength: 200 },
+        enabled: { type: 'boolean' },
         includeGlobal: { type: 'boolean' },
         patternKind: {
           type: 'string',

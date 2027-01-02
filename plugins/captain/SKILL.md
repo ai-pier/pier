@@ -19,7 +19,7 @@ pier captain send <text> [--captain <id>]
 
 # Inbox full-lifecycle governance (0-echo silent operations unless replying)
 pier captain inbox [--captain <id>] [--state open|delegated|replied|snoozed|dismissed|archived|resolved_externally|superseded] [--json]
-pier captain inbox create --question <text> [--why <text>] [--evidence <text>...] [--severity urgent|decision|attention] [--option <spec>...] [--matter <matterId>] [--source-message <id>] [--source-turn <id>] [--dedupe-key <key>] [--captain <id>] [--json]
+pier captain inbox create --question <text> [--why <text>] [--evidence <text>...] [--severity urgent|decision|attention] [--option <spec>...] [--matter <matterId>] [--session <sessionId>] [--source-message <id>] [--source-turn <id>] [--dedupe-key <key>] [--captain <id>] [--json]
 pier captain inbox get <itemId> [--json]
 pier captain inbox dismiss <itemId> [--reason <text>] [--version <n>] [--json]
 pier captain inbox snooze <itemId> [--minutes <n>] [--until <iso>] [--version <n>] [--json]
@@ -52,6 +52,9 @@ pier captain policy add --kind matter|category|keyword|source_kind --value <val>
 pier captain policy remove <policyId> [--json]
 pier captain mute <matterId> [--json]
 pier captain unmute <matterId> [--json]
+pier captain standalone-watch <on|off> [--captain <id>] [--json]
+pier captain mute-session <sessionId> [--captain <id>] [--json]
+pier captain unmute-session <sessionId> [--captain <id>] [--json]
 ```
 
 ## MCP Tools (19 Official Tools)
@@ -60,11 +63,15 @@ pier captain unmute <matterId> [--json]
 
 - `captain_candidates({ query? })`: Fast ultra-thin active Matters lookup (max 8 items).
 - `captain_route({ action, ... })`: Atomic server-side dispatch (`dispatch_existing`, `create_matter`, or `ask_user`).
+- **Unified First-Level Session Watch (`<pier-captain-watch-events>`) & L0-Only Direct Escalation**: Captain acts as the user's general proxy across all unmuted/non-isolated Matter leads (`scopeKind: 'matter_lead'`) and unassigned standalone first-level sessions (`scopeKind: 'standalone'`, enabled by default when `scope.kind === 'all'`; Matter worker/child sessions are never escalated directly):
+  - **Zero Regex Text Guessing**: Only deterministic L0 physical blockers (`approval`, `input`, `escalation`, `failed`) or explicit user whitelist policies directly create a `Needs Me` card (suppressing duplicate watch wakeups). All other non-L0 replies NEVER directly pop `Needs Me` via prose heuristics — Matter leads archive into the daily digest, and all non-L0 completions arrive at Captain first via `<pier-captain-watch-events>`.
+  - **Coalesced Pull-First Wakeup**: Completions and failures within the debounce window (3–5s) coalesce into one batched `<pier-captain-watch-events>` envelope (`<= 220` chars/line, first-line `preview <= 100` chars; consecutive `captain_route` calls to the same Matter coalesce with `routeId` and `merged=N`). Live in-place chats already read by the user (`readCursors`) are skipped with 0 tokens (routed tasks and failures always wake Captain).
+  - **On wakeup**: Inspect the full deliverable on demand via `captain_session_tail({ sessionId })`. If it is a genuine deliverable, sign-off/decision request, or failure blocker needing user action, call `captain_inbox_create` (with a stable `dedupeKey`; pass target `sessionId` for standalone sessions so the card supports 1-click **View original session**). Otherwise silently absorb with 0 disturbance — **never** send reply-back messages to the target session.
 - `captain_handover({ summary?, note?, reason?, agent?, provider?, model?, effort?, permissionMode?, cwd?, force?, requestId? })`: Losslessly hand over and slim the current Captain instance to generation `N+1` with a compact bounded brief (pending inbox, recent routes, policies, scope), 1-hop redirect from the retired generation, and self-initiated quiet-window awareness (still blocks on active `dispatching` routes or waiting gates unless `force: true`).
 
 ### 2. Inbox Full-Lifecycle Governance
 
-- `captain_inbox_create({ question, whyNeedsUser?, evidence?, severity?, options?, matterId?, sourceMessageId?, sourceTurnId?, dedupeKey? })`: Proactively surface a Captain self-created card (`sourceKind: 'captain'`) into **Needs Me** when the user genuinely needs to make a decision, handle an action item, or inspect an important deliverable (e.g. morning brief action items, shared doc links, QR/scan reminders):
+- `captain_inbox_create({ question, whyNeedsUser?, evidence?, severity?, options?, matterId?, sessionId?, sourceMessageId?, sourceTurnId?, dedupeKey? })`: Proactively surface a Captain self-created card (`sourceKind: 'captain'`) into **Needs Me** when the user genuinely needs to make a decision, handle an action item, or inspect an important deliverable (e.g. morning brief action items, shared doc links, QR/scan reminders):
   - **ALWAYS pass a stable `dedupeKey`** for recurring or updatable cards so active `open`/`snoozed` items update in place without duplicates (closed `dismissed`/`replied` history stays closed and allows a fresh card next cycle).
   - Markdown links (`[title](https://...)`) and bare `https://` URLs in `question` / `whyNeedsUser` / `evidence` are preserved and rendered clickable.
   - Options support explicit action semantics (`action: 'dismiss'` silently closes with `0` messages to Captain vs `action: 'reply'` sends the choice back to Captain; plain string options also supported).

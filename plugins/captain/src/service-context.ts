@@ -25,7 +25,7 @@ import {
   type CaptainSessionTailResponse,
 } from './schemas-context.ts';
 import { buildOpsAclContext, type MattersContextView, type OpsAclContext } from './schemas-ops.ts';
-import { evaluateCaptainScope } from './scope.ts';
+import { evaluateCaptainScope, evaluateStandaloneSessionScope } from './scope.ts';
 import type { CaptainService } from './service.ts';
 
 export interface CaptainContextCallerContext {
@@ -515,14 +515,29 @@ async function resolveSessionScopeCheck(
       );
       if (sessCtx?.bound && sessCtx.matter?.id) {
         await assertMatterReadable(ctx, sessCtx.matter.id);
+        return topo;
       }
     } catch (error) {
       if (error instanceof PierError && error.status === 404) {
-        // Session is unassigned to any Matter; allowed under scope.kind === 'all'.
+        // Session is unassigned to any Matter; continue to standalone scope check.
       } else {
         throw error;
       }
     }
+  }
+  const standalone = evaluateStandaloneSessionScope(
+    ctx.caller.captain.scope,
+    sessionId,
+    ctx.caller.captain.scopeCorrupted,
+  );
+  if (!standalone.allowed) {
+    throw new PierError(
+      'matter_isolated',
+      standalone.reason === 'session_muted'
+        ? '该独立会话已被当前船长静音，拒绝读取。'
+        : '当前船长已关闭独立会话代理，拒绝读取该独立会话。',
+      403,
+    );
   }
   return topo;
 }

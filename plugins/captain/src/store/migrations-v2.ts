@@ -35,6 +35,16 @@ const GENERATION_V5_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = 
   { name: 'channel_override_json', sqlType: 'TEXT' },
 ];
 
+const ROUTE_V7_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'watch_state', sqlType: 'TEXT' },
+  { name: 'watch_baseline_turn_id', sqlType: 'TEXT' },
+  { name: 'watch_baseline_at', sqlType: 'TEXT' },
+  { name: 'watch_merge_key', sqlType: 'TEXT' },
+  { name: 'callback_request_id', sqlType: 'TEXT' },
+  { name: 'callback_outcome', sqlType: 'TEXT' },
+  { name: 'settled_at', sqlType: 'TEXT' },
+];
+
 export function migrateCaptainSqliteV2(db: DatabaseSync): void {
   const existingCols = new Set(
     (db.prepare('PRAGMA table_info(captain_inbox)').all() as Array<{ name: string }>).map(
@@ -67,6 +77,17 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
   for (const col of GENERATION_V5_COLUMNS) {
     if (!existingGenCols.has(col.name)) {
       db.exec(`ALTER TABLE captain_generations ADD COLUMN ${col.name} ${col.sqlType};`);
+    }
+  }
+
+  const existingRouteCols = new Set(
+    (db.prepare('PRAGMA table_info(captain_routes)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+  for (const col of ROUTE_V7_COLUMNS) {
+    if (!existingRouteCols.has(col.name)) {
+      db.exec(`ALTER TABLE captain_routes ADD COLUMN ${col.name} ${col.sqlType};`);
     }
   }
 
@@ -121,6 +142,25 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_captain_inbox_active_dedupe
       ON captain_inbox(captain_id, dedupe_key)
       WHERE dedupe_key IS NOT NULL AND state IN ('open', 'snoozed');
+    CREATE INDEX IF NOT EXISTS idx_captain_routes_watching
+      ON captain_routes(captain_id, watch_state, target_matter_id)
+      WHERE watch_state = 'watching';
+
+    CREATE TABLE IF NOT EXISTS captain_watch_cursors (
+      captain_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      scope_kind TEXT NOT NULL,
+      matter_id TEXT,
+      last_notified_turn_id TEXT,
+      last_notified_at TEXT,
+      pending_callback_request_id TEXT,
+      pending_outcome TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (captain_id, session_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_captain_watch_cursors_pending
+      ON captain_watch_cursors(captain_id, pending_callback_request_id)
+      WHERE pending_callback_request_id IS NOT NULL;
   `);
 }
 
@@ -288,6 +328,47 @@ export async function migrateCaptainPostgresV2(
     await tx.query(
       `INSERT INTO ${tables.migrations} (plugin_id, version, name)
        VALUES ('captain', 6, '006_captain_self_inbox_dedupe_and_anchor')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+
+  await db.transaction(async (tx) => {
+    const appliedV7 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 7`,
+    );
+    if (appliedV7.rows.length > 0) return;
+
+    for (const col of ROUTE_V7_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.routes} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_routes_watching
+       ON ${tables.routes}(captain_id, watch_state, target_matter_id)
+       WHERE watch_state = 'watching'`,
+    );
+    await tx.query(`CREATE TABLE IF NOT EXISTS ${tables.watchCursors} (
+      captain_id TEXT NOT NULL,
+      session_id TEXT NOT NULL,
+      scope_kind TEXT NOT NULL,
+      matter_id TEXT,
+      last_notified_turn_id TEXT,
+      last_notified_at TEXT,
+      pending_callback_request_id TEXT,
+      pending_outcome TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (captain_id, session_id)
+    )`);
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_watch_cursors_pending
+       ON ${tables.watchCursors}(captain_id, pending_callback_request_id)
+       WHERE pending_callback_request_id IS NOT NULL`,
+    );
+
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 7, '007_captain_watch_callbacks_and_route_watch')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });

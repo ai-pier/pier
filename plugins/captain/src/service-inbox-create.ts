@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import { PierError } from '@ai-pier/core';
+import { PierError, type Detail } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import { loadRequestAclContext } from './acl-filter.ts';
 import { assertMatterReadableByAcl, createSubjectInboxAcl } from './inbox-detail-loader.ts';
@@ -14,7 +14,7 @@ import type {
 } from './model.ts';
 import { containsSensitiveToken, sanitizeRichCardText } from './redaction.ts';
 import { captainIdPattern } from './schemas.ts';
-import { evaluateCaptainScope } from './scope.ts';
+import { evaluateCaptainScope, evaluateStandaloneSessionScope } from './scope.ts';
 import type { CaptainService } from './service.ts';
 
 const captainInboxCreateOptionObjectSchema = z.strictObject({
@@ -37,6 +37,7 @@ const captainInboxCreateBaseShape = {
   severity: z.enum(['urgent', 'decision', 'attention']).default('decision'),
   options: z.array(captainInboxCreateOptionSchema).max(6).optional(),
   matterId: z.string().trim().min(1).max(128).optional(),
+  sessionId: z.string().trim().min(1).max(200).optional(),
   sourceMessageId: z.string().trim().min(1).max(128).optional(),
   sourceTurnId: z.string().trim().min(1).max(128).optional(),
   dedupeKey: z.string().trim().min(1).max(128).optional(),
@@ -292,8 +293,13 @@ export async function createCaptainSelfInboxItemForActor(params: {
 
   let matterId = '';
   let matterTitle = captain.name.trim() || '船长';
+  let cardSessionId = captain.sessionId;
+  let cardSessionTitle = captain.name;
 
-  if (input.matterId) {
+  const targetSessionId =
+    input.sessionId && input.sessionId !== captain.sessionId ? input.sessionId : undefined;
+
+  if (input.matterId || targetSessionId) {
     const acl = await createSubjectInboxAcl({
       host: service.host,
       matters: service.matters,
@@ -301,20 +307,69 @@ export async function createCaptainSelfInboxItemForActor(params: {
       subject,
       request,
     });
-    await assertMatterReadableByAcl(acl, input.matterId);
-    matterId = input.matterId;
-    const candidate = acl.mattersEnabled ? await acl.loadMatterCandidate(matterId) : null;
-    if (candidate?.title?.trim()) {
-      matterTitle = candidate.title.trim();
-    } else {
-      for (const info of acl.topology.values()) {
-        if (info.groupId === matterId && info.groupTitle?.trim()) {
-          matterTitle = info.groupTitle.trim();
-          break;
+    if (input.matterId) {
+      await assertMatterReadableByAcl(acl, input.matterId);
+      matterId = input.matterId;
+      const candidate = acl.mattersEnabled ? await acl.loadMatterCandidate(matterId) : null;
+      if (candidate?.title?.trim()) {
+        matterTitle = candidate.title.trim();
+      } else {
+        for (const info of acl.topology.values()) {
+          if (info.groupId === matterId && info.groupTitle?.trim()) {
+            matterTitle = info.groupTitle.trim();
+            break;
+          }
+        }
+        if (matterTitle === (captain.name.trim() || '船长')) matterTitle = matterId;
+      }
+    }
+    if (targetSessionId) {
+      if (
+        request !== undefined &&
+        !(await service.host.authorizeSession(request, 'read', targetSessionId))
+      ) {
+        throw new PierError('session_access_denied', '无权关联目标会话。', 403);
+      }
+      const topo = acl.topology.get(targetSessionId);
+      if (topo?.groupId) {
+        if (matterId && topo.groupId !== matterId) {
+          throw new PierError('invalid_request', '目标会话与指定事项不匹配。', 400);
+        }
+        await assertMatterReadableByAcl(acl, topo.groupId);
+        if (!matterId) {
+          matterId = topo.groupId;
+          matterTitle = topo.groupTitle?.trim() || topo.groupId;
+        }
+      } else {
+        const standalone = evaluateStandaloneSessionScope(
+          captain.scope,
+          targetSessionId,
+          captain.scopeCorrupted,
+        );
+        if (!standalone.allowed) {
+          throw new PierError('matter_isolated', '目标独立会话已被静音或未开启独立会话代理。', 403);
         }
       }
-      if (matterTitle === (captain.name.trim() || '船长')) {
-        matterTitle = matterId;
+      let targetDetail: Detail;
+      try {
+        targetDetail = await service.host.requestAs<Detail>(subject, {
+          origin: 'automation',
+          method: 'GET',
+          url: `/api/sessions/${encodeURIComponent(targetSessionId)}?turns=1`,
+        });
+      } catch (err) {
+        if (err instanceof PierError && (err.status === 403 || err.status === 404)) {
+          throw new PierError('session_access_denied', '目标会话不存在或无权访问。', err.status);
+        }
+        throw err;
+      }
+      cardSessionId = targetSessionId;
+      cardSessionTitle =
+        targetDetail.session?.customTitle?.trim() ||
+        targetDetail.session?.title?.trim() ||
+        targetSessionId;
+      if (!matterId) {
+        matterTitle = cardSessionTitle;
       }
     }
   } else {
@@ -345,8 +400,8 @@ export async function createCaptainSelfInboxItemForActor(params: {
     ownerId: captain.ownerId,
     matterId,
     matterTitle,
-    sessionId: captain.sessionId,
-    sessionTitle: captain.name,
+    sessionId: cardSessionId,
+    sessionTitle: cardSessionTitle,
     ...(input.sourceTurnId && { sourceTurnId: input.sourceTurnId }),
     ...(input.sourceMessageId && { sourceMessageId: input.sourceMessageId }),
     ...(input.dedupeKey && { dedupeKey: input.dedupeKey }),

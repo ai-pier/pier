@@ -173,8 +173,12 @@ async function runDelegateAndMcpLifecycleSuite(backend: 'sqlite' | 'postgres') {
     const rwHeaders = { 'x-pier-mcp-session-credential': capRwCred };
 
     const createDecisionCard = async (turnKey: string, text: string) => {
-      const turnId = adapter.completeTurn(lead.id, text, turnKey);
-      await hub.events.queueNative(leadPubId, { type: 'turn.completed', turnId });
+      const turnId = adapter.failTurn(lead.id, text, turnKey, {
+        kind: 'unknown',
+        detail: `failed ${turnKey}`,
+        retryable: true,
+      });
+      await hub.events.queueNative(leadPubId, { type: 'turn.failed', turnId });
       await hub.events.publishNative();
       return waitForCondition(async () => {
         const res = await hub.app.inject({
@@ -229,7 +233,7 @@ async function runDelegateAndMcpLifecycleSuite(backend: 'sqlite' | 'postgres') {
     assert.ok(prompt1.includes(`matterId: ${matterId}`));
     assert.ok(prompt1.includes(`sourceSessionId: ${leadPubId}`));
     assert.ok(prompt1.includes('sourceTurnId: e3-turn-1'));
-    assert.ok(prompt1.includes('triageReason: option_tradeoff'));
+    assert.ok(prompt1.includes('triageReason: l0_turn_failed'));
     assert.ok(prompt1.includes('先查一下是否已落实'));
     assert.ok(prompt1.includes('分支 A') && prompt1.includes('分支 B'));
     assert.equal(prompt1.includes('向原主控回复最终决定'), false);
@@ -272,8 +276,8 @@ async function runDelegateAndMcpLifecycleSuite(backend: 'sqlite' | 'postgres') {
     assert.equal(view1.matterId, matterId);
     assert.equal(view1.sessionId, leadPubId);
     assert.equal(view1.sourceTurnId, 'e3-turn-1');
-    assert.equal(view1.triageReason, 'option_tradeoff');
-    assert.ok(view1.question.includes('方案 A'));
+    assert.equal(view1.triageReason, 'l0_turn_failed');
+    assert.ok(view1.question.includes('执行异常中断'));
     assert.ok(view1.options.length >= 2);
     assert.ok(view1.summary.length > 0);
     assert.ok(Array.isArray(view1.context) && view1.context.length > 0);
@@ -305,7 +309,7 @@ async function runDelegateAndMcpLifecycleSuite(backend: 'sqlite' | 'postgres') {
     const dismissBody = dismissRes.json<{ ok: boolean; item: CaptainMcpInboxItemView }>();
     assert.equal(dismissBody.ok, true);
     assert.equal(dismissBody.item.state, 'dismissed');
-    assert.equal(dismissBody.item.triageReason, 'option_tradeoff');
+    assert.equal(dismissBody.item.triageReason, 'l0_turn_failed');
     assert.ok(dismissBody.item.closeReason?.includes('captain_dismiss:'));
     assert.equal(
       adapter.sentFor(lead.id).length,
@@ -643,10 +647,18 @@ async function runMcpInboxAclFailClosedSuite(backend: 'sqlite' | 'postgres') {
     });
 
     // Generate 1 open decision for A and 1 for B
-    const turnA = adapter.completeTurn(leadA.id, 'A机密确认：请确认是否发布？', 'acl-a-1');
-    await hub.events.queueNative(pubA, { type: 'turn.completed', turnId: turnA });
-    const turnB = adapter.completeTurn(leadB.id, 'B协作确认：请确认是否上线？', 'acl-b-1');
-    await hub.events.queueNative(pubB, { type: 'turn.completed', turnId: turnB });
+    const turnA = adapter.failTurn(leadA.id, 'A机密执行失败中断，请确认。', 'acl-a-1', {
+      kind: 'unknown',
+      detail: 'tenant A error',
+      retryable: true,
+    });
+    await hub.events.queueNative(pubA, { type: 'turn.failed', turnId: turnA });
+    const turnB = adapter.failTurn(leadB.id, 'B协作执行失败中断，请确认。', 'acl-b-1', {
+      kind: 'unknown',
+      detail: 'tenant B error',
+      retryable: true,
+    });
+    await hub.events.queueNative(pubB, { type: 'turn.failed', turnId: turnB });
     await hub.events.publishNative();
 
     const itemA = await waitForCondition(async () => {
@@ -835,8 +847,12 @@ test('E3 CLI subcommands: pier captain inbox dismiss / snooze / learn-progress &
     });
 
     const createCard = async (turnKey: string, text: string) => {
-      const turnId = adapter.completeTurn(lead.id, text, turnKey);
-      await hub.events.queueNative(leadPubId, { type: 'turn.completed', turnId });
+      const turnId = adapter.failTurn(lead.id, text, turnKey, {
+        kind: 'unknown',
+        detail: `cli fail ${turnKey}`,
+        retryable: true,
+      });
+      await hub.events.queueNative(leadPubId, { type: 'turn.failed', turnId });
       await hub.events.publishNative();
       return waitForCondition(async () => {
         const res = await hub.app.inject({
@@ -1073,8 +1089,12 @@ async function runCr04McpReplyConflictAndRoutingEvidenceSuite(backend: 'sqlite' 
       turnKey: string,
       prompt: string,
     ) => {
-      const turnId = adapter.completeTurn(nativeLeadId, prompt, turnKey);
-      await hub.events.queueNative(pubLeadId, { type: 'turn.completed', turnId });
+      const turnId = adapter.failTurn(nativeLeadId, prompt, turnKey, {
+        kind: 'unknown',
+        detail: `cr04 fail ${turnKey}`,
+        retryable: true,
+      });
+      await hub.events.queueNative(pubLeadId, { type: 'turn.failed', turnId });
       await hub.events.publishNative();
       return waitForCondition(async () => {
         const res = await hub.app.inject({

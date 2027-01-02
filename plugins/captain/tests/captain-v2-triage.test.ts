@@ -58,7 +58,7 @@ test('v1 -> v2 auto-migration symmetry (SQLite + PGlite): legacy inbox upgrades 
       event_cursor, bucket, priority, summary, detail_ref, state, snooze_until,
       reply_request_id, version, created_at, updated_at
     ) VALUES (
-      'legacy-1', 'cap-1', 'admin', 'm-1', '旧事项', 'codex.s1', 'turn-old',
+      'legacy-1', 'cap-1', 'admin', 'm-1', '旧事项', 'codex.s1', 'escalation:legacy-deploy',
       1, 'action_needed', 'high', '请确认是否继续部署？', NULL, 'open', NULL,
       NULL, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
     );
@@ -71,7 +71,7 @@ test('v1 -> v2 auto-migration symmetry (SQLite + PGlite): legacy inbox upgrades 
     assert.ok(legacy);
     const card = inboxItemToDecisionCard(legacy);
     assert.equal(card.id, 'legacy-1');
-    assert.equal(card.sourceKind, 'triage');
+    assert.equal(card.sourceKind, 'escalation');
     assert.ok(card.question.includes('部署'));
     assert.ok(card.options.length >= 2);
 
@@ -141,6 +141,25 @@ test('v1 -> v2 auto-migration symmetry (SQLite + PGlite): legacy inbox upgrades 
       created_at TEXT NOT NULL,
       PRIMARY KEY (captain_id, generation)
     );
+    CREATE TABLE public.pier_captain_routes (
+      id TEXT PRIMARY KEY,
+      captain_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      source_turn_id TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      action TEXT NOT NULL,
+      state TEXT NOT NULL,
+      intent_ref TEXT NOT NULL,
+      target_matter_id TEXT,
+      target_session_id TEXT,
+      request_id TEXT UNIQUE,
+      receipt_json TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
     CREATE TABLE public.pier_captain_inbox (
       id TEXT PRIMARY KEY,
       captain_id TEXT NOT NULL,
@@ -167,7 +186,7 @@ test('v1 -> v2 auto-migration symmetry (SQLite + PGlite): legacy inbox upgrades 
       event_cursor, bucket, priority, summary, detail_ref, state, snooze_until,
       reply_request_id, version, created_at, updated_at
     ) VALUES (
-      'legacy-pg-1', 'cap-1', 'admin', 'm-1', '旧事项PG', 'codex.s1', 'turn-old',
+      'legacy-pg-1', 'cap-1', 'admin', 'm-1', '旧事项PG', 'codex.s1', 'escalation:legacy-deploy',
       1, 'action_needed', 'high', '请确认是否继续部署？', NULL, 'open', NULL,
       NULL, 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
     );
@@ -496,7 +515,15 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(decideEscRes.statusCode, 200, decideEscRes.body);
 
-    // 4. L1 genuine tradeoff -> learn-progress -> future similar turn auto-archives -> DELETE policy restores escalation
+    // 4. Non-L0 tradeoff prose NEVER directly pops Needs Me (archives into digest for Captain review);
+    //    L0 failure -> learn-progress creates policy -> subsequent non-L0 turn marked filtered -> DELETE policy restores clean state
+    const digestBeforeProse = (
+      await hub.app.inject({
+        method: 'GET',
+        url: '/api/plugins/captain/bootstrap?captainId=cap-v2',
+        headers: hub.adminHeaders,
+      })
+    ).json<CaptainBootstrapResponse>().digest.entries.length;
     const tradeoffTurn = adapter.completeTurn(
       lead1.id,
       '请拍板选择缓存实现方案：\n方案 A：引入本地 LRU 缓存\n方案 B：每次直接查询数据库',
@@ -505,7 +532,30 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     await hub.events.queueNative(pub1, { type: 'turn.completed', turnId: tradeoffTurn });
     await hub.events.publishNative();
 
-    const bootWithTradeoff = await waitForCondition(async () => {
+    const bootAfterProse = await waitForCondition(async () => {
+      const res = await hub.app.inject({
+        method: 'GET',
+        url: '/api/plugins/captain/bootstrap?captainId=cap-v2',
+        headers: hub.adminHeaders,
+      });
+      const body = res.json<CaptainBootstrapResponse>();
+      return body.digest.entries.length > digestBeforeProse ? body : undefined;
+    });
+    assert.equal(
+      bootAfterProse.decisions.length,
+      0,
+      'non-L0 tradeoff prose must NEVER bypass Captain directly into decisions',
+    );
+
+    const failForLearn = adapter.failTurn(lead1.id, '构建检查失败中断，需确认。', 'learn-fail-1', {
+      kind: 'unknown',
+      detail: 'check failed',
+      retryable: true,
+    });
+    await hub.events.queueNative(pub1, { type: 'turn.failed', turnId: failForLearn });
+    await hub.events.publishNative();
+
+    const bootWithFail = await waitForCondition(async () => {
       const res = await hub.app.inject({
         method: 'GET',
         url: '/api/plugins/captain/bootstrap?captainId=cap-v2',
@@ -514,16 +564,13 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
       const body = res.json<CaptainBootstrapResponse>();
       return body.decisions.length === 1 ? body : undefined;
     });
-    const tradeoffCard = bootWithTradeoff.decisions[0]!;
-    assert.equal(tradeoffCard.sourceKind, 'triage');
-    assert.equal(tradeoffCard.options.length, 2);
-    assert.equal(tradeoffCard.options[0]!.recommended, true);
-    assert.ok(tradeoffCard.options[0]!.label.includes('方案 A'));
+    const learnCard = bootWithFail.decisions[0]!;
+    assert.equal(learnCard.sourceKind, 'failed');
 
     // Learn progress on this matter -> creates policy & moves item into digest_archive
     const learnRes = await hub.app.inject({
       method: 'POST',
-      url: `/api/plugins/captain/inbox/${tradeoffCard.id}/learn-progress`,
+      url: `/api/plugins/captain/inbox/${learnCard.id}/learn-progress`,
       headers: hub.adminHeaders,
       payload: { scope: 'matter', note: '网关重构的常规方案汇报归入航志' },
     });
@@ -542,7 +589,7 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     assert.equal(polListRes.statusCode, 200);
     assert.equal(polListRes.json<{ policies: CaptainTriagePolicy[] }>().policies.length, 1);
 
-    // Subsequent decision-like message from m1 is automatically suppressed into digest_archive!
+    // Subsequent message from m1 is automatically tagged filtered by policy!
     const digestCountBefore = (
       await hub.app.inject({
         method: 'GET',
@@ -575,7 +622,7 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     );
     assert.equal(bootAfterLearned.digest.entries[0]!.kind, 'filtered');
 
-    // Delete policy -> new genuine decision from m1 surfaces again!
+    // Delete policy -> new L0 failure from m1 surfaces cleanly and policies list is empty
     const delPolRes = await hub.app.inject({
       method: 'DELETE',
       url: `/api/plugins/captain/policies/${learnBody.policy.id}`,
@@ -583,12 +630,13 @@ async function runCaptainV2E2ESuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(delPolRes.statusCode, 200, delPolRes.body);
 
-    const afterDeleteTurn = adapter.completeTurn(
+    const afterDeleteTurn = adapter.failTurn(
       lead1.id,
-      '高风险操作：请确认是否删除旧的生产索引？',
+      '生产索引迁移失败中断，需人工确认。',
       'after-policy-delete-1',
+      { kind: 'unknown', detail: 'index migration aborted', retryable: false },
     );
-    await hub.events.queueNative(pub1, { type: 'turn.completed', turnId: afterDeleteTurn });
+    await hub.events.queueNative(pub1, { type: 'turn.failed', turnId: afterDeleteTurn });
     await hub.events.publishNative();
 
     const bootAfterDelete = await waitForCondition(async () => {
@@ -740,8 +788,12 @@ async function runCrossUserAclSuite(backend: 'sqlite' | 'postgres') {
     await hub.events.queueNative(pubA, { type: 'turn.completed', turnId: tA1 });
     await hub.events.publishNative();
 
-    const tA2 = adapter.completeTurn(leadA.id, 'A核心合同：请确认是否签署发布？', 'a-dec-1');
-    await hub.events.queueNative(pubA, { type: 'turn.completed', turnId: tA2 });
+    const tA2 = adapter.failTurn(leadA.id, 'A核心发布脚本失败中断，请确认。', 'a-dec-1', {
+      kind: 'unknown',
+      detail: 'tenant A release failed',
+      retryable: true,
+    });
+    await hub.events.queueNative(pubA, { type: 'turn.failed', turnId: tA2 });
     await hub.events.publishNative();
 
     const bootA = await waitForCondition(async () => {
@@ -817,9 +869,13 @@ async function runCrossUserAclSuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(crossDelPol.statusCode, 404);
 
-    // User B collects own item, then loses ACL -> bootstrap & decide fail closed
-    const tB1 = adapter.completeTurn(leadB.id, '请确认是否发布 B 协作版本？', 'b-dec-1');
-    await hub.events.queueNative(pubB, { type: 'turn.completed', turnId: tB1 });
+    // User B collects own L0 failure item, then loses ACL -> bootstrap & decide fail closed
+    const tB1 = adapter.failTurn(leadB.id, 'B 协作发布执行失败中断，请确认。', 'b-dec-1', {
+      kind: 'unknown',
+      detail: 'tenant B failure',
+      retryable: true,
+    });
+    await hub.events.queueNative(pubB, { type: 'turn.failed', turnId: tB1 });
     await hub.events.publishNative();
 
     const bootBWithItem = await waitForCondition(async () => {

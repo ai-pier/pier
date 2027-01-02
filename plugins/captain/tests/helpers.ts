@@ -20,7 +20,7 @@ import { SendJournal } from '../../../apps/daemon/src/journal.ts';
 import { buildServer } from '../../../apps/daemon/src/server.ts';
 import { createPostgresHubStorage } from '../../../apps/daemon/src/storage/postgres.ts';
 import { createMattersPlugin } from '../../matters/src/index.ts';
-import { createCaptainPlugin } from '../src/index.ts';
+import { createCaptainPlugin, type CaptainPluginOptions } from '../src/index.ts';
 
 export const V2_TEST_SOURCE = 'codex.cccccccccccccccccccccccc';
 
@@ -70,6 +70,7 @@ export class TriageTestAdapter implements Adapter {
     if (!s) throw new Error(`Missing session ${nativeId}`);
     s.approvals = [];
     s.pendingQuestions = [];
+    s.lastFailure = undefined;
     s.messages.push({ id: `a-${++this.seq}`, role: 'assistant', text: assistantText, turnId });
     s.turns.push({ id: turnId, status: 'completed' });
     s.activityState = 'idle';
@@ -198,6 +199,7 @@ export class TriageTestAdapter implements Adapter {
     const s = this.sessions.get(nativeId);
     if (!s) throw new Error(`Not found ${nativeId}`);
     const turnId = `turn-${++this.seq}`;
+    s.lastFailure = undefined;
     s.messages.push({ id: `u-${this.seq}`, role: 'user', text, turnId });
     s.turns.push({ id: turnId, status: 'completed' });
     s.updatedAt = new Date().toISOString();
@@ -253,6 +255,7 @@ export async function startCaptainV2Hub(opts: {
   adapter: TriageTestAdapter;
   pglite?: PGlite;
   policy?: HubAuthPolicy;
+  captainOptions?: CaptainPluginOptions;
 }) {
   const storage = opts.pglite
     ? createPostgresHubStorage({ stateDir: opts.dir, executor: opts.pglite })
@@ -268,7 +271,7 @@ export async function startCaptainV2Hub(opts: {
     events,
     ...(storage && { storage }),
     ...(opts.policy && { policy: opts.policy }),
-    plugins: [createMattersPlugin(), createCaptainPlugin()],
+    plugins: [createMattersPlugin(), createCaptainPlugin(opts.captainOptions)],
     onEvent(ev) {
       emittedEvents.push(ev);
     },

@@ -65,6 +65,8 @@ export interface CaptainStateResult {
     matterId: string,
     mode: 'mute' | 'unmute' | 'isolate' | 'unisolate',
   ) => Promise<void>;
+  setStandaloneWatch: (enabled: boolean) => Promise<void>;
+  updateSessionMute: (sessionId: string, mode: 'mute' | 'unmute') => Promise<void>;
   resolveChoice: (choice: CaptainChoiceRecord, optionId: string) => Promise<void>;
   manageMatters: (action: 'install' | 'enable') => Promise<void>;
 }
@@ -498,6 +500,24 @@ export function useCaptainState({
     [api, captain, refreshBootstrap],
   );
 
+  const setStandaloneWatch = useCallback(
+    async (enabled: boolean) => {
+      if (!captain) return;
+      await api.setStandaloneWatch(captain.id, enabled);
+      await refreshBootstrap();
+    },
+    [api, captain, refreshBootstrap],
+  );
+
+  const updateSessionMute = useCallback(
+    async (sessionId: string, mode: 'mute' | 'unmute') => {
+      if (!captain) return;
+      await api.updateSessionMute(captain.id, sessionId, mode);
+      await refreshBootstrap();
+    },
+    [api, captain, refreshBootstrap],
+  );
+
   const resolveChoice = useCallback(
     async (choice: CaptainChoiceRecord, optionId: string) => {
       await api.resolveChoice(choice.id, optionId, choice.version);
@@ -546,6 +566,8 @@ export function useCaptainState({
     learnProgress,
     deleteTriagePolicy,
     updateExclusion,
+    setStandaloneWatch,
+    updateSessionMute,
     resolveChoice,
     manageMatters,
   };

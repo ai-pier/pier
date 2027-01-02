@@ -81,6 +81,13 @@ export function createCaptainInboxCreateTool(service: CaptainService): PluginAge
           maxLength: 128,
           description: 'Optional associated Matter ID within this Captain’s ACL scope.',
         },
+        sessionId: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 200,
+          description:
+            'Optional target external session ID (e.g. standalone session or Matter lead within Owner ACL) to enable 1-click "View original session" on the card.',
+        },
         sourceMessageId: {
           type: 'string',
           minLength: 1,

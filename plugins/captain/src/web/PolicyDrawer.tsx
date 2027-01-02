@@ -15,6 +15,7 @@ import type {
 import { HandoverSection } from './HandoverSection.tsx';
 import type { CaptainCopy, CaptainLocale } from './i18n.ts';
 import { PierSelect } from './pier-react.ts';
+import { StandalonePolicySection } from './StandalonePolicySection.tsx';
 
 export interface PolicyDrawerProps {
   open: boolean;
@@ -36,6 +37,8 @@ export interface PolicyDrawerProps {
     matterId: string,
     mode: 'mute' | 'unmute' | 'isolate' | 'unisolate',
   ) => Promise<void>;
+  onSetStandaloneWatch?: (enabled: boolean) => Promise<void>;
+  onUpdateSessionMute?: (sessionId: string, mode: 'mute' | 'unmute') => Promise<void>;
   onCreateCaptain: (input: StartCaptainRequest) => Promise<void>;
   onHandoverCaptain?: (input: HandoverCaptainRequest) => Promise<HandoverCaptainApiResponse>;
   onDeleteCaptain: (id: string) => Promise<void>;
@@ -58,6 +61,8 @@ export function PolicyDrawer({
   runtimes,
   onDeletePolicy,
   onUpdateExclusion,
+  onSetStandaloneWatch,
+  onUpdateSessionMute,
   onCreateCaptain,
   onHandoverCaptain,
   onDeleteCaptain,
@@ -364,6 +369,16 @@ export function PolicyDrawer({
                 </button>
               </div>
             </section>
+          ) : null}
+
+          {captain && onSetStandaloneWatch && onUpdateSessionMute ? (
+            <StandalonePolicySection
+              captain={captain}
+              copy={copy}
+              busy={busy}
+              onToggleStandaloneWatch={(enabled) => run(() => onSetStandaloneWatch(enabled))}
+              onUpdateSessionMute={(sid, mode) => run(() => onUpdateSessionMute(sid, mode))}
+            />
           ) : null}
 
           <section className="pier-cap-drawer-section" data-testid="captain-manage-section">

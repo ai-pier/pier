@@ -11,11 +11,12 @@ import { extractAssistantTextForTurn } from '../src/collector-host-reads.ts';
 import {
   PostgresCaptainStore,
   SqliteCaptainStore,
-  analyzeTurnDiscourse,
   classifyUpstreamTurn,
+  extractFirstCleanLine,
   isActionableOpenDecision,
   normalizeQuestionFingerprint,
   runCaptainTriagePipeline,
+  stripPoliteClosingQuestions,
   type CaptainStore,
 } from '../src/index.ts';
 import { createPgliteContext } from './helpers.ts';
@@ -48,262 +49,68 @@ function runL1(
   });
 }
 
-test('live production golden samples (d6dece03, 0f01385f, a75a9d62, e876fab2, 7172e2bc, 0e975036, 697a7321, 95999d86)', () => {
-  // Sample 1: d6dece03 — execution receipt mentioning single "方案 A" + colon header
-  const sampleD6dece03 = [
-    '已立即落实全部 3 项安排：',
-    '1. 派发任务进行中。',
-    '2. **Track B #2（热点拆表 Prod TCC 方案 A）18:02 CST 一次性 Pier Cron 已挂载**：',
-    '   - 任务 ID：`9f3d9756`',
-    '   - 执行时间：2027-01-01 18:02:00 CST',
-    '3. 已获 Approve 正在推进。',
-    '',
-    '待 cd3f5f2b 与 e2120342 回调后即分别简报确认。',
-  ].join('\n');
-  const analysisD6 = analyzeTurnDiscourse(sampleD6dece03);
-  assert.deepEqual(analysisD6.distinctOptionKeys, ['A']);
-  assert.equal(analysisD6.speechAct.isAcknowledgmentOrReceipt, true);
-  assert.equal(analysisD6.extractedQuestion, undefined);
-  const resD6 = runL1(sampleD6dece03);
-  assert.equal(resD6.verdict, 'digest');
+test('live production golden samples: zero regex-guessed direct popups; all non-L0 prose routes to digest for Captain semantic review', () => {
+  const samples = [
+    // Sample 1: d6dece03 — execution receipt mentioning single "方案 A" + colon header
+    [
+      '已立即落实全部 3 项安排：',
+      '1. 派发任务进行中。',
+      '2. **Track B #2（热点拆表 Prod TCC 方案 A）18:02 CST 一次性 Pier Cron 已挂载**：',
+      '3. 已获 Approve 正在推进。待回调后简报确认。',
+    ].join('\n'),
+    // Sample 2: 0f01385f — confirmation acknowledgment echoing "方案 A"
+    '收到确认，继续按当前方案推进：Track B #2 方案 A 已挂定时，回调后即刻核销并简报。',
+    // Sample 3: a75a9d62 — child unilateral handoff to parent coordinator
+    '核查结果已完成：已确认命中管控窗口并单向汇报父主控（推荐方案 A）。',
+    // Sample 4: future-plan sign-off receipt that previously caused regex false positive
+    '收到，正在推进中，待完工后再请你拍板发版。',
+    // Sample 5: 0e975036 — multi-option prose (A vs B) MUST NOT bypass Captain via regex
+    [
+      '主控汇报核查结果：',
+      '- 请你拍板选哪条路：',
+      '- **方案 A（推荐）**：今晚自动灰度；',
+      '- **方案 B**：提前执行切换。',
+      '选 **方案 A** 还是 **方案 B**？',
+    ].join('\n'),
+    // Sample 6: explicit confirmation question prose MUST NOT bypass Captain via regex
+    '综合两边进展：是否开启 Phase 1 本人单人狗粮白名单？（推荐开启）',
+    // Sample 7: English high-risk prose MUST NOT bypass Captain via regex
+    'All staging checks passed. Please confirm production release? Let me know.',
+    // Sample 8: MR review bang syntax prose MUST NOT bypass Captain via regex
+    'MR **[!2048](https://example.org/org/repo/merge_requests/2048)** (`main@deadbeef`) 复审 **`PASS`**，请确认是否合并？',
+    // Sample 9: fenced code block with option/confirmation text
+    '已完成单测补充：\n```ts\nconst p = "请拍板：方案 A / 方案 B";\n```\n所有测试通过。',
+  ];
 
-  // Sample 2: 0f01385f — confirmation acknowledgment echoing "方案 A" + colon lead-in (echo-loop root cause)
-  const sample0f01385f = [
-    '收到确认，继续按当前方案推进，目前各项运行均正常：',
-    '',
-    '- Track A：执行中',
-    '- **Track B #2 方案 A（9f3d9756）**：已挂 2027-01-01 18:02:00 CST 一次性定时',
-    '',
-    '两路在途回调后即刻核销并简报。',
-  ].join('\n');
-  const analysis0f = analyzeTurnDiscourse(sample0f01385f);
-  assert.deepEqual(analysis0f.distinctOptionKeys, ['A']);
-  assert.equal(analysis0f.speechAct.isAcknowledgmentOrReceipt, true);
-  assert.equal(analysis0f.extractedQuestion, undefined);
-  const res0f = runL1(sample0f01385f);
-  assert.equal(res0f.verdict, 'digest');
-  const res0fEcho = runL1(sample0f01385f, { isReplyEcho: true });
-  assert.equal(res0fEcho.verdict, 'digest');
-  assert.equal(res0fEcho.triageReason, 'echo_receipt_after_reply');
-
-  // Sample 3: a75a9d62 — child unilateral handoff to parent coordinator mentioning "推荐方案 A" + indirect "核查是否"
-  const sampleA75a9d62 = [
-    '核查结果已完成：',
-    '- 核查是否命中周五管控：已确认命中（18:00 CST 解封）。',
-    '- 记忆与上报：已沉淀共享记忆 trackb2-rollout-gate-0101 并单向汇报父主控 9fc6aeb7（推荐方案 A：18:00:01 CST 自然解封后 0 审批自动接续两阶段灰度）。',
-  ].join('\n');
-  const analysisA7 = analyzeTurnDiscourse(sampleA75a9d62);
-  assert.deepEqual(analysisA7.distinctOptionKeys, ['A']);
-  assert.equal(analysisA7.speechAct.isUnilateralParentHandoff, true);
-  assert.equal(analysisA7.speechAct.hasUserConfirmPrompt, false);
-  assert.equal(analysisA7.extractedQuestion, undefined);
-  assert.equal(runL1(sampleA75a9d62).verdict, 'digest');
-  const resA7Child = runL1(sampleA75a9d62, { hasManagedParentLead: true });
-  assert.equal(resA7Child.verdict, 'digest');
-  assert.equal(resA7Child.triageReason, 'child_handoff_to_parent');
-
-  // Samples 4 & 5: e876fab2 / 7172e2bc — declarative broadcast mentioning single "方案 A"
-  const sampleE876fab2 =
-    '进展同步：Track B #2 方案 A 定时已挂好，18:02 CST 自动执行，目前无需额外操作。';
-  const sample7172e2bc =
-    '已同步父事项：Track B #2 方案 A 定时已挂好，待今晚窗口解封后自动推进，无需回复。';
-  assert.equal(runL1(sampleE876fab2).verdict, 'digest');
-  assert.equal(runL1(sample7172e2bc).verdict, 'digest');
-
-  // Sample 6: 0e975036 — genuine parent decision card with Markdown-bold options A/B + mid-line question
-  const sample0e975036 = [
-    'Platform Daily主控刚汇报了 Track B #2 的周五管控核查结果：',
-    '- 请你拍板选哪条路：',
-    '- **方案 A（推荐 · 0 审批不打扰人）**：让 Platform Lead挂一个今晚 18:02 CST 的一次性定时，周五窗口一解除（svc.core.infra 免审）就自动跑完 dual_write（观察 10–15 分钟验绿）→ split_primary → T+0/T+10min 金丝雀全量实证；',
-    '- **方案 B（18:00 前提前切）**：需要审批人确认后提前执行切换。',
-    '',
-    '选 **方案 A**（18:02 自动无审批灰度）还是 **方案 B**？回复一声我就转给 Platform Lead。',
-  ].join('\n');
-  const res0e = runL1(sample0e975036, {
-    matterId: 'matter-parent',
-    matterTitle: 'Platform × Gateway',
-  });
-  assert.equal(res0e.verdict, 'decision');
-  assert.equal(res0e.triageReason, 'option_tradeoff');
-  assert.equal(res0e.question, '选 方案 A（18:02 自动无审批灰度）还是 方案 B？');
-  assert.ok(!res0e.question.includes('**'), 'question must not contain raw Markdown bold');
-  assert.equal(res0e.options.length, 2);
-  assert.equal(res0e.options[0]!.id, 'option-a');
-  assert.ok(res0e.options[0]!.label.includes('方案 A'));
-  assert.equal(res0e.options[0]!.recommended, true);
-  assert.equal(res0e.options[1]!.id, 'option-b');
-  assert.ok(res0e.options[1]!.label.includes('方案 B'));
-  assert.equal(res0e.options[1]!.recommended, undefined);
-
-  // Bonus Sample 7: 697a7321 — single "方案 A" + explicit user confirmation question -> explicit_confirmation (NOT option_tradeoff)
-  const sample697a7321 =
-    '综合两边进展：\n所以 Track B #2 设 18:02 自动无审批跑（方案 A）+ Track 10 现在先开你的单人狗粮白名单，可以按这个来吗？';
-  const res697 = runL1(sample697a7321);
-  assert.equal(res697.verdict, 'decision');
-  assert.equal(res697.triageReason, 'explicit_confirmation');
-  assert.equal(
-    res697.question,
-    '所以 Track B #2 设 18:02 自动无审批跑（方案 A）+ Track 10 现在先开你的单人狗粮白名单，可以按这个来吗？',
-  );
-
-  // Bonus Sample 8: 95999d86 — question with trailing parenthetical recommendation hint
-  const sample959 =
-    'Track 10（Runtime Core）：是否开启 Phase 1 本人单人狗粮白名单（仅对自己生效）？（推荐开启）';
-  const res959 = runL1(sample959);
-  assert.equal(res959.verdict, 'decision');
-  assert.equal(res959.triageReason, 'explicit_confirmation');
-  assert.equal(res959.question, sample959);
-
-  // Bonus Sample 9: ce81931a (10:57 live incident) — declarative release-dispatch receipt referencing chosen "方案 A" + "Prod"
-  const sampleCe81931a = [
-    '已全部放行下发：',
-    '1. Platform Lead：正常推进既定巡检与收尾。',
-    '2. Gateway 主控（325df75a）· 方案 A：立即趁此刻 Prod 低峰执行热点拆表并验证。',
-    '3. 503 根修小 MR：等待 CI 通过后自动合入。',
-    '两项收官后第一时间同步收据给你。',
-  ].join('\n');
-  const analyzedCe81 = analyzeTurnDiscourse(sampleCe81931a);
-  assert.equal(analyzedCe81.options.length, 0);
-  assert.equal(analyzedCe81.extractedQuestion, undefined);
-  const resCe81 = runL1(sampleCe81931a, {
-    matterId: 'matter-parent',
-    matterTitle: 'Platform × Gateway',
-  });
-  assert.equal(resCe81.verdict, 'digest');
-  assert.equal(resCe81.triageReason, 'completed_progress_digest');
-
-  // Bonus Sample 10: 8ab7e4fc (10:57 live incident) — confirmation ack referencing scheduled "方案 A" cron
-  const sample8ab7e4fc = [
-    '收到确认，当前全部状态均已核实就位、平稳待命：',
-    '- Task B #2 方案 A 定时任务已挂载就绪；',
-    '- 其余各项巡检均正常，按计划静默执行。',
-  ].join('\n');
-  const res8ab7 = runL1(sample8ab7e4fc);
-  assert.equal(res8ab7.verdict, 'digest');
-  assert.equal(res8ab7.triageReason, 'routine_progress_digest');
+  for (const sample of samples) {
+    const res = runL1(sample);
+    assert.equal(
+      res.verdict,
+      'digest',
+      `non-L0 prose must NEVER directly trigger decision card via regex: ${sample.slice(0, 60)}`,
+    );
+    const ruleRes = classifyUpstreamTurn({ eventType: 'turn.completed', text: sample });
+    assert.equal(ruleRes.verdict, 'digest');
+    assert.equal(ruleRes.shouldSurface, false);
+  }
 });
 
-test('triage analyzer edge cases: recommended option B, colon lead-ins, no_actionable_question_downgraded, indirect clauses, English high-risk, code fences, and L0 immunity', () => {
-  // 1. Numbered Markdown options where Option B is explicitly marked recommended
-  const recBText = [
-    '请你拍板缓存策略：',
-    '1. **方案 A**：保留旧逻辑',
-    '2. **方案 B（推荐）**：切换到异步双写',
-  ].join('\n');
-  const recB = runL1(recBText);
-  assert.equal(recB.verdict, 'decision');
-  assert.equal(recB.triageReason, 'option_tradeoff');
-  assert.equal(recB.options.length, 2);
-  assert.equal(recB.options[0]!.recommended, undefined);
-  assert.equal(recB.options[1]!.recommended, true);
-  assert.ok(!recB.question.endsWith('：'), `question must strip dangling colon: ${recB.question}`);
-  assert.ok(recB.question.includes('方案 A / 方案 B'));
-
-  // 2. Colon lead-ins NEVER become question; bare imperative without substantive question downgrades cleanly
-  for (const leadIn of [
-    '目前正常：\n- 各项指标均绿\n- 无告警',
-    '以下进展：\n- 模块 A 已合入\n- 模块 B 构建中',
-    'Track B #2 已挂载：\n- 18:02 CST 执行',
-  ]) {
-    const analyzed = analyzeTurnDiscourse(leadIn);
-    assert.equal(
-      analyzed.extractedQuestion,
-      undefined,
-      `must not extract colon lead-in: ${leadIn}`,
-    );
-    assert.equal(runL1(leadIn).verdict, 'digest');
-  }
-
-  const bareImperativeOnly = '请确认：\n- Track A 正常运行\n- Track B 正常运行';
-  const bareAnalyzed = analyzeTurnDiscourse(bareImperativeOnly);
-  assert.equal(bareAnalyzed.speechAct.hasUserConfirmPrompt, true);
-  assert.equal(bareAnalyzed.extractedQuestion, undefined);
-  const bareOutcome = runL1(bareImperativeOnly);
-  assert.equal(bareOutcome.verdict, 'digest');
-  assert.equal(bareOutcome.triageReason, 'no_actionable_question_downgraded');
-
-  // 3. Receipt mentioning two options without any choice prompt -> digest (never option_tradeoff)
-  const receiptTwoOptions = [
-    '已立即落实全部安排：',
-    '- 方案 A：已挂载定时任务',
-    '- 方案 B：已归档放弃',
-    '无需回复。',
-  ].join('\n');
+test('triage pipeline SSOT: only L0 physical blockers & explicit whitelist policies enter decision; text helpers strip markdown/polite closings', () => {
+  // 1. Clean text helpers
   assert.equal(
-    classifyUpstreamTurn({ eventType: 'turn.completed', text: receiptTwoOptions }).verdict,
-    'digest',
+    stripPoliteClosingQuestions('全部回归通过。还有什么需要我帮忙的吗？'),
+    '全部回归通过。',
   );
-  assert.equal(runL1(receiptTwoOptions).verdict, 'digest');
-
-  // 4. Chinese indirect declarative clauses vs real confirmation questions
-  for (const indirect of [
-    '已完成核查：核查是否命中周五管控，结论为已命中。',
-    '排查是否还有遗留连接句柄，目前全部正常释放。',
-    '确认已合入主干并验证是否生效，回归全部通过。',
-  ]) {
-    assert.equal(
-      runL1(indirect).verdict,
-      'digest',
-      `indirect clause must stay digest: ${indirect}`,
-    );
-  }
-
-  // 5. English completed high-risk broadcast vs genuine confirmation request
-  for (const completedEn of [
-    'Completed production release cleanly; all health checks are green.',
-    'Production release completed and deployed to production with zero errors.',
-    'Finished database migration and verified metrics.',
-  ]) {
-    assert.equal(
-      runL1(completedEn).verdict,
-      'digest',
-      `completed broadcast must stay digest: ${completedEn}`,
-    );
-  }
-
-  const enHighRisk = runL1(
-    'All staging checks passed. Please confirm production release? Let me know.',
+  assert.equal(
+    extractFirstCleanLine('```ts\nconst ignored = true;\n```\n**MR !2048** 复审 `PASS`，待确认。'),
+    'MR !2048 复审 PASS，待确认。',
   );
-  assert.equal(enHighRisk.verdict, 'decision');
-  assert.equal(enHighRisk.triageReason, 'high_risk_confirmation');
-  assert.equal(enHighRisk.severity, 'urgent');
-  assert.equal(enHighRisk.question, 'Please confirm production release?');
-
-  // 6. Fenced code block containing option/confirmation words must NOT cause false positive
-  const codeBlockReport = [
-    '已完成单测补充，示例用例如下：',
-    '```ts',
-    'const prompt = "请拍板：\\n方案 A：测试\\n方案 B：对照\\nPlease confirm production release?";',
-    '```',
-    '所有测试通过。',
-  ].join('\n');
-  assert.equal(runL1(codeBlockReport).verdict, 'digest');
-
-  // 6b. GitLab MR bang syntax `!2048` must NOT be split as an exclamation sentence boundary
-  const mrDecision = runL1(
-    'MR **[!2048](https://example.org/org/repo/merge_requests/2048)** (`main@deadbeef`) 复审 **`PASS`**，请确认是否合并？',
+  assert.equal(
+    normalizeQuestionFingerprint('是否开启白名单？（推荐开启）'),
+    normalizeQuestionFingerprint('是否开启白名单？'),
   );
-  assert.equal(mrDecision.verdict, 'decision');
-  assert.ok(mrDecision.question.includes('!2048'));
-  assert.ok(!mrDecision.question.includes('**') && !mrDecision.question.includes('https://'));
 
-  // 7. Echo suppression breaks repeated question fingerprint, but allows a genuinely new question
-  const fp = normalizeQuestionFingerprint('是否开启 Phase 1 单人狗粮白名单？（推荐开启）');
-  const repeatedEcho = runL1('是否开启 Phase 1 单人狗粮白名单？', {
-    isReplyEcho: true,
-    repliedQuestionFingerprint: fp,
-  });
-  assert.equal(repeatedEcho.verdict, 'digest');
-  assert.equal(repeatedEcho.triageReason, 'echo_receipt_after_reply');
-
-  const newQuestionAfterReply = runL1('收到确认，已开始执行；另外请确认是否同步通知测试环境？', {
-    isReplyEcho: true,
-    repliedQuestionFingerprint: fp,
-  });
-  assert.equal(newQuestionAfterReply.verdict, 'decision');
-  assert.equal(newQuestionAfterReply.triageReason, 'explicit_confirmation');
-
-  // 8. L0 Hard Gates (approval / input / escalation / failed) are NEVER suppressed by L1 gates
+  // 2. All 4 deterministic L0 physical blockers ALWAYS enter `decision` directly
   const l0Approval = runCaptainTriagePipeline({
     event: makeTurnEvent({ type: 'approval.requested', activity: { state: 'waiting-approval' } }),
     captainId: 'cap-1',
@@ -312,11 +119,36 @@ test('triage analyzer edge cases: recommended option B, colon lead-ins, no_actio
     sessionId: 'agy.dev.lead-1',
     assistantText: '收到确认，目前正常：',
     policies: [],
-    isReplyEcho: true,
-    hasManagedParentLead: true,
   });
   assert.equal(l0Approval.verdict, 'decision');
   assert.equal(l0Approval.sourceKind, 'approval');
+  assert.equal(l0Approval.triageReason, 'l0_waiting_approval');
+
+  const l0Input = runCaptainTriagePipeline({
+    event: makeTurnEvent({ type: 'session.activity', activity: { state: 'waiting-input' } }),
+    captainId: 'cap-1',
+    matterId: 'm-1',
+    matterTitle: 'Platform Daily',
+    sessionId: 'agy.dev.lead-1',
+    assistantText: '',
+    policies: [],
+  });
+  assert.equal(l0Input.verdict, 'decision');
+  assert.equal(l0Input.sourceKind, 'input');
+  assert.equal(l0Input.triageReason, 'l0_waiting_input');
+
+  const l0Escalation = runCaptainTriagePipeline({
+    event: makeTurnEvent({ type: 'plugin.matters.delegation.escalated' }),
+    captainId: 'cap-1',
+    matterId: 'm-1',
+    matterTitle: 'Platform Daily',
+    sessionId: 'agy.dev.lead-1',
+    assistantText: '显式上报：请拍板发布窗口。',
+    policies: [],
+  });
+  assert.equal(l0Escalation.verdict, 'decision');
+  assert.equal(l0Escalation.sourceKind, 'escalation');
+  assert.equal(l0Escalation.triageReason, 'l0_matter_escalated');
 
   const l0Failed = runCaptainTriagePipeline({
     event: makeTurnEvent({ type: 'turn.failed' }),
@@ -326,11 +158,28 @@ test('triage analyzer edge cases: recommended option B, colon lead-ins, no_actio
     sessionId: 'agy.dev.lead-1',
     assistantText: '请确认：',
     policies: [],
-    isReplyEcho: true,
-    hasManagedParentLead: true,
   });
   assert.equal(l0Failed.verdict, 'decision');
   assert.equal(l0Failed.sourceKind, 'failed');
+  assert.equal(l0Failed.triageReason, 'l0_turn_failed');
+
+  // 3. Explicit user whitelist policy (`action: 'decision'`) still surfaces cleanly
+  const whitelisted = runL1('自定义白名单关键字命中：发布窗口变更通知', {
+    policies: [
+      {
+        id: 'pol-allow-1',
+        ownerSubject: 'admin',
+        captainId: 'cap-1',
+        patternKind: 'keyword',
+        patternValue: '发布窗口变更',
+        action: 'decision',
+        createdAt: '2027-01-01T00:00:00.000Z',
+      },
+    ],
+  });
+  assert.equal(whitelisted.verdict, 'decision');
+  assert.equal(whitelisted.sourceKind, 'triage');
+  assert.equal(whitelisted.triageReason, 'policy:pol-allow-1');
 });
 
 async function runV4StoreSymmetryChecks(store: CaptainStore, label: string): Promise<void> {
@@ -738,6 +587,25 @@ test('SQLite + PGlite/PostgreSQL v3 -> v4 migration, partial indexes, close_reas
       state TEXT NOT NULL,
       created_at TEXT NOT NULL,
       PRIMARY KEY (captain_id, generation)
+    );
+    CREATE TABLE public.pier_captain_routes (
+      id TEXT PRIMARY KEY,
+      captain_id TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      source_turn_id TEXT NOT NULL,
+      item_key TEXT NOT NULL,
+      action TEXT NOT NULL,
+      state TEXT NOT NULL,
+      intent_ref TEXT NOT NULL,
+      target_matter_id TEXT,
+      target_session_id TEXT,
+      request_id TEXT UNIQUE,
+      receipt_json TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
     );
     CREATE TABLE public.pier_captain_inbox (
       id TEXT PRIMARY KEY,

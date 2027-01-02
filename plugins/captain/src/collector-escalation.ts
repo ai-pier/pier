@@ -21,6 +21,7 @@ import type { CaptainEventPublisher } from './events.ts';
 import type { CaptainInstance } from './model.ts';
 import { selectCaptainForUpstream } from './scope.ts';
 import type { CaptainStore } from './store/contract.ts';
+import type { CaptainWatchCallbackCoordinator } from './watch-callback-coordinator.ts';
 
 export interface AttentionEscalationReconcileSummary {
   checked: number;
@@ -41,6 +42,7 @@ export class CollectorEscalationHandler {
   private readonly exclusions: CaptainCaptureExclusions;
   private readonly events: CaptainEventPublisher;
   private readonly reader: CollectorHostReader;
+  private readonly watchCoordinator?: CaptainWatchCallbackCoordinator;
   private readonly isClosed: () => boolean;
 
   constructor(deps: {
@@ -49,6 +51,7 @@ export class CollectorEscalationHandler {
     exclusions: CaptainCaptureExclusions;
     events: CaptainEventPublisher;
     reader: CollectorHostReader;
+    watchCoordinator?: CaptainWatchCallbackCoordinator;
     isClosed: () => boolean;
   }) {
     this.host = deps.host;
@@ -56,6 +59,7 @@ export class CollectorEscalationHandler {
     this.exclusions = deps.exclusions;
     this.events = deps.events;
     this.reader = deps.reader;
+    this.watchCoordinator = deps.watchCoordinator;
     this.isClosed = deps.isClosed;
   }
 
@@ -271,6 +275,12 @@ export class CollectorEscalationHandler {
         },
       });
     }
+    await this.watchCoordinator?.suppressForDecision({
+      captainId: winner.id,
+      sessionId,
+      matterId: ctx.matterId,
+      sourceTurnId,
+    });
     return created;
   }
 

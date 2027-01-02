@@ -529,8 +529,12 @@ async function runReplyEchoAcrossRestartSuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(startRes.statusCode, 200, startRes.body);
 
-    const t1 = adapter.completeTurn(lead.id, OPTION_DECISION_PROMPT, 'turn-orig-1');
-    await hub1.events.queueNative(pubLead, { type: 'turn.completed', turnId: t1 });
+    const t1 = adapter.failTurn(lead.id, OPTION_DECISION_PROMPT, 'turn-orig-1', {
+      kind: 'unknown',
+      detail: 'rollout check interrupted',
+      retryable: true,
+    });
+    await hub1.events.queueNative(pubLead, { type: 'turn.failed', turnId: t1 });
     await hub1.events.publishNative();
 
     const boot1 = await waitForCondition(async () => {
@@ -593,17 +597,36 @@ async function runReplyEchoAcrossRestartSuite(backend: 'sqlite' | 'postgres') {
       `${backend}: reply echo after restart must be suppressed into digest`,
     );
 
-    // Control check: an unrelated prompt with the exact same question surfaces normally.
+    // Control check: non-L0 prose NEVER pops inbox even without reply echo; L0 failure surfaces normally.
     adapter.injectUserMessage(lead.id, '重新帮我确认下发布方案', {
       operationId: randomUUID(),
       turnId: 'turn-non-echo-u',
     });
-    const nonEchoTurn = adapter.completeTurn(
+    const nonEchoProse = adapter.completeTurn(
       lead.id,
       '选 方案 A 还是 方案 B？请再次确认当前灰度方向。',
-      'turn-non-echo-a',
+      'turn-non-echo-prose',
     );
-    await hub2.events.queueNative(pubLead, { type: 'turn.completed', turnId: nonEchoTurn });
+    await hub2.events.queueNative(pubLead, { type: 'turn.completed', turnId: nonEchoProse });
+    await hub2.events.publishNative();
+    const digestAfterProse = await waitForCondition(async () => {
+      const body = (
+        await hub2.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=${captainId}`,
+          headers: hub2.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      return body.digest.entries.some((e) => e.summary.includes('灰度方向')) ? body : undefined;
+    });
+    assert.equal(digestAfterProse.decisions.length, 0, 'non-L0 prose must never pop Needs Me');
+
+    const nonEchoFail = adapter.failTurn(lead.id, '再次执行失败中断。', 'turn-non-echo-fail', {
+      kind: 'unknown',
+      detail: 'second failure',
+      retryable: true,
+    });
+    await hub2.events.queueNative(pubLead, { type: 'turn.failed', turnId: nonEchoFail });
     await hub2.events.publishNative();
 
     const bootNonEcho = await waitForCondition(async () => {
@@ -798,9 +821,47 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(startRes.statusCode, 200, startRes.body);
 
-    // --- Check 1: Top-level matter L1 decision & delegation.escalated enter open inbox normally ---
-    const tTopL1 = adapter.completeTurn(topSoloLead.id, OPTION_DECISION_PROMPT, 'turn-top-l1');
-    await hub1.events.queueNative(pubTopSolo, { type: 'turn.completed', turnId: tTopL1 });
+    // --- Check 1: Top-level non-L0 prose stays in digest (0 direct popup), while L0 failure & delegation.escalated enter open inbox normally ---
+    const tTopNonL0 = adapter.completeTurn(
+      topSoloLead.id,
+      OPTION_DECISION_PROMPT,
+      'turn-top-nonl0',
+    );
+    await hub1.events.queueNative(pubTopSolo, { type: 'turn.completed', turnId: tTopNonL0 });
+    await hub1.events.publishNative();
+    await waitForCondition(async () => {
+      const body = (
+        await hub1.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=${captainId}`,
+          headers: hub1.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>();
+      return body.digest.entries.some((e) => e.matterId === topSoloMatterId) ? body : undefined;
+    });
+    assert.equal(
+      (
+        await hub1.app.inject({
+          method: 'GET',
+          url: `/api/plugins/captain/bootstrap?captainId=${captainId}`,
+          headers: hub1.adminHeaders,
+        })
+      ).json<CaptainBootstrapResponse>().decisions.length,
+      0,
+      'non-L0 prose must NOT directly enter open inbox',
+    );
+
+    const tTopL0Fail = adapter.failTurn(
+      topSoloLead.id,
+      '顶层任务执行失败中断',
+      'turn-top-l0-fail',
+      {
+        kind: 'unknown',
+        detail: 'top-level failure',
+        retryable: true,
+      },
+    );
+    await hub1.events.queueNative(pubTopSolo, { type: 'turn.failed', turnId: tTopL0Fail });
     await hub1.events.publishNative();
 
     const delTopRes = await hub1.app.inject({
@@ -833,9 +894,13 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
         })
       ).json<CaptainBootstrapResponse>();
       const kinds = new Set(body.decisions.map((d) => d.sourceKind));
-      return kinds.has('triage') && kinds.has('escalation') ? body : undefined;
+      return kinds.has('failed') && kinds.has('escalation') ? body : undefined;
     });
-    assert.equal(bootTop.decisions.length, 2, `${backend}: top-level L1 + escalation both surface`);
+    assert.equal(
+      bootTop.decisions.length,
+      2,
+      `${backend}: top-level L0 failed + escalation both surface`,
+    );
 
     // Dismiss top-level items so open inbox starts at 0 for hierarchy tests
     for (const card of bootTop.decisions) {
@@ -1072,17 +1137,13 @@ async function runEntryHierarchyGatingSuite(backend: 'sqlite' | 'postgres') {
       replyMode: 'none',
     });
     adapter.injectUserMessage(parentLead.id, peerFromChild, { turnId: 'turn-parent-final' });
-    const tParent = adapter.completeTurn(
+    const tParent = adapter.failTurn(
       parentLead.id,
-      [
-        '- 请你拍板选哪条路：',
-        '- **方案 A（推荐 · 0 审批不打扰人）**：让 Platform Lead挂今晚 18:02 CST 一次性定时自动灰度；',
-        '- **方案 B（18:00 前提前切）**：走人工审批提前切换。',
-        '选 **方案 A**（18:02 自动无审批灰度）还是 **方案 B**？回复一声我就转给 Platform Lead。',
-      ].join('\n'),
+      '父主控汇总后执行发布前校验失败，需要用户确认处理方案。',
       'turn-parent-final',
+      { kind: 'unknown', detail: 'parent pre-release validation failed', retryable: true },
     );
-    await hub2.events.queueNative(pubParent, { type: 'turn.completed', turnId: tParent });
+    await hub2.events.queueNative(pubParent, { type: 'turn.failed', turnId: tParent });
     await hub2.events.publishNative();
 
     const bootParent = await waitForCondition(async () => {
@@ -1277,6 +1338,23 @@ async function runExplicitDegradationAndDefenseInDepthSuite(backend: 'sqlite' | 
 
     // --- Verify (a): Archived parent -> child L1 & delegation.escalated degrade directly to open inbox ---
     const tArchL1 = adapter.completeTurn(archChildLead.id, OPTION_DECISION_PROMPT, 'turn-arch-l1');
+    // Explicit user whitelist policy (`action: 'decision'`) for degradation & defense-in-depth consolidation checks
+    for (const capId of ['cap-main', 'cap-child-scope']) {
+      const polRes = await hub.app.inject({
+        method: 'POST',
+        url: '/api/plugins/captain/ops/policies',
+        headers: hub.adminHeaders,
+        payload: {
+          captainId: capId,
+          patternKind: 'keyword',
+          patternValue: '方案 A',
+          action: 'decision',
+          scope: 'global',
+        },
+      });
+      assert.equal(polRes.statusCode, 200, polRes.body);
+    }
+
     await hub.events.queueNative(pubArchChild, { type: 'turn.completed', turnId: tArchL1 });
     await hub.events.publishNative();
 
@@ -1416,7 +1494,7 @@ async function runExplicitDegradationAndDefenseInDepthSuite(backend: 'sqlite' | 
       (d) => d.sessionId === pubChildB && d.sourceKind === 'approval',
     )!;
     const siblingBL1 = bootBeforeActivate.decisions.find((d) => d.sessionId === pubSiblingB)!;
-    assert.equal(childBL1.triageReason, 'option_tradeoff');
+    assert.ok(childBL1.triageReason?.startsWith('policy:'));
 
     // Now parent coordinator activates and receives peer report from childB -> produces P1
     const promoteRes = await hub.app.inject({
@@ -1488,7 +1566,7 @@ async function runExplicitDegradationAndDefenseInDepthSuite(backend: 'sqlite' | 
       .items.find((i) => i.id === childBL1.id)!;
     assert.equal(supChild.supersededByItemId, p1.id);
     assert.equal(supChild.closeReason, SUPERSEDED_BY_PARENT_CLOSE_REASON);
-    assert.equal(supChild.triageReason, 'option_tradeoff');
+    assert.ok(supChild.triageReason?.startsWith('policy:'));
 
     // Out-of-order defense-in-depth: parent emits P2 sourced from childC, then parent temporarily loses
     // active coordinator, yet late-arriving childC L1 is STILL caught by `peer_source_session_id`!
@@ -1604,12 +1682,12 @@ async function runReconciliationEnvelopeAndCloseReasonSuite(backend: 'sqlite' | 
     });
     assert.equal(startRes.statusCode, 200, startRes.body);
 
-    const t1 = adapter.completeTurn(
+    const t1 = adapter.failTurn(
       lead.id,
-      '请选定缓存策略：\n- **方案 A（推荐）**：本地 LRU 缓存\n- **方案 B**：每次直连查询\n选方案 A 还是方案 B？',
+      '缓存策略迁移脚本执行失败中断，请确认处理。',
       'turn-env-1',
     );
-    await hub.events.queueNative(pubLead, { type: 'turn.completed', turnId: t1 });
+    await hub.events.queueNative(pubLead, { type: 'turn.failed', turnId: t1 });
     await hub.events.publishNative();
 
     const boot1 = await waitForCondition(async () => {
@@ -1623,7 +1701,7 @@ async function runReconciliationEnvelopeAndCloseReasonSuite(backend: 'sqlite' | 
       return body.decisions.length === 1 ? body : undefined;
     });
     const card = boot1.decisions[0]!;
-    assert.equal(card.triageReason, 'option_tradeoff');
+    assert.equal(card.triageReason, 'l0_turn_failed');
 
     const peerMsg = formatPeerMessageEnvelope('跨会话同步消息', {
       fromSessionId: 'codex.src.other',
@@ -1684,7 +1762,7 @@ async function runReconciliationEnvelopeAndCloseReasonSuite(backend: 'sqlite' | 
     assert.equal(resolved.closeReason, 'auto_close:user_replied_in_origin');
     assert.equal(
       resolved.triageReason,
-      'option_tradeoff',
+      'l0_turn_failed',
       `${backend}: resolveInboxExternally must preserve original triageReason without overwriting it`,
     );
   } finally {

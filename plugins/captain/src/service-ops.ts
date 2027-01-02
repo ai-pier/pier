@@ -19,7 +19,7 @@ import {
   type MattersContextView,
   type OpsAclContext,
 } from './schemas-ops.ts';
-import { evaluateCaptainScope } from './scope.ts';
+import { evaluateCaptainScope, evaluateStandaloneSessionScope } from './scope.ts';
 import type { CaptainService } from './service.ts';
 import { runHandoverLead } from './service-ops-handover.ts';
 
@@ -213,8 +213,41 @@ export async function diagnoseCaptainSession(
       topo.ancestorGroupIds ?? [],
       '该会话所属事项已被隔离或超出当前船长作用域。',
     );
-  } else if (caller.captain.scope.kind === 'groups') {
-    throw new PierError('matter_isolated', '该会话不在当前船长限定事项作用域内。', 403);
+  } else {
+    if (caller.captain.scope.kind === 'groups') {
+      throw new PierError('matter_isolated', '该会话不在当前船长限定事项作用域内。', 403);
+    }
+    if (
+      service.host.workspace().sessionGroupingPluginId === 'matters' &&
+      caller.captain.scope.isolatedGroupIds.length > 0
+    ) {
+      try {
+        const sessCtx = await requestAuto<{ bound?: boolean; matter?: { id?: string } }>(
+          ctx,
+          'GET',
+          `/api/matters/sessions/${encodeURIComponent(input.sessionId)}/context`,
+        );
+        if (sessCtx?.bound && sessCtx.matter?.id) {
+          await assertMatterAccessible(ctx, sessCtx.matter.id);
+        }
+      } catch (error) {
+        if (!(error instanceof PierError && error.status === 404)) throw error;
+      }
+    }
+    const standalone = evaluateStandaloneSessionScope(
+      caller.captain.scope,
+      input.sessionId,
+      caller.captain.scopeCorrupted,
+    );
+    if (!standalone.allowed) {
+      throw new PierError(
+        'matter_isolated',
+        standalone.reason === 'session_muted'
+          ? '该独立会话已被当前船长静音，拒绝诊断。'
+          : '当前船长已关闭独立会话代理，拒绝诊断该独立会话。',
+        403,
+      );
+    }
   }
   await assertHttpSession(ctx, 'read', input.sessionId);
   const turns = Math.max(1, Math.min(20, input.turns ?? 20));
@@ -437,6 +470,8 @@ export async function manageCaptainPolicies(
       captainId: captain.id,
       policies: filterInScopePolicies(rawPolicies, captain, ctx.acl),
       mutedMatterIds: [...captain.scope.excludeGroupIds],
+      watchStandaloneSessions: captain.scope.watchStandaloneSessions !== false,
+      mutedSessionIds: [...(captain.scope.excludeSessionIds ?? [])],
     };
   }
   if (input.action === 'add') {
@@ -467,6 +502,47 @@ export async function manageCaptainPolicies(
       throw new PierError('policy_not_found', '未找到属于当前船长的分诊策略。', 404);
     }
     return { ok: true, action: 'remove', policyId: input.policyId, deleted: true };
+  }
+  if (input.action === 'set_standalone_watch') {
+    const scope = { ...captain.scope, watchStandaloneSessions: input.enabled };
+    const updated = await service.store.updateCaptain(
+      service.host.workspace().id,
+      captain.ownerId,
+      captain.id,
+      { scope },
+    );
+    if (!updated) throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);
+    return {
+      ok: true,
+      action: 'set_standalone_watch',
+      captainId: updated.id,
+      watchStandaloneSessions: updated.scope.watchStandaloneSessions !== false,
+      excludeSessionIds: updated.scope.excludeSessionIds ?? [],
+    };
+  }
+  if (input.action === 'mute_session' || input.action === 'unmute_session') {
+    if (input.action === 'mute_session') {
+      await assertHttpSession(ctx, 'read', input.sessionId);
+      await readSessionDetail(ctx, input.sessionId, 1);
+    }
+    const excludeSessions = new Set(captain.scope.excludeSessionIds ?? []);
+    if (input.action === 'mute_session') excludeSessions.add(input.sessionId);
+    else excludeSessions.delete(input.sessionId);
+    const updated = await service.store.updateCaptain(
+      service.host.workspace().id,
+      captain.ownerId,
+      captain.id,
+      { scope: { ...captain.scope, excludeSessionIds: [...excludeSessions] } },
+    );
+    if (!updated) throw new PierError('captain_not_found', '未找到指定的船长实例。', 404);
+    return {
+      ok: true,
+      action: input.action,
+      captainId: updated.id,
+      sessionId: input.sessionId,
+      muted: input.action === 'mute_session',
+      excludeSessionIds: updated.scope.excludeSessionIds ?? [],
+    };
   }
   await assertMatterAccessible(ctx, input.matterId);
   const updated = await updateMatterMuteScope(ctx, input.matterId, input.action);

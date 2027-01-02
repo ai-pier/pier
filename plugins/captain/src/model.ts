@@ -27,6 +27,10 @@ export interface CaptainScope {
   includeDescendants: boolean;
   excludeGroupIds: string[];
   isolatedGroupIds: string[];
+  /** Watch unassigned standalone first-level sessions when `kind === 'all'` (defaults to `true`). */
+  watchStandaloneSessions?: boolean;
+  /** Muted individual standalone session IDs excluded from Captain callbacks & observation. */
+  excludeSessionIds?: string[];
 }
 
 export const DEFAULT_CAPTAIN_SCOPE: CaptainScope = {
@@ -34,6 +38,8 @@ export const DEFAULT_CAPTAIN_SCOPE: CaptainScope = {
   includeDescendants: true,
   excludeGroupIds: [],
   isolatedGroupIds: [],
+  watchStandaloneSessions: true,
+  excludeSessionIds: [],
 };
 
 export interface CaptainChannelOverride {
@@ -119,6 +125,28 @@ export interface CaptainTurnRecord {
 
 export type CaptainRouteAction = 'dispatch_existing' | 'create_matter' | 'ask_user';
 
+export type CaptainRouteWatchState = 'watching' | 'settled';
+
+export type CaptainRouteCallbackOutcome =
+  | 'completed'
+  | 'failed'
+  | 'suppressed_decision'
+  | 'cancelled';
+
+export type CaptainWatchScopeKind = 'matter_lead' | 'standalone';
+
+export interface CaptainWatchCursorRecord {
+  captainId: string;
+  sessionId: string;
+  scopeKind: CaptainWatchScopeKind;
+  matterId?: string;
+  lastNotifiedTurnId?: string;
+  lastNotifiedAt?: string;
+  pendingCallbackRequestId?: string;
+  pendingOutcome?: 'completed' | 'failed';
+  updatedAt: string;
+}
+
 export type CaptainRouteState =
   | 'received'
   | 'waiting_user_confirmation'
@@ -156,6 +184,13 @@ export interface CaptainRouteRecord {
   receipt?: CaptainRouteReceipt;
   errorCode?: string;
   errorMessage?: string;
+  watchState?: CaptainRouteWatchState;
+  watchBaselineTurnId?: string;
+  watchBaselineAt?: string;
+  watchMergeKey?: string;
+  callbackRequestId?: string;
+  callbackOutcome?: CaptainRouteCallbackOutcome;
+  settledAt?: string;
   version: number;
   createdAt: string;
   updatedAt: string;

@@ -1,8 +1,6 @@
 import type { Detail, PierEvent } from '@ai-pier/core';
 import {
-  classifyDiscourseAnalysis,
-  inferTurnCategory,
-  inferTurnCategoryFromAnalysis,
+  classifyUpstreamTurn,
   stripPoliteClosingQuestions,
   type CaptainTurnCategory,
 } from './inbox-rules.ts';
@@ -19,7 +17,7 @@ import type {
   CaptainTriagePolicy,
 } from './model.ts';
 import { sanitizeProjectionText, sanitizeRichCardText } from './redaction.ts';
-import { analyzeTurnDiscourse, type TurnDiscourseAnalysis } from './triage-analyzer.ts';
+import { extractFirstCleanLine } from './triage-analyzer.ts';
 
 export interface TriagePipelineInput {
   event: PierEvent;
@@ -31,12 +29,6 @@ export interface TriagePipelineInput {
   assistantText: string;
   detail?: Detail;
   policies: readonly CaptainTriagePolicy[];
-  /** Optional lineage hint: this turn directly acknowledges a Captain reply (`operationId === replyRequestId`). */
-  isReplyEcho?: boolean;
-  /** Optional lineage hint: normalized question fingerprint of the inbox item that was just replied to. */
-  repliedQuestionFingerprint?: string;
-  /** Optional lineage hint: an ancestor matter has an active lead managed by the same captain. */
-  hasManagedParentLead?: boolean;
 }
 
 export interface TriageDecisionOutcome {
@@ -165,7 +157,7 @@ export function matchTriagePolicy(
 function extractL0Question(
   sourceKind: Exclude<CaptainDecisionSourceKind, 'triage' | 'captain'>,
   matterTitle: string,
-  analysis: TurnDiscourseAnalysis,
+  assistantText: string,
   detail?: Detail,
   failureDetail?: string,
 ): string {
@@ -179,8 +171,9 @@ function extractL0Question(
   }
   if (sourceKind === 'input') {
     const qText = detail?.pendingQuestions?.[0]?.questions?.[0]?.title.trim() ?? '';
-    if (qText)
+    if (qText) {
       return sanitizeProjectionText(qText, 180, `「${matterTitle}」需要你的输入才能继续。`);
+    }
   }
   if (sourceKind === 'failed') {
     const shortFailure = sanitizeProjectionText(failureDetail, 90, '');
@@ -189,7 +182,8 @@ function extractL0Question(
       : `「${matterTitle}」执行异常中断，需要确认下一步处理方式。`;
     return sanitizeProjectionText(prompt, 180, '任务执行异常中断，需要确认下一步处理方式。');
   }
-  if (analysis.extractedQuestion) return analysis.extractedQuestion;
+  const firstLine = extractFirstCleanLine(assistantText, 180);
+  if (firstLine) return firstLine;
   return sanitizeProjectionText(
     `「${matterTitle}」已上报待拍板事项，请确认处理方向。`,
     180,
@@ -197,10 +191,7 @@ function extractL0Question(
   );
 }
 
-function buildWhyNeedsUser(
-  sourceKind: CaptainDecisionSourceKind,
-  category: CaptainTurnCategory,
-): string {
+function buildWhyNeedsUser(sourceKind: CaptainDecisionSourceKind): string {
   switch (sourceKind) {
     case 'approval':
       return '主控会话正在等待你的操作审批，审批前无法继续执行。';
@@ -213,12 +204,7 @@ function buildWhyNeedsUser(
     case 'captain':
       return '船长主动提请确认或查看。';
     case 'triage':
-      if (category === 'high_risk_confirmation') {
-        return '涉及高风险或不可逆操作，需经你明确确认后才能继续。';
-      }
-      if (category === 'option_choice') return '存在未决方案取舍，需要你选定执行方向。';
-      if (category === 'blocker') return '当前推进存在阻塞或歧义，需要你提供决策或关键信息。';
-      return '事项主控发起了明确确认请求，需要你拍板。';
+      return '命中你配置的自定义待拍板策略，请查看原会话确认。';
   }
 }
 
@@ -275,7 +261,6 @@ function extractEvidence(
 
 function resolveDecisionOptions(
   sourceKind: CaptainDecisionSourceKind,
-  analysis: TurnDiscourseAnalysis,
   detail?: Detail,
 ): CaptainDecisionOption[] {
   if (sourceKind === 'captain') {
@@ -314,7 +299,6 @@ function resolveDecisionOptions(
       { id: 'pause', label: '先暂停，稍后人工介入', effect: '停止自动重试，等待人工查看' },
     ];
   }
-  if (analysis.options.length >= 2) return analysis.options;
   return [
     {
       id: 'confirm',
@@ -326,21 +310,16 @@ function resolveDecisionOptions(
   ];
 }
 
+/**
+ * Single source of truth for passive upstream triage:
+ * 1. Only deterministic L0 physical blockers (`approval` / `input` / `escalation` / `failed`)
+ *    or explicit user-configured whitelist policies (`action === 'decision'`) enter Needs Me directly.
+ * 2. All other non-L0 text turns NEVER trigger regex-guessed decision popups — they archive
+ *    into the daily digest and wake the Captain via `<pier-captain-watch-events>` for semantic review.
+ */
 export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipelineOutcome {
-  const {
-    event,
-    captainId,
-    matterId,
-    matterTitle,
-    assistantText,
-    detail,
-    policies,
-    isReplyEcho,
-    repliedQuestionFingerprint,
-    hasManagedParentLead,
-  } = input;
+  const { event, captainId, matterId, matterTitle, assistantText, detail, policies } = input;
 
-  const analysis = analyzeTurnDiscourse(assistantText);
   const digest = (
     verdict: 'digest' | 'ignore',
     kind: CaptainDigestEntryKind,
@@ -362,17 +341,21 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
     ...(matchedPolicyId && { matchedPolicyId }),
   });
 
-  // 1. L0 Hard Gate (0-Token, synchronous): approval / input / escalation / fatal failure.
-  //    Never suppressed by L1 echo, parent-handoff, or no-actionable-question downgrade gates.
+  // 1. L0 Hard Gate (0-Token, synchronous): deterministic physical blockers ONLY.
   const l0 = evaluateL0HardGate(event, detail);
   if (l0) {
-    const category = inferTurnCategoryFromAnalysis(analysis);
     const failureDetail = sanitizeProjectionText(
       event.lastFailure?.detail ?? detail?.lastFailure?.detail,
       240,
       '',
     );
-    const question = extractL0Question(l0.sourceKind, matterTitle, analysis, detail, failureDetail);
+    const question = extractL0Question(
+      l0.sourceKind,
+      matterTitle,
+      assistantText,
+      detail,
+      failureDetail,
+    );
     const rawSummary =
       l0.sourceKind === 'failed'
         ? assistantText
@@ -394,17 +377,17 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
       severity: l0.severity,
       sourceKind: l0.sourceKind,
       question,
-      whyNeedsUser: buildWhyNeedsUser(l0.sourceKind, category),
+      whyNeedsUser: buildWhyNeedsUser(l0.sourceKind),
       evidence: extractEvidence(assistantText, event, detail, l0.sourceKind),
-      options: resolveDecisionOptions(l0.sourceKind, analysis, detail),
+      options: resolveDecisionOptions(l0.sourceKind, detail),
       triageReason: l0.triageReason,
       summary,
     };
   }
 
-  const rule = classifyDiscourseAnalysis({ eventType: event.type, analysis });
+  const rule = classifyUpstreamTurn({ eventType: event.type, text: assistantText });
 
-  // 2. L1 Step 1: Match persisted triage policies first (0 tokens, zero interruption).
+  // 2. Match explicit user-configured triage policies (digest / ignore / whitelist decision).
   const matchedPolicy = matchTriagePolicy(policies, {
     captainId,
     matterId,
@@ -422,93 +405,41 @@ export function runCaptainTriagePipeline(input: TriagePipelineInput): TriagePipe
       matchedPolicy.id,
     );
   }
-
-  // 3. L1 Step 2: Reply-echo strict gate (breaks confirmation -> acknowledgment echo loops).
-  if (isReplyEcho && matchedPolicy?.action !== 'decision') {
-    const sameQuestionEcho =
-      Boolean(repliedQuestionFingerprint) &&
-      Boolean(analysis.questionFingerprint) &&
-      analysis.questionFingerprint === repliedQuestionFingerprint;
-    const pureEchoReceipt =
-      analysis.speechAct.isAcknowledgmentOrReceipt &&
-      !analysis.speechAct.hasUserChoicePrompt &&
-      !analysis.speechAct.hasUserConfirmPrompt;
-    if (sameQuestionEcho || pureEchoReceipt) {
-      return digest(
-        'digest',
-        'progress',
-        'echo_receipt_after_reply',
-        `${matterTitle} 已确认回执并继续推进。`,
+  if (matchedPolicy?.action === 'decision') {
+    const question =
+      extractFirstCleanLine(assistantText, 180) ??
+      sanitizeProjectionText(
+        `「${matterTitle}」触发了自定义决策策略，请查看原会话确认。`,
+        180,
+        '请查看原会话确认。',
       );
-    }
+    const summary =
+      assistantText.length > MAX_PERSISTED_INBOX_SUMMARY_CHARS
+        ? assistantText.slice(0, MAX_PERSISTED_INBOX_SUMMARY_CHARS - 1) + '…'
+        : assistantText || question;
+    return {
+      verdict: 'decision',
+      bucket: 'action_needed',
+      priority: 'high',
+      severity: 'decision',
+      sourceKind: 'triage',
+      question,
+      whyNeedsUser: buildWhyNeedsUser('triage'),
+      evidence: extractEvidence(assistantText, event, detail),
+      options: resolveDecisionOptions('triage'),
+      triageReason: `policy:${matchedPolicy.id}`,
+      summary,
+    };
   }
 
-  // 4. L1 Step 3: Child unilateral handoff to a co-managed parent lead -> silent digest.
-  if (
-    hasManagedParentLead &&
-    matchedPolicy?.action !== 'decision' &&
-    analysis.speechAct.isUnilateralParentHandoff &&
-    !analysis.speechAct.hasUserChoicePrompt &&
-    !analysis.speechAct.hasUserConfirmPrompt
-  ) {
-    return digest(
-      'digest',
-      'progress',
-      'child_handoff_to_parent',
-      `${matterTitle} 已单向汇报父主控。`,
-    );
-  }
-
-  // 5. L1 Step 4: Deterministic progress/completion/receipt/polite replies -> digest_archive.
-  if (rule.verdict !== 'decision' && matchedPolicy?.action !== 'decision') {
-    return digest(
-      rule.verdict,
-      rule.digestKind ?? 'progress',
-      rule.reason,
-      `${matterTitle} 进展已归档。`,
-      Boolean(rule.notableMilestone),
-    );
-  }
-
-  // 6. L1 Hard Invariant: never surface an L1 decision card without a substantive question
-  //    (no `lines[0]` or colon lead-in fallback). Force downgrade to digest instead.
-  if (!analysis.extractedQuestion && matchedPolicy?.action !== 'decision') {
-    return digest(
-      'digest',
-      'progress',
-      'no_actionable_question_downgraded',
-      `${matterTitle} 进展已归档。`,
-    );
-  }
-
-  // 7. L1 Step 5: Genuine decision candidate -> structured CaptainDecisionCard.
-  const severity: CaptainDecisionSeverity =
-    rule.category === 'high_risk_confirmation' ? 'urgent' : 'decision';
-  const question =
-    analysis.extractedQuestion ??
-    sanitizeProjectionText(
-      `「${matterTitle}」触发了自定义决策策略，请查看原会话确认。`,
-      180,
-      '请查看原会话确认。',
-    );
-  const summary =
-    assistantText.length > MAX_PERSISTED_INBOX_SUMMARY_CHARS
-      ? assistantText.slice(0, MAX_PERSISTED_INBOX_SUMMARY_CHARS - 1) + '…'
-      : assistantText || question;
-
-  return {
-    verdict: 'decision',
-    bucket: 'action_needed',
-    priority: severity === 'urgent' ? 'urgent' : 'high',
-    severity,
-    sourceKind: 'triage',
-    question,
-    whyNeedsUser: buildWhyNeedsUser('triage', rule.category),
-    evidence: extractEvidence(assistantText, event, detail),
-    options: resolveDecisionOptions('triage', analysis),
-    triageReason: matchedPolicy ? `policy:${matchedPolicy.id}` : rule.reason,
-    summary,
-  };
+  // 3. All other non-L0 replies archive cleanly into daily digest; Captain reviews via watch callback.
+  return digest(
+    rule.verdict === 'ignore' ? 'ignore' : 'digest',
+    rule.digestKind ?? 'progress',
+    rule.reason,
+    `${matterTitle} 进展已归档。`,
+    Boolean(rule.notableMilestone),
+  );
 }
 
 /**
@@ -535,7 +466,7 @@ export function inboxItemToDecisionCard(item: CaptainInboxItem): CaptainDecision
     400,
     `「${item.matterTitle}」需要你的确认。`,
   );
-  const fallbackWhy = buildWhyNeedsUser(sourceKind, inferTurnCategory(item.summary));
+  const fallbackWhy = buildWhyNeedsUser(sourceKind);
   const whyNeedsUser =
     sourceKind === 'captain' && !item.whyNeedsUser
       ? ''
@@ -552,7 +483,7 @@ export function inboxItemToDecisionCard(item: CaptainInboxItem): CaptainDecision
       ? (item.options ?? [])
       : item.options?.length
         ? item.options
-        : resolveDecisionOptions(sourceKind, analyzeTurnDiscourse(item.summary));
+        : resolveDecisionOptions(sourceKind);
   const options = rawOptions.map((opt) => ({
     ...opt,
     label: cleanMarkdownText(opt.label) || opt.label,

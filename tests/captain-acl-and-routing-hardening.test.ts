@@ -353,13 +353,13 @@ async function runMultiTenantInboxAclFlow(backend: 'sqlite' | 'postgres') {
       ['cap-hardening-b'],
     );
 
-    // User A's private lead session produces a decision message with confidential text
+    // User A's private lead session hits an L0 failure with confidential text
     adapter.completeAssistantTurn(
       leadA.id,
-      '机密报价单：请确认是否签署 500 万合同？',
+      '机密报价单：执行 500 万合同校验时失败中断。',
       'priv-turn-1',
     );
-    await events.queueNative(pubA, { type: 'turn.completed', turnId: 'priv-turn-1' });
+    await events.queueNative(pubA, { type: 'turn.failed', turnId: 'priv-turn-1' });
     await events.publishNative();
 
     // Wait for User A's inbox to collect it
@@ -400,9 +400,9 @@ async function runMultiTenantInboxAclFlow(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(projBRes.json<CaptainProjectionResponse>().pendingItems.length, 0);
 
-    // Now test read-time revocation: B collects own item first, then loses ACL
-    adapter.completeAssistantTurn(leadShared.id, '请确认是否发布版本？', 'shared-turn-1');
-    await events.queueNative(pubShared, { type: 'turn.completed', turnId: 'shared-turn-1' });
+    // Now test read-time revocation: B collects own L0 failure item first, then loses ACL
+    adapter.completeAssistantTurn(leadShared.id, '发布脚本执行失败中断，请确认。', 'shared-turn-1');
+    await events.queueNative(pubShared, { type: 'turn.failed', turnId: 'shared-turn-1' });
     await events.publishNative();
 
     let itemsB: Array<{ id: string; version: number }> = [];

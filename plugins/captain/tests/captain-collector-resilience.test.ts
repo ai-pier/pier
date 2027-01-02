@@ -321,7 +321,7 @@ test('T3.3a: transient 503 & startup 404 preserve captain_cursors, recover via b
     cursorsObservedOnFailure.length = 0;
     const turnEvent: PierEvent = {
       cursor: 11,
-      type: 'turn.completed',
+      type: 'turn.failed',
       source: 'native',
       agent: 'codex',
       sessionId: leadId,

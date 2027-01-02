@@ -308,14 +308,25 @@ async function runRealtimeAutoCloseSuite(backend: 'sqlite' | 'postgres') {
     });
     assert.equal(startRes.statusCode, 200, startRes.body);
 
-    // 1. Markdown-rich decision surfaces cleanly without raw `**` / backticks / URL syntax.
+    // 1. Markdown-rich L0 escalation surfaces cleanly without raw `**` / backticks / URL syntax.
     const t1 = adapter.completeTurn(
       lead.id,
       'MR **[!2048](https://example.org/org/repo/merge_requests/2048)** (`main@deadbeef`) 复审 **`PASS`**，请确认是否合并？',
       'turn-mr-1',
     );
-    await hub.events.queueNative(pubLead, { type: 'turn.completed', turnId: t1 });
-    await hub.events.publishNative();
+    await hub.events.publishPluginEvent('matters', {
+      type: 'matter.escalated',
+      resourceId: matterId,
+      sessionId: pubLead,
+      ownerId: 'admin',
+      payload: {
+        matterId,
+        matterTitle: '实时收口测试事项',
+        reason:
+          'MR **[!2048](https://example.org/org/repo/merge_requests/2048)** (`main@deadbeef`) 复审 **`PASS`**，请确认是否合并？',
+        turnId: t1,
+      },
+    });
 
     const boot1 = await waitForCondition(async () => {
       const res = await hub.app.inject({
@@ -459,14 +470,15 @@ async function runRealtimeAutoCloseSuite(backend: 'sqlite' | 'postgres') {
     }
 
     // 5. A newer routine non-decision turn WITHOUT a real human reply must NOT falsely
-    //    auto-close an unanswered open decision card, while still recording clean digest text.
+    //    auto-close an unanswered open L0 decision card, while still recording clean digest text.
     //    Once the user genuinely replies in origin, the decision card resolves cleanly.
-    const tDec = adapter.completeTurn(
+    const tDec = adapter.failTurn(
       lead.id,
-      '请拍板选择发布策略：\n方案 A：灰度 10%\n方案 B：全量发布',
+      '发布脚本执行失败中断，请确认是否重试。',
       'turn-dec-sup',
+      { kind: 'unknown', detail: 'release check failed', retryable: true },
     );
-    await hub.events.queueNative(pubLead, { type: 'turn.completed', turnId: tDec });
+    await hub.events.queueNative(pubLead, { type: 'turn.failed', turnId: tDec });
     await hub.events.publishNative();
 
     const bootDec = await waitForCondition(async () => {

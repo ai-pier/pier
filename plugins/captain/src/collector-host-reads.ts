@@ -11,6 +11,34 @@ import { sanitizeProjectionText } from './redaction.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { isEscalationEventType } from './triage-pipeline.ts';
 
+export interface CollectorRetryPolicy {
+  maxRetries?: number;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+  maxResubscribeCycles?: number;
+  resubscribeBaseDelayMs?: number;
+  bootReadyDelayMs?: number;
+}
+
+export function sleepWithAbort(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(true);
+      },
+      Math.max(0, ms),
+    );
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export const WATCHED_EVENT_TYPES: readonly string[] = [
   'turn.started',
   'turn.completed',

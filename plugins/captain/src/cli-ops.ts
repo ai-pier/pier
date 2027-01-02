@@ -463,4 +463,73 @@ export function registerCaptainOpsCli(parent: Command, ctx: PierPluginCliContext
 
   registerMuteCommand('mute');
   registerMuteCommand('unmute');
+
+  parent
+    .command('standalone-watch <state>')
+    .description('Toggle Captain standalone first-level session watching (on|off)')
+    .option('--captain <id>', 'Captain ID')
+    .option('--json', 'Output JSON')
+    .action(async (state: string, opts: { captain?: string; json?: boolean }, command: Command) => {
+      const normalized = state.trim().toLowerCase();
+      if (normalized !== 'on' && normalized !== 'off') {
+        throw new Error('Expected state "on" or "off".');
+      }
+      const res = await getSdkClient(ctx).requestJson<{
+        captainId: string;
+        watchStandaloneSessions: boolean;
+      }>('/api/plugins/captain/ops/standalone-watch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          enabled: normalized === 'on',
+          ...(opts.captain?.trim() && { captainId: opts.captain.trim() }),
+        }),
+      });
+      if (isJsonRequested(opts.json, command)) {
+        console.log(JSON.stringify(res, null, 2));
+        return;
+      }
+      console.log(
+        `Standalone session watching ${res.watchStandaloneSessions ? 'enabled' : 'disabled'} on captain ${res.captainId}`,
+      );
+    });
+
+  const registerSessionMuteCommand = (mode: 'mute' | 'unmute') => {
+    parent
+      .command(`${mode}-session <sessionId>`)
+      .description(
+        mode === 'mute'
+          ? 'Mute an individual standalone session in Captain scope.excludeSessionIds'
+          : 'Unmute a standalone session in Captain scope.excludeSessionIds',
+      )
+      .option('--captain <id>', 'Captain ID')
+      .option('--json', 'Output JSON')
+      .action(
+        async (sessionId: string, opts: { captain?: string; json?: boolean }, command: Command) => {
+          const res = await getSdkClient(ctx).requestJson<{
+            captainId: string;
+            sessionId: string;
+            muted: boolean;
+          }>('/api/plugins/captain/ops/mute-session', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              sessionId,
+              mode,
+              ...(opts.captain?.trim() && { captainId: opts.captain.trim() }),
+            }),
+          });
+          if (isJsonRequested(opts.json, command)) {
+            console.log(JSON.stringify(res, null, 2));
+            return;
+          }
+          console.log(
+            `${res.muted ? 'Muted' : 'Unmuted'} session ${res.sessionId} on captain ${res.captainId}`,
+          );
+        },
+      );
+  };
+
+  registerSessionMuteCommand('mute');
+  registerSessionMuteCommand('unmute');
 }

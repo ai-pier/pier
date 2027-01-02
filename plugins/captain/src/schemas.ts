@@ -12,6 +12,8 @@ export const captainScopeSchema = z.strictObject({
   includeDescendants: z.boolean().default(true),
   excludeGroupIds: z.array(z.string().min(1).max(128)).max(200).default([]),
   isolatedGroupIds: z.array(z.string().min(1).max(128)).max(200).default([]),
+  watchStandaloneSessions: z.boolean().optional(),
+  excludeSessionIds: z.array(z.string().min(1).max(200)).max(200).optional(),
 });
 
 export const captainCandidatesInputSchema = z.strictObject({

@@ -128,6 +128,35 @@ export class CaptainWebApi {
     );
   }
 
+  setStandaloneWatch(
+    captainId: string,
+    enabled: boolean,
+  ): Promise<{ ok: true; watchStandaloneSessions: boolean }> {
+    return this.client.request<{ ok: true; watchStandaloneSessions: boolean }>(
+      '/api/plugins/captain/ops/standalone-watch',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ captainId, enabled }),
+      },
+    );
+  }
+
+  updateSessionMute(
+    captainId: string,
+    sessionId: string,
+    mode: 'mute' | 'unmute',
+  ): Promise<{ ok: true; muted: boolean; excludeSessionIds: string[] }> {
+    return this.client.request<{ ok: true; muted: boolean; excludeSessionIds: string[] }>(
+      '/api/plugins/captain/ops/mute-session',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ captainId, sessionId, mode }),
+      },
+    );
+  }
+
   decideInbox(itemId: string, body: DecideInboxRequest): Promise<CaptainDecideInboxResponse> {
     return this.client.request<CaptainDecideInboxResponse>(
       `/api/plugins/captain/inbox/${encodeURIComponent(itemId)}/decide`,

@@ -22,9 +22,11 @@ import type {
   CaptainPolicyEntry,
   CaptainPreference,
   CaptainRouteAction,
+  CaptainRouteCallbackOutcome,
   CaptainRouteReceipt,
   CaptainRouteRecord,
   CaptainRouteState,
+  CaptainRouteWatchState,
   CaptainSubjectRecord,
   CaptainTriageQueueItem,
   CaptainTriageState,
@@ -235,6 +237,13 @@ export interface RawRouteRow extends Record<string, unknown> {
   receipt_json: string | null;
   error_code: string | null;
   error_message: string | null;
+  watch_state?: string | null;
+  watch_baseline_turn_id?: string | null;
+  watch_baseline_at?: string | null;
+  watch_merge_key?: string | null;
+  callback_request_id?: string | null;
+  callback_outcome?: string | null;
+  settled_at?: string | null;
   version: number | string;
   created_at: string;
   updated_at: string;
@@ -256,6 +265,15 @@ export function mapRouteRow(row: RawRouteRow): CaptainRouteRecord {
     ...(row.receipt_json && { receipt: JSON.parse(row.receipt_json) as CaptainRouteReceipt }),
     ...(row.error_code && { errorCode: row.error_code }),
     ...(row.error_message && { errorMessage: row.error_message }),
+    ...(row.watch_state && { watchState: row.watch_state as CaptainRouteWatchState }),
+    ...(row.watch_baseline_turn_id && { watchBaselineTurnId: row.watch_baseline_turn_id }),
+    ...(row.watch_baseline_at && { watchBaselineAt: row.watch_baseline_at }),
+    ...(row.watch_merge_key && { watchMergeKey: row.watch_merge_key }),
+    ...(row.callback_request_id && { callbackRequestId: row.callback_request_id }),
+    ...(row.callback_outcome && {
+      callbackOutcome: row.callback_outcome as CaptainRouteCallbackOutcome,
+    }),
+    ...(row.settled_at && { settledAt: row.settled_at }),
     version: Number(row.version),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
