@@ -114,6 +114,7 @@ assertDistDependentFilesExist(allRel);
 const cliCheck = spawnSync(process.execPath, ['scripts/test.mjs', '--list-files'], {
   cwd: root,
   encoding: 'utf8',
+  maxBuffer: 16 * 1024 * 1024,
 });
 if (cliCheck.error) throw cliCheck.error;
 if (cliCheck.status !== 0) {

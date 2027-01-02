@@ -74,27 +74,25 @@ const files = shard ? shardFiles(grouped, shard, resolveTestFileWeights(grouped)
 
 // Print the resolved, shard-filtered list for CI completeness checks and exit
 // without spawning a runner. Paths are absolute so different callers compare
-// the same canonical strings.
+// the same canonical strings. Avoid `process.exit(0)` here so Node naturally
+// drains stdout when the file list exceeds the 64 KiB Linux pipe buffer.
 if (listFiles) {
   for (const file of files) console.log(resolve(file));
-  process.exit(0);
-}
-
-// An empty shard is a valid no-op (e.g. an explicit selector narrower than
-// the matrix); never fall through to Node's default discovery, which could run
-// unrelated tests.
-if (!files.length) {
+} else if (!files.length) {
+  // An empty shard is a valid no-op (e.g. an explicit selector narrower than
+  // the matrix); never fall through to Node's default discovery, which could run
+  // unrelated tests.
   const scope = shard ? `Shard ${shard.index}/${shard.total}` : 'Selection';
   console.error(`${scope} selected no test files; nothing to run.`);
-  process.exit(0);
+} else {
+  const args = [
+    '--test',
+    `--test-concurrency=${concurrency}`,
+    ...options,
+    ...files.map((file) => resolve(file)),
+  ];
+  console.error('node', ...args);
+  const run = spawnSync(process.execPath, args, { stdio: 'inherit' });
+  if (run.error) throw run.error;
+  process.exitCode = run.status ?? 1;
 }
-const args = [
-  '--test',
-  `--test-concurrency=${concurrency}`,
-  ...options,
-  ...files.map((file) => resolve(file)),
-];
-console.error('node', ...args);
-const run = spawnSync(process.execPath, args, { stdio: 'inherit' });
-if (run.error) throw run.error;
-process.exitCode = run.status ?? 1;
