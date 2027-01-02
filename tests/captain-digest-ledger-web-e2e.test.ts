@@ -390,6 +390,14 @@ test(
     // Switch to "All Activity (66)" tab in dark mobile -> shows 自动 · 进展 / 自动 · 已完成
     await mPanel.getByTestId('captain-digest-tab-all').click();
     assert.equal(await mPanel.getAttribute('data-active-tab'), 'all');
+    assert.equal(
+      await mPanel.getByTestId('captain-digest-tab-all').getAttribute('aria-selected'),
+      'true',
+    );
+    assert.equal(
+      await mPanel.getByTestId('captain-digest-tab-actions').getAttribute('aria-selected'),
+      'false',
+    );
     await mobile.waitForFunction(
       () =>
         [...document.querySelectorAll('[data-testid="captain-digest-entry-badge"]')].some((el) =>
@@ -397,6 +405,26 @@ test(
         ),
       undefined,
       { timeout: 6_000 },
+    );
+    const activeTabVisuals = await mobile.evaluate(() => {
+      const actionsEl = document.querySelector('[data-testid="captain-digest-tab-actions"]');
+      const allEl = document.querySelector('[data-testid="captain-digest-tab-all"]');
+      return {
+        actionsClass: actionsEl?.className ?? '',
+        allClass: allEl?.className ?? '',
+        actionsBg: actionsEl ? getComputedStyle(actionsEl).backgroundColor : '',
+        allBg: allEl ? getComputedStyle(allEl).backgroundColor : '',
+      };
+    });
+    assert.ok(
+      activeTabVisuals.allClass.includes('is-active') &&
+        !activeTabVisuals.actionsClass.includes('is-active'),
+      `Tab active classes must switch cleanly: ${JSON.stringify(activeTabVisuals)}`,
+    );
+    assert.notEqual(
+      activeTabVisuals.allBg,
+      activeTabVisuals.actionsBg,
+      `Active All tab must visually highlight over inactive Actions tab: ${JSON.stringify(activeTabVisuals)}`,
     );
     await assertNoHorizontalOverflow(mobile, 'mobile-390-dark-all-stream');
     await mobile.screenshot({ path: join(shotDir, 'digest-mobile-390-dark-all-stream.png') });

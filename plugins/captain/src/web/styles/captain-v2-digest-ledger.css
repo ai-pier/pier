@@ -58,10 +58,6 @@
   border-radius: 7px;
   white-space: nowrap;
   cursor: pointer;
-  transition:
-    background 0.14s ease,
-    color 0.14s ease,
-    box-shadow 0.14s ease;
 }
 
 .pier-cap-digest-tab:hover {
