@@ -2,6 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { PierError } from '@ai-pier/core';
 import type { PluginAgentToolDefinition, PluginSubject } from '@ai-pier/core/plugin';
 import { toMcpInboxItemView, type CaptainMcpInboxItemView } from './delegate-prompt.ts';
+import {
+  recordInboxCaptainReplyLedger,
+  recordInboxDismissLedger,
+  recordInboxReopenLedger,
+  recordInboxSnoozeLedger,
+} from './digest-ledger.ts';
 import { resolveTrustedMcpCaptain } from './identity.ts';
 import {
   assertItemReadableByCaptain,
@@ -80,6 +86,14 @@ export async function reopenInboxItemForActor(params: {
     ...(cleanQuestion && { question: cleanQuestion }),
   });
   if (!updated) throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
+  await recordInboxReopenLedger({
+    store: service.store,
+    ownerId: captain.ownerId,
+    item: updated,
+    actor: resolvedBy === 'captain_mcp' ? 'captain' : 'user',
+    note: cleanNote || undefined,
+    question: cleanQuestion || undefined,
+  });
   await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
     extra: { resolvedBy, reopened: true },
   });
@@ -144,6 +158,13 @@ async function resolveInboxItemForCaptain(params: {
       closeReason,
     });
     if (!updated) throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
+    await recordInboxDismissLedger({
+      store,
+      ownerId: captain.ownerId,
+      item: updated,
+      actor: 'captain',
+      reason: input.reason,
+    });
     await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
       extra: { resolvedBy: 'captain_mcp' },
     });
@@ -165,6 +186,8 @@ async function resolveInboxItemForCaptain(params: {
       item,
       expectedVersion,
       learnScope: input.learnScope,
+      actor: 'captain',
+      reason: input.reason,
       closeReason,
       note: input.note,
       extraEvent: { resolvedBy: 'captain_mcp' },
@@ -204,6 +227,14 @@ async function resolveInboxItemForCaptain(params: {
       ...(closeReason !== undefined && { closeReason }),
     });
     if (!updated) throw new PierError('version_conflict', '该收件箱条目版本冲突。', 409);
+    await recordInboxSnoozeLedger({
+      store,
+      ownerId: captain.ownerId,
+      item: updated,
+      actor: 'captain',
+      snoozeUntil,
+      reason: input.reason,
+    });
     await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
       extra: { resolvedBy: 'captain_mcp', snoozed: true, snoozeUntil },
     });
@@ -240,6 +271,13 @@ async function resolveInboxItemForCaptain(params: {
     text: input.replyText,
     closeReason,
     eventExtra: { resolvedBy: 'captain_mcp', replyRequestId: requestId },
+  });
+  await recordInboxCaptainReplyLedger({
+    store,
+    ownerId: captain.ownerId,
+    item: replied,
+    authorizationBasis: input.authorizationBasis,
+    replyText: input.replyText,
   });
   return {
     ok: true,

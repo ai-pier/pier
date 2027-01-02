@@ -4,6 +4,7 @@ import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
 import { isSyntheticUserEnvelopeMessage } from './collector-child-relay.ts';
 export { isSyntheticUserEnvelopeMessage } from './collector-child-relay.ts';
 import type { ActiveMatterCoordinatorEvidence } from './collector-host-reads.ts';
+import { recordAutoDigestLedger } from './digest-ledger.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import type { CaptainInboxReconciler } from './inbox-reconciliation.ts';
 import { stripPoliteClosingQuestions } from './inbox-rules.ts';
@@ -352,8 +353,8 @@ async function persistLineageDigest(
     280,
     params.fallbackSummary,
   );
-  const { entry, created } = await params.store.createDigestEntry({
-    id: randomUUID(),
+  const { entry, created } = await recordAutoDigestLedger({
+    store: params.store,
     captainId: params.captainId,
     ownerId: params.ownerId,
     matterId: params.matterId,
@@ -363,6 +364,7 @@ async function persistLineageDigest(
     title: sanitizeProjectionText(params.matterTitle, 80, '事项进展'),
     summary,
     kind: 'progress',
+    basis: `自动分诊收纳（${params.triageReason}）`,
     needsLook: params.needsLook ?? false,
   });
   if (created) {

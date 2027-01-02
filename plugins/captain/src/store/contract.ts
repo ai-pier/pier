@@ -286,6 +286,10 @@ export interface CreateDigestEntryInput {
   title: string;
   summary: string;
   kind: M.CaptainDigestEntryKind;
+  actor?: M.CaptainDigestActor;
+  action?: M.CaptainDigestAction;
+  basis?: string;
+  outcome?: string;
   needsLook?: boolean;
   createdAt?: string;
 }
@@ -299,6 +303,7 @@ export interface ListDigestEntriesFilter {
   ownerId: string;
   captainId?: string;
   since?: string;
+  actors?: readonly M.CaptainDigestActor[];
   limit?: number;
   before?: ListDigestEntriesCursor;
 }

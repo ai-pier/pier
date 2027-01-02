@@ -427,9 +427,10 @@ test(
       'Routine completion report must NOT enter 待我处理',
     );
     assert.equal(await desktop.locator('[data-testid="captain-decision-panel"]').count(), 0);
-    // Open Digest tray and verify the routine completion entry is archived there
+    // Open Digest tray, switch to "All Activity" tab, and verify the routine completion entry is archived there
     await desktop.getByTestId('captain-capsule-digest').click();
     await desktop.getByTestId('captain-digest-panel').waitFor({ state: 'visible' });
+    await desktop.getByTestId('captain-digest-tab-all').click();
     const digestText = (await desktop.getByTestId('captain-digest-panel').textContent()) ?? '';
     assert.ok(digestText.includes('48/48') || digestText.includes('单测通过'));
     await desktop.getByTestId('captain-digest-collapse').click();

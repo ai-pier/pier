@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { PierError, type Detail } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import { loadRequestAclContext } from './acl-filter.ts';
+import { recordInboxDismissLedger, recordInboxRaiseLedger } from './digest-ledger.ts';
 import { assertMatterReadableByAcl, createSubjectInboxAcl } from './inbox-detail-loader.ts';
 import { cleanMarkdownPreservingLinks, cleanMarkdownText } from './markdown-text.ts';
 import type {
@@ -265,6 +266,13 @@ export async function dismissInboxByOption(params: {
     closeReason: `user_dismiss_option:${cleanOpt}`,
   });
   if (!updated) throw new PierError('version_conflict', '该待拍板条目已被处理或版本冲突。', 409);
+  await recordInboxDismissLedger({
+    store,
+    ownerId,
+    item: updated,
+    actor: 'user',
+    optionLabel: cleanOpt,
+  });
   await emitInboxUpdated(ownerId, updated, {
     extra: { dismissed: true, optionId: option.id },
   });
@@ -412,6 +420,15 @@ export async function createCaptainSelfInboxItemForActor(params: {
     evidence,
     options,
     summary,
+  });
+
+  await recordInboxRaiseLedger({
+    store: service.store,
+    captain,
+    item: result.item,
+    actor: createdBy === 'captain_mcp' ? 'captain' : 'user',
+    whyNeedsUser,
+    updated: result.updated,
   });
 
   await service.inbox.emitInboxUpdated(captain.ownerId, result.item, {

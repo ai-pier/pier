@@ -69,6 +69,7 @@ export interface HandoverOpsDeps {
     title: string,
     summary: string,
     sessionId?: string,
+    basis?: string,
   ): Promise<string>;
 }
 
@@ -495,6 +496,7 @@ export async function runHandoverLead(
     `已完成事项主控交接：${matterTitle}`,
     `${auditFragments.join('，')}。`,
     handover.toSessionId,
+    cleanAuthBasis,
   );
 
   return buildHandoverOutcome({

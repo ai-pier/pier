@@ -63,6 +63,20 @@ export interface CaptainTriagePolicy {
 
 export type CaptainDigestEntryKind = 'progress' | 'completed' | 'filtered' | 'daily';
 
+export type CaptainDigestActor = 'user' | 'captain' | 'auto';
+
+export type CaptainDigestAction =
+  | 'decided'
+  | 'dispatched'
+  | 'archived'
+  | 'dismissed'
+  | 'snoozed'
+  | 'handed_off'
+  | 'raised'
+  | 'ops'
+  | 'completed'
+  | 'progress';
+
 export interface CaptainDigestEntry {
   id: string;
   captainId: string;
@@ -74,6 +88,10 @@ export interface CaptainDigestEntry {
   title: string;
   summary: string;
   kind: CaptainDigestEntryKind;
+  actor: CaptainDigestActor;
+  action: CaptainDigestAction;
+  basis?: string;
+  outcome?: string;
   needsLook: boolean;
   seen: boolean;
   createdAt: string;
@@ -105,6 +123,10 @@ export interface CaptainBootstrapDigestEntry {
   title: string;
   summary: string;
   kind: CaptainDigestEntryKind;
+  actor: CaptainDigestActor;
+  action: CaptainDigestAction;
+  basis?: string;
+  outcome?: string;
   createdAt: string;
 }
 
@@ -115,6 +137,9 @@ export interface CaptainBootstrapDigest {
   unseenCount: number;
   latestSummary?: string;
   entries: CaptainBootstrapDigestEntry[];
+  actionCount: number;
+  hasMoreActions?: boolean;
+  actionEntries: CaptainBootstrapDigestEntry[];
 }
 
 export interface CaptainBootstrapResponse {

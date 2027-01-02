@@ -1,6 +1,8 @@
+import { getCaptainDigestLedgerCopy, type CaptainDigestLedgerCopy } from './i18n-digest.ts';
+
 export type CaptainLocale = 'zh' | 'en';
 
-export interface CaptainCopy {
+export interface CaptainCopy extends CaptainDigestLedgerCopy {
   title: string;
   managedMattersLabel: (count: number) => string;
   policyBtn: string;
@@ -163,6 +165,7 @@ export interface CaptainCopy {
 }
 
 const ZH: CaptainCopy = {
+  ...getCaptainDigestLedgerCopy('zh'),
   title: '船长',
   managedMattersLabel: (n) => `纳管 ${n} 个事项`,
   policyBtn: '策略',
@@ -329,6 +332,7 @@ const ZH: CaptainCopy = {
 };
 
 const EN: CaptainCopy = {
+  ...getCaptainDigestLedgerCopy('en'),
   title: 'Captain',
   managedMattersLabel: (n) => `${n} matters`,
   policyBtn: 'Policies',

@@ -27,6 +27,7 @@ import {
   resolveTurnLineage,
 } from './collector-lineage.ts';
 import { isTransientCollectorError } from './escalation-card.ts';
+import { recordAutoDigestLedger } from './digest-ledger.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import type { CaptainInboxReconciler } from './inbox-reconciliation.ts';
 import { selectCaptainForUpstream } from './scope.ts';
@@ -552,8 +553,8 @@ export class CaptainUpstreamCollector {
       if (!assistantText.trim() && outcome.verdict === 'ignore' && !outcome.matchedPolicyId) {
         continue;
       }
-      const { entry, created } = await this.store.createDigestEntry({
-        id: randomUUID(),
+      const { entry, created } = await recordAutoDigestLedger({
+        store: this.store,
         captainId: winner.id,
         ownerId,
         matterId: topo.groupId,
@@ -563,6 +564,7 @@ export class CaptainUpstreamCollector {
         title: outcome.title,
         summary: outcome.summary,
         kind: outcome.kind,
+        basis: outcome.triageReason ? `自动分诊收纳（${outcome.triageReason}）` : undefined,
         needsLook: outcome.needsLook,
       });
 

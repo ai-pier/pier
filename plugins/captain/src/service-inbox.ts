@@ -2,12 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
 import { isInboxItemAuthorized, loadRequestAclContext } from './acl-filter.ts';
-import {
-  buildArchiveDigestEntryInput,
-  buildArchivePolicyInput,
-  buildDelegateToCaptainPrompt,
-  formatDecisionOptionReply,
-} from './delegate-prompt.ts';
+import { buildDelegateToCaptainPrompt, formatDecisionOptionReply } from './delegate-prompt.ts';
+import { recordUserDecisionLedger } from './digest-ledger.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
 import {
@@ -17,15 +13,22 @@ import {
   resolvePriorDeliveryTarget,
 } from './inbox-delivery-reconcile.ts';
 import type { CaptainInboxItem, CaptainInstance, CaptainTriagePolicy } from './model.ts';
-import { sanitizeProjectionText } from './redaction.ts';
 import {
   dismissInboxByOption,
   formatCaptainSelfCardReply,
   verifyCaptainSelfReplyAcl,
   verifyMatterDeliveryAcl,
 } from './service-inbox-create.ts';
+import {
+  archiveInboxItemToDigest,
+  dismissInboxItemForOwner,
+  snoozeInboxItemForOwner,
+  type ArchiveInboxDigestInput,
+} from './service-inbox-settlement.ts';
 import type { CaptainStore } from './store/contract.ts';
 import { inboxItemToDecisionCard } from './triage-pipeline.ts';
+
+export type { ArchiveInboxDigestInput };
 
 export interface DecideInboxInput {
   optionId?: string;
@@ -56,16 +59,6 @@ export interface DeliverSubjectInboxMessageInput {
   pendingCloseReason?: string;
   closeReason?: string;
   eventExtra?: Record<string, unknown>;
-}
-
-export interface ArchiveInboxDigestInput {
-  ownerId: string;
-  item: CaptainInboxItem;
-  expectedVersion: number;
-  learnScope: 'none' | 'matter' | 'category';
-  closeReason?: string;
-  note?: string;
-  extraEvent?: Record<string, unknown>;
 }
 
 export class CaptainInboxService {
@@ -352,7 +345,7 @@ export class CaptainInboxService {
           customReply: input.text.trim(),
         }).outboundText
       : input.text;
-    return this.deliverSubjectInboxMessage({
+    const delivered = await this.deliverSubjectInboxMessage({
       subject: captureRecoverableSubject(this.host, req),
       ownerId,
       captain,
@@ -364,6 +357,13 @@ export class CaptainInboxService {
       targetState: 'replied',
       text,
     });
+    await recordUserDecisionLedger({
+      store: this.store,
+      ownerId,
+      item: delivered.item,
+      replyText: input.text,
+    });
+    return delivered;
   }
 
   /**
@@ -427,6 +427,13 @@ export class CaptainInboxService {
           }),
         eventExtra: { delegated: true },
       });
+      await recordUserDecisionLedger({
+        store: this.store,
+        ownerId,
+        item: delegated,
+        replyText: input.replyText,
+        delegated: true,
+      });
       return {
         ok: true,
         receiptNote: `已交给船长甄别「${existing.matterTitle}」`,
@@ -463,6 +470,14 @@ export class CaptainInboxService {
       text: outboundText,
       eventExtra: { delegated: false, ...(selectedOption && { optionId: selectedOption.id }) },
     });
+    await recordUserDecisionLedger({
+      store: this.store,
+      ownerId,
+      item: replied,
+      option: selectedOption,
+      replyText: input.replyText,
+      receiptNote,
+    });
     return { ok: true, receiptNote, item: replied, receipt };
   }
 
@@ -470,33 +485,10 @@ export class CaptainInboxService {
    * Archives an inbox item into `digest_archive` and optionally persists a `captain_triage_policies`
    * rule, with ZERO outbound messages to the originating Matter lead.
    */
-  async archiveItemToDigest(
+  archiveItemToDigest(
     input: ArchiveInboxDigestInput,
   ): Promise<{ item: CaptainInboxItem; policy?: CaptainTriagePolicy }> {
-    const { ownerId, item, expectedVersion, learnScope, closeReason, extraEvent } = input;
-    let policy: CaptainTriagePolicy | undefined;
-    if (learnScope === 'matter' || learnScope === 'category') {
-      const created = await this.store.createTriagePolicy(
-        buildArchivePolicyInput({ ownerId, item, learnScope, note: input.note }),
-      );
-      policy = created.policy;
-    }
-
-    const archived = await this.store.updateInboxState(item.id, item.captainId, expectedVersion, {
-      state: 'archived',
-      replyRequestId: null,
-      ...(closeReason !== undefined && { closeReason }),
-    });
-    if (!archived) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
-
-    await this.store.createDigestEntry(
-      buildArchiveDigestEntryInput({ ownerId, item, filtered: Boolean(policy) }),
-    );
-    await this.emitInboxUpdated(ownerId, archived, {
-      sessionId: item.sessionId,
-      extra: { ...extraEvent, ...(policy && { policyId: policy.id }) },
-    });
-    return { item: archived, ...(policy && { policy }) };
+    return archiveInboxItemToDigest(this.store, this.emitInboxUpdated.bind(this), input);
   }
 
   async learnProgressFromItem(
@@ -553,17 +545,13 @@ export class CaptainInboxService {
     input: { until?: string; durationMinutes?: number; expectedVersion: number },
   ): Promise<CaptainInboxItem> {
     const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
-    const snoozeUntil =
-      input.until ?? new Date(Date.now() + (input.durationMinutes ?? 60) * 60_000).toISOString();
-    const updated = await this.store.updateInboxState(
-      existing.id,
-      existing.captainId,
-      input.expectedVersion,
-      { state: 'snoozed', snoozeUntil },
+    return snoozeInboxItemForOwner(
+      this.store,
+      this.emitInboxUpdated.bind(this),
+      ownerId,
+      existing,
+      input,
     );
-    if (!updated) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
-    await this.emitInboxUpdated(ownerId, updated);
-    return updated;
   }
 
   async dismissItem(
@@ -573,17 +561,13 @@ export class CaptainInboxService {
     reason?: string,
   ): Promise<CaptainInboxItem> {
     const { ownerId, existing } = await this.loadItemContext(req, itemId, true);
-    const cleanReason = reason?.trim()
-      ? `user_dismiss:${sanitizeProjectionText(reason, 200, 'dismissed')}`
-      : undefined;
-    const updated = await this.store.updateInboxState(
-      existing.id,
-      existing.captainId,
-      expectedVersion ?? existing.version,
-      { state: 'dismissed', ...(cleanReason && { closeReason: cleanReason }) },
+    return dismissInboxItemForOwner(
+      this.store,
+      this.emitInboxUpdated.bind(this),
+      ownerId,
+      existing,
+      expectedVersion,
+      reason,
     );
-    if (!updated) throw new PierError('version_conflict', '该待拍板条目版本冲突。', 409);
-    await this.emitInboxUpdated(ownerId, updated);
-    return updated;
   }
 }

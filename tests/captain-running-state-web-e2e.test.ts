@@ -565,6 +565,7 @@ test(
     );
     await dPortal.getByTestId('captain-capsule-digest').click();
     await dPortal.getByTestId('captain-digest-panel').waitFor({ state: 'visible' });
+    await dPortal.getByTestId('captain-digest-tab-all').click();
     const moreNote = await dPortal.getByTestId('captain-digest-more-note').innerText();
     assert.ok(
       moreNote.includes('50') && moreNote.includes('55'),

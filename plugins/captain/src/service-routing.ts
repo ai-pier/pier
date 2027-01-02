@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { PierError, type Receipt } from '@ai-pier/core';
 import type { PierPluginServerHost, PluginSubject } from '@ai-pier/core/plugin';
 import { formatCaptainRouteEnvelope } from './collector-child-relay.ts';
+import { recordRouteReceiptLedger } from './digest-ledger.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { resolveOwnerId } from './identity.ts';
 import type { CaptainMattersClient, MattersRoutingCandidate } from './matters-client.ts';
@@ -463,7 +464,7 @@ export class CaptainRoutingService {
       })) ?? claimed;
     const watched =
       (await this.watchCoordinator?.armDeliveredRoute(delivered, baseline)) ?? delivered;
-
+    await recordRouteReceiptLedger(this.store, captain, receipt, intent);
     await this.events.emit({
       type: 'route.dispatched',
       ownerId: captain.ownerId,
@@ -555,7 +556,7 @@ export class CaptainRoutingService {
         receipt,
       })) ?? claimed;
     const watched = (await this.watchCoordinator?.armDeliveredRoute(delivered)) ?? delivered;
-
+    await recordRouteReceiptLedger(this.store, captain, receipt, intent);
     await this.events.emit({
       type: 'route.dispatched',
       ownerId: captain.ownerId,

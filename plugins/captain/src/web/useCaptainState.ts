@@ -77,6 +77,9 @@ const EMPTY_DIGEST: CaptainBootstrapDigest = {
   needsLook: false,
   unseenCount: 0,
   entries: [],
+  actionCount: 0,
+  hasMoreActions: false,
+  actionEntries: [],
 };
 
 const CAPTAIN_BOOTSTRAP_EVENTS = new Set([

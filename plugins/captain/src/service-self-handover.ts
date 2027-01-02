@@ -5,6 +5,7 @@ import type {
   PluginSubject,
   SessionSuccessionTargetOverride,
 } from '@ai-pier/core/plugin';
+import { recordOpsLedger } from './digest-ledger.ts';
 import type { CaptainEventPublisher } from './events.ts';
 import { captureRecoverableSubject, resolveOwnerId } from './identity.ts';
 import type { CaptainGeneration, CaptainInstance } from './model.ts';
@@ -416,17 +417,17 @@ export async function executeCaptainSelfHandover(
   const updatedCaptain = commitResult.captain;
 
   // Record handover audit entry in captain_digest_archive.
-  const auditEntryId = randomUUID();
   const auditSummary = `船长已从 Gen ${fromGeneration!}（${fromSessionId ?? '-'}）无损换代至 Gen ${targetGeneration!}（${newSessionId}），运行时=${channel!.agent}，保留待处理收件箱 ${brief.pendingInboxCount} 条。`;
-  await store.createDigestEntry({
-    id: auditEntryId,
-    captainId: updatedCaptain.id,
-    ownerId: updatedCaptain.ownerId,
+  const auditEntryId = await recordOpsLedger({
+    store,
+    captain: updatedCaptain,
     sessionId: newSessionId,
     title: `船长换代完成：Gen ${fromGeneration!} → Gen ${targetGeneration!}`,
-    summary: auditSummary,
+    basis:
+      params.input?.summary?.trim() ||
+      (selfInitiated ? '船长主动发起代际换代瘦身' : '用户触发船长代际换代瘦身'),
+    outcome: auditSummary,
     kind: 'progress',
-    needsLook: false,
   });
 
   if (events) {

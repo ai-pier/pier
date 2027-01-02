@@ -45,6 +45,13 @@ const ROUTE_V7_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
   { name: 'settled_at', sqlType: 'TEXT' },
 ];
 
+const DIGEST_V8_COLUMNS: ReadonlyArray<{ name: string; sqlType: string }> = [
+  { name: 'actor', sqlType: 'TEXT' },
+  { name: 'action', sqlType: 'TEXT' },
+  { name: 'basis', sqlType: 'TEXT' },
+  { name: 'outcome', sqlType: 'TEXT' },
+];
+
 export function migrateCaptainSqliteV2(db: DatabaseSync): void {
   const existingCols = new Set(
     (db.prepare('PRAGMA table_info(captain_inbox)').all() as Array<{ name: string }>).map(
@@ -161,6 +168,21 @@ export function migrateCaptainSqliteV2(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_captain_watch_cursors_pending
       ON captain_watch_cursors(captain_id, pending_callback_request_id)
       WHERE pending_callback_request_id IS NOT NULL;
+  `);
+
+  const existingDigestCols = new Set(
+    (db.prepare('PRAGMA table_info(captain_digest_archive)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+  for (const col of DIGEST_V8_COLUMNS) {
+    if (!existingDigestCols.has(col.name)) {
+      db.exec(`ALTER TABLE captain_digest_archive ADD COLUMN ${col.name} ${col.sqlType};`);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_captain_digest_owner_actor_recent
+      ON captain_digest_archive(owner_id, captain_id, actor, created_at DESC);
   `);
 }
 
@@ -369,6 +391,29 @@ export async function migrateCaptainPostgresV2(
     await tx.query(
       `INSERT INTO ${tables.migrations} (plugin_id, version, name)
        VALUES ('captain', 7, '007_captain_watch_callbacks_and_route_watch')
+       ON CONFLICT (plugin_id, version) DO NOTHING`,
+    );
+  });
+
+  await db.transaction(async (tx) => {
+    const appliedV8 = await tx.query<{ version: number | string }>(
+      `SELECT version FROM ${tables.migrations} WHERE plugin_id = 'captain' AND version = 8`,
+    );
+    if (appliedV8.rows.length > 0) return;
+
+    for (const col of DIGEST_V8_COLUMNS) {
+      await tx.query(
+        `ALTER TABLE ${tables.digestArchive} ADD COLUMN IF NOT EXISTS ${col.name} ${col.sqlType}`,
+      );
+    }
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_pier_captain_digest_owner_actor_recent
+       ON ${tables.digestArchive}(owner_id, captain_id, actor, created_at DESC)`,
+    );
+
+    await tx.query(
+      `INSERT INTO ${tables.migrations} (plugin_id, version, name)
+       VALUES ('captain', 8, '008_captain_digest_disposal_ledger')
        ON CONFLICT (plugin_id, version) DO NOTHING`,
     );
   });

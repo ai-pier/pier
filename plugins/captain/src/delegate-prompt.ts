@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { inferTurnCategory, stripPoliteClosingQuestions } from './inbox-rules.ts';
+import { inferTurnCategory } from './inbox-rules.ts';
 import type {
   CaptainDecisionCard,
   CaptainDecisionOption,
@@ -9,7 +9,7 @@ import type {
   CaptainInboxState,
 } from './model.ts';
 import { containsSensitiveToken, sanitizeProjectionText } from './redaction.ts';
-import type { CreateDigestEntryInput, CreateTriagePolicyInput } from './store/contract.ts';
+import type { CreateTriagePolicyInput } from './store/contract.ts';
 import { inboxItemToDecisionCard } from './triage-pipeline.ts';
 
 export interface DelegateToCaptainPromptInput {
@@ -252,30 +252,5 @@ export function buildArchivePolicyInput(params: {
     patternValue,
     action: 'digest',
     note: resolvedNote,
-  };
-}
-
-export function buildArchiveDigestEntryInput(params: {
-  ownerId: string;
-  item: CaptainInboxItem;
-  filtered: boolean;
-}): CreateDigestEntryInput {
-  const { ownerId, item, filtered } = params;
-  return {
-    id: randomUUID(),
-    captainId: item.captainId,
-    ownerId,
-    matterId: item.matterId,
-    matterTitle: item.matterTitle,
-    sessionId: item.sessionId,
-    sourceTurnId: item.sourceTurnId,
-    title: sanitizeProjectionText(item.matterTitle, 80, '事项进展'),
-    summary: sanitizeProjectionText(
-      stripPoliteClosingQuestions(item.question ?? item.summary),
-      280,
-      `${item.matterTitle} 已归入今日航志。`,
-    ),
-    kind: filtered ? 'filtered' : 'progress',
-    needsLook: false,
   };
 }

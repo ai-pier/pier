@@ -13,6 +13,7 @@ import type {
   CaptainBootstrapResponse,
   CaptainDecisionCard,
   CaptainDecisionSeverity,
+  CaptainDigestActor,
   CaptainDigestEntry,
   CaptainInstance,
   CaptainRunningMatterSummary,
@@ -149,6 +150,140 @@ function resolveDigestLimit(rawLimit?: string): number {
   return Math.max(1, Math.min(200, parsed));
 }
 
+const ACTION_DIGEST_ACTORS: readonly CaptainDigestActor[] = ['user', 'captain'];
+
+function toBootstrapDigestEntry(entry: CaptainDigestEntry): CaptainBootstrapDigestEntry {
+  return {
+    id: entry.id,
+    ...(entry.matterId && { matterId: entry.matterId }),
+    ...(entry.matterTitle && { matterTitle: entry.matterTitle }),
+    ...(entry.sessionId && { sessionId: entry.sessionId }),
+    title: cleanMarkdownText(entry.title) || entry.title,
+    summary: cleanMarkdownText(entry.summary) || entry.summary,
+    kind: entry.kind,
+    actor: entry.actor,
+    action: entry.action,
+    ...(entry.basis && { basis: entry.basis }),
+    ...(entry.outcome && { outcome: entry.outcome }),
+    createdAt: entry.createdAt,
+  };
+}
+
+interface ScopedDigestWindow {
+  entries: CaptainBootstrapDigestEntry[];
+  totalCount: number;
+  unseenCount: number;
+  needsLook: boolean;
+  hasMore: boolean;
+}
+
+async function resolveScopedDigestWindow(params: {
+  service: CaptainService;
+  req: unknown;
+  ownerId: string;
+  captain: CaptainInstance | null;
+  captainById: ReadonlyMap<string, CaptainInstance>;
+  acl: RequestAclContext;
+  digestSince: string;
+  limit: number;
+  actors?: readonly CaptainDigestActor[];
+  rawInitial: readonly CaptainDigestEntry[];
+  stats: { total: number; unseenCount: number; needsLook: boolean };
+}): Promise<ScopedDigestWindow> {
+  const {
+    service,
+    req,
+    ownerId,
+    captain,
+    captainById,
+    acl,
+    digestSince,
+    limit,
+    actors,
+    rawInitial,
+    stats,
+  } = params;
+
+  const authorizedInitial = await filterAuthorizedDigestEntries({
+    acl,
+    captainById,
+    entries: rawInitial,
+  });
+
+  let totalCount = authorizedInitial.length;
+  let unseenCount = authorizedInitial.filter((entry) => !entry.seen).length;
+  let needsLook = authorizedInitial.some((entry) => entry.needsLook && !entry.seen);
+  let visibleEntries = authorizedInitial;
+
+  if (stats.total > rawInitial.length) {
+    const principalRole = service.host.getRequestPrincipal(req)?.role;
+    const hasDigestRestrictions =
+      authorizedInitial.length < rawInitial.length ||
+      (captain?.scope.isolatedGroupIds.length ?? 0) > 0 ||
+      principalRole !== 'admin';
+    if (!hasDigestRestrictions) {
+      totalCount = stats.total;
+      unseenCount = stats.unseenCount;
+      needsLook = stats.needsLook;
+    } else {
+      // Paginate through all matching today's digest rows in bounded batches (500/page)
+      // using keyset cursor so restricted principals get exact counts even above 1000 rows.
+      const PAGE_SIZE = 500;
+      let count = 0;
+      let unseen = 0;
+      let anyNeedsLook = false;
+      const visible: CaptainDigestEntry[] = [];
+      let cursor: { createdAt: string; id: string } | undefined;
+
+      while (true) {
+        const batch = await service.store.listDigestEntries({
+          ownerId,
+          ...(captain && { captainId: captain.id }),
+          since: digestSince,
+          ...(actors && { actors }),
+          limit: PAGE_SIZE,
+          ...(cursor && { before: cursor }),
+        });
+        if (batch.length === 0) break;
+
+        const authorizedBatch = await filterAuthorizedDigestEntries({
+          acl,
+          captainById,
+          entries: batch,
+        });
+        count += authorizedBatch.length;
+        for (const entry of authorizedBatch) {
+          if (!entry.seen) {
+            unseen += 1;
+            if (entry.needsLook) anyNeedsLook = true;
+          }
+          if (visible.length < limit) {
+            visible.push(entry);
+          }
+        }
+
+        if (batch.length < PAGE_SIZE) break;
+        const last = batch[batch.length - 1]!;
+        cursor = { createdAt: last.createdAt, id: last.id };
+      }
+
+      totalCount = count;
+      unseenCount = unseen;
+      needsLook = anyNeedsLook;
+      visibleEntries = visible;
+    }
+  }
+
+  const entries = visibleEntries.map(toBootstrapDigestEntry);
+  return {
+    entries,
+    totalCount,
+    unseenCount,
+    needsLook,
+    hasMore: totalCount > entries.length,
+  };
+}
+
 export function registerCaptainBootstrapRoutes(
   api: FastifyInstance,
   service: CaptainService,
@@ -189,39 +324,60 @@ export function registerCaptainBootstrapRoutes(
           null;
       }
 
-      const [acl, rawOpenItems, rawDigestEntries, digestStats, policies, rawPendingChoices] =
-        await Promise.all([
-          loadRequestAclContext(service.host, req),
-          service.store.listInboxItems({
-            ownerId,
-            ...(captain && { captainId: captain.id }),
-            state: 'open',
-            verdict: 'decision',
-            limit: 200,
-          }),
-          service.store.listDigestEntries({
-            ownerId,
-            ...(captain && { captainId: captain.id }),
-            since: digestSince,
-            limit: digestLimit,
-          }),
-          service.store.countDigestEntries({
-            ownerId,
-            ...(captain && { captainId: captain.id }),
-            since: digestSince,
-          }),
-          service.store.listTriagePolicies({
-            ownerSubject: ownerId,
-            ...(captain && { captainId: captain.id }),
-            includeGlobal: true,
-          }),
-          captain
-            ? service.store.listChoices({
-                captainId: captain.id,
-                state: 'pending',
-              })
-            : Promise.resolve([]),
-        ]);
+      const [
+        acl,
+        rawOpenItems,
+        rawDigestEntries,
+        digestStats,
+        rawActionDigestEntries,
+        actionDigestStats,
+        policies,
+        rawPendingChoices,
+      ] = await Promise.all([
+        loadRequestAclContext(service.host, req),
+        service.store.listInboxItems({
+          ownerId,
+          ...(captain && { captainId: captain.id }),
+          state: 'open',
+          verdict: 'decision',
+          limit: 200,
+        }),
+        service.store.listDigestEntries({
+          ownerId,
+          ...(captain && { captainId: captain.id }),
+          since: digestSince,
+          limit: digestLimit,
+        }),
+        service.store.countDigestEntries({
+          ownerId,
+          ...(captain && { captainId: captain.id }),
+          since: digestSince,
+        }),
+        service.store.listDigestEntries({
+          ownerId,
+          ...(captain && { captainId: captain.id }),
+          since: digestSince,
+          actors: ACTION_DIGEST_ACTORS,
+          limit: digestLimit,
+        }),
+        service.store.countDigestEntries({
+          ownerId,
+          ...(captain && { captainId: captain.id }),
+          since: digestSince,
+          actors: ACTION_DIGEST_ACTORS,
+        }),
+        service.store.listTriagePolicies({
+          ownerSubject: ownerId,
+          ...(captain && { captainId: captain.id }),
+          includeGlobal: true,
+        }),
+        captain
+          ? service.store.listChoices({
+              captainId: captain.id,
+              state: 'pending',
+            })
+          : Promise.resolve([]),
+      ]);
 
       const choices = filterAuthorizedChoices({
         acl,
@@ -229,25 +385,46 @@ export function registerCaptainBootstrapRoutes(
         choices: rawPendingChoices,
       });
 
-      const [authorizedOpenItems, authorizedDigest, matterSummary] = await Promise.all([
-        filterAuthorizedInboxItems({
-          acl,
-          captainById,
-          items: rawOpenItems,
-          checkMutedForOpen: true,
-        }),
-        filterAuthorizedDigestEntries({
-          acl,
-          captainById,
-          entries: rawDigestEntries,
-        }),
-        buildRunningMattersAndCount({
-          service,
-          req,
-          captain,
-          acl,
-        }),
-      ]);
+      const [authorizedOpenItems, allDigestWindow, actionDigestWindow, matterSummary] =
+        await Promise.all([
+          filterAuthorizedInboxItems({
+            acl,
+            captainById,
+            items: rawOpenItems,
+            checkMutedForOpen: true,
+          }),
+          resolveScopedDigestWindow({
+            service,
+            req,
+            ownerId,
+            captain,
+            captainById,
+            acl,
+            digestSince,
+            limit: digestLimit,
+            rawInitial: rawDigestEntries,
+            stats: digestStats,
+          }),
+          resolveScopedDigestWindow({
+            service,
+            req,
+            ownerId,
+            captain,
+            captainById,
+            acl,
+            digestSince,
+            limit: digestLimit,
+            actors: ACTION_DIGEST_ACTORS,
+            rawInitial: rawActionDigestEntries,
+            stats: actionDigestStats,
+          }),
+          buildRunningMattersAndCount({
+            service,
+            req,
+            captain,
+            acl,
+          }),
+        ]);
 
       const decisions: CaptainDecisionCard[] = authorizedOpenItems
         .filter(isActionableOpenDecision)
@@ -258,81 +435,7 @@ export function registerCaptainBootstrapRoutes(
           return b.createdAt.localeCompare(a.createdAt);
         });
 
-      let todayCount = authorizedDigest.length;
-      let unseenCount = authorizedDigest.filter((entry) => !entry.seen).length;
-      let needsLook = authorizedDigest.some((entry) => entry.needsLook && !entry.seen);
-      let visibleAuthorizedDigest = authorizedDigest;
-
-      if (digestStats.total > rawDigestEntries.length) {
-        const principalRole = service.host.getRequestPrincipal(req)?.role;
-        const hasDigestRestrictions =
-          authorizedDigest.length < rawDigestEntries.length ||
-          (captain?.scope.isolatedGroupIds.length ?? 0) > 0 ||
-          principalRole !== 'admin';
-        if (!hasDigestRestrictions) {
-          todayCount = digestStats.total;
-          unseenCount = digestStats.unseenCount;
-          needsLook = digestStats.needsLook;
-        } else {
-          // Paginate through all today's digest rows in bounded batches (500/page)
-          // using keyset cursor so restricted principals get exact counts even above 1000 rows.
-          const PAGE_SIZE = 500;
-          let count = 0;
-          let unseen = 0;
-          let anyNeedsLook = false;
-          const visible: CaptainDigestEntry[] = [];
-          let cursor: { createdAt: string; id: string } | undefined;
-
-          while (true) {
-            const batch = await service.store.listDigestEntries({
-              ownerId,
-              ...(captain && { captainId: captain.id }),
-              since: digestSince,
-              limit: PAGE_SIZE,
-              ...(cursor && { before: cursor }),
-            });
-            if (batch.length === 0) break;
-
-            const authorizedBatch = await filterAuthorizedDigestEntries({
-              acl,
-              captainById,
-              entries: batch,
-            });
-            count += authorizedBatch.length;
-            for (const entry of authorizedBatch) {
-              if (!entry.seen) {
-                unseen += 1;
-                if (entry.needsLook) anyNeedsLook = true;
-              }
-              if (visible.length < digestLimit) {
-                visible.push(entry);
-              }
-            }
-
-            if (batch.length < PAGE_SIZE) break;
-            const last = batch[batch.length - 1]!;
-            cursor = { createdAt: last.createdAt, id: last.id };
-          }
-
-          todayCount = count;
-          unseenCount = unseen;
-          needsLook = anyNeedsLook;
-          visibleAuthorizedDigest = visible;
-        }
-      }
-
-      const digestEntries: CaptainBootstrapDigestEntry[] = visibleAuthorizedDigest.map((entry) => ({
-        id: entry.id,
-        ...(entry.matterId && { matterId: entry.matterId }),
-        ...(entry.matterTitle && { matterTitle: entry.matterTitle }),
-        ...(entry.sessionId && { sessionId: entry.sessionId }),
-        title: cleanMarkdownText(entry.title) || entry.title,
-        summary: cleanMarkdownText(entry.summary) || entry.summary,
-        kind: entry.kind,
-        createdAt: entry.createdAt,
-      }));
-      const latestSummary = digestEntries[0]?.summary;
-      const hasMoreDigest = todayCount > digestEntries.length;
+      const latestSummary = allDigestWindow.entries[0]?.summary;
 
       const bodyWithoutRevision: Omit<CaptainBootstrapResponse, 'revision'> = {
         captain,
@@ -341,12 +444,15 @@ export function registerCaptainBootstrapRoutes(
         decisions,
         runningMatters: matterSummary.runningMatters,
         digest: {
-          todayCount,
-          hasMore: hasMoreDigest,
-          needsLook,
-          unseenCount,
+          todayCount: allDigestWindow.totalCount,
+          hasMore: allDigestWindow.hasMore,
+          needsLook: allDigestWindow.needsLook,
+          unseenCount: allDigestWindow.unseenCount,
           ...(latestSummary && { latestSummary }),
-          entries: digestEntries,
+          entries: allDigestWindow.entries,
+          actionCount: actionDigestWindow.totalCount,
+          hasMoreActions: actionDigestWindow.hasMore,
+          actionEntries: actionDigestWindow.entries,
         },
         policies,
         choices,

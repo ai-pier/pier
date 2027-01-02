@@ -1,11 +1,45 @@
 import type {
   CaptainDecisionOption,
+  CaptainDigestAction,
+  CaptainDigestActor,
   CaptainDigestEntry,
   CaptainDigestEntryKind,
   CaptainTriagePolicy,
   CaptainTriagePolicyAction,
   CaptainTriagePolicyPatternKind,
 } from '../model.ts';
+
+const VALID_DIGEST_ACTORS = new Set<CaptainDigestActor>(['user', 'captain', 'auto']);
+
+const VALID_DIGEST_ACTIONS = new Set<CaptainDigestAction>([
+  'decided',
+  'dispatched',
+  'archived',
+  'dismissed',
+  'snoozed',
+  'handed_off',
+  'raised',
+  'ops',
+  'completed',
+  'progress',
+]);
+
+function normalizeDigestActor(raw: string | null | undefined): CaptainDigestActor {
+  if (raw && VALID_DIGEST_ACTORS.has(raw as CaptainDigestActor)) {
+    return raw as CaptainDigestActor;
+  }
+  return 'auto';
+}
+
+function normalizeDigestAction(
+  raw: string | null | undefined,
+  kind: CaptainDigestEntryKind,
+): CaptainDigestAction {
+  if (raw && VALID_DIGEST_ACTIONS.has(raw as CaptainDigestAction)) {
+    return raw as CaptainDigestAction;
+  }
+  return kind === 'completed' ? 'completed' : 'progress';
+}
 
 export interface RawTriagePolicyRow extends Record<string, unknown> {
   id: string;
@@ -44,12 +78,17 @@ export interface RawDigestArchiveRow extends Record<string, unknown> {
   title: string;
   summary: string;
   kind: string;
+  actor?: string | null;
+  action?: string | null;
+  basis?: string | null;
+  outcome?: string | null;
   needs_look: number | boolean;
   seen: number | boolean;
   created_at: string;
 }
 
 export function mapDigestArchiveRow(row: RawDigestArchiveRow): CaptainDigestEntry {
+  const kind = row.kind as CaptainDigestEntryKind;
   return {
     id: row.id,
     captainId: row.captain_id,
@@ -60,7 +99,11 @@ export function mapDigestArchiveRow(row: RawDigestArchiveRow): CaptainDigestEntr
     ...(row.source_turn_id && { sourceTurnId: row.source_turn_id }),
     title: row.title,
     summary: row.summary,
-    kind: row.kind as CaptainDigestEntryKind,
+    kind,
+    actor: normalizeDigestActor(row.actor),
+    action: normalizeDigestAction(row.action, kind),
+    ...(row.basis && { basis: row.basis }),
+    ...(row.outcome && { outcome: row.outcome }),
     needsLook: row.needs_look === true || row.needs_look === 1,
     seen: row.seen === true || row.seen === 1,
     createdAt: row.created_at,

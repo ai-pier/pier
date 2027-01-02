@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { peerSessionIdPattern, PierError } from '@ai-pier/core';
 import type { PluginSubject } from '@ai-pier/core/plugin';
 import { toMcpInboxItemView, type CaptainMcpInboxItemView } from './delegate-prompt.ts';
+import { recordInboxDismissLedger, recordInboxHandoffLedger } from './digest-ledger.ts';
 import { formatPendingHandoffCloseReason } from './inbox-delivery-reconcile.ts';
 import {
   assertItemReadableByCaptain,
@@ -129,6 +130,13 @@ async function settleBatchItem(params: {
       failed.push(batchFail(item.id, 'version_conflict', '该收件箱条目版本冲突。', item.matterId));
       return;
     }
+    await recordInboxDismissLedger({
+      store: service.store,
+      ownerId: captain.ownerId,
+      item: updated,
+      actor: resolvedBy === 'captain_mcp' ? 'captain' : 'user',
+      reason: input.reason,
+    });
     await service.inbox.emitInboxUpdated(captain.ownerId, updated, {
       extra: { resolvedBy, batch: true },
     });
@@ -155,6 +163,8 @@ async function settleBatchItem(params: {
       item,
       expectedVersion: item.version,
       learnScope: learnKey && !learnedPolicyKeys.has(learnKey) ? input.learnScope : 'none',
+      actor: resolvedBy === 'captain_mcp' ? 'captain' : 'user',
+      reason: input.reason,
       closeReason,
       note: input.note,
       extraEvent: { resolvedBy, batch: true },
@@ -501,6 +511,16 @@ export async function handoffInboxItemForActor(params: {
       targetSessionId: target.sessionId,
       requestId,
     },
+  });
+
+  await recordInboxHandoffLedger({
+    store: service.store,
+    ownerId: captain.ownerId,
+    item: settled,
+    actor: resolvedBy === 'captain_mcp' ? 'captain' : 'user',
+    targetMatterTitle: target.matterTitle,
+    targetSessionId: target.sessionId,
+    note: input.note,
   });
 
   return {

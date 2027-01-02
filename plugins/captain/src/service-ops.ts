@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PierError, type Detail, type Receipt } from '@ai-pier/core';
 import type { SessionTopologyInfo } from '@ai-pier/core/plugin';
+import { recordOpsLedger } from './digest-ledger.ts';
 import type { CaptainInstance } from './model.ts';
 import { sanitizeProjectionText } from './redaction.ts';
 import {
@@ -118,22 +119,19 @@ async function recordOpsAudit(
   title: string,
   summary: string,
   sessionId?: string,
+  basis?: string,
 ): Promise<string> {
-  const id = randomUUID();
-  const { id: captainId, ownerId } = ctx.caller.captain;
-  await ctx.service.store.createDigestEntry({
-    id,
-    captainId,
-    ownerId,
+  return recordOpsLedger({
+    store: ctx.service.store,
+    captain: ctx.caller.captain,
     matterId,
     matterTitle,
-    ...(sessionId && { sessionId }),
+    sessionId,
     title,
-    summary,
+    basis,
+    outcome: summary,
     kind: 'filtered',
-    needsLook: false,
   });
-  return id;
 }
 
 /** Single mutation boundary for `scope.excludeGroupIds`; NEVER alters `isolatedGroupIds`. */
@@ -328,6 +326,7 @@ async function runPauseRetries(
     `已暂缓异常重试：${matterTitle}`,
     summary,
     input.sessionId,
+    `暂停异常重试（原因：${cleanReason}）`,
   );
   return buildPauseRetriesOutcome({
     matterId: input.matterId,
@@ -417,6 +416,7 @@ async function runNotifyParent(
     `已通知父事项主控：${parent.title}`,
     auditSummary,
     parent.sessionId,
+    input.summary,
   );
   return {
     ok: true,
