@@ -174,7 +174,7 @@ async function runCaptainSelfInboxDualDbSuite(backend: 'sqlite' | 'postgres') {
     // 1. Create a self-inbox card with dedupeKey, Markdown & bare links, mixed options, and message anchor
     const create1 = await callTool('captain_inbox_create', {
       question: '今日晨报有 2 项待办请查阅：[晨报文档](https://example.org/docs/brief-1)',
-      whyNeedsUser: '包含需确认的发布排期与 [飞书交付清单](https://example.org/docs/checklist)',
+      whyNeedsUser: '包含需确认的发布排期与 [交付清单](https://example.org/docs/checklist)',
       evidence: [
         '文档链接：[06:20 晨报](https://example.org/docs/morning-0620)',
         '巡检面板：https://example.org/dashboard/health',

@@ -129,7 +129,7 @@ test(
     capSession.messages.push({
       id: anchorMsgId,
       role: 'assistant',
-      text: '【06:20 晨报锚点】今日共有 2 项关键待办：1. 审核发布单；2. 查阅飞书周报。',
+      text: '【06:20 晨报锚点】今日共有 2 项关键待办：1. 审核发布单；2. 查阅项目周报。',
       turnId: anchorTurnId,
     });
     capSession.turns.push({ id: anchorTurnId, status: 'completed' });
@@ -167,11 +167,11 @@ test(
 
     const c1Update = await postSelfCard({
       question:
-        '【晨报待办】请确认 [飞书交付文档](https://example.org/feishu/doc-1) 与裸链 https://example.org/report/daily ，忽略 [XSS攻击](javascript:alert(1))',
+        '【晨报待办】请确认 [交付文档](https://example.org/docs/doc-1) 与裸链 https://example.org/report/daily ，忽略 [XSS攻击](javascript:alert(1))',
       whyNeedsUser:
         '需你拍板是否进入灰度；忽略恶意链接 [dataXSS](data:text/html,<script>alert(1)</script>) 和裸 javascript:alert(2)',
       evidence: [
-        '飞书详情：[灰度验收单](https://example.org/feishu/check-9)',
+        '验收详情：[灰度验收单](https://example.org/docs/check-9)',
         '巡检看板：https://example.org/ops/monitor',
         '恶意测试：[evil](vbscript:msgbox(1))',
       ],
@@ -260,8 +260,8 @@ test(
     assert.ok(
       linkReport.anchors.some(
         (a) =>
-          a.text === '飞书交付文档' &&
-          a.href === 'https://example.org/feishu/doc-1' &&
+          a.text === '交付文档' &&
+          a.href === 'https://example.org/docs/doc-1' &&
           a.target === '_blank' &&
           a.rel.includes('noopener') &&
           a.rel.includes('noreferrer'),
@@ -278,7 +278,7 @@ test(
       'Bare https:// URL in question must render safe <a>',
     );
     assert.ok(
-      linkReport.anchors.some((a) => a.href === 'https://example.org/feishu/check-9'),
+      linkReport.anchors.some((a) => a.href === 'https://example.org/docs/check-9'),
       'Markdown link in evidence must render safe <a>',
     );
     assert.ok(
@@ -474,7 +474,7 @@ test(
     // MOBILE 390x844 (Light + Dark) — verify 2-capsule dock + self-card layout & locate
     // =========================================================================
     await postSelfCard({
-      question: '移动端自提卡：[飞书文档](https://example.org/m/doc) 请确认',
+      question: '移动端自提卡：[交付文档](https://example.org/m/doc) 请确认',
       whyNeedsUser: '窄屏排版、外链可点与零溢出检查',
       evidence: ['移动端证据：https://example.org/m/ev'],
       severity: 'urgent',

@@ -13,7 +13,7 @@ export function createCaptainInboxCreateTool(service: CaptainService): PluginAge
     name: 'captain_inbox_create',
     title: 'Create or Update Captain Self-Inbox Card',
     description:
-      'Proactively surface a decision, action item, or important deliverable (e.g. morning brief action items, Feishu doc links, QR/scan reminders) directly into this Captain’s "Needs Me" inbox (sourceKind="captain"). ALWAYS pass a stable dedupeKey for recurring/updatable cards so active open/snoozed items update in place without duplicates (closed cards stay closed and allow a fresh card next cycle). Reserve strictly for items that genuinely need user attention; keep routine progress in Daily Log and close with captain_inbox_resolve(action="dismiss") once handled in chat.',
+      'Proactively surface a decision, action item, or important deliverable (e.g. morning brief action items, shared doc links, QR/scan reminders) directly into this Captain’s "Needs Me" inbox (sourceKind="captain"). ALWAYS pass a stable dedupeKey for recurring/updatable cards so active open/snoozed items update in place without duplicates (closed cards stay closed and allow a fresh card next cycle). Reserve strictly for items that genuinely need user attention; keep routine progress in Daily Log and close with captain_inbox_resolve(action="dismiss") once handled in chat.',
     access: 'read-write',
     annotations: { readOnlyHint: false },
     inputSchema: {

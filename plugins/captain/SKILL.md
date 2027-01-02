@@ -64,7 +64,7 @@ pier captain unmute <matterId> [--json]
 
 ### 2. Inbox Full-Lifecycle Governance
 
-- `captain_inbox_create({ question, whyNeedsUser?, evidence?, severity?, options?, matterId?, sourceMessageId?, sourceTurnId?, dedupeKey? })`: Proactively surface a Captain self-created card (`sourceKind: 'captain'`) into **Needs Me** when the user genuinely needs to make a decision, handle an action item, or inspect an important deliverable (e.g. morning brief action items, Feishu doc links, QR/scan reminders):
+- `captain_inbox_create({ question, whyNeedsUser?, evidence?, severity?, options?, matterId?, sourceMessageId?, sourceTurnId?, dedupeKey? })`: Proactively surface a Captain self-created card (`sourceKind: 'captain'`) into **Needs Me** when the user genuinely needs to make a decision, handle an action item, or inspect an important deliverable (e.g. morning brief action items, shared doc links, QR/scan reminders):
   - **ALWAYS pass a stable `dedupeKey`** for recurring or updatable cards so active `open`/`snoozed` items update in place without duplicates (closed `dismissed`/`replied` history stays closed and allows a fresh card next cycle).
   - Markdown links (`[title](https://...)`) and bare `https://` URLs in `question` / `whyNeedsUser` / `evidence` are preserved and rendered clickable.
   - Options support explicit action semantics (`action: 'dismiss'` silently closes with `0` messages to Captain vs `action: 'reply'` sends the choice back to Captain; plain string options also supported).
